@@ -1,0 +1,96 @@
+# Guia de Configuração do Raspberry Pi 4 (LAPAM — UNIFOR)
+
+Guia passo a passo pensado para quem nunca administrou um Raspberry Pi. Este guia será executado na **Fase 5** (depois que o Hub já estiver testado no PC com impressoras simuladas).
+
+## Estado atual do cartão microSD
+
+- **SO gravado:** Raspberry Pi OS (64-bit)
+- **Hostname:** `Relay-Impressora` (`relay-impressora.local`)
+- **Usuário:** `histuan`
+- **Rede:** Ethernet DHCP (cabo de rede) + SSH ativado
+
+---
+
+## 1. Primeiro acesso SSH (a partir do seu PC Windows)
+
+1. Ligue o Raspberry Pi 4 na seguinte ordem: cartão microSD → cabo de rede (no roteador ou ponto de rede) → fonte USB-C oficial (`5,1 V / 3 A`). Aguarde ~3–5 minutos no primeiro boot.
+2. No PowerShell do Windows, gere sua chave SSH (se este PC ainda não tiver):
+   ```powershell
+   ssh-keygen -t ed25519
+   ```
+3. Exiba sua chave pública e adicione-a ao arquivo `~/.ssh/authorized_keys` do usuário `histuan` no Pi (cada membro da equipe do LAPAM adiciona a sua própria chave pública — nunca compartilhe a chave privada `id_ed25519`):
+   ```powershell
+   Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub
+   ```
+4. Teste o acesso sem senha:
+   ```powershell
+   ssh histuan@relay-impressora.local
+   ```
+
+---
+
+## 2. Instalar Node.js 24 LTS e dependências de sistema
+
+Dentro do Pi (via SSH):
+
+```bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y git curl v4l-utils ustreamer
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+sudo apt install -y nodejs
+node -v
+```
+
+Garanta que o usuário `histuan` tem permissão para abrir portas seriais USB:
+
+```bash
+sudo usermod -aG dialout,video histuan
+```
+*(Faça logout e login no SSH após rodar `usermod`.)*
+
+---
+
+## 3. Rede no LAPAM: cabo da parede (`eth0`) + Hotspot privado (`wlan0`)
+
+Para que a tomada da UNIFOR enxergue apenas **1 endereço MAC** (o Pi) e a Creality K1 Max nunca sofra com isolamento de clientes da rede universitária, o Wi-Fi interno do Pi cria uma rede dedicada só para as impressoras:
+
+```bash
+sudo nmcli connection add type wifi ifname wlan0 con-name lapam-printers autoconnect yes ssid "LAPAM-Printers"
+sudo nmcli connection modify lapam-printers 802-11-wireless.mode ap 802-11-wireless.band bg
+sudo nmcli connection modify lapam-printers wifi-sec.key-mgmt wpa-psk wifi-sec.psk "TROCAR_SENHA_FORTE"
+sudo nmcli connection modify lapam-printers ipv4.method shared ipv4.addresses 192.168.50.1/24
+sudo nmcli connection modify lapam-printers ipv6.method ignore
+sudo nmcli connection up lapam-printers
+```
+
+Depois, conecte a **Creality K1 Max** na rede Wi-Fi `LAPAM-Printers`.
+
+---
+
+## 4. Acesso remoto via Tailscale (e opção Tailscale Funnel)
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+```
+
+- **Modo privado (inicial, até 6 usuários grátis):** quem tiver o app Tailscale instalado acessa o Hub pelo endereço da rede privada.
+- **Modo site público gratuito (opcional após Fase 8 — hardening concluído):**
+  ```bash
+  sudo tailscale funnel --bg 3000
+  ```
+  Gera um endereço HTTPS fixo `https://relay-impressora.<sua-tailnet>.ts.net` acessível em qualquer navegador sem instalar o Tailscale.
+
+---
+
+## 5. Identificação estável da Ender-3 V2 (USB `/dev/serial/by-path`)
+
+> **Atenção física obrigatória:** antes de plugar o cabo micro-USB da Ender-3 V2 no Pi, isole o pino `+5 V` do conector USB-A (com fita isolante fina ou um *USB power blocker*) para evitar retorno de energia na placa da Ender.
+
+Como placas Creality com chip **CH340** não têm número de série único, descubra o caminho fixo pela porta física USB:
+
+```bash
+ls -l /dev/serial/by-path/
+```
+
+Use esse caminho completo (ex.: `/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0`) ou crie uma regra em `/etc/udev/rules.d/99-lapam-printers.rules` (modelo em `deploy/udev/`) e etiquete fisicamente a porta USB no Pi.

@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+out/
+*.tsbuildinfo
+
+# Local environment & runtime data
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Logs & coverage
+*.log
+coverage/
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db

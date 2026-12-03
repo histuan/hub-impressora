@@ -1,0 +1,140 @@
+# Phased Roadmap — LAPAM Print Hub
+
+Each phase has a closed scope, automated verification (`npm run typecheck`, `npm run build`, `npm test`), and a clear "Done when" gate.
+Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) without needing the Raspberry Pi or physical printers.
+
+---
+
+## Phase 0 — Documentation & Monorepo Scaffold (`v0.1.0`) ✅
+
+**Goal:** Establish documentation optimized for humans and agents plus a compiling TypeScript workspace skeleton.
+
+- `AGENTS.md`, `CLAUDE.md`, `README.md`, `LICENSE` (MIT), `CHANGELOG.md`.
+- `docs/`: `ARCHITECTURE.md`, `PHASES.md`, `EDGE_CASES.md`, `STATUS.md`, `GOTCHAS.md`, `protocols/*`, `ops/*`.
+- Root `package.json` (npm workspaces), `tsconfig.base.json`, `.gitignore`, `.editorconfig`.
+- Minimal skeletons for `packages/shared`, `packages/gcode`, `apps/hub`, `apps/serial-daemon`, `apps/web`.
+
+**Done when:** `npm run typecheck` and `npm run build` succeed cleanly from the repo root.
+
+---
+
+## Phase 1 — Shared Contracts & Streaming G-code Validator (`v0.2.0`)
+
+**Goal:** Build the pure shared domain contracts and the streaming `.gcode` parser/validator.
+
+- `packages/shared`: `PrinterProfile`, `PrinterStatus`, `BedState`, `PrintJob`, `JobState`, `UserRole`, `ErrorCode`, `PrinterAdapter`, Zod schemas, WebSocket event contracts.
+- `packages/gcode`:
+  - Streaming line reader (`stream-reader.ts`) — handles large files without loading them into memory.
+  - Slicer metadata extraction (`metadata-parser.ts`) for OrcaSlicer, PrusaSlicer, and Creality Print (model, filament type/grams, estimated time, bed dimensions, max `M104`/`M109`/`M140`/`M190` temps, coordinate bounds `X/Y/Z`).
+  - Embedded base64 PNG thumbnail extractor (`thumbnail-extractor.ts`).
+  - Validator (`validator.ts`) comparing extracted metadata against `PrinterProfile` (hard blocks for bounds/temps/binary/truncated files; warning for missing slicer model metadata).
+- Fixtures and `node:test` suites covering K1 Max G-code, Ender-3 V2 G-code, cross-printer mismatch, excessive temperature, binary file disguised as `.gcode`, and truncated file.
+
+**Done when:** `npm test` passes all unit tests in `packages/shared` and `packages/gcode`.
+
+---
+
+## Phase 2 — Hub Backend Core, SQLite, Auth & Mock Adapter (`v0.3.0`)
+
+**Goal:** Build the working backend (`apps/hub`) running locally against two simulated printers (K1 Max + Ender-3 V2).
+
+- `node:sqlite` initialization (`WAL`, `foreign_keys`), numbered migrations (`001_init.sql`), and isolated repositories (`users`, `sessions`, `printers`, `jobs`, `audit_log`).
+- Authentication (`node:crypto.scrypt`, `HttpOnly` cookie sessions, login rate-limiting, `admin` / `member` authorization, initial admin bootstrap CLI/env). Admin-only user creation (no public self-signup).
+- Pure core modules: `bed-state.ts`, `print-guard.ts` (mutex + `BEGIN IMMEDIATE` race-condition protection), `queue-policy.ts` (SHA-256 deduplication window).
+- Streaming `.gcode` upload storage (`gcode-store.ts`) with atomic temp writes and SHA-256 digest.
+- `MockPrinterAdapter` simulating realistic K1 Max and Ender-3 V2 heating, printing progress, fake camera snapshot, and injectable fault triggers for testing.
+- REST routes (`/api/auth/*`, `/api/printers/*`, `/api/jobs/*`, `/api/cameras/*`) + live WebSocket telemetry stream (`/api/ws`).
+
+**Done when:** Integration tests against in-memory SQLite verify login, admin-only user creation, printer CRUD, bed-lock enforcement, cross-printer G-code blocking, and concurrent start returning `409 Conflict`.
+
+---
+
+## Phase 3 — LAPAM Web Interface (`v0.4.0`)
+
+**Goal:** Build the responsive mobile-first web dashboard (`apps/web`) in Brazilian Portuguese (`apps/web/src/strings/pt-br.ts`).
+
+- Login screen + session persistence.
+- Dashboard with live printer cards (status, temperatures, progress, bed state, live camera preview).
+- Printer detail page with camera view, pause/cancel controls, and double-confirmation "Mesa livre" workflow.
+- G-code upload modal/view displaying extracted thumbnail, parsed metadata, and validation report (hard errors vs. warnings).
+- Job history table showing author, timestamp, printer, file, and outcome.
+- Admin panel to add/edit printers (type, physical limits, connection config, camera URL) and manage LAPAM users.
+- Production build served statically by `apps/hub`.
+
+**Done when:** End-to-end manual walkthrough on desktop and mobile browser succeeds against the simulated K1 Max and Ender-3 V2.
+
+---
+
+## Phase 4 — Isolated Marlin Serial Daemon (`v0.5.0`)
+
+**Goal:** Build `apps/serial-daemon` and `MarlinIpcAdapter`, fully tested against simulated serial streams before touching physical hardware.
+
+- Pure Marlin protocol engine (`protocol.ts`): `N<line>` formatting, XOR checksum (`*<xor>`), response parser (`ok`, `Resend: N`, `echo:busy: processing`, `T:... B:...`, `Error:` / `FIRMWARE_NAME`).
+- State machine (`state-machine.ts`): `ok`-driven command window, recent-line history buffer for `Resend`, `busy`-aware watchdog timer, DTR boot wait + `M110 N0`, `M155 S2` auto-report setup.
+- Safety macros (`safety-macros.ts`): deterministic safe cancel and safe pause sequences.
+- Local IPC server (`ipc-server.ts`) listening only on loopback/UNIX socket, refusing graceful restart during active USB jobs.
+- `MarlinIpcAdapter` inside `apps/hub`.
+
+**Done when:** Automated tests with injected serial faults (corrupted checksums + `Resend`, long `busy: processing`, mid-print USB disconnect, safe cancel sequence) all pass.
+
+---
+
+## Phase 5 — Raspberry Pi 4 Setup, LAPAM Network & Tailscale (`v0.6.0`)
+
+**Goal:** Provision the physical Raspberry Pi 4 (`Relay-Impressora`) and deploy the Hub in mock mode on the LAPAM network.
+
+- Add developer SSH public keys (`thiag`, `vitor`, future LAPAM contributors) to `~/.ssh/authorized_keys`.
+- Install Node.js 24 LTS on the Pi 4 (ARM64) and configure `lapam-hub.service` + `lapam-serial-daemon.service`.
+- Configure `nmcli` Wi-Fi Hotspot (`wlan0`, `192.168.50.1/24`, `ipv4.method shared`) while connected via wall Ethernet (`eth0`).
+- Install and validate Tailscale access from outside UNIFOR on the LAPAM Ethernet jack.
+
+**Done when:** The LAPAM Print Hub runs 24h on the Pi 4 and is reachable remotely via Tailscale from a phone outside campus.
+
+---
+
+## Phase 6 — Creality K1 Max Physical Integration (`v0.7.0`)
+
+**Goal:** Implement `MoonrakerAdapter` and integrate the real Creality K1 Max (DC34, firmware `1.3.3.5`).
+
+- Enable root on the K1 Max, run recommended factory reset, install Moonraker via Guilouz Helper Script.
+- Connect the K1 Max to the Pi's dedicated Wi-Fi Hotspot with static DHCP lease.
+- Implement `MoonrakerAdapter`: `POST /server/files/upload` with streaming SHA-256 (`422` handling) and `print=true`, WebSocket `printer.objects.subscribe` with exponential backoff reconnect, 8 GB storage free-space pre-check, external print detection (`occupied` bed lock), and authenticated proxy for the K1 Max camera.
+
+**Done when:** A small test print is uploaded, validated, bed-confirmed, started, monitored with live camera, and completed on the physical K1 Max via the Hub.
+
+---
+
+## Phase 7 — Creality Ender-3 V2 Physical Integration (`v0.8.0`)
+
+**Goal:** Connect the real Ender-3 V2 via USB and validate zero-downtime Hub restarts during active USB printing.
+
+- Prepare micro-USB data cable with `+5 V` pin isolated (tape or USB power blocker).
+- Bind the physical USB port via `/dev/serial/by-path/*` + `udev` rule (`99-lapam-printers.rules`).
+- Cold test (`M155`, `M115`, safe cancel macro with no filament/cold end), followed by a real test print.
+- **Zero-downtime verification:** restart `lapam-hub.service` mid-print and confirm the Ender-3 V2 continues printing uninterrupted via `lapam-serial-daemon.service`.
+
+**Done when:** Real test print completes on the Ender-3 V2 and survives a live `lapam-hub` restart.
+
+---
+
+## Phase 8 — Extra Cameras, Safe Deploy & Security Hardening (`v1.0.0`)
+
+**Goal:** Production-ready v1.0 release for daily LAPAM use.
+
+- Configure `uStreamer` (`lapam-ustreamer@.service`) on-demand for USB webcam(s) (Ender-3 V2 and future printers), bound strictly to `127.0.0.1` and proxied behind Hub authentication.
+- Finalize `scripts/deploy-pi.sh` (blocks `serial-daemon` restart while USB jobs are active).
+- Security verification: verify unauthenticated requests fail across all REST, WS, and camera endpoints; verify login rate-limiting and upload size limits.
+- Optional activation of **Tailscale Funnel** (`https://<node>.<tailnet>.ts.net`) if open browser access without Tailscale client is desired.
+
+**Done when:** Full security and 24h stability checklist passes on the LAPAM Pi 4.
+
+---
+
+## Phase 9 — Post-v1.0 Enhancements (`v1.x`, On Demand)
+
+Each item lands independently without modifying core safety guarantees:
+- Scheduled print queue (start at configured time once bed is confirmed clear).
+- Per-printer filament spool tracking (material type + remaining grams check against G-code).
+- Assisted cleanup of old `.gcode` files on the K1 Max's 8 GB storage.
+- Telegram bot integration (listening on the Hub's internal event bus for notifications and quick status).
+- Smart plug (Shelly/Tasmota) integration for remote power-off and thermal-shutdown cutoff.

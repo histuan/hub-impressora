@@ -1,0 +1,13 @@
+{
+  "name": "@lapam/hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@lapam/shared": "*",
+    "@lapam/gcode": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}
