@@ -2,14 +2,19 @@ import { randomUUID } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import { PassThrough, Transform, type Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { analyzeGcodeStream, type GcodeAnalysis } from "@lapam/gcode";
+import {
+  analyzeGcodeFile,
+  analyzeGcodeStream,
+  type GcodeAnalysis,
+} from "@lapam/gcode";
 import { AppError } from "@lapam/shared";
 
 export interface StoredGcodeFile {
   analysis: GcodeAnalysis;
   filePath: string | null;
+  createdNewFile: boolean;
 }
 
 export class GcodeStore {
@@ -22,90 +27,78 @@ export class GcodeStore {
     source: Readable,
     options: { persist: boolean },
   ): Promise<StoredGcodeFile> {
+    const maxBytes = this.maxUploadBytes;
+
+    if (!options.persist) {
+      // Single consumer with native backpressure via async generator.
+      const guardedStream = Readable.from(enforceByteLimit(source, maxBytes));
+      const analysis = await analyzeGcodeStream(guardedStream);
+      return { analysis, filePath: null, createdNewFile: false };
+    }
+
     await mkdir(this.storageDir, { recursive: true });
     const tempPath = path.join(this.storageDir, `.tmp-${randomUUID()}.gcode`);
 
     let totalBytes = 0;
-    const maxBytes = this.maxUploadBytes;
     const sizeGuard = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         totalBytes += chunk.length;
         if (totalBytes > maxBytes) {
-          callback(
-            new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes }),
-          );
+          callback(new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes }));
           return;
         }
         callback(null, chunk);
       },
     });
 
-    const analyzePass = new PassThrough();
-    const diskPass = new PassThrough();
-
-    sizeGuard.on("data", (chunk: Buffer) => {
-      analyzePass.write(chunk);
-      if (options.persist) {
-        diskPass.write(chunk);
-      }
-    });
-    sizeGuard.on("end", () => {
-      analyzePass.end();
-      if (options.persist) {
-        diskPass.end();
-      }
-    });
-    sizeGuard.on("error", (err) => {
-      analyzePass.destroy(err);
-      if (options.persist) {
-        diskPass.destroy(err);
-      }
-    });
-
-    const analyzePromise = analyzeGcodeStream(analyzePass);
-    const writePromise = options.persist
-      ? pipeline(diskPass, createWriteStream(tempPath))
-      : Promise.resolve();
-
-    const pumpPromise = pipeline(source, sizeGuard);
-
     try {
-      const [analysis] = await Promise.all([
-        analyzePromise,
-        writePromise,
-        pumpPromise,
-      ]);
+      // 1. Stream directly to temp file with full native Node.js backpressure.
+      await pipeline(source, sizeGuard, createWriteStream(tempPath));
 
-      if (!options.persist) {
-        return { analysis, filePath: null };
-      }
+      // 2. Stream-analyze from disk in 64 KB chunks (constant low RAM footprint).
+      const analysis = await analyzeGcodeFile(tempPath);
 
       if (analysis.isBinary) {
-        await safeUnlink(tempPath);
-        return { analysis, filePath: null };
+        await this.removeFile(tempPath);
+        return { analysis, filePath: null, createdNewFile: false };
       }
 
       const finalPath = path.join(this.storageDir, `${analysis.sha256}.gcode`);
       if (existsSync(finalPath)) {
-        await safeUnlink(tempPath);
-      } else {
-        await rename(tempPath, finalPath);
+        await this.removeFile(tempPath);
+        return { analysis, filePath: finalPath, createdNewFile: false };
       }
 
-      return { analysis, filePath: finalPath };
+      await rename(tempPath, finalPath);
+      return { analysis, filePath: finalPath, createdNewFile: true };
     } catch (err) {
-      if (options.persist) {
-        await safeUnlink(tempPath);
-      }
+      await this.removeFile(tempPath);
       throw err;
+    }
+  }
+
+  async removeFile(filePath: string): Promise<void> {
+    try {
+      await unlink(filePath);
+    } catch {
+      // Ignore missing files on cleanup.
     }
   }
 }
 
-async function safeUnlink(filePath: string): Promise<void> {
-  try {
-    await unlink(filePath);
-  } catch {
-    // Ignore missing temp files on cleanup.
+async function* enforceByteLimit(
+  source: Readable,
+  maxBytes: number,
+): AsyncGenerator<Buffer> {
+  let totalBytes = 0;
+  for await (const rawChunk of source) {
+    const chunk = Buffer.isBuffer(rawChunk)
+      ? rawChunk
+      : Buffer.from(String(rawChunk), "utf8");
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      throw new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes });
+    }
+    yield chunk;
   }
 }

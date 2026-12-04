@@ -12,6 +12,10 @@ import type { AuditRepository } from "../db/audit.repo.js";
 import type { SessionsRepository } from "../db/sessions.repo.js";
 import { toPublicUser, type UsersRepository } from "../db/users.repo.js";
 
+// Valid-format dummy scrypt hash used to equalize response time for unknown/inactive accounts.
+const DUMMY_SCRYPT_HASH =
+  "scrypt:000102030405060708090a0b0c0d0e0f:" + "00".repeat(64);
+
 export class AuthService {
   constructor(
     private readonly usersRepo: UsersRepository,
@@ -53,6 +57,7 @@ export class AuthService {
   ): Promise<{ user: SessionUser; token: string; maxAgeSec: number }> {
     const stored = this.usersRepo.findByUsername(input.username);
     if (!stored || !stored.active) {
+      await verifyPassword(input.password, DUMMY_SCRYPT_HASH);
       throw new AppError("INVALID_CREDENTIALS", 401);
     }
 

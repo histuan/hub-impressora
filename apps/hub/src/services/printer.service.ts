@@ -13,6 +13,7 @@ import {
   transitionToOccupied,
 } from "../core/bed-state.js";
 import type { AuditEntry, AuditRepository } from "../db/audit.repo.js";
+import type { JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
 
@@ -21,9 +22,22 @@ export interface PrinterWithStatus {
   status: PrinterStatus;
 }
 
+export function sanitizePrinterProfile(profile: PrinterProfile): PrinterProfile {
+  if (profile.connectionConfig.type !== "moonraker") {
+    return profile;
+  }
+
+  const { apiKey: _redacted, ...safeMoonraker } = profile.connectionConfig;
+  return {
+    ...profile,
+    connectionConfig: safeMoonraker,
+  };
+}
+
 export class PrinterService {
   constructor(
     private readonly printersRepo: PrintersRepository,
+    private readonly jobsRepo: JobsRepository,
     private readonly auditRepo: AuditRepository,
     private readonly registry: AdapterRegistry,
     private readonly eventBus: HubEventBus,
@@ -79,7 +93,7 @@ export class PrinterService {
     const profiles = this.printersRepo.listAll();
     return Promise.all(
       profiles.map(async (profile) => ({
-        profile,
+        profile: sanitizePrinterProfile(profile),
         status: await this.safeGetStatus(profile),
       })),
     );
@@ -88,7 +102,7 @@ export class PrinterService {
   async getPrinterWithStatus(printerId: string): Promise<PrinterWithStatus> {
     const profile = this.requirePrinter(printerId);
     const status = await this.safeGetStatus(profile);
-    return { profile, status };
+    return { profile: sanitizePrinterProfile(profile), status };
   }
 
   requirePrinter(printerId: string): PrinterProfile {
@@ -110,7 +124,7 @@ export class PrinterService {
       action: "printer.created",
       details: { name: created.name, adapterType: created.adapterType },
     });
-    return created;
+    return sanitizePrinterProfile(created);
   }
 
   async updatePrinter(
@@ -118,7 +132,41 @@ export class PrinterService {
     printerId: string,
     patch: UpdatePrinterInput,
   ): Promise<PrinterProfile> {
-    const updated = this.printersRepo.update(printerId, patch);
+    const existing = this.requirePrinter(printerId);
+
+    // Allow harmless live toggles (maintenanceMode, cameraUrl) while printing,
+    // but block changes to identity, connectionConfig, or physical limits during active jobs.
+    const touchesLiveHardwareConfig =
+      patch.name !== undefined ||
+      patch.model !== undefined ||
+      patch.connectionConfig !== undefined ||
+      patch.bedX !== undefined ||
+      patch.bedY !== undefined ||
+      patch.bedZ !== undefined ||
+      patch.maxNozzleTemp !== undefined ||
+      patch.maxBedTemp !== undefined;
+    if (touchesLiveHardwareConfig) {
+      await this.assertNotPrintingOrBusy(existing);
+    }
+
+    // Preserve stored Moonraker apiKey if the admin submits an update without re-entering it.
+    let mergedPatch = patch;
+    if (
+      patch.connectionConfig?.type === "moonraker" &&
+      patch.connectionConfig.apiKey === undefined &&
+      existing.connectionConfig.type === "moonraker" &&
+      existing.connectionConfig.apiKey !== undefined
+    ) {
+      mergedPatch = {
+        ...patch,
+        connectionConfig: {
+          ...patch.connectionConfig,
+          apiKey: existing.connectionConfig.apiKey,
+        },
+      };
+    }
+
+    const updated = this.printersRepo.update(printerId, mergedPatch);
     if (!updated) {
       throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
     }
@@ -134,11 +182,12 @@ export class PrinterService {
       details: { maintenanceMode: updated.maintenanceMode },
     });
 
-    return updated;
+    return sanitizePrinterProfile(updated);
   }
 
   async deletePrinter(actor: SessionUser, printerId: string): Promise<void> {
-    this.requirePrinter(printerId);
+    const existing = this.requirePrinter(printerId);
+    await this.assertNotPrintingOrBusy(existing);
     await this.registry.remove(printerId);
     this.printersRepo.delete(printerId);
     this.auditRepo.record({
@@ -154,10 +203,7 @@ export class PrinterService {
     input: ConfirmBedInput,
   ): Promise<PrinterProfile> {
     const profile = this.requirePrinter(printerId);
-    const status = await this.safeGetStatus(profile);
-    if (status.state === "printing" || status.state === "heating" || status.state === "paused") {
-      throw new AppError("PRINTER_BUSY", 409, { state: status.state });
-    }
+    await this.assertNotPrintingOrBusy(profile);
 
     const nowIso = new Date().toISOString();
     const next = transitionToClearConfirmed(actor.displayName, nowIso);
@@ -186,7 +232,7 @@ export class PrinterService {
       bedConfirmedAt: updated.bedConfirmedAt,
     });
 
-    return updated;
+    return sanitizePrinterProfile(updated);
   }
 
   handleExternalPrintDetected(printerId: string, filename: string): void {
@@ -218,6 +264,20 @@ export class PrinterService {
   getAuditLog(printerId: string, limit = 50): AuditEntry[] {
     this.requirePrinter(printerId);
     return this.auditRepo.listRecent(limit, printerId);
+  }
+
+  private async assertNotPrintingOrBusy(profile: PrinterProfile): Promise<void> {
+    if (this.jobsRepo.findActiveForPrinter(profile.id) !== null) {
+      throw new AppError("PRINTER_BUSY", 409, { printerId: profile.id });
+    }
+    const status = await this.safeGetStatus(profile);
+    if (
+      status.state === "printing" ||
+      status.state === "heating" ||
+      status.state === "paused"
+    ) {
+      throw new AppError("PRINTER_BUSY", 409, { state: status.state });
+    }
   }
 
   private async safeGetStatus(profile: PrinterProfile): Promise<PrinterStatus> {

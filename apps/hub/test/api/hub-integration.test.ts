@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -427,6 +427,267 @@ describe("@lapam/hub API integration", () => {
     } finally {
       await tightCtx.close();
       rmSync(tightDir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts Moonraker apiKey from all printer responses, cleans rejected uploads, blocks busy edits/deletes, and resets bed to unknown on adapter start failure", async () => {
+    // 1. Moonraker apiKey must never leak to member or admin responses
+    const createMoonraker = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie: adminCookie },
+      payload: {
+        name: "Secret K1 Max",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: "http://192.168.50.10:7125",
+          apiKey: "super-secret-moonraker-key",
+        },
+      },
+    });
+    assert.equal(createMoonraker.statusCode, 201);
+    const moonrakerId = createMoonraker.json().printer.id as string;
+    assert.equal(createMoonraker.json().printer.connectionConfig.apiKey, undefined);
+
+    const listAsMember = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers",
+      headers: { cookie: memberCookie },
+    });
+    const found = (listAsMember.json().printers as Array<{ profile: { id: string; connectionConfig: Record<string, unknown> } }>)
+      .find((p) => p.profile.id === moonrakerId);
+    assert.ok(found);
+    assert.equal(found.profile.connectionConfig["apiKey"], undefined);
+
+    await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/printers/${moonrakerId}`,
+      headers: { cookie: adminCookie },
+    });
+
+    // 2. Rejected upload must not leave orphan .gcode files on disk
+    const beforeFiles = readdirSync(tempDir);
+    const uniqueInvalid = [
+      "; printer_model = Creality K1 Max",
+      "G90",
+      "G1 X290 Y290 Z1.0 E1.0",
+      "M84",
+      "; unique-marker-" + Date.now(),
+      "",
+    ].join("\n");
+    const orphanAttempt = buildMultipartGcode("orphan-test.gcode", uniqueInvalid);
+    const orphanRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/print",
+      headers: { cookie: memberCookie, "content-type": orphanAttempt.contentType },
+      payload: orphanAttempt.body,
+    });
+    assert.equal(orphanRes.statusCode, 409); // bed is occupied or validation rejected
+    assert.deepEqual(readdirSync(tempDir), beforeFiles);
+
+    // 3. Active print blocks printer PATCH/DELETE with 409 PRINTER_BUSY
+    await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-k1-max/bed/confirm",
+      headers: { cookie: adminCookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    const k1Gcode = readFileSync(path.join(FIXTURES_DIR, "k1-max-orca.gcode"));
+    const k1Payload = buildMultipartGcode("busy-edit-test.gcode", k1Gcode);
+    const started = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-k1-max/print?allowDuplicate=true",
+      headers: { cookie: adminCookie, "content-type": k1Payload.contentType },
+      payload: k1Payload.body,
+    });
+    assert.equal(started.statusCode, 201);
+
+    const busyPatch = await ctx.app.inject({
+      method: "PATCH",
+      url: "/api/printers/mock-k1-max",
+      headers: { cookie: adminCookie },
+      payload: { name: "Renamed While Printing" },
+    });
+    assert.equal(busyPatch.statusCode, 409);
+    assert.equal(busyPatch.json().error.code, "PRINTER_BUSY");
+
+    // Toggling maintenanceMode while printing must remain allowed to hold subsequent jobs
+    const maintenanceToggle = await ctx.app.inject({
+      method: "PATCH",
+      url: "/api/printers/mock-k1-max",
+      headers: { cookie: adminCookie },
+      payload: { maintenanceMode: true },
+    });
+    assert.equal(maintenanceToggle.statusCode, 200);
+    assert.equal(maintenanceToggle.json().printer.maintenanceMode, true);
+    await ctx.app.inject({
+      method: "PATCH",
+      url: "/api/printers/mock-k1-max",
+      headers: { cookie: adminCookie },
+      payload: { maintenanceMode: false },
+    });
+
+    const busyDelete = await ctx.app.inject({
+      method: "DELETE",
+      url: "/api/printers/mock-k1-max",
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(busyDelete.statusCode, 409);
+    assert.equal(busyDelete.json().error.code, "PRINTER_BUSY");
+
+    await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-k1-max/cancel",
+      headers: { cookie: adminCookie },
+    });
+
+    // 4. Adapter startPrint failure moves bed to `unknown` (never back to clear_confirmed)
+    await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-k1-max/bed/confirm",
+      headers: { cookie: adminCookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    const k1Adapter = ctx.registry.getMockAdapter("mock-k1-max")!;
+    const originalStart = k1Adapter.startPrint.bind(k1Adapter);
+    k1Adapter.startPrint = async () => {
+      throw new Error("Simulated ambiguous network timeout");
+    };
+    try {
+      const failPayload = buildMultipartGcode("timeout-test.gcode", k1Gcode);
+      const failRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/print?allowDuplicate=true",
+        headers: { cookie: adminCookie, "content-type": failPayload.contentType },
+        payload: failPayload.body,
+      });
+      assert.equal(failRes.statusCode, 500);
+
+      const afterFail = await ctx.app.inject({
+        method: "GET",
+        url: "/api/printers/mock-k1-max",
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(afterFail.json().printer.profile.bedState, "unknown");
+    } finally {
+      k1Adapter.startPrint = originalStart;
+    }
+  });
+
+  it("isolates login rate limits by X-Forwarded-For from loopback and verifies real WebSocket auth & events", async () => {
+    const netDir = mkdtempSync(path.join(os.tmpdir(), "lapam-hub-ws-"));
+    const netCtx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: netDir,
+        LAPAM_HUB_HOST: "127.0.0.1",
+        LAPAM_HUB_PORT: "0",
+        LAPAM_LOGIN_RATE_LIMIT_MAX: "2",
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "admin-password-123",
+      }),
+    );
+
+    try {
+      const address = await netCtx.app.listen({ host: "127.0.0.1", port: 0 });
+      const wsBase = address.replace(/^http/, "ws");
+
+      // 1. Two bad logins from client A trigger 429 for A, while client B stays unblocked
+      const a1 = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.10",
+        },
+        body: JSON.stringify({ username: "admin", password: "wrong" }),
+      });
+      const a2 = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.10",
+        },
+        body: JSON.stringify({ username: "admin", password: "wrong" }),
+      });
+      const a3 = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.10",
+        },
+        body: JSON.stringify({ username: "admin", password: "wrong" }),
+      });
+      assert.equal(a1.status, 401);
+      assert.equal(a2.status, 401);
+      assert.equal(a3.status, 429);
+
+      const bLogin = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.20",
+        },
+        body: JSON.stringify({ username: "admin", password: "admin-password-123" }),
+      });
+      assert.equal(bLogin.status, 200);
+      const cookie = extractSessionCookie(bLogin.headers.get("set-cookie") ?? undefined);
+
+      // 2. Unauthenticated real WebSocket upgrade fails
+      const unauthClosed = await new Promise<boolean>((resolve) => {
+        const ws = new WebSocket(`${wsBase}/api/ws`);
+        ws.addEventListener("error", () => resolve(true));
+        ws.addEventListener("open", () => {
+          ws.close();
+          resolve(false);
+        });
+      });
+      assert.equal(unauthClosed, true);
+
+      // 3. Authenticated real WebSocket receives hub.hello + live printer.bed_state event
+      const receivedEvents: Array<{ type: string }> = [];
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/api/ws`, {
+          // Node 24 undici WebSocket supports custom headers via constructor init
+          headers: { cookie },
+        } as unknown as string[]);
+
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("Timed out waiting for WebSocket events"));
+        }, 4000);
+
+        ws.addEventListener("message", (event) => {
+          const parsed = JSON.parse(String(event.data)) as { type: string };
+          receivedEvents.push(parsed);
+          if (parsed.type === "hub.hello") {
+            void fetch(`${address}/api/printers/mock-k1-max/bed/confirm`, {
+              method: "POST",
+              headers: { "content-type": "application/json", cookie },
+              body: JSON.stringify({ mode: "local", confirmedTwice: true }),
+            });
+          } else if (parsed.type === "printer.bed_state") {
+            clearTimeout(timer);
+            ws.close();
+            resolve();
+          }
+        });
+        ws.addEventListener("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+      assert.ok(receivedEvents.some((e) => e.type === "hub.hello"));
+      assert.ok(receivedEvents.some((e) => e.type === "printer.bed_state"));
+    } finally {
+      await netCtx.close();
+      rmSync(netDir, { recursive: true, force: true });
     }
   });
 });

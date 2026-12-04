@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `@lapam/gcode`: hardened parser against mid-print truncation masked by start-gcode cooldowns (`M104/M140 S0`), spaceless/leading-zero/line-numbered commands (`G01X999`, `M0104S400`, `N10 ...*cs`), spaced/leading-dot parameters (`X 999`, `X.5`), Klipper thermal macros (`SET_HEATER_TEMPERATURE`, `TEMPERATURE_WAIT`), physical `G92` offsets (including bare `G92`), and `G2`/`G3` arc bounding boxes (`I`/`J` and `R` formats).
+- `@lapam/hub`: enforced native stream backpressure in `GcodeStore`, race-safe orphan `.gcode` cleanup on rejected uploads, `unknown` bed reset on ambiguous `adapter.startPrint` failures, Moonraker `apiKey` redaction across all API responses, `PRINTER_BUSY` protection on live hardware edits/deletes (keeping `maintenanceMode`/`cameraUrl` editable), constant-time dummy `scrypt` check on unknown/inactive logins, and loopback-only `trustProxy` for per-client rate limiting behind Tailscale Serve/Funnel.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

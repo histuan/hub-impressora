@@ -12,6 +12,7 @@ import type { HubConfig } from "../config.js";
 import {
   transitionToOccupied,
   transitionToPrinting,
+  transitionToUnknown,
 } from "../core/bed-state.js";
 import { evaluatePrintStartGuard } from "../core/print-guard.js";
 import {
@@ -33,6 +34,7 @@ export interface StartPrintOptions {
 
 export class PrintService {
   private readonly startingLocks = new Set<string>();
+  private readonly inflightShaRefs = new Map<string, number>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -76,10 +78,38 @@ export class PrintService {
   ): Promise<{ job: PrintJob; validation: GcodeValidationResult }> {
     const initialProfile = this.printerService.requirePrinter(printerId);
 
-    // Stream upload to disk and analyze without loading the whole file into memory.
-    const { analysis, filePath } = await this.gcodeStore.ingestStream(stream, {
-      persist: true,
-    });
+    // Stream upload to disk with native backpressure, then stream-analyze from disk.
+    const { analysis, filePath, createdNewFile } =
+      await this.gcodeStore.ingestStream(stream, { persist: true });
+
+    const sha = analysis.sha256;
+    this.inflightShaRefs.set(sha, (this.inflightShaRefs.get(sha) ?? 0) + 1);
+    let shaRefReleased = false;
+    const releaseShaRef = (): number => {
+      if (shaRefReleased) {
+        return this.inflightShaRefs.get(sha) ?? 0;
+      }
+      shaRefReleased = true;
+      const next = (this.inflightShaRefs.get(sha) ?? 1) - 1;
+      if (next <= 0) {
+        this.inflightShaRefs.delete(sha);
+        return 0;
+      }
+      this.inflightShaRefs.set(sha, next);
+      return next;
+    };
+
+    const cleanupOrphanFile = async (): Promise<void> => {
+      const remainingInflight = releaseShaRef();
+      if (
+        createdNewFile &&
+        filePath &&
+        remainingInflight === 0 &&
+        this.jobsRepo.countBySha256(sha) === 0
+      ) {
+        await this.gcodeStore.removeFile(filePath);
+      }
+    };
 
     const validation = validateGcodeForPrinter(analysis, {
       model: initialProfile.model,
@@ -91,15 +121,20 @@ export class PrintService {
     });
 
     if (this.startingLocks.has(printerId)) {
+      await cleanupOrphanFile();
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
 
     this.startingLocks.add(printerId);
+    let jobPersisted = false;
     try {
       const adapter = this.registry.getOrCreate(initialProfile);
       const status = await adapter.getStatus();
 
-      if (adapter.checkStorage && initialProfile.connectionConfig.type === "moonraker") {
+      if (
+        adapter.checkStorage &&
+        initialProfile.connectionConfig.type === "moonraker"
+      ) {
         const storage = await adapter.checkStorage();
         const minBytes =
           initialProfile.connectionConfig.minFreeStorageMb * 1024 * 1024;
@@ -185,6 +220,7 @@ export class PrintService {
 
         return { job, previousBed };
       });
+      jobPersisted = true;
 
       try {
         await adapter.startPrint({
@@ -202,16 +238,37 @@ export class PrintService {
           finishedAt: failedAt,
           errorCode,
         });
-        this.printersRepo.updateBedState(
+
+        // Adapter failures are ambiguous (e.g., network timeout after printer started):
+        // move bed to `unknown` so a human must re-confirm before retrying.
+        const unknownBed = transitionToUnknown();
+        const updatedPrinter = this.printersRepo.updateBedState(
           printerId,
-          reserved.previousBed.bedState,
-          reserved.previousBed.bedConfirmedBy,
-          reserved.previousBed.bedConfirmedAt,
+          unknownBed.bedState,
+          unknownBed.bedConfirmedBy,
+          unknownBed.bedConfirmedAt,
         );
+
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "print.start_failed",
+          details: { jobId: reserved.job.id, errorCode },
+        });
+
         if (failedJob) {
           this.eventBus.emit({
             type: "job.updated",
             job: toPublicJob(failedJob),
+          });
+        }
+        if (updatedPrinter) {
+          this.eventBus.emit({
+            type: "printer.bed_state",
+            printerId,
+            bedState: updatedPrinter.bedState,
+            bedConfirmedBy: updatedPrinter.bedConfirmedBy,
+            bedConfirmedAt: updatedPrinter.bedConfirmedAt,
           });
         }
         throw adapterErr;
@@ -244,7 +301,13 @@ export class PrintService {
       });
 
       return { job: publicJob, validation };
+    } catch (err) {
+      if (!jobPersisted) {
+        await cleanupOrphanFile();
+      }
+      throw err;
     } finally {
+      releaseShaRef();
       this.startingLocks.delete(printerId);
     }
   }

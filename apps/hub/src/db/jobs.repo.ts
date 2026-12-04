@@ -117,6 +117,13 @@ export class JobsRepository {
     return row ? mapJobRow(row) : null;
   }
 
+  countBySha256(sha256: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM jobs WHERE sha256 = ?")
+      .get(sha256) as { count: number };
+    return row.count;
+  }
+
   listRecent(limit = 50, printerId?: string): PrintJob[] {
     const rows = (
       printerId

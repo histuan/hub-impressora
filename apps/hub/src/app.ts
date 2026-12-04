@@ -80,7 +80,13 @@ export async function createHubApp(
   });
 
   const authService = new AuthService(usersRepo, sessionsRepo, auditRepo, config);
-  printerService = new PrinterService(printersRepo, auditRepo, registry, eventBus);
+  printerService = new PrinterService(
+    printersRepo,
+    jobsRepo,
+    auditRepo,
+    registry,
+    eventBus,
+  );
   printService = new PrintService(
     db,
     printersRepo,
@@ -102,6 +108,8 @@ export async function createHubApp(
   const app = Fastify({
     logger: options?.logger ?? false,
     bodyLimit: 1024 * 1024,
+    // Trust X-Forwarded-For only from local loopback (Tailscale Serve/Funnel or local reverse proxy).
+    trustProxy: ["127.0.0.1", "::1"],
   });
 
   await app.register(fastifyCookie);
