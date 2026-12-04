@@ -3,512 +3,800 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>LAPAM Print Hub — Identidade Visual Refinada (v2)</title>
+<!-- Foco atual em tela clara; para ativar tema escuro automático no futuro, mudar para "light dark" junto ao :root -->
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#EEF1F5">
+<title>LAPIN Print Hub — Painel de Impressoras 3D (v2.86)</title>
+<meta name="description" content="Painel web do laboratório LAPIN (TEC Unifor) para monitorar impressoras 3D, validar G-code e confirmar mesa livre.">
+<link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAAAMFBMVEX/ZQH///8AAACysrKAMgD/soCAgIBZWVnYi1lAQEDAwMD/0rQoEADSSwDm5uYeHh5Xq208AAADjElEQVR42u2b25KlIAxFm0tBQXH5/7+dQtSDesAQBGam3Y/90FknbEMM+GN/pmpy+FevOpiaG0qpMXxO+CV61AwE+wm/INg58b2U0k8hWOJLR4KcHE/Aw69nZBMLWTAjFyD8ZE0+0uEPfGwCBEklxqbAUOrJUWER7MgVECcAMXINwgqwEwCbDaAjgLWcczsLwGzV2XRmyAGk4rMBulbGAoBXUqruu0MWwAu2SCwIZjiAYrtkVx9kAJL4jKmeKcgAsIN8xxR8B/BHANkxBSAANh0grMF0gAdKwbK7BFk7PgOWn3rvdY8Be4A+GT1hAAE0Nmlfo2+7DAigqQ58wnslYn0X2x6z6g4gJADrwf2tSzJ3COKEAgM0JICvv104cpUTHgSAr4PbSx8jOUWEGwD0ZrjGF6QgJ24B0HthjK8cKUv7MgDagTG+ILdSZQBsAmJ8RloB0AkAx78BwD6CHBy/DIB9BDlw/W8BkI/gYgBJ2gFUQwK8awfAOvAydcECYB1YswAlgJYEgBegBNDyCArSDoB9BBcHuAcAaEMC4A7IA6B3QQOugUUAfB9Gr4M/DAC6D7OVK5ABkOi5SOUzkAPADyVMTRXMAdCGmUQAqIlP5IXXqZbxXK0HifuSL+bR50fBg4q0S2Dnc9UPQbFhD+tgJwFs50e1VmgHcGw3hVb169AMoH36D1i1FZpNKE/t1OpG2+8xvAHYrAAkWCYetAWAXVOowXXRrvMA3WQCeZkmOOCYbh+HMPKwYMdYa3ylnioESQpAANshtG5z4VdBTPB5H/VtJvjmC0gGzN6JiMfXQAIAkgqkq9pyyNYIKYZpK6bqmrKb9MeJIodYQO9PjX8mBU6stzoAdcik70NPpMAx6WsOT9MMBBfox4IDj4+P7bjEb4nH4PDD6+M+7DxqERxLZti1J+fmkAJdvSM0Bb9O5kTVpuj0OTh6NhkvJMVmzuuKze4THH1jYZvOq895CAMXuhi88bqEvR4OCWChf+iuxtYRxRcKmtwRKyy/evSGwnpAt/yamBDPAOl/9obE7uCtRconwXna/35EaW9m3W/JWHML0Pny4D1A50tbL8AL8FcAMJ2TGANQ1gAAr3LyrwkHmdDl9GtMmNdrwjEA+tebcDqAfvuB2QDFOvTfmzB5XVVJAfDjAEzU6Rhi+ZopaszXJPYKMPJrqvVeR9KL0SkApxu1L8DPq1f/umZ//v8HWqdDAKsuZm8AAAAASUVORK5CYII=">
 <style>
-/* =========================================================
-   LAPAM Print Hub — Design Tokens (v2 Refined)
-   Produção: Inter (ou IBM Plex Sans) + JetBrains Mono via @fontsource (offline).
-   ========================================================= */
+/* ==========================================================================
+   LAPIN Print Hub — Design System & Tokens (v2.86 — Polimento Final v1.0)
+   - Base 100% tela clara agora; tokens semânticos prontos para ativar
+     color-scheme: light dark + light-dark() / prefers-color-scheme pós-v1.0.
+   ========================================================================== */
 :root{
-  --paper:#FFFFFF;
-  --mist:#F5F6F8;
-  --subtle:#F8F9FA;
-  --line:#E3E6EB;
-  --steel:#C8CDD6;
-  --ink:#14171B;
-  --ink-2:#383E47;
-  --ink-3:#59616C;        /* 6.1:1 sobre branco */
-  --ocre:#D8A93B;         /* amarelo fosco — preenchimento e acento */
-  --ocre-hover:#C99B2E;
-  --ocre-deep:#7E5B0C;    /* 6.1:1 texto/ícone sobre branco */
-  --ocre-tint:#FBF5E4;
-  --ocre-line:#E6D099;
-  --green:#246E44;
-  --green-tint:#EAF5EE;
-  --green-line:#BFDDC9;
-  --red:#B2352A;
-  --red-tint:#FCECEB;
-  --red-line:#ECC2BE;
-  --cam:#1B1F24;
+  color-scheme: light;
 
-  /* Sans limpa em toda a UI; mono reservada apenas para dados literais/código */
+  /* Paleta bruta: Tema Claro (ativo) */
+  --bg-canvas-light:#EEF1F5;
+  --bg-surface-light:#FFFFFF;
+  --bg-subtle-light:#F5F7FA;
+  --bg-well-light:#E5E9F0;
+  --border-subtle-light:#E8ECF2;
+  --border-default-light:#D8DFE8;
+  --border-strong-light:#B8C2CF;
+  --text-primary-light:#12151A;     /* 18.3:1 branco · 16.1:1 canvas */
+  --text-secondary-light:#343B45;   /* 11.3:1 branco */
+  --text-muted-light:#505966;       /* 7.1:1 branco · 6.3:1 canvas */
+  --accent-fill-light:#FDCE4C;      /* Amarelo mel oficial (<= 4% área; 12.3:1 c/ #12151A) */
+  --accent-line-light:#E5B32E;      /* Filetes e barras finas 2-3px sobre branco */
+  --accent-hover-light:#EEBD39;
+  --accent-active-light:#DDA928;
+  --accent-text-light:#7A570A;      /* 6.6:1 AA branco */
+  --status-ok-light:#1D663C;        /* 7.0:1 branco */
+  --status-ok-bg-light:#EEF7F2;
+  --status-ok-border-light:#B7D9C5;
+  --status-warn-light:#7A570A;      /* 6.6:1 branco */
+  --status-warn-bg-light:#FCF8EC;
+  --status-warn-border-light:#E5CE96;
+  --status-err-light:#B42318;       /* 6.6:1 branco */
+  --status-err-bg-light:#FDF2F2;
+  --status-err-border-light:#EFC0BC;
+
+  /* Reserva de paleta bruta: Tema Escuro (futuro: prefers-color-scheme: dark)
+     --bg-canvas-dark:#111418; --bg-surface-dark:#181D23; --bg-subtle-dark:#20262F; --bg-well-dark:#28303B;
+     --border-subtle-dark:#252C35; --border-default-dark:#303946; --border-strong-dark:#465263;
+     --text-primary-dark:#F1F4F8; --text-secondary-dark:#C6CED8; --text-muted-dark:#909BA8;
+     --accent-fill-dark:#FDCE4C; --accent-text-dark:#F7D774;
+     --status-ok-dark:#4CC38A; --status-warn-dark:#F0B849; --status-err-dark:#F97066; */
+
+  /* Tokens semânticos */
+  --bg-canvas:var(--bg-canvas-light);
+  --bg-surface:var(--bg-surface-light);
+  --bg-subtle:var(--bg-subtle-light);
+  --bg-well:var(--bg-well-light);
+  --border-subtle:var(--border-subtle-light);
+  --border-default:var(--border-default-light);
+  --border-strong:var(--border-strong-light);
+  --text-primary:var(--text-primary-light);
+  --text-secondary:var(--text-secondary-light);
+  --text-muted:var(--text-muted-light);
+  --text-on-ink:#FFFFFF;
+  --accent:var(--accent-fill-light);
+  --accent-line:var(--accent-line-light);
+  --accent-hover:var(--accent-hover-light);
+  --accent-active:var(--accent-active-light);
+  --accent-text:var(--accent-text-light);
+  --ok:var(--status-ok-light);
+  --ok-bg:var(--status-ok-bg-light);
+  --ok-border:var(--status-ok-border-light);
+  --warn:var(--status-warn-light);
+  --warn-bg:var(--status-warn-bg-light);
+  --warn-border:var(--status-warn-border-light);
+  --err:var(--status-err-light);
+  --err-bg:var(--status-err-bg-light);
+  --err-border:var(--status-err-border-light);
+
+  --ink-hover:#252B34;
+  --brand-logo-bg:#FF6501;          /* Exclusivo da logo oficial do LAPIN */
+  --cam-bg:#12161B;                 /* Superfície fixa escura da câmera */
+  --cam-overlay-bg:rgba(13,17,22,.84);
+  --cam-overlay-border:rgba(255,255,255,.16);
+  --cam-overlay-text:#F3F5F8;
+
+  --s-3:12px;--s-4:16px;--s-5:20px;--s-6:24px;
   --sans:"Inter","Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;
-  --display:"Inter","Segoe UI Variable Display","Segoe UI",system-ui,-apple-system,sans-serif;
   --mono:"JetBrains Mono","Cascadia Code","SFMono-Regular",Consolas,monospace;
-  --r-lg:10px;
-  --r-md:7px;
-  --r-sm:5px;
+  --r-lg:10px;--r-md:7px;--r-sm:5px;
+  --m-in:150ms;--m-out:120ms;--m-press:90ms;--m-panel:200ms;
+  --ease:cubic-bezier(.2,.8,.2,1);
+  --shadow-card:0 1px 2px rgba(18,21,26,.05), 0 4px 14px rgba(18,21,26,.03);
+  --shadow-pop:0 16px 38px rgba(18,21,26,.16), 0 2px 6px rgba(18,21,26,.06);
+  accent-color:var(--text-primary);
 }
 
-*{box-sizing:border-box}
-html,body{margin:0}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0}
+html,body{overflow-x:clip}
 body{
-  font-family:var(--sans);
-  color:var(--ink);
-  background:var(--mist);
-  font-size:14.5px;
-  line-height:1.5;
-  -webkit-font-smoothing:antialiased;
-  font-variant-numeric:tabular-nums;
+  font-family:var(--sans);color:var(--text-primary);background:var(--bg-canvas);
+  font-size:0.9375rem;line-height:1.5;text-align:start;
+  -webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;
 }
-button,input{font:inherit;color:inherit}
+button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
-:focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:var(--r-sm)}
+p{text-wrap:pretty;max-width:65ch}
 
-.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
-.muted{color:var(--ink-3)}
-/* Rótulos em Sans limpa >= 12px (sem Consolas uppercase) */
-.kicker{
-  font-family:var(--sans);
-  font-size:12px;
-  font-weight:600;
-  letter-spacing:.02em;
-  color:var(--ink-3);
+:where(a,button,input,select,summary,[tabindex]):focus-visible{
+  outline:2px solid var(--text-primary);outline-offset:2px;border-radius:var(--r-sm);
 }
-svg.i{width:17px;height:17px;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
-svg.i.sm{width:14px;height:14px}
+.skip-link{
+  position:fixed;inset-block-start:8px;inset-inline-start:16px;z-index:100;
+  padding:8px 14px;background:var(--text-primary);color:var(--text-on-ink);text-decoration:none;
+  font-weight:600;font-size:0.875rem;border-radius:var(--r-sm);
+  translate:0 -160%;transition:translate var(--m-out) var(--ease);
+}
+.skip-link:focus{translate:0 0}
 
-/* ---------- topbar ---------- */
-.top{
-  position:sticky;top:0;z-index:20;
-  background:var(--paper);
-  border-bottom:1px solid var(--line);
+/* Utilitários e padrões compartilhados */
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.muted{color:var(--text-muted)}
+.field-label{font-size:0.75rem;font-weight:600;color:var(--text-muted)}
+.grow{min-width:0;flex:1}
+.trunc,.pc-head h2,.pc-sub,.job-file,.queue-open .mono,.tech-path,.fchip .mono,.q-info .mono{
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
-.top-in{
-  max-width:1200px;margin:0 auto;height:58px;
-  display:flex;align-items:center;gap:28px;padding:0 24px;
+.thumb-box,.job-thumb,.fchip .th,.thumb,.hist-th{
+  border:1px solid var(--border-default);background:var(--bg-subtle);overflow:hidden;flex:none;
 }
-.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit;flex:none}
-.brand b{font-family:var(--display);font-weight:700;font-size:15px;letter-spacing:-.02em;display:block;line-height:1.15}
-.brand small{display:block;font-size:12px;color:var(--ink-3);font-weight:500;line-height:1.2}
+.fchip[aria-checked="true"],.opt[aria-checked="true"],.mode-btn[aria-pressed="true"]{
+  border-color:var(--text-primary);box-shadow:inset 0 0 0 1px var(--text-primary);background:var(--bg-subtle);
+}
 
-/* Tabs: single row, no font-weight jump on selection, border-block-end indicator */
-.tabs{
-  display:flex;gap:4px;height:100%;
-  overflow-x:auto;scroll-snap-type:inline proximity;scrollbar-width:none;
-}
+svg.i{width:1.0625rem;height:1.0625rem;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+svg.i.sm{width:0.875rem;height:0.875rem}
+svg.i.xs{width:12px;height:12px;stroke-width:3}
+.spin-once{animation:spin-once 320ms var(--ease)}
+@keyframes spin-once{to{rotate:360deg}}
+
+/* ==========================================================================
+   Topbar + Popover "Hub online"
+   ========================================================================== */
+.top{position:sticky;top:0;z-index:20;background:var(--bg-surface);border-bottom:1px solid var(--border-default)}
+.top-in{max-width:1200px;margin:0 auto;min-block-size:54px;display:flex;align-items:center;gap:var(--s-6);padding:0 var(--s-6)}
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit;flex:none;min-block-size:44px}
+.brand-logo{width:34px;height:34px;border-radius:var(--r-md);object-fit:cover;display:block;flex:none;border:1px solid rgba(18,21,26,.16);background:var(--brand-logo-bg)}
+.brand-txt{display:flex;flex-direction:column;line-height:1.15}
+.brand-txt b{font-weight:700;font-size:0.9375rem;letter-spacing:-.025em}
+.brand-txt small{font-size:0.75rem;color:var(--text-muted);font-weight:500}
+
+/* Nota Fase 3: vira <nav> + <a aria-current="page"> no React Router */
+.tabs{display:flex;gap:4px;align-self:stretch;min-width:0;overflow-x:auto;scrollbar-width:none}
 .tab{
-  position:relative;flex:none;scroll-snap-align:start;
-  background:none;border:0;padding:0 12px;height:100%;
-  color:var(--ink-3);font-weight:500;font-size:14px;
+  position:relative;flex:none;background:none;border:0;padding:0 12px;min-block-size:54px;
+  color:var(--text-muted);font-weight:600;font-size:0.875rem;
   display:inline-flex;align-items:center;gap:7px;white-space:nowrap;
-  transition:color .12s;
+  transition:color var(--m-out) var(--ease);
 }
-.tab:hover{color:var(--ink)}
-.tab[aria-selected="true"]{color:var(--ink)}
-.tab[aria-selected="true"]::after{
-  content:"";position:absolute;inset:auto 10px -1px;
-  border-block-end:3px solid var(--ocre);
-}
+.tab:hover,.tab[aria-selected="true"]{color:var(--text-primary)}
+.tab[aria-selected="true"]::after{content:"";position:absolute;inset:auto 10px 0;border-block-end:2.5px solid var(--accent-line);border-radius:2px 2px 0 0}
+.tab-count{font-size:0.75rem;font-weight:600;padding:1px 6px;border-radius:4px;background:var(--bg-subtle);border:1px solid var(--border-default);color:var(--text-secondary)}
 
-.top-r{margin-left:auto;display:flex;align-items:center;gap:16px;flex:none}
-.sys{
-  display:inline-flex;align-items:center;gap:7px;
-  font-size:12.5px;color:var(--ink-3);
-  padding:4px 10px;background:var(--subtle);
-  border:1px solid var(--line);border-radius:var(--r-sm);
+.top-r{margin-left:auto;display:flex;align-items:center;gap:10px;flex:none}
+.hub-btn{
+  anchor-name:--hub-btn;display:inline-flex;align-items:center;gap:7px;
+  min-block-size:34px;padding:4px 10px;background:var(--bg-subtle);
+  border:1px solid var(--border-default);border-radius:var(--r-md);
+  font-size:0.78125rem;font-weight:600;color:var(--text-secondary);
+  transition:border-color var(--m-out) var(--ease),background-color var(--m-out) var(--ease);
 }
-.dot{width:7px;height:7px;border-radius:50%;background:var(--green);display:inline-block;flex:none}
-.user{display:flex;align-items:center;gap:9px;font-size:13px}
-.avatar{
-  width:30px;height:30px;border-radius:var(--r-md);
-  background:var(--ink);color:#fff;
-  display:grid;place-items:center;font-size:12px;font-weight:600;
-}
-.user span{line-height:1.2}
-.user span small{display:block;color:var(--ink-3);font-size:12px}
+.hub-btn:hover{border-color:var(--border-strong);background:var(--bg-surface);color:var(--text-primary)}
+.dot-online{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none;box-shadow:0 0 0 3px rgba(29,102,60,.16)}
+.user-chip{display:inline-flex;align-items:center;gap:8px;padding:3px 10px 3px 4px;border:1px solid var(--border-default);border-radius:var(--r-md);background:var(--bg-surface);font-size:0.8125rem}
+.avatar{width:26px;height:26px;border-radius:var(--r-sm);background:var(--text-primary);color:var(--text-on-ink);display:grid;place-items:center;font-size:0.75rem;font-weight:700;flex:none}
+.user-chip span{font-weight:600;color:var(--text-primary)}
 
-/* ---------- layout ---------- */
-main{max-width:1200px;margin:0 auto;padding:24px 24px 64px}
+.hub-popover{
+  margin:0;position:fixed;width:min(324px, calc(100vw - 24px));padding:var(--s-4);
+  background:var(--bg-surface);color:var(--text-primary);
+  border:1px solid var(--border-strong);border-radius:var(--r-lg);box-shadow:var(--shadow-pop);
+}
+@supports (position-anchor: --hub-btn) and (top: anchor(bottom)){
+  .hub-popover{position-anchor:--hub-btn;top:calc(anchor(bottom) + 8px);right:anchor(right);left:auto;bottom:auto}
+}
+.hub-popover:is(:popover-open, .\:popover-open){display:block;animation:pop-in var(--m-panel) var(--ease)}
+@keyframes pop-in{from{opacity:0;translate:0 -5px}to{opacity:1;translate:0 0}}
+@supports not selector(:popover-open){[popover]:not(.\:popover-open){display:none}}
+.hub-popover h2{margin:0 0 12px;font-size:0.875rem;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.pop-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px}
+.pop-list li{display:flex;justify-content:space-between;align-items:baseline;gap:12px;font-size:0.8125rem}
+.pop-list li span{color:var(--text-muted)}
+.pop-list li b{font-weight:600;text-align:end}
+.pop-note{margin:12px 0 0;padding-top:10px;border-top:1px solid var(--border-subtle);font-size:0.75rem;color:var(--text-muted);line-height:1.45}
+
+/* ==========================================================================
+   Layout, Toolbar, Botões e Badges
+   ========================================================================== */
+main{max-width:1200px;margin:0 auto;padding:18px var(--s-6) 64px}
 .panel[hidden]{display:none}
-.panel-inner{animation:fade .16s ease-out}
-@keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.panel-inner{animation:panel-in 140ms var(--ease)}
+@keyframes panel-in{from{opacity:0;translate:0 3px}to{opacity:1;translate:0 0}}
 
-/* Cabeçalho limpo: título + ação alinhados na mesma linha */
-.ph{
-  display:flex;align-items:center;justify-content:space-between;
-  gap:16px;margin-bottom:18px;flex-wrap:wrap;
-}
-.ph h1{
-  font-family:var(--display);
-  font-size:24px;font-weight:700;letter-spacing:-.025em;
-  margin:0;line-height:1.2;
-}
-.ph p{margin:3px 0 0;color:var(--ink-3);font-size:13.5px}
+.ph{margin-bottom:var(--s-3)}
+.ph h1{font-size:clamp(1.25rem, 1.1rem + 0.5vw, 1.4375rem);font-weight:700;letter-spacing:-.03em;margin:0;line-height:1.2;text-wrap:balance}
+.ph p{margin:2px 0 0;color:var(--text-muted);font-size:0.875rem}
 
-/* Barra estruturada de resumo (substitui as 4 "bolhas" soltas) */
-.summary-bar{
-  display:grid;
-  grid-template-columns:repeat(4,minmax(0,1fr));
-  background:var(--paper);
-  border:1px solid var(--line);
-  border-radius:var(--r-lg);
-  margin-bottom:20px;
-  overflow:hidden;
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:var(--s-3);margin-bottom:var(--s-4);flex-wrap:wrap}
+.seg{display:inline-flex;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--r-md);padding:3px;gap:2px;flex-wrap:wrap;max-width:100%;box-shadow:0 1px 2px rgba(18,21,26,.03)}
+.seg button{
+  min-block-size:34px;padding:4px 12px;border-radius:var(--r-sm);border:0;background:transparent;
+  font-size:0.8125rem;font-weight:600;color:var(--text-muted);display:inline-flex;align-items:center;gap:6px;
+  transition:background-color var(--m-out) var(--ease),color var(--m-out) var(--ease);
 }
-.stat{
-  padding:13px 18px;
-  display:flex;flex-direction:column;gap:2px;
-  position:relative;
-}
-.stat + .stat{border-left:1px solid var(--line)}
-.stat-top{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--ink-3);font-weight:500}
-.stat-val{
-  font-family:var(--display);
-  font-size:22px;font-weight:700;letter-spacing:-.02em;color:var(--ink);line-height:1.15;
-}
-.stat-val small{font-size:13px;font-weight:500;color:var(--ink-3);margin-left:4px}
-.mark{width:8px;height:8px;border-radius:2px;flex:none;display:inline-block}
-.stat.accent-left{border-left:3px solid var(--ocre)}
+.seg button:hover{color:var(--text-primary)}
+.seg button[aria-pressed="true"]{background:var(--text-primary);color:var(--text-on-ink)}
+.seg .cnt{font-size:0.75rem;font-weight:600;padding:0 5px;border-radius:3px;background:var(--bg-subtle);color:var(--text-secondary)}
+.seg button[aria-pressed="true"] .cnt{background:rgba(255,255,255,.18);color:var(--text-on-ink)}
 
-/* ---------- buttons ---------- */
 .btn{
   display:inline-flex;align-items:center;justify-content:center;gap:7px;
-  height:38px;padding:0 15px;border-radius:var(--r-md);
-  border:1px solid transparent;font-weight:600;font-size:13.5px;
-  white-space:nowrap;transition:background .12s,border-color .12s;
+  min-block-size:40px;padding:8px 15px;border-radius:var(--r-md);border:1px solid transparent;
+  font-weight:600;font-size:0.875rem;line-height:1.2;
+  transition:background-color var(--m-in) var(--ease),border-color var(--m-in) var(--ease),color var(--m-in) var(--ease),translate var(--m-in) var(--ease),scale var(--m-press) var(--ease);
 }
-.btn.pri{background:var(--ink);color:#fff}
-.btn.pri:hover{background:#282D34}
-.btn.acc{background:var(--ocre);color:var(--ink);border-color:#C2942A}
-.btn.acc:hover{background:var(--ocre-hover)}
-.btn.sec{background:var(--paper);border-color:var(--steel);color:var(--ink)}
-.btn.sec:hover{border-color:var(--ink-3);background:var(--subtle)}
-.btn.dan{background:var(--paper);border-color:var(--red-line);color:var(--red)}
-.btn.dan:hover{background:var(--red-tint)}
-.btn.dan.arm{background:var(--red);color:#fff;border-color:var(--red)}
-.btn[disabled]{background:#EEF0F3;color:#868E98;border-color:var(--line);cursor:not-allowed}
-.btn.sm{height:34px;padding:0 12px;font-size:13px}
-.btn.full{width:100%}
+@media (hover:hover) and (pointer:fine){.btn:not([disabled]):hover{translate:0 -1px}}
+.btn:not([disabled]):active{translate:0 1px;scale:0.985;transition-duration:var(--m-press)}
+.btn.pri{background:var(--text-primary);color:var(--text-on-ink);border-color:var(--text-primary)}
+.btn.pri:hover{background:var(--ink-hover)}
+.btn.acc{background:var(--accent);color:var(--text-primary);border-color:rgba(18,21,26,.16)}
+.btn.acc:hover{background:var(--accent-hover)}
+.btn.acc:active{background:var(--accent-active)}
+.btn.sec{background:var(--bg-surface);border-color:var(--border-strong);color:var(--text-primary)}
+.btn.sec:hover{background:var(--bg-subtle);border-color:var(--text-secondary)}
+.btn.dan{background:var(--bg-surface);border-color:var(--err-border);color:var(--err)}
+.btn.dan:hover{background:var(--err-bg);border-color:var(--err)}
+.btn.dan.arm{background:var(--err);color:var(--text-on-ink);border-color:var(--err)}
+.btn[disabled]{background:var(--bg-well);color:var(--text-muted);border-color:var(--border-default);cursor:not-allowed}
+.btn.sm{min-block-size:34px;padding:5px 11px;font-size:0.8125rem}
+.btn.xs{min-block-size:30px;padding:4px 10px;font-size:0.75rem}
 
-/* ---------- tags de status (retangulares técnicas, sem bolha 999px) ---------- */
-.badge{
-  display:inline-flex;align-items:center;gap:6px;
-  height:24px;padding:0 8px;border-radius:var(--r-sm);
-  font-size:12px;font-weight:600;white-space:nowrap;
-  border:1px solid transparent;
-}
-.b-run{background:var(--subtle);color:var(--ink);border-color:var(--steel)}
-.b-run .mark{background:var(--ocre)}
-.b-warn{background:var(--ocre-tint);color:var(--ocre-deep);border-color:var(--ocre-line)}
-.b-ok{background:var(--green-tint);color:var(--green);border-color:var(--green-line)}
-.b-err{background:var(--red-tint);color:var(--red);border-color:var(--red-line)}
-.b-idle{background:var(--subtle);color:var(--ink-3);border-color:var(--line)}
-.pulse{animation:pulse 1.8s ease-in-out infinite}
-@keyframes pulse{50%{opacity:.35}}
+.badge{display:inline-flex;align-items:center;gap:6px;flex:none;min-block-size:26px;padding:2px 9px;border-radius:var(--r-sm);font-size:0.75rem;font-weight:600;border:1px solid transparent;white-space:nowrap}
+.b-run{background:var(--bg-subtle);color:var(--text-primary);border-color:var(--border-strong)}
+.b-warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn-border)}
+.b-ok{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-border)}
+.b-err{background:var(--err-bg);color:var(--err);border-color:var(--err-border)}
+.b-idle{background:var(--bg-subtle);color:var(--text-muted);border-color:var(--border-default)}
+.mark{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block}
+.b-run .mark{background:var(--accent-line)}
+.mark.muted-dot{background:var(--text-muted)}
+.mark.sec-dot{background:var(--text-secondary)}
+.pulse{animation:pulse 2.2s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.32}}
 
-/* ---------- printer cards (2 colunas respiradas no desktop) ---------- */
-.grid{
-  display:grid;
-  grid-template-columns:repeat(2,minmax(0,1fr));
-  gap:20px;align-items:stretch;
-}
-.card{
-  background:var(--paper);
-  border:1px solid var(--line);
-  border-radius:var(--r-lg);
-  box-shadow:0 1px 2px rgba(20,23,27,.03);
-}
+/* ==========================================================================
+   Cards de Impressora
+   ========================================================================== */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s-5);align-items:start}
+.card{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--r-lg);box-shadow:var(--shadow-card);min-width:0}
 .printer-card{
-  container-type:inline-size;
-  display:flex;flex-direction:column;
+  container-type:inline-size;display:flex;flex-direction:column;overflow:hidden;
+  border-top:3px solid var(--border-strong);
+  transition:border-top-color 220ms var(--ease),box-shadow 220ms var(--ease);
 }
-@container (max-width: 420px){
-  .pc-h{flex-wrap:wrap;gap:8px}
-  .temps{grid-template-columns:1fr}
-  .acts{flex-direction:column}
+.printer-card[data-state="printing"]{border-top-color:var(--text-primary)}
+.printer-card[data-state="attention"]{border-top-color:var(--accent-line)}
+.printer-card[data-state="ready"]{border-top-color:var(--ok)}
+.printer-card[data-state="paused"]{border-top-color:#8A94A3}
+.printer-card[data-state="error"]{border-top-color:var(--err)}
+.printer-card.spotlight{box-shadow:0 0 0 2px var(--text-primary), var(--shadow-card)}
+.printer-card[hidden]{display:none}
+
+.pc-head{
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-rows:auto auto;
+  align-items:center;column-gap:10px;row-gap:2px;padding:14px var(--s-5) 12px;
 }
-.pc-h{
-  display:flex;align-items:center;justify-content:space-between;
-  gap:12px;padding:15px 18px 13px;
+.bay-id{
+  grid-column:1;grid-row:1 / span 2;align-self:center;font-family:var(--mono);
+  font-size:0.8125rem;font-weight:700;color:var(--text-secondary);background:var(--bg-subtle);
+  border:1px solid var(--border-default);border-radius:var(--r-md);
+  min-inline-size:34px;block-size:34px;display:grid;place-items:center;
 }
-.pc-id{display:flex;align-items:center;gap:11px;min-width:0}
-.tag{
-  font-family:var(--mono);font-size:12px;font-weight:600;
-  background:var(--subtle);border:1px solid var(--steel);
-  border-radius:var(--r-sm);padding:2px 7px;color:var(--ink-2);flex:none;
-}
-.pc-h h2{
-  font-family:var(--display);margin:0;font-size:16.5px;
-  font-weight:700;letter-spacing:-.015em;line-height:1.25;
-}
-.pc-h .sub{font-size:12.5px;color:var(--ink-3);display:flex;gap:6px;align-items:center;margin-top:1px}
+.pc-head h2{grid-column:2;grid-row:1;min-width:0;margin:0;font-size:1.0625rem;font-weight:700;letter-spacing:-.024em;line-height:1.25}
+.pc-head .badge{grid-column:3;grid-row:1;justify-self:end}
+.pc-sub{grid-column:2 / -1;grid-row:2;min-width:0;font-size:0.8125rem;color:var(--text-muted)}
 
 .cam{
-  position:relative;margin:0 18px;border-radius:var(--r-md);
-  overflow:hidden;background:var(--cam);aspect-ratio:16/9;
-  border:1px solid var(--line);
+  position:relative;margin:0 var(--s-5);border-radius:var(--r-md);overflow:hidden;
+  background:var(--cam-bg);aspect-ratio:16/8.4;border:1px solid rgba(18,21,26,.18);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.07);
 }
-.cam svg{display:block;width:100%;height:100%}
-.ov{
-  position:absolute;display:inline-flex;align-items:center;gap:6px;
-  font-family:var(--sans);font-size:12px;font-weight:500;
-  color:#EEF0F3;background:rgba(16,19,22,.78);
-  padding:3px 8px;border-radius:4px;
+.cam[data-cam-clickable]{cursor:zoom-in}
+.cam svg.scene{display:block;width:100%;height:100%;transition:scale 240ms var(--ease)}
+@media (hover:hover) and (pointer:fine){.cam[data-cam-clickable]:hover svg.scene{scale:1.015}}
+.cam-tag{
+  position:absolute;top:10px;left:10px;z-index:3;display:inline-flex;align-items:center;gap:6px;
+  font-size:0.75rem;font-weight:600;color:var(--cam-overlay-text);
+  background:var(--cam-overlay-bg);border:1px solid var(--cam-overlay-border);
+  padding:3px 9px;border-radius:4px;pointer-events:none;
 }
-.ov.mono-ov{font-family:var(--mono);font-size:12px}
-.ov.tl{top:10px;left:10px}.ov.tr{top:10px;right:10px}.ov.bl{bottom:10px;left:10px}.ov.br{bottom:10px;right:10px}
-.rec{width:7px;height:7px;border-radius:50%;background:#E5484D}
+.rec{width:6px;height:6px;border-radius:50%;background:#F04438;flex:none}
+.rec.paused{background:#9AA4B2}
+.cam-tools{position:absolute;top:10px;right:10px;z-index:3;display:flex;align-items:center;gap:6px}
+.cam-btn{
+  display:inline-flex;align-items:center;gap:5px;min-block-size:30px;padding:3px 9px;border-radius:4px;
+  border:1px solid var(--cam-overlay-border);background:var(--cam-overlay-bg);color:var(--cam-overlay-text);
+  font-size:0.75rem;font-weight:600;transition:background-color var(--m-out) var(--ease),border-color var(--m-out) var(--ease);
+}
+.cam-btn.icon-only{min-inline-size:30px;padding:0;justify-content:center}
+.cam-btn:hover{background:rgba(28,34,42,.96);border-color:rgba(255,255,255,.30)}
+.cam-btn:focus-visible{outline-color:#FFFFFF}
 
-.pc-b{padding:16px 18px 18px;display:flex;flex-direction:column;flex:1}
-.file-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.file{display:flex;align-items:center;gap:8px;min-width:0}
-.file .mono{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.by{font-size:12.5px;color:var(--ink-3);margin-top:2px}
+.pc-body{padding:13px var(--s-5) 15px;display:flex;flex-direction:column;gap:12px}
+.job-row{display:flex;align-items:center;gap:var(--s-3);min-width:0}
+.job-thumb{width:40px;height:40px;border-radius:var(--r-sm)}
+.job-info{min-width:0;flex:1}
+.job-file{font-family:var(--mono);font-size:0.875rem;font-weight:600;color:var(--text-primary);display:block}
+.job-file.sans-txt{font-family:var(--sans)}
+.job-meta{font-size:0.8125rem;color:var(--text-muted);margin-top:1px}
 
-.prog{display:flex;align-items:baseline;justify-content:space-between;margin:14px 0 8px}
-.big{font-family:var(--display);font-size:34px;font-weight:700;letter-spacing:-.03em;line-height:1}
-.big small{font-size:16px;font-weight:600;color:var(--ink-3);margin-left:2px}
-.eta{text-align:right;font-size:12.5px;color:var(--ink-3);line-height:1.35}
-.eta b{display:block;color:var(--ink);font-size:14.5px;font-weight:600}
+.state-slot{display:flex;flex-direction:column;justify-content:center}
+@media (min-width:861px){.state-slot{min-block-size:92px}}
 
-.bar{position:relative;height:8px;background:#EAECEF;border-radius:4px;overflow:hidden}
-.bar i{position:absolute;inset:0 auto 0 0;background:var(--ocre);border-radius:4px}
-.ruler{display:flex;justify-content:space-between;margin-top:4px;padding:0 1px}
-.ruler span{width:1px;height:4px;background:var(--steel)}
-.ruler span:nth-child(5n+1){height:7px;background:#959CA6}
+.prog-wrap{display:flex;flex-direction:column;gap:6px}
+.prog-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.prog-pct{font-size:1.875rem;font-weight:700;letter-spacing:-.04em;line-height:1}
+.prog-pct small{font-size:0.9375rem;font-weight:600;color:var(--text-muted);margin-left:1px}
+.prog-eta{text-align:end;font-size:0.8125rem;color:var(--text-muted);line-height:1.28}
+.prog-eta b{display:block;color:var(--text-primary);font-weight:600;font-size:0.875rem}
 
-.meta{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--ink-3);margin-top:9px}
-.meta b{color:var(--ink-2);font-weight:600}
+progress.lab-progress{appearance:none;border:0;overflow:clip;display:block;inline-size:100%;block-size:7px;border-radius:4px;background:var(--bg-well)}
+progress.lab-progress::-webkit-progress-bar{background:transparent}
+progress.lab-progress::-webkit-progress-value{background:var(--accent);border-radius:4px;transition:inline-size 240ms var(--ease),background-color 180ms var(--ease)}
+progress.lab-progress::-moz-progress-bar{background:var(--accent);border-radius:4px;transition:inline-size 240ms var(--ease),background-color 180ms var(--ease)}
+.printer-card[data-state="paused"] progress.lab-progress::-webkit-progress-value{background:#8A94A3}
+.printer-card[data-state="paused"] progress.lab-progress::-moz-progress-bar{background:#8A94A3}
 
-.temps{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
-.t{border:1px solid var(--line);border-radius:var(--r-md);padding:10px 12px;background:var(--subtle)}
-.t .row{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--ink-3);font-weight:500}
-.t .v{font-family:var(--display);font-size:21px;font-weight:700;letter-spacing:-.02em;margin-top:2px}
-.t .v small{font-size:13px;color:var(--ink-3);font-weight:500}
-.t .mini{height:3px;border-radius:2px;background:#E3E6EB;margin-top:8px;overflow:hidden}
-.t .mini i{display:block;height:100%;background:var(--ink-2)}
+.queue-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:0.78125rem;color:var(--text-muted)}
+.queue-open{
+  display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1;background:transparent;border:0;
+  padding:2px 4px;margin-left:-4px;border-radius:4px;color:var(--text-muted);text-align:start;
+  transition:background-color var(--m-out) var(--ease),color var(--m-out) var(--ease);
+}
+.queue-open:hover{background:var(--bg-subtle);color:var(--text-primary)}
+.queue-open > span:not(.mono){white-space:nowrap;flex:none}
+.queue-open .mono{font-size:0.75rem;color:var(--text-secondary)}
+.queue-add{
+  flex:none;border:1px solid var(--border-default);background:var(--bg-surface);padding:2px 8px;border-radius:4px;
+  font-size:0.75rem;font-weight:600;color:var(--text-secondary);
+  transition:background-color var(--m-out) var(--ease),border-color var(--m-out) var(--ease),color var(--m-out) var(--ease);
+}
+.queue-add:hover{background:var(--bg-subtle);border-color:var(--border-strong);color:var(--text-primary)}
 
-.acts{display:flex;gap:10px;margin-top:auto;padding-top:16px}
+.state-callout{border-radius:var(--r-md);padding:11px 14px;border:1px solid var(--border-default)}
+.state-callout.warn{background:var(--warn-bg);border-color:var(--warn-border);border-inline-start:3px solid var(--accent-line)}
+.state-callout.ok{background:var(--ok-bg);border-color:var(--ok-border);border-inline-start:3px solid var(--ok)}
+.state-callout.neutral{background:var(--bg-subtle);border-color:var(--border-default);border-inline-start:3px solid var(--text-primary)}
+.state-callout h3{margin:0;font-size:0.875rem;font-weight:700;display:flex;align-items:center;gap:7px;color:var(--text-primary)}
+.state-callout.warn h3 svg{color:var(--warn)}
+.state-callout.ok h3{color:var(--ok)}
+.state-callout p{margin:3px 0 0;font-size:0.8125rem;color:var(--text-secondary);line-height:1.4}
+
+.temp-strip{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border:1px solid var(--border-subtle);border-radius:var(--r-md);background:var(--bg-subtle);overflow:hidden}
+.temp-cell{padding:8px 12px 7px;display:flex;flex-direction:column;gap:5px;min-width:0}
+.temp-cell + .temp-cell{border-inline-start:1px solid var(--border-subtle)}
+.temp-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.temp-lbl{display:flex;align-items:center;gap:6px;font-size:0.8125rem;color:var(--text-muted);font-weight:500}
+.temp-lbl.hot svg{color:var(--accent-text)}
+.temp-val{font-size:0.9375rem;font-weight:700;color:var(--text-primary);white-space:nowrap}
+.temp-val small{font-size:0.78125rem;font-weight:500;color:var(--text-muted);margin-left:3px}
+.temp-bar{height:3px;border-radius:2px;background:var(--bg-well);overflow:hidden}
+.temp-bar > i{display:block;height:100%;border-radius:2px;background:var(--border-strong);transition:width 240ms var(--ease),background-color 180ms var(--ease)}
+.temp-bar.hot > i{background:var(--accent-line)}
+
+.acts{display:flex;gap:10px}
 .acts .btn{flex:1}
 
-.pc-f{
-  border-top:1px solid var(--line);padding:10px 18px;
-  display:flex;align-items:center;justify-content:space-between;gap:10px;
-  font-size:12px;color:var(--ink-3);background:var(--subtle);
-  border-radius:0 0 var(--r-lg) var(--r-lg);
+.tech-details{border-top:1px solid var(--border-subtle);background:var(--bg-subtle)}
+.tech-details > summary{
+  list-style:none;display:flex;align-items:center;gap:7px;padding:8px var(--s-5);min-block-size:38px;
+  font-size:0.8125rem;font-weight:600;color:var(--text-muted);cursor:pointer;user-select:none;
+  transition:color var(--m-out) var(--ease);
 }
-.pc-f .endpoint{display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden}
-.pc-f .mono{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tech-details > summary::-webkit-details-marker{display:none}
+.tech-details > summary:hover{color:var(--text-primary)}
+.tech-details > summary::before{
+  content:"";inline-size:14px;block-size:14px;flex:none;background-color:currentColor;rotate:-90deg;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+.tech-details[open] > summary::before{rotate:0deg}
+@media (prefers-reduced-motion:no-preference){
+  .tech-details > summary::before{transition:rotate 180ms var(--ease)}
+  .tech-details::details-content{transition:block-size 220ms var(--ease),content-visibility 220ms allow-discrete}
+}
+.tech-details::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout}
+.tech-details:not([open])::details-content{block-size:0}
 
-/* Trava física da mesa */
-.lock{border:1px solid var(--ocre-line);background:var(--ocre-tint);border-radius:var(--r-md);overflow:hidden}
-.tape{height:5px;background:repeating-linear-gradient(135deg,var(--ink) 0 8px,var(--ocre) 8px 16px)}
-.lock-in{padding:14px}
-.lock h3{margin:0;font-size:14.5px;display:flex;align-items:center;gap:8px;color:var(--ink);font-weight:600}
-.lock h3 svg{color:var(--ocre-deep)}
-.lock p{margin:6px 0 12px;font-size:13px;color:var(--ink-2);line-height:1.45}
-.ready{border:1px solid var(--green-line);background:var(--green-tint);border-radius:var(--r-md);padding:14px}
-.ready h3{margin:0;font-size:14.5px;display:flex;align-items:center;gap:8px;color:var(--green);font-weight:600}
-.ready p{margin:6px 0 12px;font-size:13px;color:var(--ink-2)}
+.tech-grid{padding:2px var(--s-5) var(--s-4);margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
+.tech-grid div{min-width:0}
+.tech-grid dt{font-size:0.75rem;color:var(--text-muted);margin:0}
+.tech-grid dd{margin:2px 0 0;font-size:0.8125rem;font-weight:600;color:var(--text-secondary);display:flex;align-items:center;gap:6px;min-width:0}
+.tech-path{font-family:var(--mono);font-size:0.75rem;min-width:0}
+.copy-btn{
+  flex:none;min-inline-size:28px;min-block-size:28px;padding:3px;border:1px solid var(--border-default);border-radius:4px;
+  background:var(--bg-surface);color:var(--text-muted);display:inline-grid;place-items:center;
+  transition:color var(--m-out) var(--ease),border-color var(--m-out) var(--ease);
+}
+.copy-btn:hover{color:var(--text-primary);border-color:var(--border-strong)}
+.copy-btn.copied{color:var(--ok);border-color:var(--ok-border);background:var(--ok-bg)}
 
-/* Faixa discreta de expansão abaixo do grid (em vez de ocupar 1/3 da linha principal) */
+/* Calibração notebooks (1280x680 / 1366x768): 100% acima da dobra, 0px diff */
+@media (min-width:861px) and (max-height:760px){
+  .top-in,.tab{min-block-size:48px}
+  main{padding-top:8px;padding-bottom:32px}
+  .ph{margin-bottom:5px}
+  .ph p{display:none}
+  .toolbar{margin-bottom:8px}
+  .pc-head{padding:8px 18px 6px}
+  .cam{margin:0 18px;aspect-ratio:16/5.6}
+  .pc-body{padding:9px 18px 10px;gap:8px}
+  .job-thumb{width:34px;height:34px}
+  .state-slot{min-block-size:84px}
+  .prog-wrap{gap:5px}
+  .prog-pct{font-size:1.5rem}
+  .state-callout{padding:9px 12px}
+  .temp-cell{padding:6px 11px 5px;gap:4px}
+  .acts .btn{min-block-size:36px;padding:6px 12px}
+  .tech-details > summary{padding:5px 18px;min-block-size:32px}
+}
+@container (max-width: 410px){
+  .pc-head{padding:13px 16px 10px}
+  .cam{margin:0 16px}
+  .pc-body{padding:13px 16px}
+  .temp-strip{grid-template-columns:1fr}
+  .temp-cell + .temp-cell{border-inline-start:0;border-top:1px solid var(--border-subtle)}
+  .acts{flex-direction:column}
+  .tech-details > summary{padding:10px 16px}
+  .tech-grid{padding:2px 16px 14px;grid-template-columns:1fr}
+}
+
 .add-strip{
-  margin-top:16px;padding:14px 18px;
-  border:1px dashed var(--steel);border-radius:var(--r-lg);
-  background:var(--paper);
-  display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+  margin-top:var(--s-5);padding:14px var(--s-5);border:1px dashed var(--border-strong);border-radius:var(--r-lg);
+  background:var(--bg-surface);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
 }
-.add-strip-l{display:flex;align-items:center;gap:12px}
-.add-strip .ic{
-  width:36px;height:36px;border-radius:var(--r-md);
-  border:1px solid var(--line);background:var(--subtle);
-  display:grid;place-items:center;color:var(--ink-2);flex:none;
-}
-.add-strip b{display:block;font-size:14px;color:var(--ink)}
-.add-strip span{font-size:13px;color:var(--ink-3)}
+.add-strip-l{display:flex;align-items:center;gap:12px;min-width:0}
+.add-ic{width:36px;height:36px;border-radius:var(--r-md);border:1px solid var(--border-default);background:var(--bg-subtle);display:grid;place-items:center;color:var(--text-secondary);flex:none}
+.add-strip b{display:block;font-size:0.875rem}
+.add-strip span{font-size:0.8125rem;color:var(--text-muted)}
 
-/* ---------- upload ---------- */
-.up{display:grid;grid-template-columns:360px minmax(0,1fr);gap:20px;align-items:start}
-.step{padding:18px}
-.step + .step{border-top:1px solid var(--line)}
-.step h3{margin:3px 0 12px;font-size:15px;font-weight:600}
+.empty-state{padding:36px 24px;text-align:center;border:1px dashed var(--border-strong);border-radius:var(--r-lg);background:var(--bg-surface);display:flex;flex-direction:column;align-items:center;gap:8px}
+.empty-state[hidden]{display:none}
+.empty-state h2{margin:0;font-size:1rem;font-weight:700}
+.empty-state p{margin:0;font-size:0.84375rem;color:var(--text-muted)}
+.empty-state .btn{margin-top:6px}
+
+/* ==========================================================================
+   Enviar arquivo (.gcode)
+   ========================================================================== */
+.up{display:grid;grid-template-columns:clamp(316px, 31vw, 368px) minmax(0,1fr);gap:var(--s-5);align-items:stretch}
+.up-left,.report-card{display:flex;flex-direction:column}
+.step{padding:16px 18px}
+.step + .step{border-top:1px solid var(--border-subtle)}
+.step h2{margin:2px 0 10px;font-size:0.9375rem;font-weight:700;letter-spacing:-.01em}
+.step-sub{margin-top:12px}
+
 .drop{
-  border:1.5px dashed var(--steel);border-radius:var(--r-md);
-  padding:20px 14px;text-align:center;background:var(--subtle);
-  color:var(--ink-3);font-size:13px;
+  position:relative;display:flex;align-items:center;gap:12px;text-align:start;
+  border:1.5px dashed var(--border-strong);border-radius:var(--r-md);padding:11px 13px;
+  background:var(--bg-subtle);color:var(--text-muted);font-size:0.78125rem;cursor:pointer;
+  transition:border-color var(--m-out) var(--ease),background-color var(--m-out) var(--ease);
 }
-.drop b{color:var(--ink);display:block;font-size:14px;margin:6px 0 2px;font-weight:600}
+.drop:hover,.drop.drag{border-color:var(--text-primary);background:var(--bg-surface)}
+.drop input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.drop-ic{width:34px;height:34px;border-radius:var(--r-sm);flex:none;background:var(--bg-surface);border:1px solid var(--border-default);display:grid;place-items:center;color:var(--text-secondary)}
+.drop b{color:var(--text-primary);display:block;font-size:0.84375rem;font-weight:600;line-height:1.25}
+
+.sample-list{display:flex;flex-direction:column;gap:7px;margin-top:8px}
 .fchip{
-  display:flex;gap:12px;align-items:center;margin-top:12px;
-  border:1px solid var(--line);border-radius:var(--r-md);padding:10px;
+  display:flex;gap:10px;align-items:center;width:100%;text-align:start;min-width:0;
+  background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--r-md);padding:7px 10px;
+  transition:border-color var(--m-out) var(--ease),background-color var(--m-out) var(--ease);
 }
-.fchip .th{width:44px;height:44px;border-radius:var(--r-sm);background:var(--mist);border:1px solid var(--line);flex:none;overflow:hidden}
-.fchip .mono{font-size:13px;font-weight:600;word-break:break-all}
+.fchip:hover{border-color:var(--border-strong);background:var(--bg-subtle)}
+.fchip .th{width:36px;height:36px;border-radius:var(--r-sm);background:var(--bg-canvas)}
+.fchip .mono{font-size:0.8125rem;font-weight:600;display:block}
+.fchip-sub{font-size:0.75rem}
 
 .opt{
-  display:flex;gap:12px;align-items:flex-start;width:100%;text-align:left;
-  background:var(--paper);border:1px solid var(--line);border-radius:var(--r-md);
-  padding:12px;margin-bottom:10px;transition:border-color .12s;
+  display:flex;gap:11px;align-items:flex-start;width:100%;text-align:start;
+  background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--r-md);
+  padding:10px 12px;margin-bottom:8px;transition:border-color var(--m-out) var(--ease);
 }
-.opt:hover{border-color:var(--steel)}
-.opt[aria-checked="true"]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}
-.radio{width:17px;height:17px;border-radius:50%;border:1.5px solid var(--steel);flex:none;margin-top:2px;display:grid;place-items:center}
-.opt[aria-checked="true"] .radio{border-color:var(--ink)}
-.opt[aria-checked="true"] .radio::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--ink)}
-.opt b{font-weight:600;font-size:14px;display:block}
-.opt small{display:block;color:var(--ink-3);font-size:12.5px}
+.opt:last-child{margin-bottom:0}
+.opt:hover{border-color:var(--border-strong)}
+.radio{width:16px;height:16px;border-radius:50%;border:1.5px solid var(--border-strong);flex:none;margin-top:3px;display:grid;place-items:center}
+.opt[aria-checked="true"] .radio{border-color:var(--text-primary)}
+.opt[aria-checked="true"] .radio::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--text-primary)}
+.opt-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.opt b{font-weight:600;font-size:0.875rem}
+.opt small{display:block;color:var(--text-muted);font-size:0.78125rem;margin-top:2px}
+.opt small.st-warn{color:var(--warn);font-weight:600}
+.opt small.st-ok{color:var(--ok);font-weight:600}
+.opt small.st-run{color:var(--text-secondary);font-weight:600}
+.match-tag{font-size:0.75rem;font-weight:600;padding:1px 6px;border-radius:4px;white-space:nowrap}
+.match-tag.ok{color:var(--ok);background:var(--ok-bg)}
+.match-tag.warn{color:var(--warn);background:var(--warn-bg)}
+.match-tag.err{color:var(--err);background:var(--err-bg)}
 
-.rep-h{display:flex;gap:18px;padding:18px;border-bottom:1px solid var(--line);align-items:flex-start}
-.thumb{width:120px;height:120px;flex:none;border-radius:var(--r-md);border:1px solid var(--line);background:var(--subtle);overflow:hidden}
-.rep-h h2{margin:2px 0;font-size:16.5px;font-weight:600;word-break:break-all;font-family:var(--mono);letter-spacing:-.01em}
-.specs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 18px;margin-top:12px}
-.specs div{font-size:13px;color:var(--ink);font-weight:500}
-.specs .kicker{display:block;margin-bottom:1px;font-weight:500}
-.rep-b{display:grid;grid-template-columns:250px minmax(0,1fr);gap:22px;padding:18px}
-.fit{border:1px solid var(--line);border-radius:var(--r-md);padding:10px;background:var(--subtle)}
+.rep-h{display:grid;grid-template-columns:80px minmax(0,1fr);column-gap:15px;row-gap:8px;align-items:start;padding:16px 18px;border-bottom:1px solid var(--border-subtle)}
+.thumb{grid-column:1;grid-row:1 / span 2;width:80px;height:80px;border-radius:var(--r-md)}
+.rep-meta{grid-column:2;grid-row:1;min-width:0;display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.rep-h h2{margin:0;font-size:1rem;font-weight:700;font-family:var(--mono);letter-spacing:-.01em;overflow-wrap:anywhere}
+.rep-slicer-line{font-size:0.8125rem;color:var(--text-muted);margin-top:2px}
+.rep-slicer-line b{color:var(--text-secondary)}
+.specs{grid-column:2;grid-row:2;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 12px}
+.specs div{font-size:0.8125rem;color:var(--text-primary);font-weight:600;min-width:0;white-space:nowrap}
+.specs .field-label{display:block;margin-bottom:1px;font-weight:500}
+
+.rep-b{flex:1;display:grid;grid-template-columns:clamp(206px, 23vw, 244px) minmax(0,1fr);gap:18px;padding:16px 18px;align-items:stretch}
+.fit{border:1px solid var(--border-subtle);border-radius:var(--r-md);padding:14px 12px;background:var(--bg-subtle);display:flex;flex-direction:column;justify-content:space-between;gap:8px}
+.fit-svg-wrap{flex:1;display:grid;place-items:center}
 .fit svg{display:block;width:100%;height:auto}
-.fit .cap{font-size:12px;color:var(--ink-3);text-align:center;margin-top:4px}
-.checks{list-style:none;margin:0;padding:0}
-.checks li{display:flex;gap:11px;padding:10px 0;border-bottom:1px solid var(--line);font-size:13.5px}
+.fit .cap{font-size:0.75rem;color:var(--text-secondary);text-align:center;font-weight:600;line-height:1.35}
+.fit .cap small{display:block;font-weight:500;color:var(--text-muted);margin-top:1px}
+.fit .cap small.err-txt{color:var(--err)}
+
+.checks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;justify-content:center}
+.checks li{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--border-subtle);font-size:0.84375rem}
 .checks li:first-child{padding-top:0}
-.checks li:last-child{border-bottom:0}
-.ck{width:22px;height:22px;border-radius:var(--r-sm);display:grid;place-items:center;flex:none}
-.ck svg{width:14px;height:14px;stroke-width:2.4}
-.ck.ok{background:var(--green-tint);color:var(--green)}
-.ck.err{background:var(--red-tint);color:var(--red)}
-.ck.warn{background:var(--ocre-tint);color:var(--ocre-deep)}
-.ck.info{background:var(--subtle);color:var(--ink-2);border:1px solid var(--line)}
-.checks b{font-weight:600}
-.checks small{display:block;color:var(--ink-3);font-size:12.5px;margin-top:1px}
-.code{font-family:var(--mono);font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px;background:var(--paper);border:1px solid currentColor;white-space:nowrap}
-.verdict{margin:0 18px 18px;border-radius:var(--r-md);padding:14px 16px;display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
-.verdict.err{background:var(--red-tint);border:1px solid var(--red-line)}
-.verdict.ok{background:var(--green-tint);border:1px solid var(--green-line)}
-.verdict .vt{flex:1;min-width:240px}
-.verdict h3{margin:0;font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.verdict.err h3{color:var(--red)}
-.verdict.ok h3{color:var(--green)}
-.verdict p{margin:5px 0 0;font-size:13px;color:var(--ink-2)}
-.verdict .va{display:flex;gap:8px;flex-wrap:wrap;align-self:center}
+.checks li:last-child{border-bottom:0;padding-bottom:0}
+.checks li > span:last-child{flex:1;min-width:0}
+.ck{width:22px;height:22px;border-radius:var(--r-sm);display:grid;place-items:center;flex:none;margin-top:1px}
+.ck svg{width:13px;height:13px;stroke-width:2.4}
+.ck.ok{background:var(--ok-bg);color:var(--ok);border:1px solid var(--ok-border)}
+.ck.err{background:var(--err-bg);color:var(--err);border:1px solid var(--err-border)}
+.ck.warn{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-border)}
+.ck.info{background:var(--bg-subtle);color:var(--text-secondary);border:1px solid var(--border-default)}
+.checks b{font-weight:600;color:var(--text-primary)}
+.checks small{display:block;color:var(--text-muted);font-size:0.78125rem;margin-top:2px;line-height:1.4}
+.err-code{font-family:var(--mono);font-size:0.75rem;font-weight:600;padding:1px 5px;border-radius:3px;background:var(--bg-surface);border:1px solid var(--err-border);color:var(--err);display:inline-block;margin-top:3px}
+.dual-meters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:8px;max-width:316px}
+.dm-item{display:flex;flex-direction:column;gap:3px}
+.dm-head{display:flex;justify-content:space-between;font-size:0.75rem;color:var(--text-muted)}
+.dm-head b{font-weight:600;color:var(--text-secondary)}
+.dm-head.err b{color:var(--err)}
+.temp-meter{height:4px;border-radius:2px;background:var(--bg-well);overflow:hidden}
+.temp-meter > i{display:block;height:100%;border-radius:2px;background:var(--ok)}
+.temp-meter.err > i{background:var(--err)}
 
-/* ---------- history (controle segmentado em vez de chips/bolhas) ---------- */
-.seg{
-  display:inline-flex;background:var(--paper);
-  border:1px solid var(--line);border-radius:var(--r-md);padding:3px;gap:2px;
-}
-.seg button{
-  height:30px;padding:0 12px;border-radius:var(--r-sm);border:0;
-  background:transparent;font-size:13px;font-weight:500;color:var(--ink-3);
-}
-.seg button:hover{color:var(--ink)}
-.seg button[aria-pressed="true"]{background:var(--ink);color:#fff}
+.verdict-foot{margin-top:auto;padding:0 18px 16px}
+.verdict{border-radius:var(--r-md);padding:13px 15px;display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.verdict.err{background:var(--err-bg);border:1px solid var(--err-border)}
+.verdict.warn{background:var(--warn-bg);border:1px solid var(--warn-border)}
+.verdict.ok{background:var(--ok-bg);border:1px solid var(--ok-border)}
+.verdict .vt{flex:1;min-width:210px}
+.verdict h3{margin:0;font-size:0.90625rem;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.verdict.err h3{color:var(--err)}
+.verdict.warn h3{color:var(--warn)}
+.verdict.ok h3{color:var(--ok)}
+.verdict p{margin:3px 0 0;font-size:0.8125rem;color:var(--text-secondary)}
+.verdict .va{display:flex;gap:8px;flex-wrap:wrap}
 
-table{width:100%;border-collapse:collapse}
-th{
-  text-align:left;font-family:var(--sans);font-size:12px;font-weight:600;
-  color:var(--ink-3);padding:11px 18px;border-bottom:1px solid var(--line);
-  background:var(--subtle);
-}
-td{padding:13px 18px;border-bottom:1px solid var(--line);font-size:13.5px;vertical-align:middle}
-tr:last-child td{border-bottom:0}
-tbody tr:hover{background:#FAFAFB}
-td .mono{font-size:13px;font-weight:500}
-td .who{display:flex;align-items:center;gap:8px}
-.av{width:24px;height:24px;border-radius:var(--r-sm);background:#E7E9ED;color:var(--ink-2);display:grid;place-items:center;font-size:11px;font-weight:700;flex:none}
-.err-note{display:block;font-family:var(--mono);font-size:12px;color:var(--red);margin-top:3px}
+/* ==========================================================================
+   Histórico
+   ========================================================================== */
+.hist-controls{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:var(--s-4);flex-wrap:wrap}
+.search-box{position:relative;flex:1;min-width:200px;max-width:340px}
+.search-box svg{position:absolute;left:11px;top:50%;translate:0 -50%;color:var(--text-muted);pointer-events:none}
+.search-box input{width:100%;min-block-size:40px;padding:7px 12px 7px 34px;border:1px solid var(--border-default);border-radius:var(--r-md);background:var(--bg-surface);font-size:0.875rem}
+.search-box input:focus{outline:none;border-color:var(--text-primary);box-shadow:0 0 0 3px rgba(18,21,26,.08)}
 
-/* ---------- identity ---------- */
-.id-grid{display:grid;grid-template-columns:1.25fr 1fr;gap:20px;align-items:start}
-.sec{padding:20px}
-.sec h2{font-family:var(--display);font-size:17px;margin:2px 0 14px;font-weight:700;letter-spacing:-.015em}
-.sw-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
-.sw{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--paper)}
-.sw .c{height:58px;border-bottom:1px solid var(--line);position:relative;forced-color-adjust:none}
-.sw .c em{position:absolute;right:8px;bottom:6px;font-style:normal;font-family:var(--mono);font-size:12px;font-weight:600}
-.sw .d{padding:8px 10px 10px}
-.sw .d b{font-size:13px;font-weight:600;display:block}
-.sw .d .mono{font-size:12px;color:var(--ink-2)}
-.sw .d small{display:block;color:var(--ink-3);font-size:12px;line-height:1.35;margin-top:3px}
-.ratio{display:flex;height:10px;border-radius:4px;overflow:hidden;margin:16px 0 6px;border:1px solid var(--line);forced-color-adjust:none}
-.spec-type{border:1px solid var(--line);border-radius:var(--r-md);padding:16px;margin-bottom:12px}
-.spec-type .aa{font-family:var(--display);font-size:40px;font-weight:700;letter-spacing:-.03em;line-height:1}
-.rules{margin:0;padding:0;list-style:none;counter-reset:r}
-.rules li{counter-increment:r;display:flex;gap:12px;padding:10px 0;border-top:1px solid var(--line);font-size:13.5px;color:var(--ink-2)}
-.rules li::before{content:counter(r,decimal-leading-zero);font-family:var(--mono);font-size:12px;font-weight:600;color:var(--ocre-deep);padding-top:1px}
-.rules b{color:var(--ink);font-weight:600}
-pre{margin:10px 0 0;background:var(--mist);border:1px solid var(--line);border-radius:var(--r-md);padding:12px;font-family:var(--mono);font-size:12px;overflow:auto;color:var(--ink-2);line-height:1.6}
-.cmp{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.table-wrap{overflow:auto;max-inline-size:100%;container-type:inline-size;border-radius:var(--r-lg)}
+table{width:100%;border-collapse:separate;border-spacing:0}
+thead{position:sticky;inset-block-start:0;z-index:1}
+th{text-align:start;font-size:0.75rem;font-weight:600;color:var(--text-muted);padding:11px 16px;border-bottom:1px solid var(--border-default);background:var(--bg-subtle)}
+tbody th{font-weight:600;color:var(--text-primary);background:var(--bg-surface);border-bottom:1px solid var(--border-subtle);padding:11px 16px;font-size:0.84375rem}
+td{padding:11px 16px;border-bottom:1px solid var(--border-subtle);font-size:0.84375rem;vertical-align:middle}
+tbody tr:last-child th,tbody tr:last-child td{border-bottom:0}
+tbody tr:hover th,tbody tr:hover td{background:var(--bg-subtle)}
+.hist-file{display:flex;align-items:center;gap:10px;min-width:0}
+.hist-th{width:30px;height:30px;border-radius:4px}
+td .who{display:inline-flex;align-items:center;gap:7px}
+.av{width:24px;height:24px;border-radius:var(--r-sm);background:var(--bg-well);border:1px solid var(--border-default);color:var(--text-secondary);display:grid;place-items:center;font-size:0.75rem;font-weight:700;flex:none}
+.note-sub{display:block;font-size:0.75rem;color:var(--text-muted);margin-top:3px}
+.hc-act,th.col-act{text-align:end;white-space:nowrap}
+.hc-act .btn{min-inline-size:94px}
+.table-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--border-subtle);background:var(--bg-subtle);font-size:0.78125rem;color:var(--text-muted)}
+.empty-cell{text-align:center;padding:28px 16px}
+.empty-cell-title{font-weight:600;color:var(--text-primary)}
+.empty-cell-sub{font-size:0.8125rem;margin-top:3px}
+.empty-cell .btn{margin-top:10px}
 
-/* ---------- modal ---------- */
-.scrim{position:fixed;inset:0;background:rgba(20,23,27,.52);display:none;align-items:center;justify-content:center;padding:20px;z-index:50}
-.scrim.on{display:flex;animation:fade .15s ease-out}
-.dlg{background:var(--paper);border-radius:12px;width:100%;max-width:560px;max-height:calc(100vh - 40px);overflow:auto;border:1px solid var(--line);box-shadow:0 20px 50px rgba(20,23,27,.22)}
-.dlg-h{padding:18px 20px 0;display:flex;align-items:flex-start;gap:12px}
-.dlg-h h2{font-family:var(--display);margin:2px 0 0;font-size:18px;font-weight:700;letter-spacing:-.015em}
-.x{margin-left:auto;width:36px;height:36px;border-radius:var(--r-md);border:1px solid var(--line);background:var(--paper);display:grid;place-items:center;color:var(--ink-2)}
-.stepper{display:flex;align-items:center;gap:10px;padding:14px 20px 0;font-size:13px;color:var(--ink-3)}
-.stepper .n{width:22px;height:22px;border-radius:var(--r-sm);border:1.5px solid var(--steel);display:grid;place-items:center;font-family:var(--mono);font-size:12px;font-weight:600}
-.stepper .s{display:flex;align-items:center;gap:7px}
-.stepper .s.cur{color:var(--ink);font-weight:600}
-.stepper .s.cur .n{background:var(--ink);border-color:var(--ink);color:#fff}
-.stepper .s.done .n{background:var(--ocre);border-color:var(--ocre);color:var(--ink)}
-.stepper hr{flex:1;border:0;border-top:1px solid var(--line);margin:0}
-.dlg-b{padding:16px 20px}
-.dlg-b .cam{margin:0}
-.chk{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);border-radius:var(--r-md);padding:12px;margin-top:12px;font-size:13.5px;cursor:pointer}
-.chk input{width:18px;height:18px;margin:2px 0 0;accent-color:var(--ink);flex:none}
-.chk:has(input:checked){border-color:var(--ink);background:var(--subtle)}
-.sum{border:1px solid var(--line);border-radius:var(--r-md)}
-.sum div{display:flex;justify-content:space-between;gap:12px;padding:10px 12px;border-bottom:1px solid var(--line);font-size:13.5px}
-.sum div:last-child{border-bottom:0}
-.sum span{color:var(--ink-3)}
-.dlg-f{padding:0 20px 20px;display:flex;gap:10px;justify-content:flex-end}
-
-.toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);background:var(--ink);color:#fff;padding:11px 16px;border-radius:var(--r-md);font-size:13.5px;display:flex;gap:10px;align-items:center;opacity:0;pointer-events:none;transition:.2s;z-index:60;max-width:calc(100vw - 32px)}
-.toast.on{opacity:1;transform:translate(-50%,0)}
-.toast svg{color:var(--ocre)}
-
-/* ---------- responsive ---------- */
-.bnav{display:none}
-@media (max-width:1020px){
-  .up,.id-grid{grid-template-columns:1fr}
-}
-@media (max-width:860px){
-  .grid{grid-template-columns:1fr}
-  .summary-bar{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .stat:nth-child(3){border-left:0;border-top:1px solid var(--line)}
-  .stat:nth-child(4){border-top:1px solid var(--line)}
-}
-@media (max-width:720px){
-  .top-in{padding:0 16px;height:56px}
-  .tabs,.sys,.user span{display:none}
-  main{padding:18px 14px 96px}
-  .ph h1{font-size:21px}
-  .ph .btn{display:none}
-  .btn{min-height:44px}
-  .rep-b{grid-template-columns:1fr}
-  .rep-h{flex-direction:column}
-  .thumb{width:96px;height:96px}
-  .specs{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .bnav{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;background:var(--paper);border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom));z-index:30}
-  .bnav button{background:none;border:0;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:12px;font-weight:500;color:var(--ink-3);padding:6px 0;position:relative;min-height:44px}
-  .bnav button[aria-selected="true"]{color:var(--ink)}
-  .bnav button[aria-selected="true"]::before{content:"";position:absolute;top:-7px;left:28%;right:28%;border-block-start:3px solid var(--ocre)}
+@container (width < 720px){
+  table,thead,tbody{display:block;width:100%}
   thead{display:none}
-  table,tbody,tr,td{display:block;width:100%}
-  tr{padding:12px 16px;border-bottom:1px solid var(--line)}
-  td{border:0;padding:3px 0;display:flex;justify-content:space-between;gap:12px;text-align:right}
-  td::before{content:attr(data-l);font-size:12px;font-weight:600;color:var(--ink-3);text-align:left}
-  td:first-child{display:block;text-align:left;padding-bottom:6px}
-  td:first-child::before{display:none}
-  .dlg{border-radius:12px 12px 0 0;align-self:flex-end;max-height:92vh}
-  .scrim{padding:0}
-  .toast{bottom:84px}
+  tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;padding:14px 16px;border-bottom:1px solid var(--border-default);align-items:center}
+  tbody tr:last-child{border-bottom:0}
+  tbody th.hc-file{grid-column:1 / -1;padding:0 0 8px;border:0;border-bottom:1px solid var(--border-subtle);background:transparent}
+  td{border:0;padding:0;text-align:start;font-size:0.8125rem}
+  td.hc-meta{display:flex;flex-direction:column;gap:1px}
+  td.hc-meta::before{content:attr(data-lbl);font-size:0.75rem;font-weight:500;color:var(--text-muted)}
+  td.hc-status{grid-column:1;padding-top:2px}
+  td.hc-act{grid-column:2;justify-self:end;padding-top:2px;width:100%;display:flex;justify-content:flex-end}
+  tbody tr.empty-row{display:block;padding:0}
+  tbody tr.empty-row td{display:block;padding:28px 16px;text-align:center}
 }
+
+/* ==========================================================================
+   Sistema visual
+   ========================================================================== */
+.id-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:var(--s-5);align-items:stretch}
+.guide-sec{padding:var(--s-5);display:flex;flex-direction:column}
+.guide-sec h2{font-size:1rem;margin:2px 0 14px;font-weight:700;letter-spacing:-.015em}
+.brand-showcase{display:flex;align-items:center;gap:14px;padding:14px;border:1px solid var(--border-subtle);border-radius:var(--r-md);background:var(--bg-subtle);margin-bottom:16px}
+.brand-showcase img{width:56px;height:56px;border-radius:var(--r-md);border:1px solid rgba(18,21,26,.16);flex:none}
+.brand-showcase b{display:block;font-size:0.9375rem}
+.brand-showcase .brand-note{font-size:0.8125rem;display:block;margin-top:2px}
+.sw-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.sw{border:1px solid var(--border-default);border-radius:var(--r-md);overflow:hidden;background:var(--bg-surface)}
+.sw .c{height:44px;border-bottom:1px solid var(--border-subtle);position:relative;forced-color-adjust:none}
+.sw .c em{position:absolute;right:8px;bottom:5px;font-style:normal;font-family:var(--mono);font-size:0.75rem;font-weight:600}
+.sw .d{padding:8px 10px 9px}
+.sw .d b{font-size:0.8125rem;font-weight:600;display:block}
+.sw .d .mono{font-size:0.75rem;color:var(--text-secondary)}
+.sw .d small{display:block;color:var(--text-muted);font-size:0.75rem;line-height:1.35;margin-top:2px}
+.ds-list{margin:0;padding:0;list-style:none}
+.ds-list li{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:8px 0;border-top:1px solid var(--border-subtle);font-size:0.84375rem}
+.ds-list li:first-child{border-top:0;padding-top:0}
+.ds-list span{color:var(--text-muted)}
+.ds-list b{font-weight:600;text-align:end}
+.ds-sub{margin:16px 0 8px}
+.ds-sub.tight{margin:0 0 8px}
+.ds-sub.mid{margin:14px 0 8px}
+.state-legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:16px}
+.state-chip{padding:8px 10px;border:1px solid var(--border-default);border-radius:var(--r-sm);background:var(--bg-surface);border-top-width:3px;font-size:0.78125rem}
+.state-chip[data-tone="ink"]{border-top-color:var(--text-primary)}
+.state-chip[data-tone="acc"]{border-top-color:var(--accent-line)}
+.state-chip[data-tone="ok"]{border-top-color:var(--ok)}
+.state-chip[data-tone="err"]{border-top-color:var(--err)}
+.state-chip b{display:block;color:var(--text-primary);font-weight:600}
+.state-chip span{color:var(--text-muted);font-size:0.75rem}
+.future-box{margin-top:auto;padding:12px 14px;border-radius:var(--r-md);border:1px solid var(--border-default);background:var(--bg-subtle);font-size:0.8125rem;color:var(--text-secondary);line-height:1.45}
+.future-box b{display:block;color:var(--text-primary);margin-bottom:4px}
+.cmp{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.cmp-gap{margin-bottom:16px}
+
+/* ==========================================================================
+   Modais (<dialog>) e Toast
+   ========================================================================== */
+dialog.dlg{
+  padding:0;border:1px solid var(--border-strong);border-radius:12px;background:var(--bg-surface);color:var(--text-primary);
+  width:min(540px, calc(100vw - 24px));max-block-size:calc(100dvh - 32px);box-shadow:0 22px 52px rgba(18,21,26,.24);
+}
+dialog.dlg.cam-dlg{width:min(820px, calc(100vw - 24px))}
+dialog.dlg:modal,dialog.dlg::backdrop{overscroll-behavior:contain}
+dialog.dlg::backdrop{background:rgba(18,21,26,.56)}
+dialog.dlg[open]{display:flex;flex-direction:column;animation:panel-in var(--m-panel) var(--ease)}
+
+.dlg-h{padding:18px 20px 0;display:flex;align-items:flex-start;gap:12px}
+.dlg-h h1{margin:2px 0 0;font-size:1.0625rem;font-weight:700;letter-spacing:-.02em}
+.x{margin-left:auto;min-inline-size:36px;min-block-size:36px;border-radius:var(--r-md);border:1px solid var(--border-default);background:var(--bg-surface);display:grid;place-items:center;color:var(--text-secondary);flex:none}
+.x:hover{background:var(--bg-subtle);border-color:var(--border-strong)}
+
+.mode-switch{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:14px 20px 0}
+.mode-btn{
+  padding:9px 11px;min-block-size:42px;border-radius:var(--r-md);border:1px solid var(--border-default);
+  background:var(--bg-surface);text-align:start;font-size:0.8125rem;display:flex;align-items:center;gap:8px;
+  color:var(--text-secondary);font-weight:600;transition:border-color var(--m-out) var(--ease),background-color var(--m-out) var(--ease);
+}
+.mode-btn:hover{border-color:var(--border-strong)}
+.mode-btn[aria-pressed="true"]{color:var(--text-primary)}
+
+.stepper{display:flex;align-items:center;gap:10px;padding:14px 20px 0;font-size:0.8125rem;color:var(--text-muted)}
+.stepper .n{width:22px;height:22px;border-radius:var(--r-sm);border:1.5px solid var(--border-strong);display:grid;place-items:center;font-size:0.75rem;font-weight:700;flex:none}
+.stepper .s{display:flex;align-items:center;gap:7px}
+.stepper .s.cur{color:var(--text-primary);font-weight:600}
+.stepper .s.cur .n{background:var(--text-primary);border-color:var(--text-primary);color:var(--text-on-ink)}
+.stepper .s.done .n{background:var(--ok);border-color:var(--ok);color:var(--text-on-ink)}
+.stepper hr{flex:1;border:0;border-top:1px solid var(--border-default);margin:0}
+
+.dlg-b{padding:14px 20px 16px;overflow:auto}
+.dlg-b .cam{margin:0;aspect-ratio:16/9}
+.dlg-cam-hint{margin:8px 0 0;font-size:0.8125rem;color:var(--text-muted)}
+.chk{display:flex;gap:11px;align-items:flex-start;border:1px solid var(--border-default);border-radius:var(--r-md);padding:12px;margin-top:12px;font-size:0.84375rem;cursor:pointer}
+.chk input{width:18px;height:18px;margin:2px 0 0;flex:none}
+.chk:has(input:checked){border-color:var(--text-primary);background:var(--bg-subtle)}
+
+.sum{border:1px solid var(--border-default);border-radius:var(--r-md)}
+.sum div{display:flex;justify-content:space-between;gap:12px;padding:10px 12px;border-bottom:1px solid var(--border-subtle);font-size:0.84375rem}
+.sum div:last-child{border-bottom:0}
+.sum span{color:var(--text-muted)}
+.sum .mono{font-size:0.78125rem}
+.dlg-f{padding:0 20px 18px;display:flex;gap:10px;justify-content:flex-end}
+
+.queue-list{margin:0;padding:0;list-style:none;border:1px solid var(--border-default);border-radius:var(--r-md);overflow:hidden}
+.queue-list li{display:flex;align-items:center;gap:12px;padding:11px 12px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
+.queue-list li:last-child{border-bottom:0}
+.queue-list li.q-empty{justify-content:center;color:var(--text-muted);font-size:0.84375rem;padding:22px}
+.q-pos{font-family:var(--mono);font-size:0.75rem;font-weight:700;color:var(--text-muted);width:22px;height:22px;border-radius:4px;background:var(--bg-subtle);border:1px solid var(--border-default);display:grid;place-items:center;flex:none}
+.q-info .mono{display:block;font-size:0.84375rem;font-weight:600}
+.q-info small{font-size:0.75rem;color:var(--text-muted)}
+
+.cam-modal-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;font-size:0.8125rem;color:var(--text-muted)}
+.cam-modal-temps{display:flex;gap:14px;color:var(--text-primary);font-weight:600}
+
+.toast{
+  position:fixed;left:50%;bottom:24px;translate:-50% 18px;background:var(--text-primary);color:var(--text-on-ink);
+  padding:10px 15px;border-radius:var(--r-md);font-size:0.84375rem;display:flex;gap:9px;align-items:center;
+  opacity:0;pointer-events:none;transition:opacity 170ms var(--ease),translate 170ms var(--ease);
+  z-index:60;max-width:calc(100vw - 24px);
+}
+.toast.on{opacity:1;translate:-50% 0}
+.toast svg{color:var(--accent)}
+
+/* ==========================================================================
+   Responsivo (320px → 1440px, WCAG 2.5.5 >= 44px no mobile)
+   ========================================================================== */
+.bnav{display:none}
+@media (max-width:1020px){.up,.id-grid{grid-template-columns:1fr}}
+@media (max-width:960px){
+  .top-in{gap:12px;padding:0 16px}
+  .tab{padding:0 9px;font-size:0.8125rem}
+  .hub-btn .hub-lbl,.user-chip span{display:none}
+  .user-chip{padding:3px}
+  .hub-btn{min-inline-size:36px;padding:4px;justify-content:center}
+}
+@media (max-width:860px){.grid{grid-template-columns:1fr}}
+@media (max-width:720px){
+  .top-in{padding:0 14px;min-block-size:56px;gap:10px}
+  .tabs{display:none}
+  .hub-btn{min-block-size:44px;min-inline-size:44px}
+  main{padding:14px 14px 92px}
+  .toolbar{flex-direction:column-reverse;align-items:stretch}
+  .toolbar .btn{width:100%}
+  .btn,.btn.sm,.btn.xs,.mode-btn,.tech-details > summary{min-block-size:44px}
+  .queue-open{min-block-size:44px;padding:4px 8px 4px 0;margin-left:0}
+  .queue-add{min-block-size:44px;padding:4px 10px}
+  .x,.copy-btn{min-inline-size:44px;min-block-size:44px}
+  .cam-tools{top:6px;right:6px}
+  .cam-btn{min-block-size:44px;min-inline-size:44px;padding:0;justify-content:center;border-radius:6px}
+  .cam-btn .cam-btn-lbl{display:none}
+  .seg{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .seg button{justify-content:center;min-block-size:44px;padding:4px 8px}
+  .search-box{max-width:none;width:100%}
+  .search-box input{min-block-size:44px;font-size:1rem}
+  .rep-h{grid-template-columns:56px minmax(0,1fr);column-gap:12px;row-gap:12px}
+  .thumb{grid-row:1;width:56px;height:56px}
+  .rep-meta{flex-direction:column;gap:6px}
+  .specs{grid-column:1 / -1;grid-row:2;grid-template-columns:repeat(2,minmax(0,1fr));padding-top:10px;border-top:1px solid var(--border-subtle)}
+  .rep-b,.mode-switch,.state-legend{grid-template-columns:1fr}
+  .dual-meters{max-width:none}
+  .bnav{
+    display:grid;grid-template-columns:repeat(4,minmax(0,1fr));position:fixed;left:0;right:0;bottom:0;
+    background:var(--bg-surface);border-top:1px solid var(--border-default);
+    padding:4px 4px calc(4px + env(safe-area-inset-bottom));z-index:30;
+  }
+  .bnav button{
+    background:none;border:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:3px;font-size:0.75rem;font-weight:600;color:var(--text-muted);padding:6px 2px;position:relative;min-block-size:48px;min-width:0;
+  }
+  .bnav button[aria-selected="true"]{color:var(--text-primary)}
+  .bnav button[aria-selected="true"]::before{content:"";position:absolute;top:-5px;left:22%;right:22%;border-block-start:2.5px solid var(--accent-line)}
+  dialog.dlg{width:100vw;max-width:100vw;margin:auto 0 0 0;border-radius:14px 14px 0 0;max-block-size:92dvh}
+  .toast{bottom:82px}
+}
+@media (max-width:520px){
+  .sw-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ds-list li{flex-direction:column;align-items:flex-start;gap:2px}
+  .ds-list b{text-align:start}
+}
+@media (max-width:360px){
+  .top-in{padding:0 10px}
+  main{padding:12px 10px 90px}
+  .pc-head,.pc-body,.step,.rep-h,.rep-b,.guide-sec{padding-inline:12px}
+  .pc-head{grid-template-columns:minmax(0,1fr) auto;column-gap:8px}
+  .pc-head h2{grid-column:1;font-size:0.96875rem}
+  .pc-head .badge{grid-column:2;padding:2px 7px}
+  .pc-sub{grid-column:1 / -1}
+  .cam{margin-inline:12px}
+  .verdict-foot{padding:0 12px 12px}
+  .bay-id{display:none}
+}
+
 @media (forced-colors:active){
-  .bar{border:1px solid CanvasText}
-  .bar i,.t .mini i{background:Highlight;forced-color-adjust:none}
+  progress.lab-progress{border:1px solid CanvasText}
   .badge{border-color:CanvasText}
-  .stat.accent-left{border-left-color:Highlight}
-  .opt[aria-checked="true"]{outline:2px solid Highlight;outline-offset:-2px}
+  .opt[aria-checked="true"],.fchip[aria-checked="true"],.mode-btn[aria-pressed="true"]{outline:2px solid Highlight;outline-offset:-2px}
 }
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;transition-duration:0.01ms!important}
+}
 </style>
 </head>
 <body>
+<a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
 
-<!-- ============ icon sprite ============ -->
+<!-- Sprite de ícones -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-printer" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 8h18M9 8v4h6V8M11 12l1 2 1-2M7 18h10"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
@@ -523,280 +811,310 @@ pre{margin:10px 0 0;background:var(--mist);border:1px solid var(--line);border-r
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19z"/><path d="M12 10v4.5M12 17.2v.3"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.3"/></symbol>
   <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l2-2.5h6L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></symbol>
-  <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 3v15M12 18a2 2 0 1 0 0 .1M9 6l3-3 3 3M12 13l-4-2.5V8M12 11l4-2V7"/><rect x="7" y="6.5" width="2" height="1.5"/><circle cx="16" cy="6.2" r="1"/></symbol>
-  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.7 16a5 5 0 0 1 6.6 0M12 19.5v.1"/></symbol>
-  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3v5h5M8.5 13h7M8.5 16.5h5"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/></symbol>
+  <symbol id="i-nozzle" viewBox="0 0 24 24"><path d="M7 4h10v6l-3 5h-4l-3-5zM10 15l2 5 2-5"/></symbol>
+  <symbol id="i-bed" viewBox="0 0 24 24"><path d="M3 16h18M5 19h14M8 12c0-2 2-2 2-4M12 12c0-2 2-2 2-4M16 12c0-2 2-2 2-4"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11.5A8 8 0 0 0 6 6.5L4 8.5M4 4v4.5h4.5M4 12.5a8 8 0 0 0 14 5l2-2M20 20v-4.5h-4.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M4 8h16M4 13h16M4 18h10"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
 </svg>
 
-<!-- ============ top bar ============ -->
+<!-- Topbar -->
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="#" aria-label="LAPAM Print Hub">
-      <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="6" fill="#14171B"/>
-        <path d="M12.5 6h7v4l-2 2.6h-3l-2-2.6z" fill="#FFFFFF"/>
-        <rect x="7" y="16.5" width="11" height="3" rx="1" fill="#D8A93B"/>
-        <rect x="7" y="20.5" width="18" height="3" rx="1" fill="#D8A93B"/>
-        <rect x="7" y="24.5" width="18" height="3" rx="1" fill="#D8A93B"/>
-      </svg>
-      <span><b>LAPAM Print Hub</b><small>UNIFOR</small></span>
+    <a class="brand" href="#conteudo" data-go="printers" aria-label="LAPIN Print Hub — início">
+      <img class="brand-logo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAAAMFBMVEX/ZQH///8AAACysrKAMgD/soCAgIBZWVnYi1lAQEDAwMD/0rQoEADSSwDm5uYeHh5Xq208AAADjElEQVR42u2b25KlIAxFm0tBQXH5/7+dQtSDesAQBGam3Y/90FknbEMM+GN/pmpy+FevOpiaG0qpMXxO+CV61AwE+wm/INg58b2U0k8hWOJLR4KcHE/Aw69nZBMLWTAjFyD8ZE0+0uEPfGwCBEklxqbAUOrJUWER7MgVECcAMXINwgqwEwCbDaAjgLWcczsLwGzV2XRmyAGk4rMBulbGAoBXUqruu0MWwAu2SCwIZjiAYrtkVx9kAJL4jKmeKcgAsIN8xxR8B/BHANkxBSAANh0grMF0gAdKwbK7BFk7PgOWn3rvdY8Be4A+GT1hAAE0Nmlfo2+7DAigqQ58wnslYn0X2x6z6g4gJADrwf2tSzJ3COKEAgM0JICvv104cpUTHgSAr4PbSx8jOUWEGwD0ZrjGF6QgJ24B0HthjK8cKUv7MgDagTG+ILdSZQBsAmJ8RloB0AkAx78BwD6CHBy/DIB9BDlw/W8BkI/gYgBJ2gFUQwK8awfAOvAydcECYB1YswAlgJYEgBegBNDyCArSDoB9BBcHuAcAaEMC4A7IA6B3QQOugUUAfB9Gr4M/DAC6D7OVK5ABkOi5SOUzkAPADyVMTRXMAdCGmUQAqIlP5IXXqZbxXK0HifuSL+bR50fBg4q0S2Dnc9UPQbFhD+tgJwFs50e1VmgHcGw3hVb169AMoH36D1i1FZpNKE/t1OpG2+8xvAHYrAAkWCYetAWAXVOowXXRrvMA3WQCeZkmOOCYbh+HMPKwYMdYa3ylnioESQpAANshtG5z4VdBTPB5H/VtJvjmC0gGzN6JiMfXQAIAkgqkq9pyyNYIKYZpK6bqmrKb9MeJIodYQO9PjX8mBU6stzoAdcik70NPpMAx6WsOT9MMBBfox4IDj4+P7bjEb4nH4PDD6+M+7DxqERxLZti1J+fmkAJdvSM0Bb9O5kTVpuj0OTh6NhkvJMVmzuuKze4THH1jYZvOq895CAMXuhi88bqEvR4OCWChf+iuxtYRxRcKmtwRKyy/evSGwnpAt/yamBDPAOl/9obE7uCtRconwXna/35EaW9m3W/JWHML0Pny4D1A50tbL8AL8FcAMJ2TGANQ1gAAr3LyrwkHmdDl9GtMmNdrwjEA+tebcDqAfvuB2QDFOvTfmzB5XVVJAfDjAEzU6Rhi+ZopaszXJPYKMPJrqvVeR9KL0SkApxu1L8DPq1f/umZ//v8HWqdDAKsuZm8AAAAASUVORK5CYII=" width="34" height="34" alt="Logo oficial do LAPIN">
+      <span class="brand-txt"><b>LAPIN</b><small>Print Hub</small></span>
     </a>
 
-    <nav class="tabs" role="tablist" aria-label="Seções do Hub">
-      <button type="button" class="tab" role="tab" id="tab-printers" data-tab="printers" aria-selected="true">
-        <svg class="i sm"><use href="#i-printer"/></svg>Impressoras
-      </button>
-      <button type="button" class="tab" role="tab" id="tab-upload" data-tab="upload" aria-selected="false">
-        <svg class="i sm"><use href="#i-upload"/></svg>Enviar .gcode
-      </button>
-      <button type="button" class="tab" role="tab" id="tab-history" data-tab="history" aria-selected="false">
-        <svg class="i sm"><use href="#i-history"/></svg>Histórico
-      </button>
-      <button type="button" class="tab" role="tab" id="tab-identity" data-tab="identity" aria-selected="false">
-        <svg class="i sm"><use href="#i-swatch"/></svg>Identidade
-      </button>
-    </nav>
+    <div class="tabs" role="tablist" aria-label="Navegação principal">
+      <button type="button" class="tab" role="tab" id="tab-printers" data-tab="printers" aria-selected="true"><svg class="i sm"><use href="#i-printer"/></svg>Impressoras <span class="tab-count">2</span></button>
+      <button type="button" class="tab" role="tab" id="tab-upload" data-tab="upload" aria-selected="false"><svg class="i sm"><use href="#i-upload"/></svg>Enviar arquivo</button>
+      <button type="button" class="tab" role="tab" id="tab-history" data-tab="history" aria-selected="false"><svg class="i sm"><use href="#i-history"/></svg>Histórico</button>
+      <button type="button" class="tab" role="tab" id="tab-identity" data-tab="identity" aria-selected="false"><svg class="i sm"><use href="#i-swatch"/></svg>Sistema visual</button>
+    </div>
 
     <div class="top-r">
-      <div class="sys"><span class="dot" aria-hidden="true"></span>Pi 4 online · 41 °C</div>
-      <div class="user"><div class="avatar">JD</div><span>John Doe<small>Admin</small></span></div>
+      <button type="button" class="hub-btn" popovertarget="hub-status-pop" id="hub-status-btn" aria-label="Ver status do servidor do laboratório">
+        <span class="dot-online" aria-hidden="true"></span><span class="hub-lbl">Hub online</span>
+      </button>
+      <div class="user-chip" title="John Doe · Admin"><div class="avatar" aria-hidden="true">JD</div><span>John Doe</span></div>
     </div>
   </div>
 </header>
 
-<main>
+<div id="hub-status-pop" class="hub-popover" popover>
+  <h2>Servidor do laboratório <span class="badge b-ok">Online</span></h2>
+  <ul class="pop-list">
+    <li><span>Host</span><b class="mono">relay-impressora.local</b></li>
+    <li><span>Serviço USB</span><b>Isolado e ativo</b></li>
+    <li><span>Acesso remoto</span><b>Tailscale · TEC Unifor</b></li>
+    <li><span>Impressoras</span><b>2 conectadas</b></li>
+  </ul>
+  <p class="pop-note">Atualizações da interface web não interrompem impressões USB em andamento.</p>
+</div>
+
+<main id="conteudo">
 <!-- ================= IMPRESSORAS ================= -->
 <section class="panel" role="tabpanel" aria-labelledby="tab-printers" data-panel="printers">
   <div class="panel-inner">
     <div class="ph">
-      <div>
-        <h1>Impressoras</h1>
-        <p>2 máquinas conectadas ao hub do laboratório</p>
-      </div>
-      <button type="button" class="btn pri" data-go="upload">
-        <svg class="i"><use href="#i-upload"/></svg>Enviar .gcode
-      </button>
+      <h1>Impressoras</h1>
+      <p>Monitore impressões ao vivo e confirme a mesa livre antes de iniciar.</p>
     </div>
 
-    <!-- Barra estruturada de métricas (sem bolhas flutuantes) -->
-    <div class="summary-bar" aria-label="Resumo operacional">
-      <div class="stat">
-        <span class="stat-top"><span class="mark" style="background:var(--ocre)"></span>Imprimindo</span>
-        <span class="stat-val">1<small>de 2</small></span>
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="Filtrar impressoras por estado" id="printer-filters">
+        <button type="button" data-pf="all" aria-pressed="true">Todas <span class="cnt" id="cnt-all">2</span></button>
+        <button type="button" data-pf="printing" aria-pressed="false">Imprimindo <span class="cnt" id="cnt-printing">1</span></button>
+        <button type="button" data-pf="attention" aria-pressed="false">Ação necessária <span class="cnt" id="cnt-attention">1</span></button>
+        <button type="button" data-pf="ready" aria-pressed="false">Prontas <span class="cnt" id="cnt-ready">0</span></button>
       </div>
-      <div class="stat accent-left" id="stat-lock">
-        <span class="stat-top"><span class="mark" style="background:var(--ocre-deep)"></span>Aguardando mesa livre</span>
-        <span class="stat-val">1<small>Ender-3 V2</small></span>
-      </div>
-      <div class="stat">
-        <span class="stat-top"><span class="mark" style="background:var(--green)"></span>Com erro</span>
-        <span class="stat-val">0<small>tudo normal</small></span>
-      </div>
-      <div class="stat">
-        <span class="stat-top"><span class="mark" style="background:var(--ink)"></span>Fila pendente</span>
-        <span class="stat-val">2<small>arquivos</small></span>
-      </div>
+      <button type="button" class="btn pri" data-go="upload"><svg class="i"><use href="#i-upload"/></svg>Enviar .gcode</button>
     </div>
 
-    <!-- Grid de 2 colunas equilibradas -->
     <div class="grid">
-      <!-- K1 MAX -->
-      <article class="card printer-card" aria-label="Creality K1 Max">
-        <div class="pc-h">
-          <div class="pc-id">
-            <span class="tag">P01</span>
-            <div>
-              <h2>Creality K1 Max</h2>
-              <div class="sub"><svg class="i sm"><use href="#i-wifi"/></svg>Rede · Moonraker · 300×300×300 mm</div>
-            </div>
-          </div>
+      <article class="card printer-card" data-printer="k1" data-state="printing" aria-label="Creality K1 Max">
+        <div class="pc-head">
+          <span class="bay-id" title="Bancada 01">01</span>
+          <h2>Creality K1 Max</h2>
           <span class="badge b-run" id="k1-badge"><span class="mark pulse"></span>Imprimindo</span>
+          <div class="pc-sub">Klipper · Moonraker · 300 × 300 × 300 mm</div>
         </div>
 
-        <div class="cam" id="cam-k1">
-          <span class="ov tl"><span class="rec"></span>Ao vivo</span>
-          <span class="ov tr mono-ov">720p · 15 fps</span>
-          <span class="ov bl">CAM-01 · nativa</span>
-        </div>
-
-        <div class="pc-b">
-          <div class="file"><svg class="i" style="color:var(--ink-3)"><use href="#i-file"/></svg><span class="mono">suporte-sensor-v3.gcode</span></div>
-          <div class="by">Enviado por <b style="color:var(--ink-2);font-weight:600">John Doe</b> às 21:52</div>
-
-          <div class="prog">
-            <div class="big">68<small>%</small></div>
-            <div class="eta"><b>Restam 26 min</b>Previsão 23:14</div>
+        <div class="cam" id="cam-k1" data-cam-clickable="k1">
+          <span class="cam-tag" id="k1-cam-tag"><span class="rec" aria-hidden="true"></span>Ao vivo</span>
+          <div class="cam-tools">
+            <button type="button" class="cam-btn" data-expand-cam="k1" aria-label="Ampliar câmera da Creality K1 Max">
+              <svg class="i sm"><use href="#i-expand"/></svg><span class="cam-btn-lbl">Ampliar</span>
+            </button>
           </div>
-          <div class="bar" role="progressbar" aria-valuenow="68" aria-valuemin="0" aria-valuemax="100" aria-label="Progresso da impressão"><i style="width:68%"></i></div>
-          <div class="ruler" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
-          <div class="meta"><span>Camada <b>92 / 135</b></span><span>Decorrido <b>56 min</b></span><span>Material <b>PLA · 38 g</b></span></div>
+        </div>
 
-          <div class="temps">
-            <div class="t">
-              <div class="row"><span>Bico</span><span>Alvo 220 °C</span></div>
-              <div class="v">220<small> °C</small></div>
-              <div class="mini"><i style="width:100%"></i></div>
-            </div>
-            <div class="t">
-              <div class="row"><span>Mesa</span><span>Alvo 60 °C</span></div>
-              <div class="v">60<small> °C</small></div>
-              <div class="mini"><i style="width:100%"></i></div>
+        <div class="pc-body">
+          <div class="job-row">
+            <div class="job-thumb" id="card-thumb-k1"></div>
+            <div class="job-info">
+              <span class="job-file" id="k1-job-file" title="suporte-sensor-v3.gcode">suporte-sensor-v3.gcode</span>
+              <div class="job-meta" id="k1-job-meta">John Doe · PLA 38 g · início às 21:52</div>
             </div>
           </div>
 
-          <div class="acts">
+          <div class="state-slot" id="k1-state">
+            <div class="prog-wrap">
+              <div class="prog-head">
+                <div class="prog-pct">68<small>%</small></div>
+                <div class="prog-eta"><b id="k1-eta-main">26 min restantes</b><span id="k1-eta-sub">Termina ~23:14</span></div>
+              </div>
+              <progress class="lab-progress" value="68" max="100" aria-label="Progresso da impressão na Creality K1 Max: 68%"></progress>
+              <div class="queue-row">
+                <button type="button" class="queue-open" id="open-queue-btn" aria-label="Abrir fila de impressão da Creality K1 Max">
+                  <svg class="i sm" aria-hidden="true"><use href="#i-layers"/></svg>
+                  <span id="k1-queue-lbl">Fila (1):</span>
+                  <span class="mono" id="k1-queue-next">engrenagem-eixo-v2.gcode</span>
+                </button>
+                <button type="button" class="queue-add" data-go="upload" data-preselect="k1">+ Fila</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="temp-strip" id="k1-temps" aria-label="Temperaturas da Creality K1 Max">
+            <div class="temp-cell">
+              <div class="temp-top"><span class="temp-lbl hot"><svg class="i sm"><use href="#i-nozzle"/></svg>Bico</span><span class="temp-val">220°<small>/ 220 °C</small></span></div>
+              <div class="temp-bar hot" title="220 °C de 220 °C alvo (estável)" aria-hidden="true"><i style="width:100%"></i></div>
+            </div>
+            <div class="temp-cell">
+              <div class="temp-top"><span class="temp-lbl hot"><svg class="i sm"><use href="#i-bed"/></svg>Mesa</span><span class="temp-val">60°<small>/ 60 °C</small></span></div>
+              <div class="temp-bar hot" title="60 °C de 60 °C alvo (estável)" aria-hidden="true"><i style="width:100%"></i></div>
+            </div>
+          </div>
+
+          <div class="acts" id="k1-acts">
             <button type="button" class="btn sec" id="k1-pause"><svg class="i"><use href="#i-pause"/></svg><span>Pausar</span></button>
             <button type="button" class="btn dan" id="k1-cancel"><svg class="i"><use href="#i-stop"/></svg><span>Cancelar</span></button>
           </div>
         </div>
 
-        <div class="pc-f">
-          <span class="endpoint"><svg class="i sm"><use href="#i-wifi"/></svg><span class="mono">k1max.lapam.local:7125</span></span>
-          <span>18 ms</span>
-        </div>
+        <details class="tech-details">
+          <summary>Detalhes técnicos</summary>
+          <dl class="tech-grid">
+            <div>
+              <dt>Endereço Moonraker</dt>
+              <dd><span class="tech-path" title="http://k1max.lapin.local:7125">k1max.lapin.local:7125</span><button type="button" class="copy-btn" data-copy="http://k1max.lapin.local:7125" aria-label="Copiar endereço Moonraker"><svg class="i sm"><use href="#i-copy"/></svg></button></dd>
+            </div>
+            <div><dt>Limites térmicos</dt><dd>Bico 300 °C · Mesa 100 °C</dd></div>
+            <div><dt>Tempo decorrido</dt><dd id="k1-tech-elapsed">56 min de 1 h 22 min</dd></div>
+            <div><dt>Fila de impressão</dt><dd id="k1-tech-queue">1 arquivo aguardando</dd></div>
+          </dl>
+        </details>
       </article>
 
-      <!-- ENDER 3 V2 -->
-      <article class="card printer-card" aria-label="Creality Ender-3 V2">
-        <div class="pc-h">
-          <div class="pc-id">
-            <span class="tag">P02</span>
-            <div>
-              <h2>Creality Ender-3 V2</h2>
-              <div class="sub"><svg class="i sm"><use href="#i-usb"/></svg>USB · Marlin · 220×220×250 mm</div>
-            </div>
-          </div>
+      <article class="card printer-card" data-printer="ender" data-state="attention" aria-label="Creality Ender-3 V2">
+        <div class="pc-head">
+          <span class="bay-id" title="Bancada 02">02</span>
+          <h2>Creality Ender-3 V2</h2>
           <span class="badge b-warn" id="e3-badge"><svg class="i sm"><use href="#i-lock"/></svg>Mesa ocupada</span>
+          <div class="pc-sub">Marlin USB · 220 × 220 × 250 mm</div>
         </div>
 
-        <div class="cam" id="cam-e3">
-          <span class="ov tl"><svg class="i sm"><use href="#i-camera"/></svg>Snapshot 22:47</span>
-          <span class="ov bl">CAM-02 · webcam USB</span>
+        <div class="cam" id="cam-e3" data-cam-clickable="ender">
+          <span class="cam-tag" id="e3-cam-tag"><svg class="i sm"><use href="#i-camera"/></svg>Snapshot · 22:47</span>
+          <div class="cam-tools">
+            <button type="button" class="cam-btn icon-only" id="e3-snap-refresh" title="Atualizar snapshot da webcam USB" aria-label="Atualizar snapshot da Creality Ender-3 V2"><svg class="i sm"><use href="#i-refresh"/></svg></button>
+            <button type="button" class="cam-btn" data-expand-cam="ender" aria-label="Ampliar câmera da Creality Ender-3 V2"><svg class="i sm"><use href="#i-expand"/></svg><span class="cam-btn-lbl">Ampliar</span></button>
+          </div>
         </div>
 
-        <div class="pc-b">
-          <div id="e3-state">
-            <div class="lock">
-              <div class="tape" aria-hidden="true"></div>
-              <div class="lock-in">
-                <h3><svg class="i"><use href="#i-lock"/></svg>Trava física ativa</h3>
-                <p><span class="mono" style="font-size:12.5px">tampa-caixa-eletronica.gcode</span> terminou às 21:40 (Jane Roe). Confira a câmera e confirme que a peça foi retirada antes do próximo envio.</p>
-                <button type="button" class="btn acc full" id="open-lock"><svg class="i"><use href="#i-camera"/></svg>Confirmar mesa livre</button>
-              </div>
+        <div class="pc-body">
+          <div class="job-row">
+            <div class="job-thumb" id="card-thumb-e3"></div>
+            <div class="job-info">
+              <span class="job-file" id="e3-job-file" title="tampa-caixa-eletronica.gcode">tampa-caixa-eletronica.gcode</span>
+              <div class="job-meta" id="e3-job-meta">Jane Roe · concluída às 21:40</div>
             </div>
           </div>
 
-          <div class="temps">
-            <div class="t">
-              <div class="row"><span>Bico</span><span>Desligado</span></div>
-              <div class="v">27<small> °C</small></div>
-              <div class="mini"><i style="width:0"></i></div>
+          <div class="state-slot" id="e3-state">
+            <div class="state-callout warn">
+              <h3><svg class="i"><use href="#i-lock"/></svg>Retire a peça antes de imprimir</h3>
+              <p>Novas partidas remotas ficam bloqueadas até a confirmação de mesa livre.</p>
             </div>
-            <div class="t">
-              <div class="row"><span>Mesa</span><span>Esfriando</span></div>
-              <div class="v">31<small> °C</small></div>
-              <div class="mini"><i style="width:0"></i></div>
+          </div>
+
+          <div class="temp-strip" aria-label="Temperaturas da Creality Ender-3 V2">
+            <div class="temp-cell">
+              <div class="temp-top"><span class="temp-lbl"><svg class="i sm"><use href="#i-nozzle"/></svg>Bico</span><span class="temp-val">27°<small>Desligado</small></span></div>
+              <div class="temp-bar" title="27 °C (aquecedor desligado)" aria-hidden="true"><i style="width:11%"></i></div>
+            </div>
+            <div class="temp-cell">
+              <div class="temp-top"><span class="temp-lbl"><svg class="i sm"><use href="#i-bed"/></svg>Mesa</span><span class="temp-val">31°<small>Fria</small></span></div>
+              <div class="temp-bar" title="31 °C (mesa fria)" aria-hidden="true"><i style="width:15%"></i></div>
             </div>
           </div>
 
           <div class="acts" id="e3-acts">
-            <button type="button" class="btn sec" disabled><svg class="i"><use href="#i-upload"/></svg>Enviar .gcode (bloqueado)</button>
+            <button type="button" class="btn acc" id="open-lock"><svg class="i"><use href="#i-camera"/></svg>Confirmar mesa livre</button>
           </div>
         </div>
 
-        <div class="pc-f">
-          <span class="endpoint"><svg class="i sm"><use href="#i-usb"/></svg><span class="mono">/dev/serial/by-path/…usb-0:1.2:1.0</span></span>
-          <span>115200</span>
-        </div>
+        <details class="tech-details">
+          <summary>Detalhes técnicos</summary>
+          <dl class="tech-grid">
+            <div>
+              <dt>Porta USB fixa</dt>
+              <dd><span class="tech-path" title="/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0">/dev/serial/by-path/…usb-0:1.2:1.0</span><button type="button" class="copy-btn" data-copy="/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0" aria-label="Copiar caminho da porta USB"><svg class="i sm"><use href="#i-copy"/></svg></button></dd>
+            </div>
+            <div><dt>Limites térmicos</dt><dd>Bico 250 °C · Mesa 100 °C</dd></div>
+            <div><dt>Estado da mesa</dt><dd id="e3-tech-bed">Ocupada · aguardando retirada</dd></div>
+            <div><dt>Última liberação</dt><dd id="e3-tech-by">Jane Roe · hoje 17:02</dd></div>
+          </dl>
+        </details>
       </article>
     </div>
 
-    <!-- Faixa horizontal discreta de expansão -->
+    <div class="empty-state" id="empty-filter" hidden>
+      <h2 id="empty-filter-title">Nenhuma impressora neste estado</h2>
+      <p id="empty-filter-desc">Nenhuma máquina corresponde ao filtro selecionado agora.</p>
+      <button type="button" class="btn sec sm" id="reset-printer-filter">Mostrar todas as impressoras</button>
+    </div>
+
     <div class="add-strip">
       <div class="add-strip-l">
-        <div class="ic"><svg class="i"><use href="#i-plus"/></svg></div>
-        <div>
-          <b>Posição P03 disponível</b>
-          <span>Conecte uma nova impressora Marlin via USB no Pi ou cadastre outra máquina Klipper pela rede.</span>
-        </div>
+        <div class="add-ic"><svg class="i"><use href="#i-plus"/></svg></div>
+        <div><b>Adicionar nova impressora</b><span>Cadastre máquinas Klipper (Moonraker) ou Marlin (USB) no painel Admin.</span></div>
       </div>
-      <button type="button" class="btn sec sm" onclick="toast('Fluxo de cadastro disponível no painel Admin (Fase 3)')">Adicionar impressora</button>
+      <button type="button" class="btn sec sm" id="btn-add-printer">Abrir cadastro</button>
     </div>
   </div>
 </section>
 
-<!-- ================= ENVIAR ================= -->
+<!-- ================= ENVIAR ARQUIVO ================= -->
 <section class="panel" role="tabpanel" aria-labelledby="tab-upload" data-panel="upload" hidden>
   <div class="panel-inner">
     <div class="ph">
-      <div>
-        <h1>Enviar .gcode</h1>
-        <p>O arquivo é conferido linha a linha contra os limites físicos e térmicos antes de iniciar</p>
-      </div>
+      <h1>Enviar arquivo</h1>
+      <p>Dimensões, temperaturas e compatibilidade são checadas antes de iniciar.</p>
     </div>
 
     <div class="up">
-      <div class="card">
+      <div class="card up-left">
         <div class="step">
-          <div class="kicker">Passo 1 de 2</div>
-          <h3>Arquivo</h3>
-          <div class="drop">
-            <svg class="i" style="width:24px;height:24px;color:var(--ink-2)"><use href="#i-upload"/></svg>
-            <b>Arraste um .gcode ou clique para escolher</b>
-            Até 200 MB · validação em streaming
-          </div>
-          <div class="fchip">
-            <div class="th" id="thumb-sm"></div>
-            <div style="min-width:0">
-              <div class="mono">carcaca-modulo-lora.gcode</div>
-              <div class="muted" style="font-size:12px">18,4 MB · pronto para conferir</div>
-            </div>
+          <div class="field-label">1. Arquivo .gcode</div>
+          <h2>Escolha ou arraste o arquivo</h2>
+          <label class="drop" id="drop-zone">
+            <input type="file" id="gcode-input" accept=".gcode,.gco,.g">
+            <span class="drop-ic" aria-hidden="true"><svg class="i"><use href="#i-upload"/></svg></span>
+            <span><b>Selecionar ou arrastar .gcode</b>Leitura em streaming · até 200 MB</span>
+          </label>
+
+          <div class="field-label step-sub">Arquivos carregados</div>
+          <div class="sample-list" role="radiogroup" aria-label="Arquivo G-code" data-radiogroup="file">
+            <button type="button" class="fchip" role="radio" data-file="lora" aria-checked="true" tabindex="0">
+              <div class="th" id="thumb-sm-lora"></div>
+              <div class="grow"><span class="mono">carcaca-modulo-lora.gcode</span><div class="muted fchip-sub">262 × 184 mm · K1 Max · 18,4 MB</div></div>
+            </button>
+            <button type="button" class="fchip" role="radio" data-file="sensor" aria-checked="false" tabindex="-1">
+              <div class="th" id="thumb-sm-sensor"></div>
+              <div class="grow"><span class="mono">suporte-sensor-v3.gcode</span><div class="muted fchip-sub">118 × 84 mm · Ender-3 V2 · 6,2 MB</div></div>
+            </button>
+            <button type="button" class="fchip" role="radio" data-file="abs" aria-checked="false" tabindex="-1">
+              <div class="th" id="thumb-sm-abs"></div>
+              <div class="grow"><span class="mono">duto-cooler-abs.gcode</span><div class="muted fchip-sub">94 × 76 mm · ABS 275 °C · 4,8 MB</div></div>
+            </button>
           </div>
         </div>
+
         <div class="step">
-          <div class="kicker">Passo 2 de 2</div>
-          <h3>Impressora de destino</h3>
-          <div role="radiogroup" aria-label="Impressora de destino">
-            <button type="button" class="opt" role="radio" data-target="ender" aria-checked="true">
+          <div class="field-label">2. Destino</div>
+          <h2>Impressora alvo</h2>
+          <div role="radiogroup" aria-label="Impressora de destino" data-radiogroup="target">
+            <button type="button" class="opt" role="radio" data-target="ender" aria-checked="true" tabindex="0">
               <span class="radio"></span>
-              <span><b>Creality Ender-3 V2</b><small>220×220×250 mm · bico até 250 °C</small><small id="opt-e3-state" style="color:var(--ocre-deep);font-weight:600">Mesa ocupada</small></span>
+              <span class="grow">
+                <span class="opt-top"><b>Creality Ender-3 V2</b><span class="match-tag err" id="match-ender">Incompatível</span></span>
+                <small>Mesa 220 × 220 × 250 mm · máx. 250 °C</small>
+                <small id="opt-e3-state" class="st-warn">Mesa ocupada · requer confirmação</small>
+              </span>
             </button>
-            <button type="button" class="opt" role="radio" data-target="k1" aria-checked="false">
+            <button type="button" class="opt" role="radio" data-target="k1" aria-checked="false" tabindex="-1">
               <span class="radio"></span>
-              <span><b>Creality K1 Max</b><small>300×300×300 mm · bico até 300 °C</small><small style="color:var(--ink-2);font-weight:500">Imprimindo · 1 na fila</small></span>
+              <span class="grow">
+                <span class="opt-top"><b>Creality K1 Max</b><span class="match-tag ok" id="match-k1">Compatível</span></span>
+                <small>Mesa 300 × 300 × 300 mm · máx. 300 °C</small>
+                <small id="opt-k1-state" class="st-run">Imprimindo · 1 na fila</small>
+              </span>
             </button>
           </div>
         </div>
       </div>
 
-      <div class="card" id="report">
+      <div class="card report-card">
         <div class="rep-h">
-          <div class="thumb" id="thumb-lg" aria-label="Miniatura extraída do arquivo" role="img"></div>
-          <div style="min-width:0;flex:1">
-            <div class="kicker">Relatório de validação</div>
-            <h2>carcaca-modulo-lora.gcode</h2>
-            <div class="muted" style="font-size:12.5px">SHA-256 <span class="mono">9f3c…a71e</span> · OrcaSlicer 2.3.0</div>
-            <div class="specs">
-              <div><span class="kicker">Fatiado para</span>Creality K1 Max</div>
-              <div><span class="kicker">Dimensões</span>262 × 184 × 48 mm</div>
-              <div><span class="kicker">Tempo estimado</span>3 h 52 min</div>
-              <div><span class="kicker">Material</span>PLA · 61 g</div>
-              <div><span class="kicker">Temperaturas</span>220 °C / 60 °C</div>
-              <div><span class="kicker">Camadas</span>240 × 0,20 mm</div>
+          <div class="thumb" id="thumb-lg" aria-label="Miniatura do modelo extraída do G-code" role="img"></div>
+          <div class="rep-meta">
+            <div class="grow">
+              <h2 id="rep-name">carcaca-modulo-lora.gcode</h2>
+              <div class="rep-slicer-line"><span id="rep-slicer">OrcaSlicer</span> · perfil <b id="rep-profile">Creality K1 Max</b></div>
             </div>
+            <span id="rep-status-badge"></span>
           </div>
+          <div class="specs" id="rep-specs"></div>
         </div>
+
         <div class="rep-b">
           <div class="fit">
-            <div class="kicker" style="margin-bottom:6px">Ocupação da mesa (topo)</div>
-            <div id="fit-svg"></div>
+            <div class="field-label">Ocupação na mesa</div>
+            <div class="fit-svg-wrap" id="fit-svg"></div>
             <div class="cap" id="fit-cap"></div>
           </div>
           <ul class="checks" id="checks"></ul>
         </div>
-        <div id="verdict"></div>
+
+        <div class="verdict-foot" id="verdict"></div>
       </div>
     </div>
   </div>
@@ -806,90 +1124,101 @@ pre{margin:10px 0 0;background:var(--mist);border:1px solid var(--line);border-r
 <section class="panel" role="tabpanel" aria-labelledby="tab-history" data-panel="history" hidden>
   <div class="panel-inner">
     <div class="ph">
-      <div>
-        <h1>Histórico recente</h1>
-        <p>Impressões, cancelamentos e liberações de mesa dos últimos 7 dias</p>
-      </div>
-      <div class="seg" role="group" aria-label="Filtrar por impressora">
+      <h1 id="hist-heading">Histórico</h1>
+      <p>Impressões recentes, bloqueios de validação e liberações de mesa.</p>
+    </div>
+
+    <div class="hist-controls">
+      <div class="seg" role="group" aria-label="Filtrar histórico" id="hist-filters">
         <button type="button" data-f="all" aria-pressed="true">Todas</button>
         <button type="button" data-f="K1 Max" aria-pressed="false">K1 Max</button>
         <button type="button" data-f="Ender-3 V2" aria-pressed="false">Ender-3 V2</button>
+        <button type="button" data-f="issues" aria-pressed="false">Bloqueios e falhas</button>
+      </div>
+      <div class="search-box">
+        <svg class="i sm" aria-hidden="true"><use href="#i-search"/></svg>
+        <input type="search" id="hist-search" placeholder="Buscar por arquivo ou usuário…" title="Buscar por arquivo ou usuário (atalho /)" aria-label="Buscar no histórico por arquivo ou usuário">
       </div>
     </div>
-    <div class="card" style="overflow:hidden">
+
+    <div class="card table-wrap" tabindex="0" role="region" aria-labelledby="hist-heading">
       <table>
-        <thead><tr><th>Arquivo</th><th>Impressora</th><th>Responsável</th><th>Horário</th><th>Duração</th><th>Status</th></tr></thead>
+        <thead>
+          <tr>
+            <th scope="col">Arquivo / Evento</th><th scope="col">Impressora</th><th scope="col">Usuário</th>
+            <th scope="col">Horário</th><th scope="col">Duração</th><th scope="col">Status</th><th scope="col" class="col-act">Ação</th>
+          </tr>
+        </thead>
         <tbody id="hist"></tbody>
       </table>
+      <div class="table-foot" id="hist-foot"></div>
     </div>
   </div>
 </section>
 
-<!-- ================= IDENTIDADE ================= -->
+<!-- ================= SISTEMA VISUAL ================= -->
 <section class="panel" role="tabpanel" aria-labelledby="tab-identity" data-panel="identity" hidden>
   <div class="panel-inner">
     <div class="ph">
-      <div>
-        <h1>Identidade visual</h1>
-        <p>Base branca fria, grafite sólido e ocre fosco reservado a elementos físicos e progresso</p>
-      </div>
+      <h1>Sistema visual</h1>
+      <p>Tokens semânticos, paleta de contraste AA e estados de componentes do LAPIN Print Hub.</p>
     </div>
 
     <div class="id-grid">
-      <div class="card sec">
-        <div class="kicker">Paleta</div>
-        <h2>Cores e papéis semânticos</h2>
-        <div class="sw-grid" id="swatches"></div>
-        <div class="ratio" aria-hidden="true">
-          <span style="flex:58;background:#FFFFFF"></span><span style="flex:24;background:#F5F6F8"></span><span style="flex:10;background:#14171B"></span><span style="flex:4;background:#59616C"></span><span style="flex:4;background:#D8A93B"></span>
+      <div class="card guide-sec">
+        <div class="field-label">Marca e paleta</div>
+        <h2>Superfícies neutras com acento amarelo contido</h2>
+        <div class="brand-showcase">
+          <img id="showcase-logo" width="56" height="56" alt="Selo oficial do LAPIN">
+          <div>
+            <b>Selo oficial do LAPIN</b>
+            <span class="muted brand-note">O laranja <span class="mono">#FF6501</span> fica restrito à marca; o restante da interface permanece neutro para destacar câmera, progresso e bloqueios físicos.</span>
+          </div>
         </div>
-        <div class="muted" style="font-size:12.5px">Proporção: ~58% branco · 24% névoa · 14% grafite · ≤4% ocre fosco.</div>
-
-        <ol class="rules" style="margin-top:16px">
-          <li><span><b>Ocre fosco = mundo físico:</b> progresso de deposição, trava da mesa, aba ativa e selo da marca.</span></li>
-          <li><span><b>Sem bolhas soltas:</b> métricas vivem em barras estruturadas; badges usam cantos retos curtos (<span class="mono">5px</span>).</span></li>
-          <li><span><b>Sans nos rótulos, Mono só nos dados:</b> elimina aparência robótica de <span class="mono">Consolas</span> em títulos e legendas.</span></li>
-          <li><span><b>Contraste WCAG AA garantido:</b> mínimo 12 px em todo texto; Ocre profundo (<span class="mono">#7E5B0C</span>, 6,1:1) para texto amarelo sobre branco.</span></li>
-          <li><span><b>Câmera como único bloco escuro:</b> foco visual imediato na mesa real da impressora.</span></li>
-        </ol>
+        <div class="sw-grid" id="swatches"></div>
       </div>
 
-      <div>
-        <div class="card sec" style="margin-bottom:20px">
-          <div class="kicker">Tipografia</div>
-          <h2>Inter + JetBrains Mono</h2>
-          <div class="spec-type">
-            <div class="aa">Aa Çç Ãõ 0123</div>
-            <div style="margin-top:10px;font-size:19px;font-weight:700;letter-spacing:-.02em">Confirmar mesa livre</div>
-            <div class="muted" style="font-size:13px;margin-top:2px">Inter · 400 / 500 / 600 / 700 · toda a interface e rótulos</div>
-          </div>
-          <div class="spec-type">
-            <div class="mono" style="font-size:16px;font-weight:600">suporte-sensor-v3.gcode</div>
-            <div class="mono muted" style="font-size:12.5px;margin-top:4px">GCODE_PRINTER_MISMATCH · 9f3c…a71e</div>
-            <div class="muted" style="font-size:13px;margin-top:6px">JetBrains Mono · apenas arquivos, códigos de erro, SHA-256 e paths USB</div>
-          </div>
-<pre>npm i -w apps/web @fontsource-variable/inter @fontsource-variable/jetbrains-mono</pre>
+      <div class="card guide-sec">
+        <div class="field-label">Arquitetura de tokens e componentes</div>
+        <h2>Padrões da interface</h2>
+        <ul class="ds-list">
+          <li><span>Escala de espaçamento</span><b class="mono">4 / 8 / 12 / 16 / 20 / 24 px</b></li>
+          <li><span>Raios de borda</span><b class="mono">10 px card · 7 px controle · 5 px badge</b></li>
+          <li><span>Tipografia UI</span><b>Inter · tabular-nums · ≥ 12 px</b></li>
+          <li><span>Tipografia técnica</span><b>JetBrains Mono (arquivos, códigos, USB)</b></li>
+          <li><span>Contraste mínimo</span><b>WCAG 2.1 AA (≥ 6,0:1 em textos)</b></li>
+          <li><span>Alvos de toque mobile</span><b>≥ 44 × 44 px em todos os controles</b></li>
+        </ul>
+
+        <div class="field-label ds-sub">Sinalização de estado nos cards (filete superior)</div>
+        <div class="state-legend">
+          <div class="state-chip" data-tone="ink"><b>Imprimindo</b><span>Grafite #12151A · operação normal</span></div>
+          <div class="state-chip" data-tone="acc"><b>Mesa ocupada</b><span>Amarelo mel #FDCE4C · ação humana</span></div>
+          <div class="state-chip" data-tone="ok"><b>Pronta / Livre</b><span>Verde #1D663C · liberada</span></div>
+          <div class="state-chip" data-tone="err"><b>Bloqueio / Erro</b><span>Tijolo #B42318 · intervenção</span></div>
         </div>
 
-        <div class="card sec">
-          <div class="kicker">Componentes</div>
-          <h2>Botões e etiquetas técnicas</h2>
-          <div class="cmp">
-            <button type="button" class="btn pri sm">Enviar .gcode</button>
-            <button type="button" class="btn acc sm">Confirmar mesa livre</button>
-            <button type="button" class="btn sec sm">Pausar</button>
-            <button type="button" class="btn dan sm">Cancelar</button>
-            <button type="button" class="btn sm" disabled>Bloqueado</button>
-          </div>
-          <div class="cmp" style="margin-top:14px">
-            <span class="badge b-run"><span class="mark"></span>Imprimindo</span>
-            <span class="badge b-warn"><svg class="i sm"><use href="#i-lock"/></svg>Mesa ocupada</span>
-            <span class="badge b-ok"><svg class="i sm"><use href="#i-check"/></svg>Pronta</span>
-            <span class="badge b-err"><svg class="i sm"><use href="#i-x"/></svg>Bloqueado</span>
-            <span class="badge b-idle"><span class="mark" style="background:var(--steel)"></span>Offline</span>
-          </div>
-          <div class="tape" style="margin-top:16px;border-radius:3px" aria-hidden="true"></div>
-          <div class="muted" style="font-size:12px;margin-top:6px">Faixa de segurança (grafite + ocre): usada apenas em travas físicas.</div>
+        <div class="field-label ds-sub tight">Botões e estados</div>
+        <div class="cmp">
+          <button type="button" class="btn pri sm">Enviar .gcode</button>
+          <button type="button" class="btn acc sm">Liberar mesa</button>
+          <button type="button" class="btn sec sm">Pausar</button>
+          <button type="button" class="btn dan sm">Cancelar</button>
+          <button type="button" class="btn sm" disabled>Travado</button>
+        </div>
+
+        <div class="field-label ds-sub mid">Badges semânticos (cor + forma)</div>
+        <div class="cmp cmp-gap">
+          <span class="badge b-run"><span class="mark"></span>Imprimindo</span>
+          <span class="badge b-warn"><svg class="i sm"><use href="#i-lock"/></svg>Ocupada</span>
+          <span class="badge b-ok"><svg class="i sm"><use href="#i-check"/></svg>Pronta</span>
+          <span class="badge b-err"><svg class="i sm"><use href="#i-x"/></svg>Bloqueado</span>
+          <span class="badge b-idle"><span class="mark muted-dot"></span>Pausada</span>
+        </div>
+
+        <div class="future-box">
+          <b>Tema escuro automático pelo sistema (planejado pós-v1.0)</b>
+          A v1.0 opera em tela clara (<span class="mono">color-scheme: light</span>). Todos os componentes consomem tokens semânticos (<span class="mono">--bg-canvas</span>, <span class="mono">--bg-surface</span>, <span class="mono">--text-primary</span>) para ativar futuramente <span class="mono">color-scheme: light dark</span> com <span class="mono">light-dark()</span> e fallback <span class="mono">@media (prefers-color-scheme: dark)</span> direto no <span class="mono">:root</span>.
         </div>
       </div>
     </div>
@@ -897,317 +1226,844 @@ pre{margin:10px 0 0;background:var(--mist);border:1px solid var(--line);border-r
 </section>
 </main>
 
-<!-- mobile nav -->
 <nav class="bnav" role="tablist" aria-label="Navegação mobile">
   <button type="button" role="tab" data-tab="printers" aria-selected="true"><svg class="i"><use href="#i-printer"/></svg>Impressoras</button>
   <button type="button" role="tab" data-tab="upload" aria-selected="false"><svg class="i"><use href="#i-upload"/></svg>Enviar</button>
   <button type="button" role="tab" data-tab="history" aria-selected="false"><svg class="i"><use href="#i-history"/></svg>Histórico</button>
-  <button type="button" role="tab" data-tab="identity" aria-selected="false"><svg class="i"><use href="#i-swatch"/></svg>Identidade</button>
+  <button type="button" role="tab" data-tab="identity" aria-selected="false"><svg class="i"><use href="#i-swatch"/></svg>Visual</button>
 </nav>
 
-<!-- modal: dupla confirmação de mesa livre -->
-<div class="scrim" id="scrim" role="dialog" aria-modal="true" aria-labelledby="dlg-t">
-  <div class="dlg">
-    <div class="dlg-h">
-      <span class="tag">P02</span>
-      <div><div class="kicker">Creality Ender-3 V2 · trava física</div><h2 id="dlg-t">Confirmar mesa livre</h2></div>
-      <button type="button" class="x" id="dlg-x" aria-label="Fechar"><svg class="i"><use href="#i-x"/></svg></button>
-    </div>
-    <div class="stepper">
-      <span class="s cur" id="st1"><span class="n">1</span>Conferir câmera</span><hr>
-      <span class="s" id="st2"><span class="n">2</span>Confirmar liberação</span>
-    </div>
-    <div class="dlg-b" id="dlg-step1">
+<!-- Modais -->
+<dialog class="dlg" id="bed-dlg" closedby="any" aria-labelledby="dlg-t">
+  <div class="dlg-h">
+    <div><div class="field-label" id="dlg-sub">Bancada 02 · Creality Ender-3 V2</div><h1 id="dlg-t">Confirmar mesa livre</h1></div>
+    <button type="button" class="x" id="dlg-x" data-close-dlg aria-label="Fechar janela"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="mode-switch" role="group" aria-label="Modo de verificação da mesa">
+    <button type="button" class="mode-btn" data-bed-mode="remote_camera" aria-pressed="true"><svg class="i sm"><use href="#i-camera"/></svg>Pela câmera (remoto)</button>
+    <button type="button" class="mode-btn" data-bed-mode="local" aria-pressed="false"><svg class="i sm"><use href="#i-user"/></svg>Presencial (na bancada)</button>
+  </div>
+  <div class="stepper">
+    <span class="s cur" id="st1"><span class="n">1</span>Inspeção</span><hr>
+    <span class="s" id="st2"><span class="n">2</span>Confirmação final</span>
+  </div>
+  <div class="dlg-b" id="dlg-step1">
+    <div id="dlg-cam-block">
       <div class="cam" id="cam-dlg">
-        <span class="ov tl"><span class="rec"></span>Ao vivo · CAM-02</span>
-        <span class="ov br mono-ov" id="dlg-ts">22:48:03</span>
+        <span class="cam-tag"><span class="rec" aria-hidden="true"></span>Ao vivo · <span id="dlg-ts">22:48:03</span></span>
+        <div class="cam-tools"><button type="button" class="cam-btn" id="dlg-refresh" aria-label="Atualizar quadro da câmera"><svg class="i sm"><use href="#i-refresh"/></svg><span class="cam-btn-lbl">Atualizar</span></button></div>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:10px">
-        <span class="muted" style="font-size:12.5px">Verifique a imagem: peças pequenas ou restos de filamento também podem causar colisão.</span>
-        <button type="button" class="btn sec sm" id="dlg-refresh"><svg class="i sm"><use href="#i-refresh"/></svg>Atualizar</button>
-      </div>
-      <label class="chk"><input type="checkbox" id="c1"><span><b>Vi pela câmera que a mesa está vazia</b><br><span class="muted">Sem peças, espátula ou restos de filamento sobre a placa.</span></span></label>
+      <p class="dlg-cam-hint">Confira se não restam peças, clipes soltos ou linha de purga sobre o vidro.</p>
     </div>
-    <div class="dlg-b" id="dlg-step2" hidden>
-      <div class="sum">
-        <div><span>Impressora</span><b>Creality Ender-3 V2 (P02)</b></div>
-        <div><span>Última peça</span><b class="mono" style="font-size:12.5px">tampa-caixa-eletronica.gcode</b></div>
-        <div><span>Responsável</span><b>John Doe</b></div>
-        <div><span>Registro</span><b>Salvo na auditoria do laboratório</b></div>
+    <div id="dlg-local-block" hidden>
+      <div class="state-callout neutral">
+        <h3>Conferência presencial na bancada</h3>
+        <p>Verifique fisicamente se o vidro está limpo e sem resíduos antes de liberar partidas remotas.</p>
       </div>
-      <label class="chk"><input type="checkbox" id="c2"><span><b>Entendo que o próximo envio pode iniciar à distância</b><br><span class="muted">Confirmo que a mesa está pronta para receber uma nova impressão.</span></span></label>
     </div>
-    <div class="dlg-f">
-      <button type="button" class="btn sec" id="dlg-back">Cancelar</button>
-      <button type="button" class="btn pri" id="dlg-next" disabled>Continuar</button>
+    <label class="chk">
+      <input type="checkbox" id="c1">
+      <span><b id="c1-title">Conferi pela imagem ao vivo que a mesa está vazia</b><br><span class="muted">A área de impressão está completamente desobstruída.</span></span>
+    </label>
+  </div>
+  <div class="dlg-b" id="dlg-step2" hidden>
+    <div class="sum">
+      <div><span>Impressora</span><b id="sum-printer">Creality Ender-3 V2</b></div>
+      <div><span>Verificação</span><b id="sum-mode">Pela câmera (remoto)</b></div>
+      <div><span>Peça anterior</span><b class="mono" id="sum-prev">tampa-caixa-eletronica.gcode</b></div>
+      <div><span>Responsável</span><b>John Doe</b></div>
+    </div>
+    <label class="chk">
+      <input type="checkbox" id="c2">
+      <span><b>Autorizo novas impressões remotas nesta máquina</b><br><span class="muted">A liberação fica registrada no histórico com seu usuário e horário.</span></span>
+    </label>
+  </div>
+  <div class="dlg-f">
+    <button type="button" class="btn sec" id="dlg-back" autofocus>Fechar</button>
+    <button type="button" class="btn pri" id="dlg-next" disabled>Continuar</button>
+  </div>
+</dialog>
+
+<dialog class="dlg cam-dlg" id="cam-dlg-modal" closedby="any" aria-labelledby="cam-modal-title">
+  <div class="dlg-h">
+    <div><div class="field-label" id="cam-modal-sub">Transmissão ao vivo</div><h1 id="cam-modal-title">Creality K1 Max</h1></div>
+    <button type="button" class="x" id="cam-modal-x" data-close-dlg aria-label="Fechar câmera"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="dlg-b">
+    <div class="cam" id="cam-modal-view"><span class="cam-tag" id="cam-modal-tag"><span class="rec" aria-hidden="true"></span>Ao vivo</span></div>
+    <div class="cam-modal-meta">
+      <div class="cam-modal-temps" id="cam-modal-temps">Bico 220° / 220 °C · Mesa 60° / 60 °C</div>
+      <button type="button" class="btn sec sm" id="cam-modal-refresh"><svg class="i sm"><use href="#i-refresh"/></svg>Atualizar quadro</button>
     </div>
   </div>
-</div>
+</dialog>
+
+<dialog class="dlg" id="queue-dlg" closedby="any" aria-labelledby="queue-dlg-title">
+  <div class="dlg-h">
+    <div><div class="field-label">Bancada 01 · Creality K1 Max</div><h1 id="queue-dlg-title">Fila de impressão</h1></div>
+    <button type="button" class="x" id="queue-dlg-x" data-close-dlg aria-label="Fechar fila"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="dlg-b">
+    <ul class="queue-list" id="queue-modal-list"></ul>
+    <p class="dlg-cam-hint">Cada item da fila só inicia após confirmação de mesa livre ao término do trabalho anterior.</p>
+  </div>
+  <div class="dlg-f">
+    <button type="button" class="btn sec" id="queue-dlg-close" data-close-dlg>Fechar</button>
+    <button type="button" class="btn pri" id="queue-dlg-add"><svg class="i sm"><use href="#i-plus"/></svg>Adicionar arquivo</button>
+  </div>
+</dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite"><svg class="i"><use href="#i-check"/></svg><span></span></div>
 
 <script>
-/* ---------------- camera scenes (SVG) ---------------- */
-function cam(state){
-  const bl=[58,168],br=[262,168],tr=[232,112],tl=[88,112];
-  let grid='';
-  for(let i=1;i<10;i++){const t=i/10;const xb=bl[0]+(br[0]-bl[0])*t,xt=tl[0]+(tr[0]-tl[0])*t;grid+=`<line x1="${xb}" y1="168" x2="${xt}" y2="112"/>`}
-  for(let i=1;i<5;i++){const t=Math.pow(i/5,.85);const y=168-56*t;const xl=bl[0]+(tl[0]-bl[0])*t,xr=br[0]+(tr[0]-br[0])*t;grid+=`<line x1="${xl}" y1="${y}" x2="${xr}" y2="${y}"/>`}
-  let part='',head='';
-  if(state==='printing'){
-    const x=134,w=52,base=150,h=20,top=base-h;
-    let layers='';for(let y=top+2.5;y<base;y+=2.5)layers+=`<line x1="${x}" y1="${y}" x2="${x+w}" y2="${y}"/>`;
-    part=`<polygon points="${x},${top} ${x+w},${top} ${x+w-6},${top-8} ${x+6},${top-8}" fill="#E2B95A"/>
-      <ellipse cx="${x+18}" cy="${top-4}" rx="5" ry="2" fill="#B88A2A"/>
-      <rect x="${x}" y="${top}" width="${w}" height="${h}" fill="#C99A33"/>
-      <g stroke="#000" stroke-opacity=".16" stroke-width=".8">${layers}</g>
-      <line x1="${x+28}" y1="${top-5}" x2="${x+40}" y2="${top-5}" stroke="#F0D488" stroke-width="1.4"/>`;
-    const tipY=top-5, ty=tipY-46, cx=x+34;
-    head=`<g stroke="#4A525A" stroke-width="3.5"><line x1="30" y1="${ty+12}" x2="290" y2="${ty+12}"/><line x1="30" y1="${ty+22}" x2="290" y2="${ty+22}"/></g>
-      <rect x="${cx-19}" y="${ty}" width="38" height="34" rx="3" fill="#3A4148" stroke="#5A636C"/>
-      <circle cx="${cx}" cy="${ty+16}" r="9" fill="none" stroke="#6B747D"/><circle cx="${cx}" cy="${ty+16}" r="2.2" fill="#6B747D"/>
-      <rect x="${cx-8}" y="${ty+34}" width="16" height="6" fill="#8A7A55"/>
-      <polygon points="${cx-4},${ty+40} ${cx+4},${ty+40} ${cx},${tipY}" fill="#B8A06A"/>`;
-  } else {
-    if(state==='done'){
-      part=`<polygon points="126,138 194,138 188,130 132,130" fill="#E4E7EA"/>
-        <rect x="126" y="138" width="68" height="11" fill="#B9BEC4"/>
-        <rect x="146" y="132" width="28" height="3" rx="1" fill="#C9CDD2"/>
-        <g stroke="#000" stroke-opacity=".12" stroke-width=".8"><line x1="126" y1="141" x2="194" y2="141"/><line x1="126" y1="144" x2="194" y2="144"/><line x1="126" y1="147" x2="194" y2="147"/></g>`;
-    }
-    head=`<g stroke="#4A525A" stroke-width="3.5"><line x1="30" y1="34" x2="290" y2="34"/><line x1="30" y1="44" x2="290" y2="44"/></g>
-      <rect x="44" y="22" width="34" height="32" rx="3" fill="#3A4148" stroke="#5A636C"/>
-      <circle cx="61" cy="37" r="8" fill="none" stroke="#6B747D"/>
-      <rect x="54" y="54" width="14" height="5" fill="#6E655A"/><polygon points="58,59 64,59 61,64" fill="#8C8170"/>`;
-  }
-  return `<svg viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Imagem da câmera: ${state==='printing'?'peça sendo impressa':state==='done'?'peça pronta sobre a mesa':'mesa vazia'}">
-    <rect width="320" height="180" fill="#1B1F24"/>
-    <rect x="0" y="0" width="320" height="112" fill="#22272D"/>
-    <rect x="18" y="0" width="12" height="180" fill="#2A3036"/><rect x="290" y="0" width="12" height="180" fill="#2A3036"/>
-    <polygon points="${bl} ${br} ${tr} ${tl}" fill="#333940" stroke="#4A525A"/>
-    <polygon points="${bl} ${br} 262,173 58,173" fill="#262B31"/>
-    <g stroke="#3E454C" stroke-width=".7">${grid}</g>
-    ${part}${head}
-  </svg>`;
-}
-function mountCam(id,state){const el=document.getElementById(id);const old=el.querySelector('svg[role=img]');if(old)old.remove();el.insertAdjacentHTML('afterbegin',cam(state))}
-mountCam('cam-k1','printing');mountCam('cam-e3','done');
+const $ = id => document.getElementById(id);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const ic = (name, cls = 'sm') => `<svg class="i${cls ? ' ' + cls : ''}"><use href="#i-${name}"/></svg>`;
 
-/* ---------------- part thumbnail (isometric) ---------------- */
-function thumb(){
-  let g='';for(let i=-6;i<12;i++){g+=`<line x1="${i*12}" y1="120" x2="${i*12+70}" y2="80"/><line x1="${i*12}" y1="80" x2="${i*12+70}" y2="120"/>`}
-  return `<svg viewBox="0 0 120 120" width="100%" height="100%" aria-hidden="true">
-    <g stroke="#E3E6EB" stroke-width=".6">${g}</g>
-    <polygon points="30,73 70,95 100,78 60,56" fill="#000" opacity=".06"/>
-    <polygon points="30,47 70,69 70,89 30,67" fill="#C4952F"/>
-    <polygon points="70,69 100,52 100,72 70,89" fill="#A97F22"/>
-    <polygon points="60,30 100,52 70,69 30,47" fill="#E3BC5E"/>
-    <polygon points="44,44 66,56 58,61 36,49" fill="#C9992F"/>
-    <ellipse cx="80" cy="47" rx="6" ry="3.4" fill="#B5882A"/><rect x="74" y="38" width="12" height="9" fill="#E3BC5E"/><ellipse cx="80" cy="38" rx="6" ry="3.4" fill="#EFD18A"/>
-    <circle cx="88" cy="56" r="1.6" fill="#A97F22"/><circle cx="62" cy="35" r="1.6" fill="#A97F22"/>
-    <g stroke="#9C7520" stroke-width=".5" opacity=".6"><line x1="30" y1="52" x2="70" y2="74"/><line x1="30" y1="57" x2="70" y2="79"/><line x1="30" y1="62" x2="70" y2="84"/><line x1="70" y1="74" x2="100" y2="57"/><line x1="70" y1="79" x2="100" y2="62"/><line x1="70" y1="84" x2="100" y2="67"/></g>
-  </svg>`;
-}
-document.getElementById('thumb-sm').innerHTML=thumb();
-document.getElementById('thumb-lg').innerHTML=thumb();
+$('showcase-logo').src = document.querySelector('.brand-logo').src;
 
-/* ---------------- state ---------------- */
-let enderLocked=true;
-const FILE={w:262,d:184,h:48,nozzle:220,bed:60,profile:'Creality K1 Max'};
-const PRN={
-  ender:{key:'ender',name:'Creality Ender-3 V2',short:'Ender-3 V2',bx:220,by:220,bz:250,maxN:250,maxB:100},
-  k1:{key:'k1',name:'Creality K1 Max',short:'K1 Max',bx:300,by:300,bz:300,maxN:300,maxB:100}
+/* Popover "Hub online" */
+const hubBtn = $('hub-status-btn'), hubPop = $('hub-status-pop');
+const supportsAnchor = CSS.supports('position-anchor', '--hub-btn') && CSS.supports('top', 'anchor(bottom)');
+const placeHubPopover = () => {
+  if (supportsAnchor) return;
+  const r = hubBtn.getBoundingClientRect();
+  hubPop.style.cssText = `top:${r.bottom + 8}px;right:${Math.max(12, window.innerWidth - r.right)}px;left:auto`;
 };
-let target='ender';
-
-/* ---------------- tabs ---------------- */
-function go(tab){
-  document.querySelectorAll('[data-tab]').forEach(b=>{
-    const active=b.dataset.tab===tab;
-    b.setAttribute('aria-selected',String(active));
-    if(active&&b.closest('.tabs'))b.scrollIntoView({block:'nearest',inline:'nearest'});
-  });
-  document.querySelectorAll('.panel').forEach(p=>{p.hidden=p.dataset.panel!==tab});
-  window.scrollTo({top:0});
+if (Object.hasOwn(HTMLElement.prototype, 'popover')) {
+  hubPop.addEventListener('beforetoggle', e => { if (e.newState === 'open') placeHubPopover(); });
+} else {
+  hubBtn.addEventListener('click', () => { placeHubPopover(); hubPop.classList.toggle(':popover-open'); });
+  document.addEventListener('click', e => { if (!hubPop.contains(e.target) && !hubBtn.contains(e.target)) hubPop.classList.remove(':popover-open'); });
 }
-document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>go(b.dataset.tab)));
-document.querySelector('.tabs').addEventListener('keydown',e=>{
-  const tabs=[...document.querySelectorAll('.tabs [role="tab"]')];
-  const i=tabs.indexOf(document.activeElement);
-  if(i<0)return;
-  const nextIdx=e.key==='ArrowRight'?(i+1)%tabs.length:e.key==='ArrowLeft'?(i-1+tabs.length)%tabs.length:e.key==='Home'?0:e.key==='End'?tabs.length-1:-1;
-  if(nextIdx<0)return;
-  e.preventDefault();
-  tabs[nextIdx].focus();
-  go(tabs[nextIdx].dataset.tab);
-});
-document.addEventListener('click',e=>{const g=e.target.closest('[data-go]');if(g)go(g.dataset.go)});
+window.addEventListener('resize', () => { if (hubPop.matches(':popover-open')) placeHubPopover(); });
 
-/* ---------------- toast ---------------- */
-let tt;function toast(msg){const t=document.getElementById('toast');t.querySelector('span').textContent=msg;t.classList.add('on');clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('on'),3400)}
+/* Cenas SVG das câmeras (grades pré-calculadas 1x) */
+const BL = [52, 139], BR = [268, 139], TR = [238, 92], TL = [82, 92];
+const CAM_GRID = (() => {
+  let s = '';
+  for (let i = 1; i < 10; i++) {
+    const t = i / 10;
+    s += `<line x1="${(BL[0] + (BR[0] - BL[0]) * t).toFixed(1)}" y1="139" x2="${(TL[0] + (TR[0] - TL[0]) * t).toFixed(1)}" y2="92"/>`;
+  }
+  for (let i = 1; i < 6; i++) {
+    const t = Math.pow(i / 6, .88), y = (139 - 47 * t).toFixed(1);
+    s += `<line x1="${(BL[0] + (TL[0] - BL[0]) * t).toFixed(1)}" y1="${y}" x2="${(BR[0] + (TR[0] - BR[0]) * t).toFixed(1)}" y2="${y}"/>`;
+  }
+  return s;
+})();
+const CAM_TICKS = Array.from({ length: 5 }, (_, i) => {
+  const x = (BL[0] + (BR[0] - BL[0]) * (i / 4)).toFixed(1);
+  return `<line x1="${x}" y1="139" x2="${x}" y2="142.5" stroke="#5A6675" stroke-width="1"/>`;
+}).join('');
+const CAM_LABELS = {
+  printing: 'peça sendo impressa na mesa',
+  paused: 'impressão pausada com cabeçote estacionado',
+  done: 'peça concluída sobre a mesa',
+  empty: 'mesa limpa e vazia'
+};
 
-/* ---------------- K1 actions ---------------- */
-let paused=false;
-document.getElementById('k1-pause').addEventListener('click',e=>{
-  paused=!paused;const b=e.currentTarget;
-  b.innerHTML=paused?'<svg class="i"><use href="#i-play"/></svg><span>Retomar</span>':'<svg class="i"><use href="#i-pause"/></svg><span>Pausar</span>';
-  const p=document.getElementById('k1-badge');
-  p.innerHTML=paused?'<span class="mark" style="background:var(--ink-3)"></span>Pausada':'<span class="mark pulse"></span>Imprimindo';
-  toast(paused?'K1 Max pausada · cabeçote estacionado':'Impressão retomada na K1 Max');
-});
-let armT;
-document.getElementById('k1-cancel').addEventListener('click',e=>{
-  const b=e.currentTarget;
-  if(!b.classList.contains('arm')){b.classList.add('arm');b.querySelector('span').textContent='Confirmar cancelamento';clearTimeout(armT);armT=setTimeout(()=>{b.classList.remove('arm');b.querySelector('span').textContent='Cancelar'},3500);return}
-  clearTimeout(armT);b.classList.remove('arm');b.querySelector('span').textContent='Cancelar';
-  toast('Cancelamento seguro: desliga aquecedores, sobe Z e recua mesa');
-});
+function camSvg(state, machine = 'k1') {
+  const isK1 = machine === 'k1', uid = `${machine}-${state}`;
+  const chamber = isK1
+    ? `<rect x="0" y="0" width="320" height="176" fill="url(#bg-${uid})"/>
+       <rect x="76" y="33" width="168" height="3" rx="1.5" fill="#E6ECF5" opacity="${state === 'paused' ? '.35' : '.72'}"/>
+       <polygon points="78,36 242,36 288,114 32,114" fill="url(#led-${uid})" opacity="${state === 'paused' ? '.45' : '1'}"/>
+       <rect x="14" y="0" width="12" height="176" fill="#1F252D"/><rect x="294" y="0" width="12" height="176" fill="#1F252D"/>
+       <line x1="26" y1="0" x2="26" y2="176" stroke="#303844" stroke-width="1"/><line x1="294" y1="0" x2="294" y2="176" stroke="#303844" stroke-width="1"/>`
+    : `<rect x="0" y="0" width="320" height="176" fill="url(#bg-${uid})"/>
+       <rect x="24" y="0" width="14" height="176" fill="#232931"/><rect x="282" y="0" width="14" height="176" fill="#232931"/>
+       <line x1="31" y1="0" x2="31" y2="176" stroke="#343D48" stroke-width="2"/><line x1="289" y1="0" x2="289" y2="176" stroke="#343D48" stroke-width="2"/>`;
+  const clips = isK1 ? '' : '<rect x="56" y="136" width="10" height="5" rx="1" fill="#778392"/><rect x="254" y="136" width="10" height="5" rx="1" fill="#778392"/>';
 
-/* ---------------- bed release modal ---------------- */
-const scrim=document.getElementById('scrim'),c1=document.getElementById('c1'),c2=document.getElementById('c2'),next=document.getElementById('dlg-next');
-let step=1,lastFocus;
-function openDlg(){lastFocus=document.activeElement;step=1;c1.checked=false;c2.checked=false;mountCam('cam-dlg','empty');renderStep();scrim.classList.add('on');setTimeout(()=>c1.focus(),50)}
-function closeDlg(){scrim.classList.remove('on');lastFocus&&lastFocus.focus()}
-function renderStep(){
-  document.getElementById('dlg-step1').hidden=step!==1;
-  document.getElementById('dlg-step2').hidden=step!==2;
-  document.getElementById('st1').className='s '+(step===1?'cur':'done');
-  document.getElementById('st2').className='s '+(step===2?'cur':'');
-  document.querySelector('#st1 .n').innerHTML=step===2?'<svg class="i sm" style="width:12px;height:12px;stroke-width:3"><use href="#i-check"/></svg>':'1';
-  next.textContent=step===1?'Continuar':'Liberar mesa';
-  next.className='btn '+(step===1?'pri':'acc');
-  next.disabled=step===1?!c1.checked:!c2.checked;
-  document.getElementById('dlg-back').textContent=step===1?'Cancelar':'Voltar';
-}
-c1.addEventListener('change',renderStep);c2.addEventListener('change',renderStep);
-document.getElementById('open-lock').addEventListener('click',openDlg);
-document.getElementById('dlg-x').addEventListener('click',closeDlg);
-scrim.addEventListener('click',e=>{if(e.target===scrim)closeDlg()});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&scrim.classList.contains('on'))closeDlg()});
-document.getElementById('dlg-back').addEventListener('click',()=>{if(step===2){step=1;renderStep()}else closeDlg()});
-document.getElementById('dlg-refresh').addEventListener('click',()=>{document.getElementById('dlg-ts').textContent='22:48:'+String(10+Math.floor(Math.random()*40)).padStart(2,'0')});
-next.addEventListener('click',()=>{
-  if(step===1){step=2;renderStep();setTimeout(()=>c2.focus(),30);return}
-  enderLocked=false;closeDlg();releaseEnder();
-});
-function releaseEnder(){
-  mountCam('cam-e3','empty');
-  const badge=document.getElementById('e3-badge');
-  badge.className='badge b-ok';
-  badge.innerHTML='<svg class="i sm"><use href="#i-check"/></svg>Pronta';
-  document.getElementById('e3-state').innerHTML=`<div class="ready"><h3><svg class="i"><use href="#i-check"/></svg>Mesa livre confirmada</h3>
-    <p>Liberada por <b>John Doe</b> às 22:48 após conferência pela câmera.</p></div>`;
-  document.getElementById('e3-acts').innerHTML=`<button type="button" class="btn pri" data-go="upload"><svg class="i"><use href="#i-upload"/></svg>Enviar .gcode para a Ender-3 V2</button>`;
-  const st=document.getElementById('stat-lock');
-  st.classList.remove('accent-left');
-  st.innerHTML='<span class="stat-top"><span class="mark" style="background:var(--green)"></span>Aguardando mesa livre</span><span class="stat-val">0<small>todas livres</small></span>';
-  document.getElementById('opt-e3-state').textContent='Pronta · mesa livre';
-  document.getElementById('opt-e3-state').style.color='var(--green)';
-  HIST.unshift({f:'— liberação de mesa',p:'Ender-3 V2',u:'John Doe',t:'hoje 22:48',d:'—',s:'audit'});
-  renderHist();renderReport();
-  toast('Mesa da Ender-3 V2 liberada · registrado na auditoria');
-}
-
-/* ---------------- validation report ---------------- */
-const ICON={ok:'i-check',err:'i-x',warn:'i-alert',info:'i-info'};
-function renderReport(){
-  const P=PRN[target];
-  const fitX=FILE.w<=P.bx, fitY=FILE.d<=P.by, fitZ=FILE.h<=P.bz, fits=fitX&&fitY&&fitZ;
-  const match=FILE.profile===P.name;
-  const tempOk=FILE.nozzle<=P.maxN&&FILE.bed<=P.maxB;
-  const rows=[
-    ['ok','Texto G-code válido','Sem bytes binários · 1.482.913 linhas lidas em streaming'],
-    ['ok','Arquivo completo','Comando de encerramento encontrado após a última extrusão'],
-    [tempOk?'ok':'err','Temperaturas dentro do limite',`Bico ${FILE.nozzle} °C ≤ ${P.maxN} °C · mesa ${FILE.bed} °C ≤ ${P.maxB} °C`],
-    [fits?'ok':'err', fits?'Cabe no volume de impressão':'Excede o limite da mesa', fits?`${FILE.w} × ${FILE.d} × ${FILE.h} mm dentro de ${P.bx} × ${P.by} × ${P.bz} mm`:`Eixo X: ${FILE.w} mm, mas a mesa tem ${P.bx} mm (+${FILE.w-P.bx} mm)`],
-    [match?'ok':'err', match?'Perfil compatível':'Perfil de impressora incompatível', match?`Fatiado para ${FILE.profile}`:`Fatiado para ${FILE.profile}, destino é ${P.name} <span class="code" style="color:var(--red);margin-left:4px">GCODE_PRINTER_MISMATCH</span>`],
-    target==='ender'
-      ? (enderLocked?['warn','Trava de mesa ativa','Confirme a retirada da peça anterior antes de iniciar']:['ok','Mesa livre confirmada','John Doe · 22:48'])
-      : ['info','Impressora em uso','A K1 Max está imprimindo; o arquivo entra na fila na posição 2']
-  ];
-  document.getElementById('checks').innerHTML=rows.map(([k,t,s])=>`<li><span class="ck ${k}"><svg class="i"><use href="#${ICON[k]}"/></svg></span><span><b>${t}</b><small>${s}</small></span></li>`).join('');
-
-  const s=190/Math.max(P.bx,FILE.w), ox=34, oy=18, bw=P.bx*s, bh=P.by*s;
-  const pw=FILE.w*s, pd=FILE.d*s, px=ox+bw/2-pw/2, py=oy+bh/2-pd/2;
-  let g='';for(let m=20;m<P.bx;m+=20){g+=`<line x1="${ox+m*s}" y1="${oy}" x2="${ox+m*s}" y2="${oy+bh}"/>`}for(let m=20;m<P.by;m+=20){g+=`<line x1="${ox}" y1="${oy+m*s}" x2="${ox+bw}" y2="${oy+m*s}"/>`}
-  let ticks='';for(let m=0;m<=P.bx;m+=100){ticks+=`<line x1="${ox+m*s}" y1="${oy+bh}" x2="${ox+m*s}" y2="${oy+bh+4}"/><text x="${ox+m*s}" y="${oy+bh+16}" text-anchor="middle">${m}</text>`}
-  const col=fits?{f:'#F3E3B5',s:'#7E5B0C',d:''}:{f:'#FCECEB',s:'#B2352A',d:'stroke-dasharray="4 3"'};
-  document.getElementById('fit-svg').innerHTML=`<svg viewBox="0 0 260 245" font-family="Segoe UI, system-ui, sans-serif" font-size="12" fill="#59616C">
-    <defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="#B2352A" stroke-width="1.2"/></pattern>
-    <clipPath id="outside"><path d="M0,0H260V245H0Z M${ox},${oy}V${oy+bh}H${ox+bw}V${oy}Z" clip-rule="evenodd"/></clipPath></defs>
-    <rect x="${ox}" y="${oy}" width="${bw}" height="${bh}" fill="#FFFFFF" stroke="#C8CDD6"/>
-    <g stroke="#EFF1F4" stroke-width=".8">${g}</g>
-    <rect x="${ox}" y="${oy}" width="${bw}" height="${bh}" fill="none" stroke="#959CA6"/>
-    <rect x="${px}" y="${py}" width="${pw}" height="${pd}" fill="${col.f}" stroke="${col.s}" stroke-width="1.4" ${col.d}/>
-    ${fits?'':`<rect x="${px}" y="${py}" width="${pw}" height="${pd}" fill="url(#hatch)" opacity=".55" clip-path="url(#outside)"/>`}
-    <text x="${px+pw/2}" y="${py+pd/2+4}" text-anchor="middle" fill="${col.s}" font-weight="600">${FILE.w} × ${FILE.d}</text>
-    <g stroke="#959CA6">${ticks}</g>
-    <text x="${ox-8}" y="${oy+8}" text-anchor="end">Y</text><text x="${ox+bw+8}" y="${oy+bh+14}">X</text>
-  </svg>`;
-  document.getElementById('fit-cap').textContent=`Mesa ${P.bx} × ${P.by} mm · peça ${FILE.w} × ${FILE.d} mm`;
-
-  const v=document.getElementById('verdict');
-  if(!match||!fits||!tempOk){
-    v.innerHTML=`<div class="verdict err"><div class="vt"><h3><svg class="i"><use href="#i-lock"/></svg>Envio bloqueado para a ${P.short} <span class="code">GCODE_PRINTER_MISMATCH</span></h3>
-      <p>Este arquivo foi fatiado para a ${FILE.profile} (300 × 300 mm). Na ${P.short} a peça ultrapassa o limite físico da mesa. Troque para a K1 Max ou envie um arquivo fatiado para a ${P.short}.</p></div>
-      <div class="va"><button type="button" class="btn sec" onclick="toast('Escolha outro arquivo no Passo 1')">Trocar arquivo</button><button type="button" class="btn pri" onclick="setTarget('k1')">Selecionar K1 Max</button></div></div>`;
+  let part = '', head = '', glow = '';
+  if (state === 'printing' || state === 'paused') {
+    const x = 130, w = 60, base = 129, h = 20, top = base - h, isPaused = state === 'paused';
+    const tipY = isPaused ? top - 12 : top - 5, ty = tipY - 42, cx = isPaused ? 90 : x + 38;
+    let layers = '';
+    for (let y = top + 2.4; y < base; y += 2.4) layers += `<line x1="${x}" y1="${y}" x2="${x + w}" y2="${y}"/>`;
+    if (!isPaused) glow = `<ellipse cx="${cx}" cy="${top - 3}" rx="18" ry="6" fill="#E8BE5A" opacity=".18"/>`;
+    part = `<ellipse cx="${x + w / 2}" cy="${base + 2}" rx="${w * 0.62}" ry="4.5" fill="#000" opacity=".32"/>
+      <polygon points="${x},${top} ${x + w},${top} ${x + w - 7},${top - 8} ${x + 7},${top - 8}" fill="#E6BE5E"/>
+      <ellipse cx="${x + 20}" cy="${top - 4}" rx="6" ry="2" fill="#B58624"/>
+      <rect x="${x}" y="${top}" width="${w}" height="${h}" fill="#CA9B34"/>
+      <g stroke="#000" stroke-opacity=".22" stroke-width=".75">${layers}</g>
+      ${isPaused ? '' : `<line x1="${x + 26}" y1="${top - 4.5}" x2="${cx}" y2="${top - 4.5}" stroke="#F6DC94" stroke-width="1.6"/>`}`;
+    head = `<g stroke="#3F4853" stroke-width="3"><line x1="26" y1="${ty + 11}" x2="294" y2="${ty + 11}"/><line x1="26" y1="${ty + 21}" x2="294" y2="${ty + 21}"/></g>
+      <rect x="${cx - 20}" y="${ty}" width="40" height="33" rx="4" fill="#2A313A" stroke="#55606E"/>
+      <rect x="${cx - 14}" y="${ty + 5}" width="28" height="21" rx="2.5" fill="#20262E"/>
+      <circle cx="${cx}" cy="${ty + 15.5}" r="6.8" fill="none" stroke="#6E7A88" stroke-width="1.2"/><circle cx="${cx}" cy="${ty + 15.5}" r="2.1" fill="${isPaused ? '#8A94A3' : '#FDCE4C'}"/>
+      <rect x="${cx - 7}" y="${ty + 33}" width="14" height="5" rx="1" fill="#7D6F52"/>
+      <polygon points="${cx - 4},${ty + 38} ${cx + 4},${ty + 38} ${cx},${tipY}" fill="${isPaused ? '#9A8E7A' : '#D8A956'}"/>`;
   } else {
-    v.innerHTML=`<div class="verdict ok"><div class="vt"><h3><svg class="i"><use href="#i-check"/></svg>Arquivo validado para a ${P.short}</h3>
-      <p>${target==='k1'?'Todas as verificações passaram. A K1 Max está imprimindo; o arquivo entra na fila e inicia após liberação da mesa.':'Todas as verificações passaram. Pronta para iniciar.'}</p></div>
-      <div class="va"><button type="button" class="btn pri" onclick="toast('carcaca-modulo-lora.gcode adicionado à fila da ${P.short}')"><svg class="i"><use href="#i-plus"/></svg>Enviar para a ${P.short}</button></div></div>`;
+    if (state === 'done' && isK1) {
+      let layers = '';
+      for (let y = 111.4; y < 129; y += 2.4) layers += `<line x1="130" y1="${y}" x2="190" y2="${y}"/>`;
+      part = `<ellipse cx="160" cy="131" rx="37" ry="4.5" fill="#000" opacity=".32"/>
+         <polygon points="130,109 190,109 183,101 137,101" fill="#E6BE5E"/>
+         <ellipse cx="150" cy="105" rx="6" ry="2" fill="#B58624"/>
+         <rect x="130" y="109" width="60" height="20" fill="#CA9B34"/>
+         <g stroke="#000" stroke-opacity=".22" stroke-width=".75">${layers}</g>`;
+    } else {
+      part = state === 'done'
+        ? `<ellipse cx="160" cy="128" rx="44" ry="4.5" fill="#000" opacity=".3"/>
+           <polygon points="122,116 198,116 191,108 129,108" fill="#E6EAEF"/>
+           <rect x="122" y="116" width="76" height="11" fill="#BAC2CC"/>
+           <rect x="144" y="110" width="32" height="3" rx="1" fill="#CFD6DE"/>
+           <g stroke="#000" stroke-opacity=".14" stroke-width=".75"><line x1="122" y1="119" x2="198" y2="119"/><line x1="122" y1="122.5" x2="198" y2="122.5"/><line x1="122" y1="126" x2="198" y2="126"/></g>`
+        : '<polygon points="106,96 164,96 134,134 84,134" fill="#FFFFFF" opacity=".045"/>';
+    }
+    head = `<g stroke="#3F4853" stroke-width="3"><line x1="38" y1="58" x2="282" y2="58"/><line x1="38" y1="68" x2="282" y2="68"/></g>
+      <rect x="64" y="47" width="34" height="30" rx="3.5" fill="#2A313A" stroke="#55606E"/>
+      <circle cx="81" cy="62" r="6.8" fill="none" stroke="#6E7A88" stroke-width="1.2"/>
+      <rect x="74" y="77" width="14" height="5" fill="#686056"/><polygon points="78,82 84,82 81,87" fill="#9A8E7A"/>`;
+  }
+  return `<svg class="scene" viewBox="0 0 320 176" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Imagem da câmera: ${CAM_LABELS[state] || CAM_LABELS.empty}">
+    <defs>
+      <linearGradient id="bg-${uid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1A1F26"/><stop offset="100%" stop-color="#11151A"/></linearGradient>
+      <linearGradient id="led-${uid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFFFFF" stop-opacity=".11"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient>
+    </defs>
+    ${chamber}
+    <polygon points="${BL} ${BR} ${TR} ${TL}" fill="${isK1 ? '#293039' : '#232932'}" stroke="#4E5866" stroke-width="1"/>
+    <polygon points="${BL} ${BR} 268,144 52,144" fill="#1C2229"/>
+    <g stroke="#3A434F" stroke-width=".65">${CAM_GRID}</g>
+    ${CAM_TICKS}${clips}${glow}${part}${head}
+  </svg>`;
+}
+
+function mountCam(id, state, machine = 'k1') {
+  const el = $(id);
+  if (!el) return;
+  el.querySelector('svg.scene')?.remove();
+  el.insertAdjacentHTML('afterbegin', camSvg(state, machine));
+}
+mountCam('cam-k1', 'printing', 'k1');
+mountCam('cam-e3', 'done', 'ender');
+
+/* Miniaturas isométricas (grade pré-calculada 1x) */
+const THUMB_GRID = Array.from({ length: 18 }, (_, k) => {
+  const x = (k - 6) * 12;
+  return `<line x1="${x}" y1="120" x2="${x + 70}" y2="80"/><line x1="${x}" y1="80" x2="${x + 70}" y2="120"/>`;
+}).join('');
+const THUMB_BODIES = {
+  sensor: `<g stroke="#E2E6EC" stroke-width=".6">${THUMB_GRID}</g><polygon points="34,76 66,92 92,77 60,61" fill="#000" opacity=".06"/><polygon points="36,56 66,72 66,86 36,70" fill="#343B45"/><polygon points="66,72 90,58 90,72 66,86" fill="#20262E"/><polygon points="60,42 90,58 66,72 36,56" fill="#545D69"/><rect x="52" y="32" width="16" height="20" rx="2" fill="#D8A93B"/><circle cx="60" cy="41" r="4" fill="#FFFFFF"/>`,
+  lid: `<g stroke="#E2E6EC" stroke-width=".6">${THUMB_GRID}</g><polygon points="24,78 64,96 98,78 58,60" fill="#000" opacity=".06"/><polygon points="26,64 64,82 64,92 26,74" fill="#9AA3B0"/><polygon points="64,82 96,65 96,75 64,92" fill="#7D8694"/><polygon points="58,47 96,65 64,82 26,64" fill="#DCE1E8"/><polygon points="48,60 72,71 66,74 42,63" fill="#B8C0CC"/>`,
+  abs: `<g stroke="#E2E6EC" stroke-width=".6">${THUMB_GRID}</g><polygon points="32,78 68,94 94,78 58,62" fill="#000" opacity=".06"/><polygon points="34,48 64,64 64,84 34,68" fill="#B42318"/><polygon points="64,64 90,50 90,70 64,84" fill="#8C1B13"/><polygon points="60,34 90,50 64,64 34,48" fill="#D4483E"/><circle cx="62" cy="49" r="9" fill="#FFFFFF"/>`,
+  'empty-bed': '<rect width="120" height="120" fill="#EEF7F2"/><polygon points="22,74 60,92 98,72 60,54" fill="#FFFFFF" stroke="#1D663C" stroke-width="2.6"/><circle cx="60" cy="46" r="16" fill="#1D663C"/><path d="M53 46l5 5 10-10" fill="none" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>',
+  gear: `<g stroke="#E2E6EC" stroke-width=".6">${THUMB_GRID}</g><circle cx="60" cy="60" r="24" fill="#545D69"/><circle cx="60" cy="56" r="24" fill="#7D8694"/><circle cx="60" cy="56" r="9" fill="#FFFFFF"/>`,
+  lora: `<g stroke="#E2E6EC" stroke-width=".6">${THUMB_GRID}</g><polygon points="28,74 70,96 102,78 60,56" fill="#000" opacity=".06"/><polygon points="30,47 70,69 70,89 30,67" fill="#C4952F"/><polygon points="70,69 100,52 100,72 70,89" fill="#A97F22"/><polygon points="60,30 100,52 70,69 30,47" fill="#E3BC5E"/><polygon points="44,44 66,56 58,61 36,49" fill="#C9992F"/><ellipse cx="80" cy="47" rx="6" ry="3.4" fill="#B5882A"/><rect x="74" y="38" width="12" height="9" fill="#E3BC5E"/><ellipse cx="80" cy="38" rx="6" ry="3.4" fill="#EFD18A"/>`
+};
+const thumbSvg = kind => `<svg viewBox="0 0 120 120" width="100%" height="100%" aria-hidden="true">${THUMB_BODIES[kind] || THUMB_BODIES.lora}</svg>`;
+
+for (const [id, k] of [['card-thumb-k1', 'sensor'], ['card-thumb-e3', 'lid'], ['thumb-sm-lora', 'lora'], ['thumb-sm-sensor', 'sensor'], ['thumb-sm-abs', 'abs']]) {
+  $(id).innerHTML = thumbSvg(k);
+}
+
+/* Estado global */
+let enderLocked = true, k1Status = 'printing', bedTarget = 'ender', printerFilter = 'all', selectedFile = 'lora', target = 'ender', step = 1, bedMode = 'remote_camera', filt = 'all', query = '', tt, armT;
+const k1Queue = [{ name: 'engrenagem-eixo-v2.gcode', user: 'Ana Souza', time: '1 h 12 min', mat: 'PLA · 42 g', th: 'gear' }];
+const FILES = {
+  lora: { key: 'lora', name: 'carcaca-modulo-lora.gcode', slicer: 'OrcaSlicer', w: 262, d: 184, h: 48, time: '3 h 52 min', mat: 'PLA · 61 g', nozzle: 220, bed: 60, profile: 'Creality K1 Max' },
+  sensor: { key: 'sensor', name: 'suporte-sensor-v3.gcode', slicer: 'PrusaSlicer', w: 118, d: 84, h: 32, time: '1 h 22 min', mat: 'PLA · 38 g', nozzle: 210, bed: 60, profile: 'Creality Ender-3 V2' },
+  abs: { key: 'abs', name: 'duto-cooler-abs.gcode', slicer: 'Creality Print', w: 94, d: 76, h: 41, time: '1 h 05 min', mat: 'ABS · 29 g', nozzle: 275, bed: 100, profile: 'Creality K1 Max' }
+};
+const PRN = {
+  ender: { key: 'ender', bay: '02', name: 'Creality Ender-3 V2', short: 'Ender-3 V2', bx: 220, by: 220, bz: 250, maxN: 250, maxB: 100, prev: 'tampa-caixa-eletronica.gcode', prevAt: '21:40' },
+  k1: { key: 'k1', bay: '01', name: 'Creality K1 Max', short: 'K1 Max', bx: 300, by: 300, bz: 300, maxN: 300, maxB: 100, prev: 'suporte-sensor-v3.gcode', prevAt: '22:48' }
+};
+const activeTab = () => document.querySelector('.panel:not([hidden])')?.dataset.panel || 'printers';
+
+/* Toast + microfeedback */
+const hideToast = () => { clearTimeout(tt); $('toast').classList.remove('on'); };
+const toast = msg => {
+  const t = $('toast');
+  t.querySelector('span').textContent = msg;
+  t.classList.add('on');
+  clearTimeout(tt);
+  tt = setTimeout(() => t.classList.remove('on'), 3200);
+};
+const spinBtnIcon = btn => {
+  const svg = btn.querySelector('svg');
+  if (!svg) return;
+  svg.classList.remove('spin-once');
+  void svg.offsetWidth;
+  svg.classList.add('spin-once');
+};
+
+/* Copiar endereço */
+$$('[data-copy]').forEach(btn => btn.addEventListener('click', () => {
+  navigator.clipboard?.writeText(btn.dataset.copy).catch(() => {});
+  btn.classList.add('copied');
+  btn.innerHTML = ic('check');
+  toast('Endereço copiado para a área de transferência');
+  setTimeout(() => { btn.classList.remove('copied'); btn.innerHTML = ic('copy'); }, 1600);
+}));
+
+/* Navegação em abas e links internos */
+function go(tab) {
+  $$('[data-tab]').forEach(b => {
+    const active = b.dataset.tab === tab;
+    b.setAttribute('aria-selected', String(active));
+    if (active && b.closest('.tabs')) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+  $$('.panel').forEach(p => { p.hidden = p.dataset.panel !== tab; });
+  window.scrollTo({ top: 0 });
+}
+$$('[data-tab]').forEach(b => b.addEventListener('click', () => go(b.dataset.tab)));
+document.querySelector('.tabs').addEventListener('keydown', e => {
+  const tabs = $$('.tabs [role="tab"]'), i = tabs.indexOf(document.activeElement);
+  if (i < 0) return;
+  const idx = { ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i - 1 + tabs.length) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key];
+  if (idx === undefined) return;
+  e.preventDefault();
+  tabs[idx].focus();
+  go(tabs[idx].dataset.tab);
+});
+
+document.addEventListener('click', e => {
+  const closeBtn = e.target.closest('[data-close-dlg]');
+  if (closeBtn) { closeBtn.closest('dialog')?.close(); return; }
+  const unlockBtn = e.target.closest('[data-unlock-bed]');
+  if (unlockBtn) { openBedDialog(unlockBtn.dataset.unlockBed); return; }
+  if (e.target.closest('[data-open-queue]')) { hideToast(); syncQueueUI(); queueDlg.showModal(); return; }
+  const g = e.target.closest('[data-go]');
+  if (!g) return;
+  if (g.tagName === 'A') e.preventDefault();
+  if (g.dataset.preselect) setTarget(g.dataset.preselect);
+  if (g.dataset.prefile) setFile(g.dataset.prefile);
+  go(g.dataset.go);
+  if (g.dataset.focusPrinter) {
+    const card = document.querySelector(`[data-printer="${g.dataset.focusPrinter}"]`);
+    if (card) {
+      setPrinterFilter('all');
+      card.classList.add('spotlight');
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setTimeout(() => card.classList.remove('spotlight'), 1800);
+    }
+  }
+});
+
+/* Atalhos discretos de teclado (1-4 abas, / busca no histórico, Esc limpa busca) */
+const TAB_KEYS = { '1': 'printers', '2': 'upload', '3': 'history', '4': 'identity' };
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
+  const el = document.activeElement, typing = el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el?.isContentEditable;
+  if (el?.id === 'hist-search' && e.key === 'Escape' && el.value) {
+    e.preventDefault(); el.value = ''; query = ''; renderHist(); return;
+  }
+  if (typing) return;
+  if (TAB_KEYS[e.key]) { go(TAB_KEYS[e.key]); return; }
+  if (e.key === '/' && activeTab() === 'history') { e.preventDefault(); $('hist-search').focus(); }
+});
+
+/* Teclado WAI-ARIA nos radiogroups */
+$$('[data-radiogroup]').forEach(group => group.addEventListener('keydown', e => {
+  const items = $$('[role="radio"]', group), i = items.indexOf(document.activeElement);
+  if (i < 0) return;
+  const delta = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : (e.key === 'ArrowUp' || e.key === 'ArrowLeft') ? -1 : 0;
+  if (!delta) return;
+  e.preventDefault();
+  const next = items[(i + delta + items.length) % items.length];
+  next.focus();
+  next.click();
+}));
+
+/* Filtro de impressoras */
+const EMPTY_COPY = {
+  printing: ['Nenhuma impressora imprimindo', 'Todas as máquinas estão paradas ou aguardando liberação da mesa.'],
+  attention: ['Nenhuma ação pendente', 'Todas as mesas já foram liberadas ou estão em impressão.'],
+  ready: ['Nenhuma impressora pronta agora', 'A K1 Max está imprimindo e a Ender-3 V2 aguarda confirmação de mesa livre.']
+};
+function setPrinterFilter(pf) {
+  printerFilter = pf;
+  $$('#printer-filters button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.pf === pf)));
+  syncPrinterFilters();
+}
+function syncPrinterFilters() {
+  const cards = $$('.printer-card'), counts = { all: cards.length, printing: 0, attention: 0, ready: 0 };
+  let visible = 0;
+  cards.forEach(c => {
+    const st = c.dataset.state === 'paused' ? 'printing' : c.dataset.state;
+    if (st in counts) counts[st]++;
+    const show = printerFilter === 'all' || st === printerFilter;
+    c.hidden = !show;
+    if (show) visible++;
+  });
+  for (const [k, v] of Object.entries(counts)) $('cnt-' + k).textContent = v;
+  $('empty-filter').hidden = visible > 0;
+  if (visible === 0 && EMPTY_COPY[printerFilter]) {
+    [$('empty-filter-title').textContent, $('empty-filter-desc').textContent] = EMPTY_COPY[printerFilter];
   }
 }
-function setTarget(t){target=t;document.querySelectorAll('.opt').forEach(o=>o.setAttribute('aria-checked',String(o.dataset.target===t)));renderReport()}
-document.querySelectorAll('.opt').forEach(o=>o.addEventListener('click',()=>setTarget(o.dataset.target)));
+$$('#printer-filters button').forEach(btn => btn.addEventListener('click', () => setPrinterFilter(btn.dataset.pf)));
+$('reset-printer-filter').addEventListener('click', () => setPrinterFilter('all'));
+$('btn-add-printer').addEventListener('click', () => toast('Cadastro de impressoras disponível no painel Admin (Fase 3)'));
+
+/* Ações das impressoras */
+function syncK1Option() {
+  const opt = $('opt-k1-state');
+  if (!opt) return;
+  if (k1Status === 'attention') { opt.textContent = 'Mesa ocupada · requer confirmação'; opt.className = 'st-warn'; }
+  else if (k1Status === 'ready') { opt.textContent = 'Mesa livre · pronta para iniciar'; opt.className = 'st-ok'; }
+  else {
+    const prefix = k1Status === 'paused' ? 'Pausada' : 'Imprimindo';
+    opt.textContent = k1Queue.length ? `${prefix} · ${k1Queue.length} na fila` : `${prefix} · entra na fila`;
+    opt.className = 'st-run';
+  }
+}
+
+$('e3-snap-refresh').addEventListener('click', e => {
+  e.stopPropagation();
+  spinBtnIcon(e.currentTarget);
+  $('e3-cam-tag').innerHTML = `${ic('camera')}${enderLocked ? 'Snapshot' : 'Verificada'} · 22:48`;
+  toast('Snapshot da webcam USB atualizado');
+});
+
+$('k1-pause').addEventListener('click', e => {
+  const isPaused = k1Status !== 'paused';
+  k1Status = isPaused ? 'paused' : 'printing';
+  document.querySelector('[data-printer="k1"]').dataset.state = k1Status;
+  e.currentTarget.innerHTML = isPaused ? `${ic('play', '')}<span>Retomar</span>` : `${ic('pause', '')}<span>Pausar</span>`;
+  const badge = $('k1-badge');
+  badge.className = isPaused ? 'badge b-idle' : 'badge b-run';
+  badge.innerHTML = isPaused ? '<span class="mark muted-dot"></span>Pausada' : '<span class="mark pulse"></span>Imprimindo';
+  $('k1-cam-tag').innerHTML = isPaused ? '<span class="rec paused" aria-hidden="true"></span>Pausada' : '<span class="rec" aria-hidden="true"></span>Ao vivo';
+  $('k1-eta-main').textContent = isPaused ? 'Impressão pausada' : '26 min restantes';
+  $('k1-eta-sub').textContent = isPaused ? 'Mantendo mesa a 60 °C' : 'Termina ~23:14';
+  mountCam('cam-k1', k1Status, 'k1');
+  const activeJob = HIST.find(r => r.liveK1);
+  if (activeJob) activeJob.s = isPaused ? 'paused' : 'run';
+  syncK1Option(); syncPrinterFilters(); renderHist();
+  toast(isPaused ? 'Creality K1 Max pausada' : 'Impressão retomada na Creality K1 Max');
+});
+
+$('k1-cancel').addEventListener('click', e => {
+  const b = e.currentTarget, lbl = b.querySelector('span');
+  if (!b.classList.contains('arm')) {
+    b.classList.add('arm');
+    lbl.textContent = 'Confirmar cancelamento';
+    clearTimeout(armT);
+    armT = setTimeout(() => { b.classList.remove('arm'); lbl.textContent = 'Cancelar'; }, 3600);
+    return;
+  }
+  clearTimeout(armT);
+  k1Status = 'attention';
+  document.querySelector('[data-printer="k1"]').dataset.state = 'attention';
+  mountCam('cam-k1', 'done', 'k1');
+  $('k1-cam-tag').innerHTML = `${ic('camera')}Snapshot · 22:48`;
+  const badge = $('k1-badge');
+  badge.className = 'badge b-warn';
+  badge.innerHTML = `${ic('lock')}Mesa ocupada`;
+  $('k1-job-meta').textContent = 'John Doe · cancelada às 22:48';
+  $('k1-state').innerHTML = `<div class="state-callout warn"><h3>${ic('lock', '')}Impressão cancelada · retire a peça</h3><p>Aquecedores desligados. Confirme a mesa livre antes de retomar a fila.</p></div>`;
+  $('k1-temps').innerHTML = `
+    <div class="temp-cell"><div class="temp-top"><span class="temp-lbl">${ic('nozzle')}Bico</span><span class="temp-val">145°<small>Resfriando</small></span></div><div class="temp-bar" title="145 °C (resfriando)" aria-hidden="true"><i style="width:48%"></i></div></div>
+    <div class="temp-cell"><div class="temp-top"><span class="temp-lbl">${ic('bed')}Mesa</span><span class="temp-val">52°<small>Resfriando</small></span></div><div class="temp-bar" title="52 °C (resfriando)" aria-hidden="true"><i style="width:52%"></i></div></div>`;
+  $('k1-acts').innerHTML = `<button type="button" class="btn acc" data-unlock-bed="k1">${ic('camera', '')}Confirmar mesa livre</button>`;
+  $('k1-tech-elapsed').textContent = 'Cancelada em 56 min';
+  const activeJob = HIST.find(r => r.liveK1);
+  if (activeJob) { activeJob.s = 'cancel'; activeJob.note = 'Resfriamento seguro'; }
+  syncK1Option(); syncPrinterFilters(); renderHist(); renderReport();
+  toast('Impressão cancelada com resfriamento seguro; mesa marcada como ocupada');
+});
+
+/* Light-dismiss em todos os <dialog> */
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  $$('dialog.dlg').forEach(d => {
+    const out = e => { const r = d.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
+    let pressed = false;
+    d.addEventListener('pointerdown', e => { pressed = out(e); });
+    d.addEventListener('pointerup', e => { if (pressed && out(e)) d.close(); });
+  });
+}
+
+/* Modal: Fila da K1 Max */
+const queueDlg = $('queue-dlg');
+function renderK1ReadyActions() {
+  if (k1Status !== 'ready') return;
+  $('k1-acts').innerHTML = k1Queue.length
+    ? `<button type="button" class="btn pri" data-open-queue>${ic('layers', '')}Ver fila (${k1Queue.length})</button><button type="button" class="btn sec" data-go="upload" data-preselect="k1">${ic('upload', '')}Enviar .gcode</button>`
+    : `<button type="button" class="btn pri" data-go="upload" data-preselect="k1">${ic('upload', '')}Enviar .gcode para K1 Max</button>`;
+}
+function syncQueueUI() {
+  if ($('k1-queue-lbl')) {
+    $('k1-queue-lbl').textContent = `Fila (${k1Queue.length}):`;
+    $('k1-queue-next').textContent = k1Queue.length ? k1Queue[0].name : 'nenhum arquivo aguardando';
+  }
+  $('k1-tech-queue').textContent = k1Queue.length === 0 ? 'Vazia' : k1Queue.length === 1 ? '1 arquivo aguardando' : `${k1Queue.length} arquivos aguardando`;
+  renderK1ReadyActions();
+  syncK1Option();
+  const ul = $('queue-modal-list');
+  ul.innerHTML = k1Queue.length
+    ? k1Queue.map((item, idx) => `<li>
+        <span class="q-pos">${idx + 1}</span>
+        <span class="hist-th">${thumbSvg(item.th)}</span>
+        <div class="q-info grow"><span class="mono">${item.name}</span><small>${item.user} · ${item.mat} · ${item.time}</small></div>
+        <button type="button" class="copy-btn" data-remove-q="${idx}" aria-label="Remover ${item.name} da fila">${ic('trash')}</button>
+      </li>`).join('')
+    : '<li class="q-empty">Nenhum arquivo na fila da K1 Max.</li>';
+  $$('[data-remove-q]', ul).forEach(btn => btn.addEventListener('click', () => {
+    const [removed] = k1Queue.splice(Number(btn.dataset.removeQ), 1);
+    syncQueueUI();
+    toast(`${removed.name} removido da fila`);
+  }));
+}
+$('open-queue-btn').addEventListener('click', () => { hideToast(); syncQueueUI(); queueDlg.showModal(); });
+$('queue-dlg-add').addEventListener('click', () => { queueDlg.close(); setTarget('k1'); go('upload'); });
+syncQueueUI();
+
+/* Modal: Câmera ampliada */
+const camModal = $('cam-dlg-modal');
+function openCamModal(key) {
+  const isK1 = key === 'k1';
+  $('cam-modal-title').textContent = isK1 ? 'Creality K1 Max' : 'Creality Ender-3 V2';
+  $('cam-modal-sub').textContent = isK1 ? 'Bancada 01 · Transmissão ao vivo (Moonraker)' : 'Bancada 02 · Webcam USB (Snapshot)';
+  const k1Scene = k1Status === 'attention' ? 'done' : k1Status === 'ready' ? 'empty' : k1Status;
+  $('cam-modal-tag').innerHTML = isK1
+    ? (k1Status === 'printing' || k1Status === 'paused'
+      ? `<span class="rec${k1Status === 'paused' ? ' paused' : ''}" aria-hidden="true"></span>${k1Status === 'paused' ? 'Pausada' : 'Ao vivo'}`
+      : `${ic('camera')}${k1Status === 'ready' ? 'Verificada' : 'Snapshot'} · 22:48`)
+    : `${ic('camera')}Atualizado agora`;
+  $('cam-modal-temps').textContent = isK1
+    ? (k1Status === 'printing' || k1Status === 'paused'
+      ? `Bico 220° / 220 °C · Mesa 60° / 60 °C · 68%${k1Status === 'paused' ? ' (pausada)' : ''}`
+      : k1Status === 'attention' ? 'Bico 145° (Resfriando) · Mesa 52° (Resfriando)' : 'Bico 32° (Desligado) · Mesa 29° (Fria)')
+    : 'Bico 27° (Desligado) · Mesa 31° (Fria)';
+  mountCam('cam-modal-view', isK1 ? k1Scene : (enderLocked ? 'done' : 'empty'), isK1 ? 'k1' : 'ender');
+  hideToast();
+  camModal.showModal();
+}
+$$('[data-expand-cam]').forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); openCamModal(btn.dataset.expandCam); }));
+$$('[data-cam-clickable]').forEach(cam => cam.addEventListener('click', () => openCamModal(cam.dataset.camClickable)));
+$('cam-modal-refresh').addEventListener('click', e => { spinBtnIcon(e.currentTarget); toast('Quadro da câmera atualizado'); });
+
+/* Modal: Confirmar mesa livre (Ender-3 V2 ou K1 Max) */
+const dlg = $('bed-dlg'), c1 = $('c1'), c2 = $('c2'), nextBtn = $('dlg-next');
+function setBedMode(m) {
+  bedMode = m;
+  $$('[data-bed-mode]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bedMode === m)));
+  $('dlg-cam-block').hidden = m !== 'remote_camera';
+  $('dlg-local-block').hidden = m !== 'local';
+  $('c1-title').textContent = m === 'remote_camera' ? 'Conferi pela imagem ao vivo que a mesa está vazia' : 'Conferi presencialmente que a mesa está vazia';
+  $('sum-mode').textContent = m === 'remote_camera' ? 'Pela câmera (remoto)' : 'Presencial (na bancada)';
+}
+$$('[data-bed-mode]').forEach(b => b.addEventListener('click', () => setBedMode(b.dataset.bedMode)));
+
+function openBedDialog(printerKey = 'ender') {
+  bedTarget = typeof printerKey === 'string' ? printerKey : 'ender';
+  const P = PRN[bedTarget];
+  $('dlg-sub').textContent = `Bancada ${P.bay} · ${P.name}`;
+  $('sum-printer').textContent = P.name;
+  $('sum-prev').textContent = P.prev;
+  step = 1; c1.checked = false; c2.checked = false;
+  setBedMode('remote_camera');
+  mountCam('cam-dlg', 'empty', bedTarget);
+  renderDlgStep();
+  hideToast();
+  dlg.showModal();
+}
+function renderDlgStep() {
+  $('dlg-step1').hidden = step !== 1;
+  $('dlg-step2').hidden = step !== 2;
+  $('st1').className = 's ' + (step === 1 ? 'cur' : 'done');
+  $('st2').className = 's ' + (step === 2 ? 'cur' : '');
+  document.querySelector('#st1 .n').innerHTML = step === 2 ? ic('check', 'sm xs') : '1';
+  nextBtn.textContent = step === 1 ? 'Continuar' : 'Confirmar mesa livre';
+  nextBtn.className = 'btn ' + (step === 1 ? 'pri' : 'acc');
+  nextBtn.disabled = step === 1 ? !c1.checked : !c2.checked;
+  $('dlg-back').textContent = step === 1 ? 'Fechar' : 'Voltar';
+}
+c1.addEventListener('change', renderDlgStep);
+c2.addEventListener('change', renderDlgStep);
+$('open-lock').addEventListener('click', () => openBedDialog('ender'));
+$('dlg-back').addEventListener('click', () => { if (step === 2) { step = 1; renderDlgStep(); } else dlg.close(); });
+$('dlg-refresh').addEventListener('click', e => {
+  e.stopPropagation();
+  spinBtnIcon(e.currentTarget);
+  $('dlg-ts').textContent = '22:48:' + String(10 + Math.floor(Math.random() * 45)).padStart(2, '0');
+});
+nextBtn.addEventListener('click', () => {
+  if (step === 1) { step = 2; renderDlgStep(); c2.focus(); return; }
+  dlg.close();
+  releaseBed(bedTarget);
+});
+
+function releaseBed(key) {
+  const isK1 = key === 'k1', P = PRN[key], p = isK1 ? 'k1' : 'e3';
+  if (isK1) k1Status = 'ready'; else enderLocked = false;
+  mountCam(`cam-${p}`, 'empty', key);
+  $(`${p}-cam-tag`).innerHTML = `${ic('camera')}Verificada · 22:48`;
+  $(`card-thumb-${p}`).innerHTML = thumbSvg('empty-bed');
+  const jf = $(`${p}-job-file`);
+  jf.textContent = 'Sem trabalho em andamento';
+  jf.classList.add('sans-txt');
+  $(`${p}-job-meta`).textContent = `Último: ${P.prev} (${P.prevAt})`;
+  document.querySelector(`[data-printer="${key}"]`).dataset.state = 'ready';
+  const badge = $(`${p}-badge`);
+  badge.className = 'badge b-ok';
+  badge.innerHTML = `${ic('check')}Pronta`;
+  const readyTail = isK1 && k1Queue.length ? `${k1Queue.length} na fila pronto para iniciar.` : 'pronta para iniciar.';
+  $(`${p}-state`).innerHTML = `<div class="state-callout ok"><h3>${ic('check', '')}Mesa livre confirmada</h3><p>Liberada por <b>John Doe</b> às 22:48 (${bedMode === 'remote_camera' ? 'via câmera' : 'presencial'}) · ${readyTail}</p></div>`;
+  if (isK1) {
+    renderK1ReadyActions();
+    $('k1-temps').innerHTML = `
+      <div class="temp-cell"><div class="temp-top"><span class="temp-lbl">${ic('nozzle')}Bico</span><span class="temp-val">32°<small>Desligado</small></span></div><div class="temp-bar" title="32 °C (aquecedor desligado)" aria-hidden="true"><i style="width:11%"></i></div></div>
+      <div class="temp-cell"><div class="temp-top"><span class="temp-lbl">${ic('bed')}Mesa</span><span class="temp-val">29°<small>Fria</small></span></div><div class="temp-bar" title="29 °C (mesa fria)" aria-hidden="true"><i style="width:14%"></i></div></div>`;
+    syncK1Option();
+  } else {
+    $('e3-acts').innerHTML = `<button type="button" class="btn pri" data-go="upload" data-preselect="ender">${ic('upload', '')}Enviar .gcode para Ender-3 V2</button>`;
+    $('e3-tech-bed').textContent = 'Livre · confirmada';
+    $('e3-tech-by').textContent = 'John Doe · hoje 22:48';
+    const opt = $('opt-e3-state');
+    opt.textContent = 'Mesa livre · pronta para iniciar';
+    opt.className = 'st-ok';
+  }
+  HIST.unshift({ f: 'Mesa confirmada livre', p: P.short, u: 'John Doe', t: 'hoje 22:48', d: '—', s: 'audit', th: 'empty-bed', note: bedMode === 'remote_camera' ? 'Pela câmera' : 'Presencial' });
+  syncPrinterFilters(); renderHist(); renderReport();
+  toast(`Mesa da ${P.name} liberada`);
+}
+
+/* Validação G-code + Smart Match */
+const ICON = { ok: 'check', err: 'x', warn: 'alert', info: 'info' };
+const evalCompat = (F, P) => {
+  const fits = F.w <= P.bx && F.d <= P.by && F.h <= P.bz;
+  const match = F.profile === P.name;
+  const nozzleOk = F.nozzle <= P.maxN, bedOk = F.bed <= P.maxB, tempOk = nozzleOk && bedOk;
+  return { fits, match, nozzleOk, bedOk, tempOk, ok: fits && match && tempOk };
+};
+
+function renderReport() {
+  const F = FILES[selectedFile], P = PRN[target];
+  const isLocked = key => (key === 'ender' ? enderLocked : k1Status === 'attention');
+  const k1Busy = k1Status === 'printing' || k1Status === 'paused';
+
+  for (const key of ['ender', 'k1']) {
+    const c = evalCompat(F, PRN[key]), el = $('match-' + key);
+    const [cls, txt] = !c.ok ? ['err', 'Incompatível'] : isLocked(key) ? ['warn', 'Liberar mesa'] : ['ok', 'Compatível'];
+    el.className = 'match-tag ' + cls;
+    el.textContent = txt;
+  }
+
+  $('thumb-lg').innerHTML = thumbSvg(F.key);
+  $('rep-name').textContent = F.name;
+  $('rep-slicer').textContent = F.slicer;
+  $('rep-profile').textContent = F.profile;
+  $('rep-specs').innerHTML = `
+    <div><span class="field-label">Dimensões</span>${F.w} × ${F.d} × ${F.h} mm</div>
+    <div><span class="field-label">Tempo</span>${F.time}</div>
+    <div><span class="field-label">Material</span>${F.mat}</div>
+    <div><span class="field-label">Temperaturas</span>${F.nozzle}° / ${F.bed} °C</div>`;
+
+  const { fits, match, nozzleOk, bedOk, tempOk } = evalCompat(F, P);
+  const locked = isLocked(target);
+  $('rep-status-badge').innerHTML = (!match || !fits || !tempOk)
+    ? `<span class="badge b-err">${ic('x')}Bloqueado</span>`
+    : locked
+      ? `<span class="badge b-warn">${ic('lock')}Mesa ocupada</span>`
+      : `<span class="badge b-ok">${ic('check')}Aprovado</span>`;
+
+  const meter = (lbl, val, max, ok) => `<div class="dm-item"><div class="dm-head${ok ? '' : ' err'}"><span>${lbl}</span><b>${val}/${max} °C</b></div><div class="temp-meter${ok ? '' : ' err'}"><i style="width:${Math.min(100, Math.round(val / max * 100))}%"></i></div></div>`;
+  const dualMeters = `<div class="dual-meters" aria-hidden="true">${meter('Bico', F.nozzle, P.maxN, nozzleOk)}${meter('Mesa', F.bed, P.maxB, bedOk)}</div>`;
+
+  const bedRow = locked
+    ? ['warn', 'Mesa marcada como ocupada', 'Confirme a retirada da peça anterior antes de iniciar']
+    : (target === 'k1' && k1Busy)
+      ? ['info', k1Status === 'paused' ? 'Impressora pausada agora' : 'Impressora imprimindo agora', 'Entra na fila e pedirá confirmação de mesa após o trabalho atual']
+      : ['ok', 'Mesa livre confirmada', 'Liberada por John Doe às 22:48'];
+
+  const rows = [
+    ['ok', 'Integridade do arquivo', 'G-code válido com desligamento de aquecedores ao final'],
+    [tempOk ? 'ok' : 'err', tempOk ? 'Limites de temperatura' : 'Temperatura acima do limite da máquina',
+      (tempOk ? `Dentro dos limites térmicos da ${P.short}` : `Bico pede ${F.nozzle} °C, mas o limite da ${P.short} é ${P.maxN} °C <span class="err-code">GCODE_TEMP_EXCEEDED</span>`) + dualMeters],
+    [fits ? 'ok' : 'err', fits ? 'Cabe na área útil da mesa' : 'Ultrapassa o tamanho da mesa',
+      fits ? `${F.w} × ${F.d} × ${F.h} mm dentro de ${P.bx} × ${P.by} × ${P.bz} mm` : `Largura de ${F.w} mm excede os ${P.bx} mm da ${P.short} em +${F.w - P.bx} mm <span class="err-code">GCODE_BOUNDS_EXCEEDED</span>`],
+    [match ? 'ok' : 'err', match ? 'Compatível com a impressora' : 'Fatiado para outra impressora',
+      match ? `Perfil do fatiador corresponde à ${P.short}` : `Fatiado para ${F.profile}, mas o destino é ${P.name} <span class="err-code">GCODE_PRINTER_MISMATCH</span>`],
+    bedRow
+  ];
+  $('checks').innerHTML = rows.map(([k, t, s]) => `<li><span class="ck ${k}">${ic(ICON[k], '')}</span><span><b>${t}</b><small>${s}</small></span></li>`).join('');
+
+  /* Planta da mesa centralizada com eixos X/Y */
+  const W = 248, H = 216, s = 168 / Math.max(P.bx, F.w), bw = P.bx * s, bh = P.by * s;
+  const ox = +((W - bw) / 2).toFixed(1), oy = 24, pw = F.w * s, pd = F.d * s;
+  const px = +(ox + bw / 2 - pw / 2).toFixed(1), py = +(oy + bh / 2 - pd / 2).toFixed(1), yx = Math.max(11, Math.min(ox, px) - 9).toFixed(1);
+  let g = '';
+  for (let m = 25; m < P.bx; m += 25) g += `<line x1="${(ox + m * s).toFixed(1)}" y1="${oy}" x2="${(ox + m * s).toFixed(1)}" y2="${(oy + bh).toFixed(1)}"/>`;
+  for (let m = 25; m < P.by; m += 25) g += `<line x1="${ox}" y1="${(oy + m * s).toFixed(1)}" x2="${(ox + bw).toFixed(1)}" y2="${(oy + m * s).toFixed(1)}"/>`;
+  const col = fits ? { f: '#FCF8EC', s: '#7A570A', d: '' } : { f: '#FDF2F2', s: '#B42318', d: 'stroke-dasharray="4 3"' };
+
+  $('fit-svg').innerHTML = `<svg viewBox="0 0 ${W} ${H}" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11" fill="#505966" role="img" aria-label="Planta da mesa ${P.bx} por ${P.by} mm com peça de ${F.w} por ${F.d} mm">
+    <defs>
+      <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="#B42318" stroke-width="1.2"/></pattern>
+      <clipPath id="outside"><path d="M0,0H${W}V${H}H0Z M${ox},${oy}V${oy + bh}H${ox + bw}V${oy}Z" clip-rule="evenodd"/></clipPath>
+    </defs>
+    <text x="${W / 2}" y="14" text-anchor="middle" font-size="10.5" font-weight="600">${P.bx} × ${P.by} mm</text>
+    <rect x="${ox}" y="${oy}" width="${bw}" height="${bh}" rx="3" fill="#FFFFFF" stroke="#9AA3B0" stroke-width="1.2"/>
+    <g stroke="#EEF1F5" stroke-width=".8">${g}</g>
+    <rect x="${px}" y="${py}" width="${pw}" height="${pd}" rx="2" fill="${col.f}" stroke="${col.s}" stroke-width="1.5" ${col.d}/>
+    ${fits ? '' : `<rect x="${px}" y="${py}" width="${pw}" height="${pd}" fill="url(#hatch)" opacity=".5" clip-path="url(#outside)"/>`}
+    <text x="${W / 2}" y="${py + pd / 2 + 4}" text-anchor="middle" fill="${col.s}" font-weight="700">${F.w} × ${F.d}</text>
+    <circle cx="${ox}" cy="${oy + bh}" r="2.2" fill="#505966"/>
+    <text x="${ox + 4}" y="${oy + bh + 14}" font-size="9.5" font-weight="600" fill="#505966">0,0</text>
+    <g stroke="#505966" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M${(ox + bw - 14).toFixed(1)},${(oy + bh + 11).toFixed(1)}h12m-3-2.5 3 2.5-3 2.5"/>
+      <path d="M${yx},${(oy + 27).toFixed(1)}v-11m-2.5 3 2.5-3 2.5 3"/>
+    </g>
+    <text x="${(ox + bw - 18).toFixed(1)}" y="${oy + bh + 14}" text-anchor="end" font-size="9.5" font-weight="600" fill="#505966">X</text>
+    <text x="${yx}" y="${oy + 10}" text-anchor="middle" font-size="9.5" font-weight="600" fill="#505966">Y</text>
+  </svg>`;
+
+  const mx = P.bx - F.w, my = P.by - F.d;
+  $('fit-cap').innerHTML = `Mesa ${P.short} · ${P.bx} × ${P.by} mm` + (fits
+    ? `<small>Folga: ${mx} mm em X · ${my} mm em Y</small>`
+    : `<small class="err-txt">Ultrapassa ${Math.abs(mx)} mm no eixo X</small>`);
+
+  const v = $('verdict'), queueSend = target === 'k1' && k1Busy;
+  if (!match || !fits || !tempOk) {
+    const other = target === 'ender' ? 'k1' : 'ender';
+    const reason = !tempOk
+      ? `Temperatura do bico (${F.nozzle} °C) excede o limite de ${P.maxN} °C da ${P.short}.`
+      : `Arquivo fatiado para <b>${F.profile}</b>${!fits ? ` e maior que a mesa da ${P.short}` : ''}.`;
+    v.innerHTML = `<div class="verdict err"><div class="vt"><h3>${ic('x', '')}Envio bloqueado para ${P.short}</h3><p>${reason}</p></div><div class="va"><button type="button" class="btn pri sm" data-switch-target="${other}">Trocar para ${PRN[other].short}</button></div></div>`;
+  } else if (locked) {
+    v.innerHTML = `<div class="verdict warn"><div class="vt"><h3>${ic('lock', '')}Arquivo aprovado, mas a mesa está ocupada</h3><p>Os limites físicos e térmicos passaram. Confirme que a peça anterior foi retirada para liberar a partida.</p></div><div class="va"><button type="button" class="btn acc sm" id="verdict-unlock">${ic('camera')}Confirmar mesa livre</button></div></div>`;
+  } else {
+    v.innerHTML = `<div class="verdict ok"><div class="vt"><h3>${ic('check', '')}Pronto para ${P.short}</h3><p>${queueSend ? 'Arquivo validado. Como a K1 Max está ocupada, ele entra na fila.' : 'Mesa livre e arquivo validado. Pronto para iniciar.'}</p></div><div class="va"><button type="button" class="btn pri sm" id="verdict-send">${ic('play')}${queueSend ? 'Adicionar à fila' : 'Iniciar impressão'}</button></div></div>`;
+  }
+
+  v.querySelector('[data-switch-target]')?.addEventListener('click', e => setTarget(e.currentTarget.dataset.switchTarget));
+  v.querySelector('#verdict-unlock')?.addEventListener('click', () => openBedDialog(target));
+  v.querySelector('#verdict-send')?.addEventListener('click', () => {
+    if (queueSend) {
+      k1Queue.push({ name: F.name, user: 'John Doe', time: F.time, mat: F.mat, th: F.key });
+      syncQueueUI();
+      HIST.unshift({ f: F.name, p: 'K1 Max', u: 'John Doe', t: 'agora', d: F.time, s: 'queued', th: F.key, fk: F.key });
+      renderHist();
+      toast(`${F.name} adicionado à fila da K1 Max`);
+    } else {
+      HIST.unshift({ f: F.name, p: P.short, u: 'John Doe', t: 'agora', d: F.time, s: 'run', pct: 0, th: F.key, fk: F.key });
+      renderHist();
+      toast(`${F.name} iniciado na ${P.short}`);
+    }
+  });
+}
+
+function selectRadio(sel, attr, val) {
+  $$(sel).forEach(el => {
+    const active = el.dataset[attr] === val;
+    el.setAttribute('aria-checked', String(active));
+    el.tabIndex = active ? 0 : -1;
+  });
+  renderReport();
+}
+const setTarget = t => { target = t; selectRadio('.opt', 'target', t); };
+const setFile = f => { selectedFile = f; selectRadio('.fchip', 'file', f); };
+$$('.opt').forEach(o => o.addEventListener('click', () => setTarget(o.dataset.target)));
+$$('.fchip').forEach(c => c.addEventListener('click', () => setFile(c.dataset.file)));
+
+const dropZone = $('drop-zone'), fileInput = $('gcode-input');
+const handlePickedFile = f => {
+  if (!f) return;
+  if (!/\.(gcode|gco|g)$/i.test(f.name)) { toast(`Formato não suportado: envie um arquivo .gcode`); return; }
+  toast(`Arquivo "${f.name}" selecionado para validação no servidor`);
+};
+['dragenter', 'dragover'].forEach(ev => dropZone.addEventListener(ev, e => { e.preventDefault(); dropZone.classList.add('drag'); }));
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag'));
+dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('drag'); handlePickedFile(e.dataTransfer?.files?.[0]); });
+fileInput.addEventListener('change', () => handlePickedFile(fileInput.files?.[0]));
 renderReport();
 
-/* ---------------- history ---------------- */
-const HIST=[
-  {f:'suporte-sensor-v3.gcode',p:'K1 Max',u:'John Doe',t:'hoje 21:52',d:'56 min…',s:'run'},
-  {f:'carcaca-modulo-lora.gcode',p:'Ender-3 V2',u:'John Doe',t:'hoje 22:41',d:'—',s:'blocked'},
-  {f:'tampa-caixa-eletronica.gcode',p:'Ender-3 V2',u:'Jane Roe',t:'hoje 17:05',d:'4 h 35 min',s:'ok'},
-  {f:'engrenagem-z-m8.gcode',p:'K1 Max',u:'Ana Souza',t:'hoje 14:10',d:'1 h 12 min',s:'ok'},
-  {f:'calibracao-cubo-20mm.gcode',p:'Ender-3 V2',u:'Pedro Lima',t:'ontem 16:40',d:'22 min',s:'cancel'},
-  {f:'braco-robotico-base.gcode',p:'K1 Max',u:'Jane Roe',t:'ontem 09:15',d:'2 h 03 min',s:'fail'}
+/* Histórico */
+const HIST = [
+  { f: 'suporte-sensor-v3.gcode', p: 'K1 Max', u: 'John Doe', t: 'hoje 21:52', d: '56 min', s: 'run', pct: 68, th: 'sensor', fk: 'sensor', liveK1: true },
+  { f: 'carcaca-modulo-lora.gcode', p: 'Ender-3 V2', u: 'John Doe', t: 'hoje 22:41', d: '—', s: 'blocked', th: 'lora', fk: 'lora', note: 'Fatiado para K1 Max' },
+  { f: 'tampa-caixa-eletronica.gcode', p: 'Ender-3 V2', u: 'Jane Roe', t: 'hoje 17:05', d: '4 h 35 min', s: 'ok', th: 'lid', fk: 'sensor' },
+  { f: 'engrenagem-z-m8.gcode', p: 'K1 Max', u: 'Ana Souza', t: 'hoje 14:10', d: '1 h 12 min', s: 'ok', th: 'gear', fk: 'lora' },
+  { f: 'calibracao-cubo-20mm.gcode', p: 'Ender-3 V2', u: 'Pedro Lima', t: 'ontem 16:40', d: '22 min', s: 'cancel', th: 'sensor', fk: 'sensor' },
+  { f: 'duto-cooler-abs.gcode', p: 'K1 Max', u: 'Jane Roe', t: 'ontem 09:15', d: '1 h 05 min', s: 'fail', th: 'abs', fk: 'abs', note: 'Fim de filamento' }
 ];
-const ST={
-  run:'<span class="badge b-run"><span class="mark pulse"></span>Imprimindo · 68%</span>',
-  ok:'<span class="badge b-ok"><svg class="i sm"><use href="#i-check"/></svg>Concluída</span>',
-  cancel:'<span class="badge b-idle"><svg class="i sm"><use href="#i-stop"/></svg>Cancelada</span>',
-  fail:'<span class="badge b-err"><svg class="i sm"><use href="#i-alert"/></svg>Falhou</span><span class="err-note">filamento acabou · camada 61</span>',
-  blocked:'<span class="badge b-err"><svg class="i sm"><use href="#i-lock"/></svg>Bloqueado</span><span class="err-note">GCODE_PRINTER_MISMATCH</span>',
-  audit:'<span class="badge b-warn"><svg class="i sm"><use href="#i-check"/></svg>Mesa liberada</span>'
+const ST = {
+  queued: '<span class="badge b-idle"><span class="mark sec-dot"></span>Na fila</span>',
+  ok: `<span class="badge b-ok">${ic('check')}Concluída</span>`,
+  cancel: `<span class="badge b-idle">${ic('stop')}Cancelada</span>`,
+  fail: `<span class="badge b-err">${ic('alert')}Interrompida</span>`,
+  blocked: `<span class="badge b-err">${ic('lock')}Bloqueado</span>`,
+  audit: `<span class="badge b-ok">${ic('check')}Mesa liberada</span>`
 };
-let filt='all';
-function ini(n){return n.split(' ').map(x=>x[0]).join('').slice(0,2)}
-function renderHist(){
-  document.getElementById('hist').innerHTML=HIST.filter(r=>filt==='all'||r.p===filt).map(r=>`<tr>
-    <td data-l="Arquivo"><span class="mono">${r.f}</span></td>
-    <td data-l="Impressora">${r.p}</td>
-    <td data-l="Responsável"><span class="who"><span class="av">${ini(r.u)}</span>${r.u}</span></td>
-    <td data-l="Horário">${r.t}</td>
-    <td data-l="Duração">${r.d}</td>
-    <td data-l="Status"><span>${ST[r.s]}</span></td></tr>`).join('');
+const statusBadge = r => r.s === 'run'
+  ? `<span class="badge b-run"><span class="mark pulse"></span>${r.pct ? `Imprimindo · ${r.pct}%` : 'Iniciando'}</span>`
+  : r.s === 'paused'
+    ? `<span class="badge b-idle"><span class="mark muted-dot"></span>Pausada · ${r.pct ?? 68}%</span>`
+    : ST[r.s];
+const ini = n => n.split(' ').map(x => x[0]).join('').slice(0, 2);
+function histAction(r) {
+  const prn = r.p === 'K1 Max' ? 'k1' : 'ender';
+  if (r.s === 'run' || r.s === 'paused') return `<button type="button" class="btn sec xs" data-go="printers" data-focus-printer="${prn}">Acompanhar</button>`;
+  if (r.s === 'blocked' && r.fk) return `<button type="button" class="btn sec xs" data-go="upload" data-prefile="${r.fk}" data-preselect="${prn}">Corrigir</button>`;
+  if (r.s === 'queued') return '<button type="button" class="btn sec xs" data-open-queue>Ver fila</button>';
+  if (r.fk) return `<button type="button" class="btn sec xs" data-go="upload" data-prefile="${r.fk}" data-preselect="${prn}">Reimprimir</button>`;
+  return '<span class="muted">—</span>';
 }
-document.querySelectorAll('.seg button').forEach(c=>c.addEventListener('click',()=>{filt=c.dataset.f;document.querySelectorAll('.seg button').forEach(x=>x.setAttribute('aria-pressed',String(x===c)));renderHist()}));
+function renderHist() {
+  const q = query.trim().toLowerCase();
+  const list = HIST.filter(r =>
+    (filt === 'all' ? true : filt === 'issues' ? (r.s === 'blocked' || r.s === 'fail') : r.p === filt) &&
+    (!q || r.f.toLowerCase().includes(q) || r.u.toLowerCase().includes(q) || r.p.toLowerCase().includes(q))
+  );
+  const tbody = $('hist');
+  if (!list.length) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="7" class="empty-cell">
+      <div class="empty-cell-title">Nenhum registro encontrado</div>
+      <div class="muted empty-cell-sub">Nenhum evento corresponde aos filtros ou à busca atual.</div>
+      <button type="button" class="btn sec sm" id="clear-hist-filters">Limpar filtros</button>
+    </td></tr>`;
+    $('clear-hist-filters').addEventListener('click', () => {
+      filt = 'all'; query = ''; $('hist-search').value = '';
+      $$('#hist-filters button').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.f === 'all')));
+      renderHist();
+    });
+  } else {
+    tbody.innerHTML = list.map(r => `<tr>
+      <th scope="row" class="hc-file"><span class="hist-file"><span class="hist-th">${thumbSvg(r.th || 'sensor')}</span><span class="mono">${r.f}</span></span></th>
+      <td class="hc-meta" data-lbl="Impressora">${r.p}</td>
+      <td class="hc-meta" data-lbl="Usuário"><span class="who"><span class="av" aria-hidden="true">${ini(r.u)}</span>${r.u}</span></td>
+      <td class="hc-meta" data-lbl="Horário">${r.t}</td>
+      <td class="hc-meta" data-lbl="Duração">${r.d}</td>
+      <td class="hc-status"><span>${statusBadge(r)}${r.note ? `<span class="note-sub">${r.note}</span>` : ''}</span></td>
+      <td class="hc-act">${histAction(r)}</td>
+    </tr>`).join('');
+  }
+  const okN = list.filter(x => x.s === 'ok').length, issueN = list.filter(x => x.s === 'blocked' || x.s === 'fail').length;
+  $('hist-foot').innerHTML = `<span>Exibindo <b>${list.length}</b> de ${HIST.length} registros</span><span>${okN} concluídas · ${issueN} bloqueios/falhas</span>`;
+}
+$$('#hist-filters button').forEach(c => c.addEventListener('click', () => {
+  filt = c.dataset.f;
+  $$('#hist-filters button').forEach(x => x.setAttribute('aria-pressed', String(x === c)));
+  renderHist();
+}));
+$('hist-search').addEventListener('input', e => { query = e.target.value; renderHist(); });
 renderHist();
 
-/* ---------------- swatches ---------------- */
-const SW=[
-  ['Branco','#FFFFFF','Cartões, diálogos','—','#14171B'],
-  ['Névoa','#F5F6F8','Fundo da aplicação','17:1','#14171B'],
-  ['Linha','#E3E6EB','Bordas e divisórias','—','#14171B'],
-  ['Aço','#C8CDD6','Bordas de controle','—','#14171B'],
-  ['Grafite 600','#59616C','Texto secundário','6.1:1','#FFFFFF'],
-  ['Grafite 900','#14171B','Texto e botão primário','17.9:1','#FFFFFF'],
-  ['Ocre fosco','#D8A93B','Progresso, marca, aba','8.1:1','#14171B'],
-  ['Ocre profundo','#7E5B0C','Texto/ícone de atenção','6.1:1','#FFFFFF'],
-  ['Ocre névoa','#FBF5E4','Fundo da trava física','5.5:1','#7E5B0C'],
-  ['Verde oficina','#246E44','Concluída, mesa livre','5.9:1','#FFFFFF'],
-  ['Tijolo','#B2352A','Bloqueio e cancelar','6.1:1','#FFFFFF'],
-  ['Câmera','#1B1F24','Moldura do vídeo','—','#EEF0F3']
+/* 12 Swatches (4×3) com contrastes WCAG 2.1 verificados */
+const SW = [
+  ['Superfície', '#FFFFFF', 'Cartões e modais', 'Base', '#505966'],
+  ['Canvas', '#EEF1F5', 'Fundo principal', '16.1:1', '#12151A'],
+  ['Borda', '#D8DFE8', 'Contornos suaves', 'Linha', '#343B45'],
+  ['Texto primário', '#12151A', 'Títulos e valores', '18.3:1', '#FFFFFF'],
+  ['Texto secundário', '#343B45', 'Corpo e avisos', '11.3:1', '#FFFFFF'],
+  ['Texto auxiliar', '#505966', 'Rótulos e metas', '7.1:1', '#FFFFFF'],
+  ['Amarelo mel', '#FDCE4C', 'Progresso e alerta', '12.3:1', '#12151A'],
+  ['Ocre texto', '#7A570A', 'Texto AA em claro', '6.6:1', '#FFFFFF'],
+  ['Selo LAPIN', '#FF6501', 'Exclusivo da logo', '6.2:1', '#12151A'],
+  ['Pronta / OK', '#1D663C', 'Mesa livre e sucesso', '7.0:1', '#FFFFFF'],
+  ['Bloqueio / Erro', '#B42318', 'Colisão e parada', '6.6:1', '#FFFFFF'],
+  ['Câmera', '#12161B', 'Único bloco escuro', '18.2:1', '#F3F5F8']
 ];
-document.getElementById('swatches').innerHTML=SW.map(([n,h,r,c,fg])=>`<div class="sw"><div class="c" style="background:${h}"><em style="color:${fg}">${c}</em></div><div class="d"><b>${n}</b><span class="mono">${h}</span><small>${r}</small></div></div>`).join('');
+$('swatches').innerHTML = SW.map(([n, h, r, c, fg]) =>
+  `<div class="sw"><div class="c" style="background:${h}"><em style="color:${fg}">${c}</em></div><div class="d"><b>${n}</b><span class="mono">${h}</span><small>${r}</small></div></div>`
+).join('');
+
+syncPrinterFilters();
 </script>
 </body>
 </html>

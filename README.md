@@ -1,6 +1,6 @@
-# LAPAM Print Hub
+# LAPIN Print Hub
 
-Hub web próprio e open-source em **TypeScript** para gerenciar múltiplas impressoras 3D a partir de um **Raspberry Pi 4**, desenvolvido para o laboratório **LAPAM (UNIFOR)**.
+Hub web próprio e open-source em **TypeScript** para gerenciar múltiplas impressoras 3D a partir de um **Raspberry Pi 4**, desenvolvido para o laboratório **LAPIN (UNIFOR)**.
 
 Permite escolher a impressora, validar e enviar arquivos `.gcode`, confirmar visualmente que a mesa está livre pela câmera e acompanhar impressões de qualquer lugar (via **Tailscale** / **Tailscale Funnel**), combinando impressoras em rede (Klipper/Moonraker) e impressoras USB sem internet (Marlin).
 
@@ -40,7 +40,7 @@ npm test
 - [docs/EDGE_CASES.md](./docs/EDGE_CASES.md) — defeitos esperados e mitigações
 - [docs/STATUS.md](./docs/STATUS.md) — estado atual e decisões ativas
 - [docs/GOTCHAS.md](./docs/GOTCHAS.md) — armadilhas conhecidas de hardware, rede e protocolos
-- [docs/ops/raspberry-setup.md](./docs/ops/raspberry-setup.md) — guia passo a passo do Raspberry Pi 4 no LAPAM
+- [docs/ops/raspberry-setup.md](./docs/ops/raspberry-setup.md) — guia passo a passo do Raspberry Pi 4 no LAPIN
 - [docs/ops/deploy.md](./docs/ops/deploy.md) — como atualizar o Hub sem derrubar impressões
 
 ## Licença

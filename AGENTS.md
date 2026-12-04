@@ -1,6 +1,6 @@
-# LAPAM Print Hub — Instructions for Agents and Contributors
+# LAPIN Print Hub — Instructions for Agents and Contributors
 
-Self-hosted multi-printer 3D hub in TypeScript running on a **Raspberry Pi 4** for the **LAPAM laboratory (UNIFOR)**.
+Self-hosted multi-printer 3D hub in TypeScript running on a **Raspberry Pi 4** for the **LAPIN laboratory (UNIFOR)**.
 Controls network Klipper printers (Creality K1 Max via Moonraker) and USB Marlin printers (Creality Ender-3 V2 and future USB printers via an isolated serial daemon) through a single authenticated web interface.
 
 ## Read Only What You Need (Router)

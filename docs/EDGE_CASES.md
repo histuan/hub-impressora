@@ -1,6 +1,6 @@
 # Expected Edge Cases and Failure Modes
 
-Known failure modes for multi-printer 3D hubs on Raspberry Pi 4 and how LAPAM Print Hub mitigates each one.
+Known failure modes for multi-printer 3D hubs on Raspberry Pi 4 and how LAPIN Print Hub mitigates each one.
 
 ## 1. Hardware, USB & Raspberry Pi
 

@@ -1,12 +1,12 @@
-# Status — LAPAM Print Hub
+# Status — LAPIN Print Hub
 
-**Current state:** **v0.3.0 (Phase 2 backend complete & hardened)** + **Pre-Phase 3 Visual Identity in progress**.
+**Current state:** **v0.3.0 (Phase 2 backend complete & hardened)** + **Visual Identity v2.86 Finalized for Phase 3**.
+- Lab branding updated from `LAPAM` to **`LAPIN` (Laboratório de Pesquisa e Inovação — TEC Unifor)** across project documentation, with official mark saved at [`docs/design/lapin-logo.png`](./design/lapin-logo.png). *(Workspace package scopes `@lapam/*` and service unit names remain untouched until a dedicated code-rename pass is requested, keeping docs 100% aligned with `package.json`.)*
 - Backend (`@lapam/shared`, `@lapam/gcode`, `@lapam/hub`) is implemented, audited via cross-model review (`claude-opus-5-5-high`), and hardened across 15 findings (39/39 tests passing on commit `29db980`).
-- Visual identity exploration is underway in [`docs/design/prototype-v2.html`](./design/prototype-v2.html) with design rules and rejected directions recorded in [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
+- Visual identity (`v2.86` benchtop hardware-dashboard direction inspired by Bambu Handy/Studio/Farm Manager, Prusa Connect, and Creality Print, with honey yellow `#FDCE4C` accent + `#E5B32E` hairlines + official LAPIN logo and semantic tokens ready for future automatic system dark mode) is finalized in [`docs/design/prototype-v2.html`](./design/prototype-v2.html) and documented in [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
 
 **Next step:**
-1. Continue refining [`docs/design/prototype-v2.html`](./design/prototype-v2.html) (following [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md), `modern-web-guidance`, and the installed design skills) until the visual identity is approved.
-2. Only after visual sign-off, implement **Phase 3** in [`PHASES.md`](./PHASES.md) (`apps/web` React + Vite mobile-first SPA in pt-BR, served statically by `apps/hub`).
+1. Implement **Phase 3** in [`PHASES.md`](./PHASES.md) (`apps/web` React + Vite mobile-first SPA in pt-BR, served statically by `apps/hub`) faithfully following [`docs/design/prototype-v2.html`](./design/prototype-v2.html) and [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
 
 ---
 
@@ -25,7 +25,7 @@ npm test
 
 ---
 
-## Hardware & Lab Inventory (LAPAM — UNIFOR)
+## Hardware & Lab Inventory (LAPIN — UNIFOR)
 
 | Asset | Details | Verified? |
 | :--- | :--- | :--- |
@@ -45,7 +45,7 @@ npm test
 - **User provisioning (v1.0):** Admin-only user creation in the Hub UI (no public self-registration).
 - **Remote access:** Start with private **Tailscale** (R\$ 0, up to 6 users); architecture kept safe for **Tailscale Funnel** (free public HTTPS URL) or **Cloudflare Tunnel** later without code changes.
 - **Languages in repo:** Code, file names, commits, and technical docs in English; `README.md`, `docs/ops/*`, and web UI (`apps/web/src/strings/pt-br.ts`) in Brazilian Portuguese.
-- **Visual identity (current direction, under refinement):** Clean light base (`#FFFFFF` / `#F5F6F8` / `#14171B`) + matte ochre/yellow (`#D8A93B`, `#7E5B0C` AA text) ≤4%; zero AI clichés (no purple, neon, glows, artificial gradients, glassmorphism, warm beige backgrounds, or `999px` pill bubbles); offline `@fontsource` Inter + JetBrains Mono in production. See [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
+- **Visual identity (`v2.86`):** Clean cool-light base (`#FFFFFF` / `#EEF1F5` / `#12151A`) + honey yellow (`#FDCE4C`, `12.3:1` with `#12151A`; `#E5B32E` hairlines; `#7A570A` AA text) ≤4% + state-coded card top bars (`#12151A` printing, `#E5B32E` bed occupied, `#1D663C` ready); zero AI clichés (no purple, neon, glows, artificial gradients, glassmorphism, blueprint grid backgrounds, hazard stripes, fabricated metrics, or `999px` pill bubbles); offline `@fontsource` Inter + JetBrains Mono in production. **Saved for later:** automatic OS light/dark theme (`prefers-color-scheme` + `color-scheme: light dark` + `light-dark()`) — v1.0 focuses on light mode only while keeping all components on semantic CSS tokens. See [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
 - **Cross-model code review:** After finishing medium/large code phases, run `revisao-claude` via native `swarm` (`claude-opus-5-5-high`, Antigravity quota only — never `claude` CLI).
 - **License:** MIT.
 
@@ -53,7 +53,7 @@ npm test
 
 ## Not Yet Verified Physically
 
-- Outbound Tailscale / Tailscale Funnel connectivity on the UNIFOR LAPAM Ethernet jack.
+- Outbound Tailscale / Tailscale Funnel connectivity on the UNIFOR LAPIN Ethernet jack.
 - Exact `/dev/serial/by-path/*` path for the Ender-3 V2 on the Raspberry Pi 4.
 - Root + Guilouz Helper Script installation on K1 Max (`1.3.3.5`).
 - Camera model / MJPEG format (`v4l2-ctl --list-formats-ext`) for the Ender-3 V2 webcam.

@@ -11,7 +11,7 @@ WebSocket URL: `ws://<k1-ip>:7125/websocket`
 - **Fields:**
   - `file`: `.gcode` stream
   - `root`: `gcodes`
-  - `path`: optional subdirectory (e.g. `lapam/`)
+  - `path`: optional subdirectory (e.g. `lapin/`)
   - `sha256`: client-computed hex SHA-256 digest (Moonraker validates after upload and returns **HTTP 422** on mismatch)
   - `print`: `"true"` to start printing immediately upon successful upload
 

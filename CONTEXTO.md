@@ -1,8 +1,8 @@
-# Contexto do Projeto — LAPAM Print Hub (UNIFOR)
+# Contexto do Projeto — LAPIN Print Hub (UNIFOR)
 
 > Este arquivo resume o contexto geral em português. A documentação técnica viva e oficial do repositório fica em [`AGENTS.md`](./AGENTS.md) e na pasta [`docs/`](./docs/).
 
-- **Objetivo:** Hub web próprio em **TypeScript** (Node.js 24 LTS) rodando em um **Raspberry Pi 4** no laboratório **LAPAM (UNIFOR)** para gerenciar múltiplas impressoras 3D à distância (via Tailscale / Tailscale Funnel).
+- **Objetivo:** Hub web próprio em **TypeScript** (Node.js 24 LTS) rodando em um **Raspberry Pi 4** no laboratório **LAPIN (UNIFOR)** para gerenciar múltiplas impressoras 3D à distância (via Tailscale / Tailscale Funnel).
 - **Impressoras atuais:**
   1. **Creality K1 Max** (`DC34`, firmware `1.3.3.5`) — conectada via Wi-Fi privado do Pi usando Moonraker (`:7125`).
   2. **Creality Ender-3 V2** (Marlin) — conectada via cabo micro-USB (pino `+5 V` isolado) usando nosso `lapam-serial-daemon` isolado (sem OctoPrint).

@@ -14,7 +14,7 @@ A separação em dois serviços (`lapam-hub.service` e `lapam-serial-daemon.serv
 ## Fluxo manual de referência
 
 ```bash
-cd /opt/lapam-print-hub
+cd /opt/lapin-print-hub
 git pull --ff-only
 npm ci
 npm run build

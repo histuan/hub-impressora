@@ -1,4 +1,4 @@
-# Phased Roadmap — LAPAM Print Hub
+# Phased Roadmap — LAPIN Print Hub
 
 Each phase has a closed scope, automated verification (`npm run typecheck`, `npm run build`, `npm test`), and a clear "Done when" gate.
 Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) without needing the Raspberry Pi or physical printers.
@@ -49,7 +49,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
-## Phase 3 — LAPAM Web Interface (`v0.4.0`)
+## Phase 3 — LAPIN Web Interface (`v0.4.0`)
 
 **Goal:** Build the responsive mobile-first web dashboard (`apps/web`) in Brazilian Portuguese (`apps/web/src/strings/pt-br.ts`).
 
@@ -58,7 +58,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 - Printer detail page with camera view, pause/cancel controls, and double-confirmation "Mesa livre" workflow.
 - G-code upload modal/view displaying extracted thumbnail, parsed metadata, and validation report (hard errors vs. warnings).
 - Job history table showing author, timestamp, printer, file, and outcome.
-- Admin panel to add/edit printers (type, physical limits, connection config, camera URL) and manage LAPAM users.
+- Admin panel to add/edit printers (type, physical limits, connection config, camera URL) and manage LAPIN users.
 - Production build served statically by `apps/hub`.
 
 **Done when:** End-to-end manual walkthrough on desktop and mobile browser succeeds against the simulated K1 Max and Ender-3 V2.
@@ -79,16 +79,16 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
-## Phase 5 — Raspberry Pi 4 Setup, LAPAM Network & Tailscale (`v0.6.0`)
+## Phase 5 — Raspberry Pi 4 Setup, LAPIN Network & Tailscale (`v0.6.0`)
 
-**Goal:** Provision the physical Raspberry Pi 4 (`Relay-Impressora`) and deploy the Hub in mock mode on the LAPAM network.
+**Goal:** Provision the physical Raspberry Pi 4 (`Relay-Impressora`) and deploy the Hub in mock mode on the LAPIN network.
 
-- Add developer SSH public keys (`thiag`, `vitor`, future LAPAM contributors) to `~/.ssh/authorized_keys`.
+- Add developer SSH public keys (dev workstations and LAPIN contributors) to `~/.ssh/authorized_keys`.
 - Install Node.js 24 LTS on the Pi 4 (ARM64) and configure `lapam-hub.service` + `lapam-serial-daemon.service`.
 - Configure `nmcli` Wi-Fi Hotspot (`wlan0`, `192.168.50.1/24`, `ipv4.method shared`) while connected via wall Ethernet (`eth0`).
-- Install and validate Tailscale access from outside UNIFOR on the LAPAM Ethernet jack.
+- Install and validate Tailscale access from outside UNIFOR on the LAPIN Ethernet jack.
 
-**Done when:** The LAPAM Print Hub runs 24h on the Pi 4 and is reachable remotely via Tailscale from a phone outside campus.
+**Done when:** The LAPIN Print Hub runs 24h on the Pi 4 and is reachable remotely via Tailscale from a phone outside campus.
 
 ---
 
@@ -119,14 +119,14 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ## Phase 8 — Extra Cameras, Safe Deploy & Security Hardening (`v1.0.0`)
 
-**Goal:** Production-ready v1.0 release for daily LAPAM use.
+**Goal:** Production-ready v1.0 release for daily LAPIN use.
 
 - Configure `uStreamer` (`lapam-ustreamer@.service`) on-demand for USB webcam(s) (Ender-3 V2 and future printers), bound strictly to `127.0.0.1` and proxied behind Hub authentication.
 - Finalize `scripts/deploy-pi.sh` (blocks `serial-daemon` restart while USB jobs are active).
 - Security verification: verify unauthenticated requests fail across all REST, WS, and camera endpoints; verify login rate-limiting and upload size limits.
 - Optional activation of **Tailscale Funnel** (`https://<node>.<tailnet>.ts.net`) if open browser access without Tailscale client is desired.
 
-**Done when:** Full security and 24h stability checklist passes on the LAPAM Pi 4.
+**Done when:** Full security and 24h stability checklist passes on the LAPIN Pi 4.
 
 ---
 
@@ -137,4 +137,5 @@ Each item lands independently without modifying core safety guarantees:
 - Per-printer filament spool tracking (material type + remaining grams check against G-code).
 - Assisted cleanup of old `.gcode` files on the K1 Max's 8 GB storage.
 - Telegram bot integration (listening on the Hub's internal event bus for notifications and quick status).
+- Automatic system color theme (`prefers-color-scheme` dark/light mode via `color-scheme: light dark` and `light-dark()` over the semantic CSS tokens prepared in v2.2; v1.0 ships light mode only).
 - Smart plug (Shelly/Tasmota) integration for remote power-off and thermal-shutdown cutoff.

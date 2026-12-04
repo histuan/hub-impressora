@@ -1,4 +1,4 @@
-# Guia de Configuração do Raspberry Pi 4 (LAPAM — UNIFOR)
+# Guia de Configuração do Raspberry Pi 4 (LAPIN — UNIFOR)
 
 Guia passo a passo pensado para quem nunca administrou um Raspberry Pi. Este guia será executado na **Fase 5** (depois que o Hub já estiver testado no PC com impressoras simuladas).
 
@@ -18,7 +18,7 @@ Guia passo a passo pensado para quem nunca administrou um Raspberry Pi. Este gui
    ```powershell
    ssh-keygen -t ed25519
    ```
-3. Exiba sua chave pública e adicione-a ao arquivo `~/.ssh/authorized_keys` do usuário `histuan` no Pi (cada membro da equipe do LAPAM adiciona a sua própria chave pública — nunca compartilhe a chave privada `id_ed25519`):
+3. Exiba sua chave pública e adicione-a ao arquivo `~/.ssh/authorized_keys` do usuário `histuan` no Pi (cada membro da equipe do LAPIN adiciona a sua própria chave pública — nunca compartilhe a chave privada `id_ed25519`):
    ```powershell
    Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub
    ```
@@ -50,20 +50,20 @@ sudo usermod -aG dialout,video histuan
 
 ---
 
-## 3. Rede no LAPAM: cabo da parede (`eth0`) + Hotspot privado (`wlan0`)
+## 3. Rede no LAPIN: cabo da parede (`eth0`) + Hotspot privado (`wlan0`)
 
 Para que a tomada da UNIFOR enxergue apenas **1 endereço MAC** (o Pi) e a Creality K1 Max nunca sofra com isolamento de clientes da rede universitária, o Wi-Fi interno do Pi cria uma rede dedicada só para as impressoras:
 
 ```bash
-sudo nmcli connection add type wifi ifname wlan0 con-name lapam-printers autoconnect yes ssid "LAPAM-Printers"
-sudo nmcli connection modify lapam-printers 802-11-wireless.mode ap 802-11-wireless.band bg
-sudo nmcli connection modify lapam-printers wifi-sec.key-mgmt wpa-psk wifi-sec.psk "TROCAR_SENHA_FORTE"
-sudo nmcli connection modify lapam-printers ipv4.method shared ipv4.addresses 192.168.50.1/24
-sudo nmcli connection modify lapam-printers ipv6.method ignore
-sudo nmcli connection up lapam-printers
+sudo nmcli connection add type wifi ifname wlan0 con-name lapin-printers autoconnect yes ssid "LAPIN-Printers"
+sudo nmcli connection modify lapin-printers 802-11-wireless.mode ap 802-11-wireless.band bg
+sudo nmcli connection modify lapin-printers wifi-sec.key-mgmt wpa-psk wifi-sec.psk "TROCAR_SENHA_FORTE"
+sudo nmcli connection modify lapin-printers ipv4.method shared ipv4.addresses 192.168.50.1/24
+sudo nmcli connection modify lapin-printers ipv6.method ignore
+sudo nmcli connection up lapin-printers
 ```
 
-Depois, conecte a **Creality K1 Max** na rede Wi-Fi `LAPAM-Printers`.
+Depois, conecte a **Creality K1 Max** na rede Wi-Fi `LAPIN-Printers`.
 
 ---
 

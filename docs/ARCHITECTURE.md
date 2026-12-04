@@ -1,4 +1,4 @@
-# Architecture — LAPAM Print Hub
+# Architecture — LAPIN Print Hub
 
 ## 1. System Topology (Two Isolated Services on Raspberry Pi 4)
 
