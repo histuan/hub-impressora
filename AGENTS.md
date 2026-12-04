@@ -11,6 +11,7 @@ Start every coding session by reading **only**:
 
 Read other docs **only when the task touches their domain**:
 - System boundaries, data flow, state machines → `docs/ARCHITECTURE.md`
+- Visual identity, UI tokens, and HTML prototype → `docs/design/VISUAL_IDENTITY.md` and `docs/design/prototype-v2.html`
 - Known pitfalls and hardware/network risks → `docs/EDGE_CASES.md` and `docs/GOTCHAS.md`
 - Creality K1 Max / Moonraker integration → `docs/protocols/moonraker.md`
 - Ender-3 V2 / Marlin serial protocol → `docs/protocols/marlin-serial.md`

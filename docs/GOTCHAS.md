@@ -18,6 +18,15 @@ Append real pitfalls discovered during development, testing, or lab deployment h
 - **Marlin `echo:busy: processing` is not a hang:** During bed heating (`M190`), hotend heating (`M109`), or mesh leveling (`G29`), Marlin stops sending `ok` and emits `busy` periodically. The serial watchdog must reset its timer on `busy`.
 - **Marlin DTR reset on serial open:** Opening the USB port triggers a board reboot. Wait for startup output (or ~3 s) before transmitting `M110 N0`.
 
-## Node.js 24 & ARM64
+## Node.js 24, TypeScript & Windows Dev
 
 - **Prefer `node:sqlite` and `node:crypto.scrypt` over C++ native addons:** Avoids `node-gyp` build failures and ABI mismatches across Windows dev machines and Raspberry Pi ARM64. Keep `serialport` strictly isolated inside `apps/serial-daemon`.
+- **`tsc -b --noEmit` fails with `TS6310` on Project References:** Always use `npm run typecheck` (`tsc -b --emitDeclarationOnly`) instead of `--noEmit` in composite workspaces.
+- **Windows `cmd.exe` does not expand unquoted globs in `node --test`:** Keep test globs quoted in `package.json` scripts (e.g. `node --test "dist-test/**/*.test.js"`) so Node 24 expands them cross-platform.
+- **`@fastify/rate-limit` `errorResponseBuilder`:** Returning a plain JSON object causes Fastify to wrap it as HTTP `500`; return `new AppError("RATE_LIMITED", 429)` so the centralized error handler sends HTTP `429`.
+- **Zod v4 (`zod@^4.0.0`):** Upgraded from v3 to eliminate an audit vulnerability. `z.record()` requires two arguments (`z.record(keySchema, valueSchema)`).
+- **PowerShell 5.1 does not support `&&`:** Chain commands with `; if ($LASTEXITCODE -eq 0) { ... }`.
+
+## Web UI & Fonts
+
+- **Never depend on Google Fonts CDNs:** Both local HTML previews (CSP-restricted) and offline lab networks block external font CDNs. Bundle fonts offline via `@fontsource-variable/inter` (or `@fontsource/ibm-plex-sans`) and `@fontsource-variable/jetbrains-mono` in `apps/web`.
