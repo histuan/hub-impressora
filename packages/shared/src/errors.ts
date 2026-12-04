@@ -1,0 +1,71 @@
+import { z } from "zod";
+
+export const ERROR_CODES = [
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "INVALID_CREDENTIALS",
+  "RATE_LIMITED",
+  "USER_EXISTS",
+  "USER_NOT_FOUND",
+  "PRINTER_NOT_FOUND",
+  "PRINTER_OFFLINE",
+  "PRINTER_BUSY",
+  "PRINTER_MAINTENANCE",
+  "PRINTER_START_CONFLICT",
+  "BED_NOT_CONFIRMED",
+  "BED_CONFIRMATION_EXPIRED",
+  "GCODE_EMPTY",
+  "GCODE_BINARY_UNSUPPORTED",
+  "GCODE_NO_MOVEMENT",
+  "GCODE_TRUNCATED",
+  "GCODE_BOUNDS_EXCEEDED",
+  "GCODE_TEMP_EXCEEDED",
+  "GCODE_PRINTER_MISMATCH",
+  "GCODE_MODEL_UNKNOWN",
+  "GCODE_UPLOAD_TOO_LARGE",
+  "GCODE_DUPLICATE_RECENT",
+  "GCODE_CHECKSUM_MISMATCH",
+  "PRINTER_STORAGE_LOW",
+  "SERIAL_DAEMON_UNAVAILABLE",
+  "ADAPTER_ERROR",
+  "VALIDATION_ERROR",
+  "INTERNAL_ERROR",
+] as const;
+
+export const ErrorCodeSchema = z.enum(ERROR_CODES);
+export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
+
+export const ApiErrorBodySchema = z.object({
+  error: z.object({
+    code: ErrorCodeSchema,
+    details: z.record(z.string(), z.unknown()).optional(),
+  }),
+});
+export type ApiErrorBody = z.infer<typeof ApiErrorBodySchema>;
+
+export class AppError extends Error {
+  public readonly code: ErrorCode;
+  public readonly statusCode: number;
+  public readonly details: Record<string, unknown> | undefined;
+
+  constructor(
+    code: ErrorCode,
+    statusCode: number,
+    details?: Record<string, unknown>,
+  ) {
+    super(code);
+    this.name = "AppError";
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+
+  toApiBody(): ApiErrorBody {
+    return {
+      error:
+        this.details !== undefined
+          ? { code: this.code, details: this.details }
+          : { code: this.code },
+    };
+  }
+}

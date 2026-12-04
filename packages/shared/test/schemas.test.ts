@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  AppError,
+  ConfirmBedInputSchema,
+  CreatePrinterInputSchema,
+  CreateUserInputSchema,
+  HubEventSchema,
+} from "../dist/index.js";
+
+describe("@lapam/shared schemas", () => {
+  it("accepts a valid Moonraker K1 Max printer profile", () => {
+    const parsed = CreatePrinterInputSchema.parse({
+      name: "LAPAM K1 Max",
+      model: "Creality K1 Max",
+      bedX: 300,
+      bedY: 300,
+      bedZ: 300,
+      maxNozzleTemp: 300,
+      maxBedTemp: 100,
+      connectionConfig: {
+        type: "moonraker",
+        baseUrl: "http://192.168.50.10:7125",
+      },
+      cameraUrl: "http://192.168.50.10:8080/?action=stream",
+    });
+
+    assert.equal(parsed.connectionConfig.type, "moonraker");
+    if (parsed.connectionConfig.type === "moonraker") {
+      assert.equal(parsed.connectionConfig.minFreeStorageMb, 500);
+    }
+    assert.equal(parsed.maintenanceMode, false);
+  });
+
+  it("rejects unstable /dev/ttyUSB0 paths for Marlin serial printers", () => {
+    const result = CreatePrinterInputSchema.safeParse({
+      name: "LAPAM Ender-3 V2",
+      model: "Creality Ender-3 V2",
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 250,
+      maxBedTemp: 100,
+      connectionConfig: {
+        type: "marlin-serial",
+        devicePath: "/dev/ttyUSB0",
+      },
+    });
+
+    assert.equal(result.success, false);
+  });
+
+  it("accepts /dev/serial/by-path/ and /dev/lapam- symlinks for Marlin serial printers", () => {
+    const byPath = CreatePrinterInputSchema.safeParse({
+      name: "LAPAM Ender-3 V2",
+      model: "Creality Ender-3 V2",
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 250,
+      maxBedTemp: 100,
+      connectionConfig: {
+        type: "marlin-serial",
+        devicePath:
+          "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0",
+      },
+    });
+    assert.equal(byPath.success, true);
+
+    const udev = CreatePrinterInputSchema.safeParse({
+      name: "LAPAM Ender-3 V2 #2",
+      model: "Creality Ender-3 V2",
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 250,
+      maxBedTemp: 100,
+      connectionConfig: {
+        type: "marlin-serial",
+        devicePath: "/dev/lapam-ender-2",
+      },
+    });
+    assert.equal(udev.success, true);
+  });
+
+  it("requires double confirmation for bed clear", () => {
+    assert.equal(
+      ConfirmBedInputSchema.safeParse({
+        mode: "remote_camera",
+        confirmedTwice: false,
+      }).success,
+      false,
+    );
+    assert.equal(
+      ConfirmBedInputSchema.safeParse({
+        mode: "remote_camera",
+        confirmedTwice: true,
+      }).success,
+      true,
+    );
+  });
+
+  it("validates user creation and defaults role to member", () => {
+    const user = CreateUserInputSchema.parse({
+      username: "john.doe",
+      displayName: "John Doe",
+      password: "strong-password-123",
+    });
+    assert.equal(user.role, "member");
+  });
+
+  it("serializes AppError into structured API error body", () => {
+    const err = new AppError("BED_NOT_CONFIRMED", 409, { printerId: "p-1" });
+    assert.deepEqual(err.toApiBody(), {
+      error: {
+        code: "BED_NOT_CONFIRMED",
+        details: { printerId: "p-1" },
+      },
+    });
+  });
+
+  it("validates WebSocket hub events", () => {
+    const event = HubEventSchema.parse({
+      type: "printer.bed_state",
+      printerId: "k1-max",
+      bedState: "clear_confirmed",
+      bedConfirmedBy: "John Doe",
+      bedConfirmedAt: "2026-12-03T18:00:00.000Z",
+    });
+    assert.equal(event.type, "printer.bed_state");
+  });
+});

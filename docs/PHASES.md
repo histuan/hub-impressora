@@ -18,7 +18,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
-## Phase 1 — Shared Contracts & Streaming G-code Validator (`v0.2.0`)
+## Phase 1 — Shared Contracts & Streaming G-code Validator (`v0.2.0`) ✅
 
 **Goal:** Build the pure shared domain contracts and the streaming `.gcode` parser/validator.
 

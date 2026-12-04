@@ -1,3 +1,13 @@
-import { WORKSPACE_VERSION } from "@lapam/shared";
-
-export const GCODE_PACKAGE_VERSION = WORKSPACE_VERSION;
+export {
+  analyzeGcodeFile,
+  analyzeGcodeStream,
+  type GcodeAnalysis,
+} from "./stream-reader.js";
+export { MetadataAccumulator } from "./metadata-parser.js";
+export { ThumbnailAccumulator } from "./thumbnail-extractor.js";
+export {
+  modelsMatch,
+  normalizePrinterModel,
+  validateGcodeForPrinter,
+  type PrinterValidationProfile,
+} from "./validator.js";

@@ -1,6 +1,6 @@
 {
   "name": "@lapam/gcode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -13,6 +13,7 @@
     "@lapam/shared": "*"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/*.test.js"
   }
 }

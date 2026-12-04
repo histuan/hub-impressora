@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "rootDir": "test",
+    "outDir": "dist-test"
+  },
+  "references": [
+    { "path": "." },
+    { "path": "../shared" }
+  ],
+  "include": ["test"]
+}

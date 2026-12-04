@@ -1,0 +1,10 @@
+; Simple test part without slicer headers
+M140 S60
+M104 S200
+G28
+G90
+G1 X10 Y10 Z0.2 F3000
+G1 X60 Y60 Z5.0 E8.0 F1500
+M104 S0
+M140 S0
+M84

@@ -1,7 +1,7 @@
 # Status — LAPAM Print Hub
 
-**Current state:** **v0.1.0 (Phase 0)** — Documentation, architecture, roadmap, edge-case catalog, and TypeScript monorepo scaffold created. No application logic implemented yet.
-**Next step:** Phase 1 in [`PHASES.md`](./PHASES.md) (`packages/shared` + `packages/gcode` streaming parser/validator).
+**Current state:** **v0.2.0 (Phase 1)** — `@lapam/shared` contracts/schemas and `@lapam/gcode` streaming parser, PNG thumbnail extractor, and printer profile validator implemented and verified (22/22 tests passing).
+**Next step:** Phase 2 in [`PHASES.md`](./PHASES.md) (`apps/hub` Fastify backend, `node:sqlite` + migrations, `scrypt` auth, bed-state lock, `MockPrinterAdapter`, REST + WebSocket API).
 
 ---
 
