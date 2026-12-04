@@ -34,7 +34,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
-## Phase 2 — Hub Backend Core, SQLite, Auth & Mock Adapter (`v0.3.0`)
+## Phase 2 — Hub Backend Core, SQLite, Auth & Mock Adapter (`v0.3.0`) ✅
 
 **Goal:** Build the working backend (`apps/hub`) running locally against two simulated printers (K1 Max + Ender-3 V2).
 

@@ -1,0 +1,432 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { createHubApp, type HubAppContext } from "../../dist/app.js";
+import { loadHubConfig } from "../../dist/config.js";
+
+const FIXTURES_DIR = path.resolve(
+  import.meta.dirname,
+  "..",
+  "..",
+  "..",
+  "..",
+  "packages",
+  "gcode",
+  "test",
+  "fixtures",
+);
+
+function buildMultipartGcode(filename: string, content: Buffer | string): {
+  body: Buffer;
+  contentType: string;
+} {
+  const boundary = "----LapamTestBoundary7MA4YWxkTrZu0gW";
+  const fileBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+  const header = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+      `Content-Type: application/octet-stream\r\n\r\n`,
+    "utf8",
+  );
+  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+  return {
+    body: Buffer.concat([header, fileBuf, footer]),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+function extractSessionCookie(setCookieHeader: string | string[] | undefined): string {
+  const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+  assert.ok(raw, "Expected Set-Cookie header");
+  const cookiePair = raw.split(";")[0];
+  assert.ok(cookiePair && cookiePair.startsWith("lapam_session="));
+  return cookiePair;
+}
+
+describe("@lapam/hub API integration", () => {
+  let ctx: HubAppContext;
+  let tempDir: string;
+  let adminCookie: string;
+  let memberCookie: string;
+
+  before(async () => {
+    tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-hub-test-"));
+    const config = loadHubConfig({
+      LAPAM_DB_PATH: ":memory:",
+      LAPAM_GCODE_DIR: tempDir,
+      LAPAM_COOKIE_SECURE: "false",
+      LAPAM_LOGIN_RATE_LIMIT_MAX: "50",
+      LAPAM_SEED_MOCK_PRINTERS: "true",
+      LAPAM_ADMIN_USERNAME: "admin",
+      LAPAM_ADMIN_PASSWORD: "admin-password-123",
+      LAPAM_ADMIN_DISPLAY_NAME: "Admin LAPAM",
+    });
+    ctx = await createHubApp(config);
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("exposes public health and blocks unauthenticated access to all protected endpoints", async () => {
+    const health = await ctx.app.inject({ method: "GET", url: "/api/health" });
+    assert.equal(health.statusCode, 200);
+    assert.equal(health.json().status, "ok");
+
+    const printers = await ctx.app.inject({ method: "GET", url: "/api/printers" });
+    assert.equal(printers.statusCode, 401);
+    assert.equal(printers.json().error.code, "UNAUTHORIZED");
+
+    const jobs = await ctx.app.inject({ method: "GET", url: "/api/jobs" });
+    assert.equal(jobs.statusCode, 401);
+
+    const cam = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers/mock-k1-max/camera/snapshot",
+    });
+    assert.equal(cam.statusCode, 401);
+  });
+
+  it("authenticates admin, sets HttpOnly cookie, and enforces admin-only user creation", async () => {
+    const badLogin = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "wrong-password" },
+    });
+    assert.equal(badLogin.statusCode, 401);
+    assert.equal(badLogin.json().error.code, "INVALID_CREDENTIALS");
+
+    const loginRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "admin-password-123" },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const setCookie = loginRes.headers["set-cookie"];
+    const cookieStr = Array.isArray(setCookie) ? setCookie[0]! : String(setCookie);
+    assert.match(cookieStr, /HttpOnly/i);
+    assert.match(cookieStr, /SameSite=Lax/i);
+    adminCookie = extractSessionCookie(setCookie);
+
+    const createMember = await ctx.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: adminCookie },
+      payload: {
+        username: "john.doe",
+        displayName: "John Doe",
+        password: "member-password-123",
+        role: "member",
+      },
+    });
+    assert.equal(createMember.statusCode, 201);
+    assert.equal(createMember.json().user.role, "member");
+
+    const memberLogin = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "john.doe", password: "member-password-123" },
+    });
+    assert.equal(memberLogin.statusCode, 200);
+    memberCookie = extractSessionCookie(memberLogin.headers["set-cookie"]);
+
+    // Member cannot create users or printers
+    const forbiddenUser = await ctx.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: memberCookie },
+      payload: {
+        username: "jane.doe",
+        displayName: "Jane Doe",
+        password: "another-password-123",
+      },
+    });
+    assert.equal(forbiddenUser.statusCode, 403);
+    assert.equal(forbiddenUser.json().error.code, "FORBIDDEN");
+
+    const forbiddenPrinter = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie: memberCookie },
+      payload: {
+        name: "Unauthorized Printer",
+        model: "Creality Ender-3 V2",
+        bedX: 220,
+        bedY: 220,
+        bedZ: 250,
+        maxNozzleTemp: 250,
+        maxBedTemp: 100,
+        connectionConfig: { type: "mock", preset: "ender-3-v2" },
+      },
+    });
+    assert.equal(forbiddenPrinter.statusCode, 403);
+  });
+
+  it("supports admin printer CRUD including future Moonraker/Marlin printers without breaking listing", async () => {
+    const createRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie: adminCookie },
+      payload: {
+        name: "Future Ender-3 V2 #2",
+        model: "Creality Ender-3 V2",
+        bedX: 220,
+        bedY: 220,
+        bedZ: 250,
+        maxNozzleTemp: 250,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "marlin-serial",
+          devicePath: "/dev/lapam-ender-2",
+        },
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const createdId = createRes.json().printer.id as string;
+
+    const listRes = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(listRes.statusCode, 200);
+    assert.equal(listRes.json().printers.length, 3);
+
+    const delRes = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/printers/${createdId}`,
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(delRes.statusCode, 204);
+  });
+
+  it("enforces bed-clear lock and blocks K1 Max G-code on Ender-3 V2", async () => {
+    const k1Gcode = readFileSync(path.join(FIXTURES_DIR, "k1-max-orca.gcode"));
+    const enderGcode = readFileSync(path.join(FIXTURES_DIR, "ender3v2-orca.gcode"));
+
+    // 1. Attempt print on Ender-3 V2 before bed confirmation -> 409 BED_NOT_CONFIRMED
+    const unconfirmedPayload = buildMultipartGcode("ender-part.gcode", enderGcode);
+    const unconfirmedRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/print",
+      headers: {
+        cookie: memberCookie,
+        "content-type": unconfirmedPayload.contentType,
+      },
+      payload: unconfirmedPayload.body,
+    });
+    assert.equal(unconfirmedRes.statusCode, 409);
+    assert.equal(unconfirmedRes.json().error.code, "BED_NOT_CONFIRMED");
+
+    // 2. Confirm Ender-3 V2 bed clear with double confirmation
+    const confirmRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/bed/confirm",
+      headers: { cookie: memberCookie },
+      payload: { mode: "remote_camera", confirmedTwice: true },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+    assert.equal(confirmRes.json().printer.bedState, "clear_confirmed");
+    assert.equal(confirmRes.json().printer.bedConfirmedBy, "John Doe");
+
+    // 3. Try sending K1 Max G-code to Ender-3 V2 -> 422 blocked!
+    const wrongPayload = buildMultipartGcode("k1-piece.gcode", k1Gcode);
+    const wrongRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/print",
+      headers: {
+        cookie: memberCookie,
+        "content-type": wrongPayload.contentType,
+      },
+      payload: wrongPayload.body,
+    });
+    assert.equal(wrongRes.statusCode, 422);
+    assert.ok(
+      ["GCODE_BOUNDS_EXCEEDED", "GCODE_PRINTER_MISMATCH"].includes(
+        wrongRes.json().error.code,
+      ),
+    );
+
+    // 4. Validate endpoint works read-only and returns thumbnail + metadata
+    const validatePayload = buildMultipartGcode("k1-piece.gcode", k1Gcode);
+    const validateRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-k1-max/validate",
+      headers: {
+        cookie: memberCookie,
+        "content-type": validatePayload.contentType,
+      },
+      payload: validatePayload.body,
+    });
+    assert.equal(validateRes.statusCode, 200);
+    assert.equal(validateRes.json().validation.ok, true);
+    assert.equal(validateRes.json().validation.metadata.thumbnail.width, 300);
+  });
+
+  it("handles concurrent print starts safely (one 201, one 409 Conflict) and enforces post-cancel occupied lock", async () => {
+    const enderGcode = readFileSync(path.join(FIXTURES_DIR, "ender3v2-orca.gcode"));
+    const p1 = buildMultipartGcode("race-1.gcode", enderGcode);
+    const p2 = buildMultipartGcode("race-2.gcode", enderGcode);
+
+    const [r1, r2] = await Promise.all([
+      ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-ender-3-v2/print",
+        headers: { cookie: memberCookie, "content-type": p1.contentType },
+        payload: p1.body,
+      }),
+      ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-ender-3-v2/print",
+        headers: { cookie: adminCookie, "content-type": p2.contentType },
+        payload: p2.body,
+      }),
+    ]);
+
+    const statuses = [r1.statusCode, r2.statusCode].sort();
+    assert.deepEqual(statuses, [201, 409]);
+
+    // Pause, resume, then cancel
+    const pauseRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/pause",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(pauseRes.statusCode, 200);
+
+    const resumeRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/resume",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(resumeRes.statusCode, 200);
+
+    const cancelRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/cancel",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(cancelRes.statusCode, 200);
+
+    // After cancel, bed must be marked occupied
+    const afterCancel = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers/mock-ender-3-v2",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(afterCancel.json().printer.profile.bedState, "occupied");
+
+    // Reconfirm bed and verify recent duplicate protection
+    await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/bed/confirm",
+      headers: { cookie: memberCookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+
+    const dupPayload = buildMultipartGcode("race-again.gcode", enderGcode);
+    const dupRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/print",
+      headers: { cookie: memberCookie, "content-type": dupPayload.contentType },
+      payload: dupPayload.body,
+    });
+    assert.equal(dupRes.statusCode, 409);
+    assert.equal(dupRes.json().error.code, "GCODE_DUPLICATE_RECENT");
+
+    // Explicit allowDuplicate overrides dedup window
+    const overridePayload = buildMultipartGcode("race-again.gcode", enderGcode);
+    const overrideRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/print?allowDuplicate=true",
+      headers: { cookie: memberCookie, "content-type": overridePayload.contentType },
+      payload: overridePayload.body,
+    });
+    assert.equal(overrideRes.statusCode, 201);
+
+    await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-ender-3-v2/cancel",
+      headers: { cookie: memberCookie },
+    });
+  });
+
+  it("marks bed occupied when an external print is detected and serves authenticated mock camera snapshots", async () => {
+    await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers/mock-k1-max/bed/confirm",
+      headers: { cookie: adminCookie },
+      payload: { mode: "remote_camera", confirmedTwice: true },
+    });
+
+    const snapshot = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers/mock-k1-max/camera/snapshot",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(snapshot.statusCode, 200);
+    assert.match(String(snapshot.headers["content-type"]), /^image\/svg\+xml/);
+    assert.match(snapshot.body, /LAPAM K1 Max/);
+
+    const mockAdapter = ctx.registry.getMockAdapter("mock-k1-max");
+    assert.ok(mockAdapter);
+    mockAdapter.simulateExternalPrint("usb-stick-print.gcode");
+
+    const k1After = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers/mock-k1-max",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(k1After.json().printer.profile.bedState, "occupied");
+    await mockAdapter.cancel();
+  });
+
+  it("enforces login rate limiting and requires session cookie on WebSocket", async () => {
+    // Dedicated instance with tight rate limit (2 req/min) to verify 429 deterministically
+    const tightDir = mkdtempSync(path.join(os.tmpdir(), "lapam-hub-rl-"));
+    const tightCtx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tightDir,
+        LAPAM_LOGIN_RATE_LIMIT_MAX: "2",
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "admin-password-123",
+      }),
+    );
+
+    try {
+      const r1 = await tightCtx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "wrong" },
+      });
+      const r2 = await tightCtx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "wrong" },
+      });
+      const r3 = await tightCtx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "wrong" },
+      });
+      assert.equal(r1.statusCode, 401);
+      assert.equal(r2.statusCode, 401);
+      assert.equal(r3.statusCode, 429);
+      assert.equal(r3.json().error.code, "RATE_LIMITED");
+
+      // Unauthenticated WS upgrade must be rejected with 401
+      const wsNoAuth = await tightCtx.app.inject({
+        method: "GET",
+        url: "/api/ws",
+      });
+      assert.equal(wsNoAuth.statusCode, 401);
+    } finally {
+      await tightCtx.close();
+      rmSync(tightDir, { recursive: true, force: true });
+    }
+  });
+});

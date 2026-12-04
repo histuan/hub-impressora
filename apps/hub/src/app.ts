@@ -1,0 +1,191 @@
+import fastifyCookie from "@fastify/cookie";
+import fastifyMultipart from "@fastify/multipart";
+import fastifyRateLimit from "@fastify/rate-limit";
+import fastifyWebsocket from "@fastify/websocket";
+import Fastify, { type FastifyInstance } from "fastify";
+import type { DatabaseSync } from "node:sqlite";
+import { ZodError } from "zod";
+import { AppError } from "@lapam/shared";
+import { AdapterRegistry } from "./adapters/registry.js";
+import { createAuthHooks } from "./auth/session.js";
+import type { HubConfig } from "./config.js";
+import { AuditRepository } from "./db/audit.repo.js";
+import { openDatabase } from "./db/database.js";
+import { JobsRepository } from "./db/jobs.repo.js";
+import { PrintersRepository } from "./db/printers.repo.js";
+import { SessionsRepository } from "./db/sessions.repo.js";
+import { UsersRepository } from "./db/users.repo.js";
+import { HubEventBus } from "./events/event-bus.js";
+import { registerAuthRoutes } from "./routes/auth.routes.js";
+import { registerCameraRoutes } from "./routes/cameras.routes.js";
+import { registerHealthRoutes } from "./routes/health.routes.js";
+import { registerJobRoutes } from "./routes/jobs.routes.js";
+import { registerPrinterRoutes } from "./routes/printers.routes.js";
+import { registerWsRoutes } from "./routes/ws.routes.js";
+import { AuthService } from "./services/auth.service.js";
+import { CameraProxyService } from "./services/camera-proxy.service.js";
+import { PrintService } from "./services/print.service.js";
+import { PrinterService } from "./services/printer.service.js";
+import { GcodeStore } from "./storage/gcode-store.js";
+
+export interface HubAppContext {
+  app: FastifyInstance;
+  db: DatabaseSync;
+  config: HubConfig;
+  registry: AdapterRegistry;
+  eventBus: HubEventBus;
+  services: {
+    auth: AuthService;
+    printers: PrinterService;
+    prints: PrintService;
+    cameras: CameraProxyService;
+  };
+  close: () => Promise<void>;
+}
+
+export async function createHubApp(
+  config: HubConfig,
+  options?: { logger?: boolean },
+): Promise<HubAppContext> {
+  const db = openDatabase(config.dbPath);
+
+  const usersRepo = new UsersRepository(db);
+  const sessionsRepo = new SessionsRepository(db);
+  const printersRepo = new PrintersRepository(db);
+  const jobsRepo = new JobsRepository(db);
+  const auditRepo = new AuditRepository(db);
+
+  const eventBus = new HubEventBus();
+  const gcodeStore = new GcodeStore(
+    config.gcodeStorageDir,
+    config.maxUploadBytes,
+  );
+
+  let printerService!: PrinterService;
+  let printService!: PrintService;
+
+  const registry = new AdapterRegistry({
+    onStatusChange: (status) => {
+      eventBus.emit({ type: "printer.status", status });
+    },
+    onJobCompleted: (printerId, jobId) => {
+      printService.handleAdapterJobCompleted(printerId, jobId);
+    },
+    onJobFailed: (printerId, jobId, reason) => {
+      printService.handleAdapterJobFailed(printerId, jobId, reason);
+    },
+    onExternalPrintDetected: (printerId, filename) => {
+      printerService.handleExternalPrintDetected(printerId, filename);
+    },
+  });
+
+  const authService = new AuthService(usersRepo, sessionsRepo, auditRepo, config);
+  printerService = new PrinterService(printersRepo, auditRepo, registry, eventBus);
+  printService = new PrintService(
+    db,
+    printersRepo,
+    jobsRepo,
+    auditRepo,
+    printerService,
+    registry,
+    gcodeStore,
+    eventBus,
+    config,
+  );
+  const cameraService = new CameraProxyService(printerService, registry, config);
+
+  await authService.bootstrapInitialAdminIfNeeded();
+  if (config.seedMockPrinters) {
+    printerService.seedDefaultMockPrintersIfEmpty();
+  }
+
+  const app = Fastify({
+    logger: options?.logger ?? false,
+    bodyLimit: 1024 * 1024,
+  });
+
+  await app.register(fastifyCookie);
+  await app.register(fastifyRateLimit, {
+    global: false,
+    errorResponseBuilder: () => new AppError("RATE_LIMITED", 429),
+  });
+  await app.register(fastifyMultipart, {
+    limits: {
+      files: 1,
+      fileSize: config.maxUploadBytes,
+    },
+  });
+  await app.register(fastifyWebsocket);
+
+  app.setErrorHandler((err, _request, reply) => {
+    if (err instanceof AppError) {
+      return reply.code(err.statusCode).send(err.toApiBody());
+    }
+    if (err instanceof ZodError) {
+      return reply.code(400).send({
+        error: {
+          code: "VALIDATION_ERROR",
+          details: { issues: err.issues },
+        },
+      });
+    }
+    const fastifyErr = err as { statusCode?: number; code?: string };
+    if (fastifyErr.code === "FST_REQ_FILE_TOO_LARGE") {
+      return reply.code(413).send({
+        error: { code: "GCODE_UPLOAD_TOO_LARGE" },
+      });
+    }
+    if (fastifyErr.statusCode === 429) {
+      return reply.code(429).send({
+        error: { code: "RATE_LIMITED" },
+      });
+    }
+    app.log.error(err);
+    return reply.code(500).send({
+      error: { code: "INTERNAL_ERROR" },
+    });
+  });
+
+  const { requireAuth, requireAdmin } = createAuthHooks(sessionsRepo);
+
+  await registerHealthRoutes(app);
+  await registerAuthRoutes(app, {
+    authService,
+    config,
+    requireAuth,
+    requireAdmin,
+  });
+  await registerPrinterRoutes(app, {
+    printerService,
+    printService,
+    requireAuth,
+    requireAdmin,
+  });
+  await registerJobRoutes(app, { printService, requireAuth });
+  await registerCameraRoutes(app, { cameraService, requireAuth });
+  await registerWsRoutes(app, { eventBus, requireAuth });
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await app.close();
+    await registry.disposeAll();
+    db.close();
+  };
+
+  return {
+    app,
+    db,
+    config,
+    registry,
+    eventBus,
+    services: {
+      auth: authService,
+      printers: printerService,
+      prints: printService,
+      cameras: cameraService,
+    },
+    close,
+  };
+}

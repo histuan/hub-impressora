@@ -1,0 +1,70 @@
+import type { BedState, ErrorCode } from "@lapam/shared";
+
+export interface BedStateSnapshot {
+  bedState: BedState;
+  bedConfirmedBy: string | null;
+  bedConfirmedAt: string | null;
+}
+
+export type BedCheckResult =
+  | { ok: true }
+  | { ok: false; code: Extract<ErrorCode, "BED_NOT_CONFIRMED" | "BED_CONFIRMATION_EXPIRED"> };
+
+export function evaluateBedForPrint(
+  snapshot: BedStateSnapshot,
+  nowMs: number,
+  confirmTtlHours: number,
+): BedCheckResult {
+  if (snapshot.bedState !== "clear_confirmed" || !snapshot.bedConfirmedAt) {
+    return { ok: false, code: "BED_NOT_CONFIRMED" };
+  }
+
+  const confirmedAtMs = Date.parse(snapshot.bedConfirmedAt);
+  if (!Number.isFinite(confirmedAtMs)) {
+    return { ok: false, code: "BED_NOT_CONFIRMED" };
+  }
+
+  const maxAgeMs = confirmTtlHours * 3600 * 1000;
+  if (nowMs - confirmedAtMs > maxAgeMs) {
+    return { ok: false, code: "BED_CONFIRMATION_EXPIRED" };
+  }
+
+  return { ok: true };
+}
+
+export function transitionToClearConfirmed(
+  confirmedBy: string,
+  nowIso: string,
+): BedStateSnapshot {
+  return {
+    bedState: "clear_confirmed",
+    bedConfirmedBy: confirmedBy,
+    bedConfirmedAt: nowIso,
+  };
+}
+
+export function transitionToPrinting(
+  previous: BedStateSnapshot,
+): BedStateSnapshot {
+  return {
+    bedState: "printing",
+    bedConfirmedBy: previous.bedConfirmedBy,
+    bedConfirmedAt: previous.bedConfirmedAt,
+  };
+}
+
+export function transitionToOccupied(): BedStateSnapshot {
+  return {
+    bedState: "occupied",
+    bedConfirmedBy: null,
+    bedConfirmedAt: null,
+  };
+}
+
+export function transitionToUnknown(): BedStateSnapshot {
+  return {
+    bedState: "unknown",
+    bedConfirmedBy: null,
+    bedConfirmedAt: null,
+  };
+}

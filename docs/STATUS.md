@@ -1,7 +1,7 @@
 # Status — LAPAM Print Hub
 
-**Current state:** **v0.2.0 (Phase 1)** — `@lapam/shared` contracts/schemas and `@lapam/gcode` streaming parser, PNG thumbnail extractor, and printer profile validator implemented and verified (22/22 tests passing).
-**Next step:** Phase 2 in [`PHASES.md`](./PHASES.md) (`apps/hub` Fastify backend, `node:sqlite` + migrations, `scrypt` auth, bed-state lock, `MockPrinterAdapter`, REST + WebSocket API).
+**Current state:** **v0.3.0 (Phase 2)** — `@lapam/hub` Fastify backend implemented with `node:sqlite` (WAL + migrations), `scrypt` + `HttpOnly` cookie auth, admin-only user management, bed-state lock + audit log, streaming G-code storage, mutex/`BEGIN IMMEDIATE` concurrency guard, `MockPrinterAdapter` (K1 Max + Ender-3 V2), authenticated camera proxy, and authenticated WebSocket stream (33/33 tests passing across all workspaces).
+**Next step:** Phase 3 in [`PHASES.md`](./PHASES.md) (`apps/web` React + Vite mobile-first dashboard in pt-BR, served statically by `apps/hub`).
 
 ---
 

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- `@lapam/hub`: Fastify 5 API server backed by Node 24 built-in `node:sqlite` (`WAL` + `synchronous=FULL` + numbered `001_init` migration) and isolated repositories (`users`, `sessions`, `printers`, `jobs`, `audit_log`).
+- Authentication and authorization: `node:crypto.scrypt` password hashing, `HttpOnly; SameSite=Lax` cookie sessions, login rate-limiting (`429 RATE_LIMITED`), admin bootstrap via env vars, and admin-only user provisioning (no public self-signup).
+- Physical safety core and services: pure `bed-state`, `print-guard`, and `queue-policy` modules; streaming `.gcode` upload storage (`GcodeStore`) with atomic temp writes; per-printer mutex + SQLite `BEGIN IMMEDIATE` transaction preventing concurrent print starts (`409 Conflict`).
+- `MockPrinterAdapter` simulating K1 Max and Ender-3 V2 heating/printing cycles, SVG camera snapshots, fault injection, and external print detection (auto-marking bed `occupied`).
+- Authenticated REST endpoints (`/api/auth/*`, `/api/users`, `/api/printers/*`, `/api/jobs`, `/api/printers/:id/camera/snapshot`) and authenticated WebSocket stream (`/api/ws`).
+- Unit and integration test suites (`11` hub tests) plus `.env.example` and `.gitattributes` (enforcing LF for Raspberry Pi scripts).
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

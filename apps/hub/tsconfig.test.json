@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "rootDir": "test",
+    "outDir": "dist-test"
+  },
+  "references": [
+    { "path": "." },
+    { "path": "../../packages/shared" },
+    { "path": "../../packages/gcode" }
+  ],
+  "include": ["test"]
+}
