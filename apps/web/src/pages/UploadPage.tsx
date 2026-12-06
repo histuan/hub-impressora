@@ -21,6 +21,8 @@ import {
   formatDuration,
   formatFileSize,
   formatRelativeDateTime,
+  resolveBedPlan,
+  selectPartBounds,
 } from "../core/formatters.js";
 import {
   canStartNewPrint,
@@ -36,7 +38,15 @@ export function UploadPage({
 }: {
   preselectPrinterId?: string | undefined;
 }) {
-  const { printers, jobs, upsertJob, showToast } = useHub();
+  const {
+    printers,
+    jobs,
+    initialDataLoaded,
+    dataError,
+    refreshAll,
+    upsertJob,
+    showToast,
+  } = useHub();
   const { navigate } = useRouter();
 
   const [selectedPrinterId, setSelectedPrinterId] = useState<string>(
@@ -62,6 +72,14 @@ export function UploadPage({
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const appliedPreselectRef = useRef<string | undefined>(undefined);
   const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Apply URL preselection once per distinct preselectPrinterId once printers are loaded
   useEffect(() => {
@@ -114,10 +132,16 @@ export function UploadPage({
     hubApi
       .validateGcode(selectedPrinterId, pickedFile, controller.signal)
       .then((res) => {
+        if (controller.signal.aborted) return;
         setValidationResult(res);
       })
       .catch((err) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setValidationResult(null);
         setValidationRequestError(
           err instanceof HubApiError
@@ -224,12 +248,14 @@ export function UploadPage({
           allowDuplicate,
         },
       );
+      if (!mountedRef.current) return;
       upsertJob(result.job);
       showToast(
         STRINGS.upload.startedToast(result.job.filename, targetPrinter.profile.name),
       );
       navigate({ name: "printer-detail", printerId: targetPrinter.profile.id });
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof HubApiError) {
         if (err.code === "GCODE_DUPLICATE_RECENT") {
           setDuplicateConflict(true);
@@ -246,7 +272,9 @@ export function UploadPage({
       }
     } finally {
       startingRef.current = false;
-      setStarting(false);
+      if (mountedRef.current) {
+        setStarting(false);
+      }
     }
   };
 
@@ -324,6 +352,24 @@ export function UploadPage({
     }
 
     if (printers.length === 0) {
+      if (!initialDataLoaded && dataError) {
+        return (
+          <div className="rep-empty" role="alert">
+            <h2>{STRINGS.dashboard.loadErrorTitle}</h2>
+            <p>
+              {STRINGS.dashboard.loadErrorDesc} ({dataError})
+            </p>
+            <button
+              type="button"
+              className="btn pri sm"
+              onClick={() => void refreshAll().catch(() => undefined)}
+            >
+              <Icon name="refresh" size="sm" />
+              {STRINGS.dashboard.retryBtn}
+            </button>
+          </div>
+        );
+      }
       return (
         <div className="rep-empty">
           <div className="add-ic">
@@ -349,8 +395,15 @@ export function UploadPage({
     const { validation } = validationResult;
     const { metadata, errors, warnings } = validation;
     const { profile, status } = targetPrinter;
+    const partBounds = selectPartBounds(metadata);
+    const bedPlan = resolveBedPlan(
+      metadata,
+      profile.bedX,
+      profile.bedY,
+      profile.bedZ,
+    );
     const fp = computeBedFootprint(
-      metadata.bounds,
+      partBounds,
       profile.bedX,
       profile.bedY,
       profile.bedZ,
@@ -502,7 +555,8 @@ export function UploadPage({
 
         <div className="rep-b">
           <BedFootprintSvg
-            bounds={metadata.bounds}
+            bounds={bedPlan.bounds}
+            mode={bedPlan.mode}
             bedX={profile.bedX}
             bedY={profile.bedY}
             bedZ={profile.bedZ}

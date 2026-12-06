@@ -51,6 +51,7 @@ interface HubContextValue {
   hideToast: () => void;
   login: (input: LoginInput) => Promise<void>;
   logout: () => Promise<void>;
+  invalidateSession: (expired?: boolean) => void;
   updateCurrentUser: (user: SessionUser) => void;
   refreshAll: () => Promise<void>;
   confirmBedClear: (printerId: string, input: ConfirmBedInput) => Promise<void>;
@@ -298,12 +299,13 @@ export function HubProvider({ children }: { children: ReactNode }) {
         void refreshAll().catch(() => undefined);
       },
       onAuthProbe: async () => {
+        const probeEpoch = authEpochRef.current;
         if (loggingOutRef.current) {
           return false;
         }
         try {
           const me = await hubApi.getMe();
-          if (loggingOutRef.current) {
+          if (loggingOutRef.current || probeEpoch !== authEpochRef.current) {
             return false;
           }
           if (!me) {
@@ -312,8 +314,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
           }
           return true;
         } catch {
-          // Network unreachable (e.g., Pi restarting) — keep retrying
-          return !loggingOutRef.current;
+          // Network unreachable (e.g., Pi restarting) — keep retrying only for the same session epoch
+          return !loggingOutRef.current && probeEpoch === authEpochRef.current;
         }
       },
     });
@@ -327,7 +329,11 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const login = useCallback(async (input: LoginInput) => {
     const loggedInUser = await hubApi.login(input);
     authEpochRef.current += 1;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
     hideToast();
+    setPrinters([]);
+    setJobs([]);
     setBootstrapError(null);
     setDataError(null);
     setSessionExpiredNotice(false);
@@ -355,8 +361,15 @@ export function HubProvider({ children }: { children: ReactNode }) {
     }
   }, [clearAuthenticatedState, showToast]);
 
+  const invalidateSession = useCallback(
+    (expired = false) => {
+      clearAuthenticatedState(expired);
+    },
+    [clearAuthenticatedState],
+  );
+
   const updateCurrentUser = useCallback((updated: SessionUser) => {
-    setUser(updated);
+    setUser((prev) => (prev && prev.id === updated.id ? updated : prev));
   }, []);
 
   const confirmBedClear = useCallback(
@@ -421,6 +434,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       hideToast,
       login,
       logout,
+      invalidateSession,
       updateCurrentUser,
       refreshAll,
       confirmBedClear,
@@ -448,6 +462,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       hideToast,
       login,
       logout,
+      invalidateSession,
       updateCurrentUser,
       refreshAll,
       confirmBedClear,

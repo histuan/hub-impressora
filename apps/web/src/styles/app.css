@@ -175,7 +175,7 @@ svg.i.xs {
   object-fit: cover;
   display: block;
   flex: none;
-  border: 1px solid rgba(18, 21, 26, 0.16);
+  border: 1px solid var(--ink-border-soft);
   background: var(--brand-logo-bg);
 }
 .brand-txt {
@@ -272,15 +272,15 @@ svg.i.xs {
   border-radius: 50%;
   background: var(--ok);
   flex: none;
-  box-shadow: 0 0 0 3px rgba(29, 102, 60, 0.16);
+  box-shadow: 0 0 0 3px var(--halo-ok);
 }
 .dot-online.warn {
   background: var(--accent-line);
-  box-shadow: 0 0 0 3px rgba(229, 179, 46, 0.24);
+  box-shadow: 0 0 0 3px var(--halo-warn);
 }
 .dot-online.err {
   background: var(--err);
-  box-shadow: 0 0 0 3px rgba(180, 35, 24, 0.16);
+  box-shadow: 0 0 0 3px var(--halo-err);
 }
 
 .user-chip {
@@ -309,6 +309,10 @@ svg.i.xs {
 .user-chip span {
   font-weight: 600;
   color: var(--text-primary);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .logout-btn {
   display: inline-flex;
@@ -494,7 +498,7 @@ main {
   gap: 2px;
   flex-wrap: wrap;
   max-width: 100%;
-  box-shadow: 0 1px 2px rgba(18, 21, 26, 0.03);
+  box-shadow: var(--shadow-xs);
 }
 .seg button {
   min-block-size: 34px;
@@ -526,7 +530,7 @@ main {
   color: var(--text-secondary);
 }
 .seg button[aria-pressed="true"] .cnt {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--on-ink-subtle);
   color: var(--text-on-ink);
 }
 
@@ -566,7 +570,7 @@ main {
 .btn.acc {
   background: var(--accent);
   color: var(--text-primary);
-  border-color: rgba(18, 21, 26, 0.16);
+  border-color: var(--ink-border-soft);
 }
 .btn.acc:hover {
   background: var(--accent-hover);
@@ -706,7 +710,7 @@ main {
 .field input:focus,
 .field select:focus {
   border-color: var(--text-primary);
-  box-shadow: 0 0 0 3px rgba(18, 21, 26, 0.08);
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 .field-hint {
   font-size: 0.75rem;
@@ -855,8 +859,8 @@ main {
   overflow: hidden;
   background: var(--cam-bg);
   aspect-ratio: 16 / 8.4;
-  border: 1px solid rgba(18, 21, 26, 0.18);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--cam-border);
+  box-shadow: inset 0 1px 0 var(--cam-top-sheen);
 }
 .cam.cam-clickable {
   cursor: zoom-in;
@@ -943,8 +947,8 @@ main {
   justify-content: center;
 }
 .cam-btn:hover {
-  background: rgba(28, 34, 42, 0.96);
-  border-color: rgba(255, 255, 255, 0.3);
+  background: var(--cam-overlay-hover);
+  border-color: var(--cam-overlay-border-hover);
 }
 .cam-btn:focus-visible {
   outline-color: var(--cam-overlay-text);
@@ -1056,13 +1060,13 @@ progress.lab-progress::-webkit-progress-bar {
 }
 progress.lab-progress::-webkit-progress-value {
   background: var(--progress-bar-fill);
-  box-shadow: inset 0 0 0 1px rgba(18, 21, 26, 0.28);
+  box-shadow: inset 0 0 0 1px var(--ink-border-med);
   border-radius: 3px;
   transition: inline-size 240ms var(--ease), background-color 180ms var(--ease);
 }
 progress.lab-progress::-moz-progress-bar {
   background: var(--progress-bar-fill);
-  box-shadow: inset 0 0 0 1px rgba(18, 21, 26, 0.28);
+  box-shadow: inset 0 0 0 1px var(--ink-border-med);
   border-radius: 3px;
   transition: inline-size 240ms var(--ease), background-color 180ms var(--ease);
 }
@@ -2067,7 +2071,7 @@ progress.lab-progress::-moz-progress-bar {
 }
 .search-box input:focus {
   border-color: var(--text-primary);
-  box-shadow: 0 0 0 3px rgba(18, 21, 26, 0.08);
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
 .table-wrap {
@@ -2315,7 +2319,7 @@ dialog.dlg {
   color: var(--text-primary);
   width: min(560px, calc(100vw - 24px));
   max-block-size: calc(100dvh - 32px);
-  box-shadow: 0 22px 52px rgba(18, 21, 26, 0.24);
+  box-shadow: var(--shadow-dialog);
 }
 dialog.dlg.cam-dlg {
   width: min(820px, calc(100vw - 24px));
@@ -2327,7 +2331,7 @@ dialog.dlg:modal {
 dialog.dlg::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background: rgba(18, 21, 26, 0.56);
+  background: var(--backdrop-scrim);
 }
 dialog.dlg[open] {
   display: flex;
@@ -2562,6 +2566,19 @@ dialog.dlg > form {
    ========================================================================== */
 .bnav {
   display: none;
+}
+
+@media (max-width: 1120px) {
+  .top-in {
+    gap: var(--s-3);
+    padding: 0 var(--s-4);
+  }
+  .nav-link {
+    padding: 0 9px;
+  }
+  .user-chip span {
+    max-width: 132px;
+  }
 }
 
 @media (max-width: 1020px) {

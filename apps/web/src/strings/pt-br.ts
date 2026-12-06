@@ -262,6 +262,7 @@ export const STRINGS = {
     specMaterial: "Material",
     specTemps: "Temperaturas",
     bedOccupancy: "Ocupação na mesa",
+    bedTravelOverflow: "Percurso da cabeça na mesa",
     bedBoundsUnavailable: "Coordenadas X/Y não encontradas no arquivo",
     bedClearance: (mx: number, my: number) => `Folga: ${mx} mm em X · ${my} mm em Y`,
     bedOverflow: (ox: number, oy: number) => {
@@ -269,6 +270,12 @@ export const STRINGS = {
       if (ox > 0) parts.push(`+${ox} mm em X`);
       if (oy > 0) parts.push(`+${oy} mm em Y`);
       return `Ultrapassa ${parts.join(" e ")}`;
+    },
+    bedTravelOverflowDetail: (ox: number, oy: number) => {
+      const parts: string[] = [];
+      if (ox > 0) parts.push(`+${ox} mm em X`);
+      if (oy > 0) parts.push(`+${oy} mm em Y`);
+      return `Percurso excede a mesa em ${parts.join(" e ")}`;
     },
     badgeBlocked: "Bloqueado",
     badgeWarnings: "Requer confirmação",

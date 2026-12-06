@@ -1,6 +1,8 @@
 import type { GcodeMetadata, GcodeThumbnail, SlicerType } from "@lapam/shared";
 
 const END_COMMENT_RE = /^;\s*(EXECUTABLE_BLOCK_END|End of Gcode)/i;
+const LAYER_START_COMMENT_RE = /^;\s*(LAYER\s*:\s*-?\d+|LAYER_CHANGE)\b/i;
+const END_SECTION_COMMENT_RE = /^;\s*(END_GCODE|EXECUTABLE_BLOCK_END|End of Gcode)\b/i;
 const END_COMMAND_NAMES = new Set([
   "M84",
   "M18",
@@ -46,6 +48,48 @@ interface ParsedParam {
   value: number;
 }
 
+class BoundsTracker {
+  minX: number | null = null;
+  maxX: number | null = null;
+  minY: number | null = null;
+  maxY: number | null = null;
+  minZ: number | null = null;
+  maxZ: number | null = null;
+
+  record(axis: "X" | "Y" | "Z", value: number): void {
+    if (axis === "X") {
+      this.minX = this.minX === null ? value : Math.min(this.minX, value);
+      this.maxX = this.maxX === null ? value : Math.max(this.maxX, value);
+    } else if (axis === "Y") {
+      this.minY = this.minY === null ? value : Math.min(this.minY, value);
+      this.maxY = this.maxY === null ? value : Math.max(this.maxY, value);
+    } else {
+      this.minZ = this.minZ === null ? value : Math.min(this.minZ, value);
+      this.maxZ = this.maxZ === null ? value : Math.max(this.maxZ, value);
+    }
+  }
+
+  hasXY(): boolean {
+    return (
+      this.minX !== null &&
+      this.maxX !== null &&
+      this.minY !== null &&
+      this.maxY !== null
+    );
+  }
+
+  toGcodeBounds() {
+    return {
+      minX: this.minX,
+      maxX: this.maxX,
+      minY: this.minY,
+      maxY: this.maxY,
+      minZ: this.minZ,
+      maxZ: this.maxZ,
+    };
+  }
+}
+
 export class MetadataAccumulator {
   private slicer: SlicerType = "unknown";
   private printerModel: string | null = null;
@@ -58,17 +102,18 @@ export class MetadataAccumulator {
   private maxNozzleTemp: number | null = null;
   private maxBedTemp: number | null = null;
 
-  private minX: number | null = null;
-  private maxX: number | null = null;
-  private minY: number | null = null;
-  private maxY: number | null = null;
-  private minZ: number | null = null;
-  private maxZ: number | null = null;
+  private readonly machineBounds = new BoundsTracker();
+  private readonly extrusionBounds = new BoundsTracker();
+  private readonly layerExtrusionBounds = new BoundsTracker();
 
   private positioningMode: "absolute" | "relative" = "absolute";
+  private extrusionMode: "absolute" | "relative" = "absolute";
+  private explicitExtrusionMode = false;
+  private inPrintLayers = false;
   private posX: number | null = null;
   private posY: number | null = null;
   private posZ: number | null = null;
+  private posE: number | null = null;
   private offsetX = 0;
   private offsetY = 0;
   private offsetZ = 0;
@@ -208,6 +253,10 @@ export class MetadataAccumulator {
   }
 
   build(thumbnail: GcodeThumbnail | null): GcodeMetadata {
+    const printBounds = this.layerExtrusionBounds.hasXY()
+      ? this.layerExtrusionBounds.toGcodeBounds()
+      : this.extrusionBounds.toGcodeBounds();
+
     return {
       slicer: this.slicer,
       printerModel: this.printerModel,
@@ -219,14 +268,8 @@ export class MetadataAccumulator {
       declaredBedZ: this.declaredBedZ,
       maxNozzleTemp: this.maxNozzleTemp,
       maxBedTemp: this.maxBedTemp,
-      bounds: {
-        minX: this.minX,
-        maxX: this.maxX,
-        minY: this.minY,
-        maxY: this.maxY,
-        minZ: this.minZ,
-        maxZ: this.maxZ,
-      },
+      bounds: this.machineBounds.toGcodeBounds(),
+      printBounds,
       commandLines: this.commandLines,
       movementCommands: this.movementCommands,
       totalLines: this.totalLines,
@@ -245,6 +288,11 @@ export class MetadataAccumulator {
   private parseComment(comment: string): void {
     if (END_COMMENT_RE.test(comment)) {
       this.markEndIfAfterMovement();
+    }
+    if (END_SECTION_COMMENT_RE.test(comment)) {
+      this.inPrintLayers = false;
+    } else if (LAYER_START_COMMENT_RE.test(comment)) {
+      this.inPrintLayers = true;
     }
 
     if (this.slicer === "unknown") {
@@ -397,14 +445,29 @@ export class MetadataAccumulator {
 
       if (END_COMMAND_NAMES.has(cmd)) {
         this.markEndIfAfterMovement();
+        this.inPrintLayers = false;
       }
 
       switch (cmd) {
         case "G90":
           this.positioningMode = "absolute";
+          if (!this.explicitExtrusionMode) {
+            this.extrusionMode = "absolute";
+          }
           return;
         case "G91":
           this.positioningMode = "relative";
+          if (!this.explicitExtrusionMode) {
+            this.extrusionMode = "relative";
+          }
+          return;
+        case "M82":
+          this.extrusionMode = "absolute";
+          this.explicitExtrusionMode = true;
+          return;
+        case "M83":
+          this.extrusionMode = "relative";
+          this.explicitExtrusionMode = true;
           return;
         case "G28":
           this.handleHome(stdMatch[3] ?? "");
@@ -449,6 +512,7 @@ export class MetadataAccumulator {
 
     if (END_COMMAND_NAMES.has(macroName)) {
       this.markEndIfAfterMovement();
+      this.inPrintLayers = false;
     }
 
     switch (macroName) {
@@ -499,6 +563,7 @@ export class MetadataAccumulator {
       this.posY = 0;
       this.offsetZ = (this.posZ ?? 0) + this.offsetZ;
       this.posZ = 0;
+      this.posE = 0;
       return;
     }
 
@@ -515,6 +580,8 @@ export class MetadataAccumulator {
         const physical = (this.posZ ?? 0) + this.offsetZ;
         this.offsetZ = physical - param.value;
         this.posZ = param.value;
+      } else if (param.letter === "E") {
+        this.posE = param.value;
       }
     }
   }
@@ -522,17 +589,24 @@ export class MetadataAccumulator {
   private handleMove(params: ParsedParam[], arcDir: "cw" | "ccw" | null): void {
     this.movementCommands += 1;
 
+    const hadPosX = this.posX !== null;
+    const hadPosY = this.posY !== null;
+    const hadPosZ = this.posZ !== null;
     const startPhysX = (this.posX ?? 0) + this.offsetX;
     const startPhysY = (this.posY ?? 0) + this.offsetY;
+    const startPhysZ = (this.posZ ?? 0) + this.offsetZ;
 
-    let hasExtrusion = false;
+    let extrudeParam: number | null = null;
+    let movedX = false;
+    let movedY = false;
+    let movedZ = false;
     let arcI: number | null = null;
     let arcJ: number | null = null;
     let arcR: number | null = null;
 
     for (const param of params) {
       if (param.letter === "E") {
-        hasExtrusion = true;
+        extrudeParam = param.value;
       } else if (param.letter === "I") {
         arcI = param.value;
       } else if (param.letter === "J") {
@@ -540,6 +614,7 @@ export class MetadataAccumulator {
       } else if (param.letter === "R") {
         arcR = param.value;
       } else if (param.letter === "X") {
+        movedX = true;
         const nextLogical =
           this.positioningMode === "absolute"
             ? param.value
@@ -547,6 +622,7 @@ export class MetadataAccumulator {
         this.posX = nextLogical;
         this.recordAxisBound("X", nextLogical + this.offsetX);
       } else if (param.letter === "Y") {
+        movedY = true;
         const nextLogical =
           this.positioningMode === "absolute"
             ? param.value
@@ -554,6 +630,7 @@ export class MetadataAccumulator {
         this.posY = nextLogical;
         this.recordAxisBound("Y", nextLogical + this.offsetY);
       } else if (param.letter === "Z") {
+        movedZ = true;
         const nextLogical =
           this.positioningMode === "absolute"
             ? param.value
@@ -563,9 +640,50 @@ export class MetadataAccumulator {
       }
     }
 
+    let deltaE = 0;
+    if (extrudeParam !== null) {
+      if (this.extrusionMode === "relative") {
+        deltaE = extrudeParam;
+        this.posE = (this.posE ?? 0) + extrudeParam;
+      } else {
+        deltaE = extrudeParam - (this.posE ?? 0);
+        this.posE = extrudeParam;
+      }
+    }
+
+    const endPhysX = (this.posX ?? 0) + this.offsetX;
+    const endPhysY = (this.posY ?? 0) + this.offsetY;
+    const endPhysZ = (this.posZ ?? 0) + this.offsetZ;
+
+    const changedXY =
+      (movedX && (!hadPosX || Math.abs(endPhysX - startPhysX) > 1e-6)) ||
+      (movedY && (!hadPosY || Math.abs(endPhysY - startPhysY) > 1e-6)) ||
+      arcDir !== null;
+    const changedZ = movedZ && (!hadPosZ || Math.abs(endPhysZ - startPhysZ) > 1e-6);
+    const isExtrudingMove = deltaE > 1e-6 && (changedXY || changedZ);
+
+    if (isExtrudingMove) {
+      if (hadPosX) {
+        this.recordPrintBound("X", startPhysX);
+      }
+      if (this.posX !== null) {
+        this.recordPrintBound("X", endPhysX);
+      }
+      if (hadPosY) {
+        this.recordPrintBound("Y", startPhysY);
+      }
+      if (this.posY !== null) {
+        this.recordPrintBound("Y", endPhysY);
+      }
+      if (hadPosZ && changedZ) {
+        this.recordPrintBound("Z", startPhysZ);
+      }
+      if (this.posZ !== null) {
+        this.recordPrintBound("Z", endPhysZ);
+      }
+    }
+
     if (arcDir !== null) {
-      const endPhysX = (this.posX ?? 0) + this.offsetX;
-      const endPhysY = (this.posY ?? 0) + this.offsetY;
       if (arcI !== null || arcJ !== null) {
         this.recordArcExtrema(
           startPhysX,
@@ -575,6 +693,7 @@ export class MetadataAccumulator {
           arcI ?? 0,
           arcJ ?? 0,
           arcDir,
+          isExtrudingMove,
         );
       } else if (arcR !== null && arcR !== 0) {
         const centerOffset = resolveArcCenterFromRadius(
@@ -594,6 +713,7 @@ export class MetadataAccumulator {
             centerOffset.i,
             centerOffset.j,
             arcDir,
+            isExtrudingMove,
           );
         }
       }
@@ -602,7 +722,7 @@ export class MetadataAccumulator {
     // If real extrusion resumes (or many moves happen) after an earlier cooldown,
     // reset hasEndCommand so mid-file cooldowns cannot mask a truncated print.
     if (this.hasEndCommand) {
-      if (hasExtrusion) {
+      if (deltaE > 1e-6) {
         this.hasEndCommand = false;
         this.nonExtrudingMovesSinceEnd = 0;
       } else {
@@ -622,6 +742,7 @@ export class MetadataAccumulator {
     i: number,
     j: number,
     dir: "cw" | "ccw",
+    isExtruding: boolean,
   ): void {
     const cx = startX + i;
     const cy = startY + j;
@@ -646,20 +767,22 @@ export class MetadataAccumulator {
       if (isFullCircle || angleOnArc(point.angle, startAngle, endAngle, dir)) {
         this.recordAxisBound("X", point.x);
         this.recordAxisBound("Y", point.y);
+        if (isExtruding) {
+          this.recordPrintBound("X", point.x);
+          this.recordPrintBound("Y", point.y);
+        }
       }
     }
   }
 
   private recordAxisBound(axis: "X" | "Y" | "Z", physicalValue: number): void {
-    if (axis === "X") {
-      this.minX = this.minX === null ? physicalValue : Math.min(this.minX, physicalValue);
-      this.maxX = this.maxX === null ? physicalValue : Math.max(this.maxX, physicalValue);
-    } else if (axis === "Y") {
-      this.minY = this.minY === null ? physicalValue : Math.min(this.minY, physicalValue);
-      this.maxY = this.maxY === null ? physicalValue : Math.max(this.maxY, physicalValue);
-    } else {
-      this.minZ = this.minZ === null ? physicalValue : Math.min(this.minZ, physicalValue);
-      this.maxZ = this.maxZ === null ? physicalValue : Math.max(this.maxZ, physicalValue);
+    this.machineBounds.record(axis, physicalValue);
+  }
+
+  private recordPrintBound(axis: "X" | "Y" | "Z", physicalValue: number): void {
+    this.extrusionBounds.record(axis, physicalValue);
+    if (this.inPrintLayers) {
+      this.layerExtrusionBounds.record(axis, physicalValue);
     }
   }
 

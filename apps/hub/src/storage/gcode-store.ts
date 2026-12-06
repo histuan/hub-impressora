@@ -154,7 +154,6 @@ export class GcodeStore {
         const remaining = this.decrementShaRef(sha);
         if (
           releaseOpts?.cleanupIfOrphan &&
-          createdNewFile &&
           remaining === 0 &&
           !(releaseOpts.isReferencedInDb?.() ?? false)
         ) {

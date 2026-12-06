@@ -42,7 +42,10 @@ export class CameraProxyService {
     private readonly config: HubConfig,
   ) {}
 
-  async getSnapshot(printerId: string): Promise<CameraSnapshot> {
+  async getSnapshot(
+    printerId: string,
+    signal?: AbortSignal,
+  ): Promise<CameraSnapshot> {
     const profile = this.printerService.requirePrinter(printerId);
     let snapshotUrl: string | null = profile.cameraUrl;
 
@@ -66,10 +69,15 @@ export class CameraProxyService {
     }
 
     const target = await validateCameraUpstreamUrl(snapshotUrl);
+    if (signal?.aborted) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "Camera request aborted",
+      });
+    }
     const releaseSlot = this.acquireStreamSlot(printerId);
 
     try {
-      return await fetchPinnedCameraSnapshot(target);
+      return await fetchPinnedCameraSnapshot(target, signal);
     } catch (err) {
       if (err instanceof AppError) {
         throw err;
@@ -184,17 +192,60 @@ export async function validateCameraUpstreamUrl(
  */
 function fetchPinnedCameraSnapshot(
   target: ValidatedCameraTarget,
+  signal?: AbortSignal,
 ): Promise<CameraSnapshot> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(
+        new AppError("ADAPTER_ERROR", 502, {
+          reason: "Camera request aborted",
+        }),
+      );
+      return;
+    }
+
     const client = target.url.protocol === "https:" ? https : http;
     let settled = false;
+    let req: http.ClientRequest | null = null;
+
+    const cleanup = () => {
+      clearTimeout(deadlineTimer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
     };
 
-    const req = client.request(
+    const onAbort = () => {
+      req?.destroy();
+      fail(
+        new AppError("ADAPTER_ERROR", 502, {
+          reason: "Camera request aborted",
+        }),
+      );
+    };
+
+    const deadlineTimer = setTimeout(() => {
+      req?.destroy();
+      fail(
+        new AppError("ADAPTER_ERROR", 502, {
+          reason: "Camera upstream timed out",
+        }),
+      );
+    }, CAMERA_TIMEOUT_MS);
+    deadlineTimer.unref();
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req = client.request(
       target.url,
       {
         method: "GET",
@@ -280,6 +331,7 @@ function fetchPinnedCameraSnapshot(
         res.on("end", () => {
           if (settled) return;
           settled = true;
+          cleanup();
           resolve({
             contentType: mimeType,
             body: Buffer.concat(chunks, total),
@@ -297,7 +349,7 @@ function fetchPinnedCameraSnapshot(
     );
 
     req.on("timeout", () => {
-      req.destroy();
+      req?.destroy();
       fail(
         new AppError("ADAPTER_ERROR", 502, {
           reason: "Camera upstream timed out",

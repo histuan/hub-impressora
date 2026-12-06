@@ -1,4 +1,4 @@
-import type { GcodeBounds } from "@lapam/shared";
+import type { GcodeBounds, GcodeMetadata } from "@lapam/shared";
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
@@ -96,6 +96,64 @@ export interface BedFootprint {
   overflowY: number;
 }
 
+export function hasXYBounds(bounds: GcodeBounds | null | undefined): bounds is GcodeBounds {
+  return Boolean(
+    bounds &&
+      bounds.minX !== null &&
+      bounds.maxX !== null &&
+      bounds.minY !== null &&
+      bounds.maxY !== null,
+  );
+}
+
+/**
+ * Returns the extruded part bounds when available (excluding travel/park moves),
+ * falling back to full machine bounds if no extrusion bounds exist.
+ */
+export function selectPartBounds(
+  metadata: Pick<GcodeMetadata, "bounds" | "printBounds">,
+): GcodeBounds {
+  return hasXYBounds(metadata.printBounds) ? metadata.printBounds : metadata.bounds;
+}
+
+export interface ResolvedBedPlan {
+  bounds: GcodeBounds;
+  mode: "part" | "machine_overflow";
+}
+
+/**
+ * Resolves the bounds to draw on the bed occupancy map together with whether it
+ * represents the extruded part or the full machine travel envelope (when a
+ * non-extruding move such as prime line / END_GCODE park overflows the bed).
+ */
+export function resolveBedPlan(
+  metadata: Pick<GcodeMetadata, "bounds" | "printBounds">,
+  bedX: number,
+  bedY: number,
+  bedZ: number,
+): ResolvedBedPlan {
+  if (!hasXYBounds(metadata.printBounds)) {
+    return { bounds: metadata.bounds, mode: "part" };
+  }
+  const machineFp = computeBedFootprint(metadata.bounds, bedX, bedY, bedZ);
+  const partFp = computeBedFootprint(metadata.printBounds, bedX, bedY, bedZ);
+  const partFitsXY = partFp.fitsX && partFp.fitsY;
+  const machineFitsXY = machineFp.fitsX && machineFp.fitsY;
+  if (partFitsXY && !machineFitsXY) {
+    return { bounds: metadata.bounds, mode: "machine_overflow" };
+  }
+  return { bounds: metadata.printBounds, mode: "part" };
+}
+
+export function selectBedPlanBounds(
+  metadata: Pick<GcodeMetadata, "bounds" | "printBounds">,
+  bedX: number,
+  bedY: number,
+  bedZ: number,
+): GcodeBounds {
+  return resolveBedPlan(metadata, bedX, bedY, bedZ).bounds;
+}
+
 export function computeBedFootprint(
   bounds: GcodeBounds,
   bedX: number,
@@ -122,7 +180,9 @@ export function computeBedFootprint(
   const overflowY = hasXY ? Math.max(0, Math.round(Math.max(maxY - bedY, -minY))) : 0;
   const fitsX = !hasXY || (minX >= -2 && maxX <= bedX + 2);
   const fitsY = !hasXY || (minY >= -2 && maxY <= bedY + 2);
-  const fitsZ = bounds.maxZ === null || maxZ <= bedZ + 1;
+  const fitsZ =
+    (bounds.minZ === null || bounds.minZ >= -1) &&
+    (bounds.maxZ === null || maxZ <= bedZ + 1);
 
   const marginX = hasXY ? Math.max(0, Math.round(bedX - widthMm)) : bedX;
   const marginY = hasXY ? Math.max(0, Math.round(bedY - depthMm)) : bedY;

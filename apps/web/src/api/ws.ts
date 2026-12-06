@@ -16,6 +16,7 @@ export class HubSocketClient {
   private attempt = 0;
   private hasConnectedOnce = false;
   private openedCurrent = false;
+  private acceptedCurrent = false;
   private disposed = false;
 
   constructor(private readonly callbacks: HubSocketCallbacks) {}
@@ -24,6 +25,7 @@ export class HubSocketClient {
     if (this.disposed) return;
     this.clearTimer();
     this.openedCurrent = false;
+    this.acceptedCurrent = false;
     this.callbacks.onStateChange(
       this.hasConnectedOnce ? "reconnecting" : "connecting",
     );
@@ -36,20 +38,23 @@ export class HubSocketClient {
     ws.addEventListener("open", () => {
       if (this.disposed || this.ws !== ws) return;
       this.openedCurrent = true;
-      const reconnected = this.hasConnectedOnce;
-      this.hasConnectedOnce = true;
-      this.attempt = 0;
-      this.callbacks.onStateChange("connected");
-      if (reconnected) {
-        this.callbacks.onReconnect?.();
-      }
     });
 
     ws.addEventListener("message", (msg) => {
-      if (this.disposed || typeof msg.data !== "string") return;
+      if (this.disposed || this.ws !== ws || typeof msg.data !== "string") return;
       try {
         const parsed = HubEventSchema.safeParse(JSON.parse(msg.data));
         if (parsed.success) {
+          if (!this.acceptedCurrent) {
+            this.acceptedCurrent = true;
+            const reconnected = this.hasConnectedOnce;
+            this.hasConnectedOnce = true;
+            this.attempt = 0;
+            this.callbacks.onStateChange("connected");
+            if (reconnected) {
+              this.callbacks.onReconnect?.();
+            }
+          }
           this.callbacks.onEvent(parsed.data);
         }
       } catch {
@@ -66,6 +71,11 @@ export class HubSocketClient {
         if (this.callbacks.onAuthProbe) {
           void this.callbacks.onAuthProbe();
         }
+        return;
+      }
+      // Connection cap exceeded (4429): keep exponential backoff without hammering /api/auth/me
+      if (ev.code === 4429) {
+        this.scheduleReconnect();
         return;
       }
       if (!this.openedCurrent && this.callbacks.onAuthProbe) {

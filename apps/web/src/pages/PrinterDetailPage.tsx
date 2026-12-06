@@ -38,6 +38,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
   const [actionPending, setActionPending] = useState(false);
   const [cancelArmed, setCancelArmed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const armTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const actionPendingRef = useRef(false);
@@ -46,6 +47,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
   const printerIndex = printers.findIndex((p) => p.profile.id === printerId);
   const printer = printerIndex >= 0 ? printers[printerIndex] : undefined;
   const bayIndex = String(Math.max(1, printerIndex + 1)).padStart(2, "0");
+  const printerBusy = printer ? isPrinterBusy(printer.status) : false;
 
   const printerJobs = useMemo(
     () => jobs.filter((j) => j.printerId === printerId).slice(0, 12),
@@ -64,16 +66,49 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
       );
       if (!controller.signal.aborted) {
         setAuditEntries(entries);
+        setAuditError(null);
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      // Handled silently or by global 401 handler
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (err instanceof HubApiError && err.statusCode === 401) {
+        return;
+      }
+      setAuditError(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+      );
     }
   }, [printerId]);
 
   useEffect(() => {
     setAuditEntries([]);
+    setAuditError(null);
+    setCancelArmed(false);
+    setBedModalOpen(false);
+    setCopied(false);
+    if (armTimerRef.current !== null) {
+      window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+    }
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
   }, [printerId]);
+
+  useEffect(() => {
+    if (!printerBusy && cancelArmed) {
+      setCancelArmed(false);
+      if (armTimerRef.current !== null) {
+        window.clearTimeout(armTimerRef.current);
+        armTimerRef.current = null;
+      }
+    }
+  }, [printerBusy, cancelArmed]);
 
   useEffect(() => {
     void loadAudit();
@@ -560,7 +595,20 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
 
         <div className="card detail-section">
           <h2>{STRINGS.printerDetail.auditTitle}</h2>
-          {auditEntries.length === 0 ? (
+          {auditError ? (
+            <div className="alert-box err" role="alert">
+              <Icon name="alert" size="sm" />
+              <span>{auditError}</span>
+              <button
+                type="button"
+                className="btn sec sm"
+                onClick={() => void loadAudit()}
+              >
+                <Icon name="refresh" size="sm" />
+                {STRINGS.dashboard.retryBtn}
+              </button>
+            </div>
+          ) : auditEntries.length === 0 ? (
             <p className="muted" style={{ margin: 0, fontSize: "0.84375rem" }}>
               {STRINGS.printerDetail.auditEmpty}
             </p>

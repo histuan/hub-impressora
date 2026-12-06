@@ -6,6 +6,8 @@ import {
   formatDuration,
   formatFileSize,
   getInitials,
+  resolveBedPlan,
+  selectPartBounds,
 } from "../src/core/formatters.js";
 import {
   canStartNewPrint,
@@ -115,6 +117,45 @@ describe("@lapam/web pure core and pt-BR strings", () => {
     assert.equal(overflow.fits, false);
     assert.equal(overflow.fitsX, false);
     assert.equal(overflow.overflowX, 52);
+
+    // Part dimensions prefer extruded printBounds over END_GCODE park bounds
+    const withPark = {
+      bounds: { minX: 10, maxX: 165.3, minY: 139.9, maxY: 290, minZ: 0.3, maxZ: 57.1 },
+      printBounds: { minX: 134.7, maxX: 165.3, minY: 139.9, maxY: 160.1, minZ: 0.3, maxZ: 47.1 },
+    };
+    const partFp = computeBedFootprint(selectPartBounds(withPark), 300, 300, 300);
+    assert.equal(partFp.widthMm, 31);
+    assert.equal(partFp.depthMm, 20);
+    assert.equal(partFp.heightMm, 47);
+
+    // On a 300x300 bed, plan shows the centered 31x20 part
+    const k1Plan = resolveBedPlan(withPark, 300, 300, 300);
+    assert.equal(k1Plan.mode, "part");
+    assert.deepEqual(k1Plan.bounds, withPark.printBounds);
+
+    // On a 220x220 bed where the END_GCODE park (Y=290) overflows, plan exposes the machine travel overflow explicitly
+    const enderPlan = resolveBedPlan(withPark, 220, 220, 250);
+    assert.equal(enderPlan.mode, "machine_overflow");
+    assert.deepEqual(enderPlan.bounds, withPark.bounds);
+
+    // Z-only overflow in END_GCODE must keep 2D XY bed plan in "part" mode (never contradict XY clearance)
+    const zOnlyOverflow = {
+      bounds: { minX: 10, maxX: 165.3, minY: 139.9, maxY: 200, minZ: 0.3, maxZ: 320 },
+      printBounds: { minX: 134.7, maxX: 165.3, minY: 139.9, maxY: 160.1, minZ: 0.3, maxZ: 47.1 },
+    };
+    const zPlan = resolveBedPlan(zOnlyOverflow, 300, 300, 300);
+    assert.equal(zPlan.mode, "part");
+    assert.deepEqual(zPlan.bounds, zOnlyOverflow.printBounds);
+
+    // Negative minZ below -1mm tolerance must mark fitsZ/fits false (matching backend validator)
+    const negZ = computeBedFootprint(
+      { minX: 50, maxX: 100, minY: 50, maxY: 100, minZ: -5, maxZ: 10 },
+      220,
+      220,
+      250,
+    );
+    assert.equal(negZ.fitsZ, false);
+    assert.equal(negZ.fits, false);
   });
 
   it("derives printer card visual state, filters, and print readiness", () => {

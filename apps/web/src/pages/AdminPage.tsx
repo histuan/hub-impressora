@@ -134,12 +134,16 @@ export function AdminPage() {
   const {
     user: currentUser,
     printers,
+    initialDataLoaded,
+    dataError,
     refreshAll,
+    invalidateSession,
     updateCurrentUser,
     showToast,
   } = useHub();
   const [users, setUsers] = useState<SessionUser[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const usersAbortRef = useRef<AbortController | null>(null);
 
   // Printer dialog state
   const [printerModalMode, setPrinterModalMode] = useState<"closed" | "create" | "edit">("closed");
@@ -166,21 +170,37 @@ export function AdminPage() {
 
   const loadUsers = useCallback(async () => {
     if (currentUser?.role !== "admin") return;
+    usersAbortRef.current?.abort();
+    const controller = new AbortController();
+    usersAbortRef.current = controller;
     setLoadingUsers(true);
     try {
-      const list = await hubApi.listUsers();
-      setUsers(list);
+      const list = await hubApi.listUsers(controller.signal);
+      if (!controller.signal.aborted) {
+        setUsers(list);
+      }
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       if (err instanceof HubApiError && err.statusCode !== 401) {
         showToast(err.userMessage, "err");
       }
     } finally {
-      setLoadingUsers(false);
+      if (!controller.signal.aborted) {
+        setLoadingUsers(false);
+      }
     }
   }, [currentUser?.role, showToast]);
 
   useEffect(() => {
     void loadUsers();
+    return () => {
+      usersAbortRef.current?.abort();
+    };
   }, [loadUsers]);
 
   if (currentUser?.role !== "admin") {
@@ -245,10 +265,16 @@ export function AdminPage() {
           : payloadBase;
         await hubApi.updatePrinter(editingPrinterId, patch);
       }
-      await refreshAll();
       showToast(STRINGS.admin.printerSavedToast(payloadBase.name));
       setPrinterModalMode("closed");
       setEditingPrinterSnapshot(null);
+      try {
+        await refreshAll();
+      } catch (refreshErr) {
+        if (refreshErr instanceof HubApiError && refreshErr.statusCode !== 401) {
+          showToast(refreshErr.userMessage, "err");
+        }
+      }
     } catch (err) {
       setPrinterError(
         err instanceof HubApiError ? err.userMessage : STRINGS.errors.VALIDATION_ERROR,
@@ -266,9 +292,16 @@ export function AdminPage() {
     setDeleteError(null);
     try {
       await hubApi.deletePrinter(deletingPrinter.id);
-      await refreshAll();
-      showToast(STRINGS.admin.printerDeletedToast(deletingPrinter.name));
+      const deletedName = deletingPrinter.name;
       setDeletingPrinter(null);
+      showToast(STRINGS.admin.printerDeletedToast(deletedName));
+      try {
+        await refreshAll();
+      } catch (refreshErr) {
+        if (refreshErr instanceof HubApiError && refreshErr.statusCode !== 401) {
+          showToast(refreshErr.userMessage, "err");
+        }
+      }
     } catch (err) {
       setDeleteError(
         err instanceof HubApiError ? err.userMessage : STRINGS.errors.INTERNAL_ERROR,
@@ -326,15 +359,19 @@ export function AdminPage() {
           active: userForm.active,
           ...(userForm.password ? { password: userForm.password } : {}),
         });
+        setUserModalMode("closed");
+        if (changedOwnPassword) {
+          // Server revoked all sessions for this user; tear down authenticated UI cleanly.
+          invalidateSession(false);
+          return;
+        }
         if (updatedUser.id === currentUser.id) {
           updateCurrentUser(updatedUser);
         }
         showToast(STRINGS.admin.userSavedToast(editingUser.username));
       }
       setUserModalMode("closed");
-      if (!changedOwnPassword) {
-        await loadUsers();
-      }
+      await loadUsers();
     } catch (err) {
       setUserError(
         err instanceof HubApiError ? err.userMessage : STRINGS.errors.VALIDATION_ERROR,
@@ -386,7 +423,26 @@ export function AdminPage() {
                 </tr>
               </thead>
               <tbody>
-                {printers.length === 0 ? (
+                {!initialDataLoaded && dataError ? (
+                  <tr className="empty-row">
+                    <td colSpan={5} className="empty-cell" role="alert">
+                      <div className="empty-cell-title">
+                        {STRINGS.dashboard.loadErrorTitle}
+                      </div>
+                      <div className="muted empty-cell-sub">
+                        {STRINGS.dashboard.loadErrorDesc} ({dataError})
+                      </div>
+                      <button
+                        type="button"
+                        className="btn pri sm"
+                        onClick={() => void refreshAll().catch(() => undefined)}
+                      >
+                        <Icon name="refresh" size="sm" />
+                        {STRINGS.dashboard.retryBtn}
+                      </button>
+                    </td>
+                  </tr>
+                ) : printers.length === 0 ? (
                   <tr className="empty-row">
                     <td colSpan={5} className="empty-cell muted">
                       {STRINGS.admin.printersEmpty}

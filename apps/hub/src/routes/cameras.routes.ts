@@ -14,13 +14,27 @@ export async function registerCameraRoutes(
     "/api/printers/:id/camera/snapshot",
     { preHandler: deps.requireAuth },
     async (request, reply) => {
-      const snapshot = await deps.cameraService.getSnapshot(request.params.id);
-      return reply
-        .header("content-type", snapshot.contentType)
-        .header("x-content-type-options", "nosniff")
-        .header("content-security-policy", "default-src 'none'; sandbox")
-        .header("cache-control", "no-store")
-        .send(snapshot.body);
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!reply.raw.writableEnded) {
+          controller.abort();
+        }
+      };
+      request.raw.once("close", onClose);
+      try {
+        const snapshot = await deps.cameraService.getSnapshot(
+          request.params.id,
+          controller.signal,
+        );
+        return reply
+          .header("content-type", snapshot.contentType)
+          .header("x-content-type-options", "nosniff")
+          .header("content-security-policy", "default-src 'none'; sandbox")
+          .header("cache-control", "no-store")
+          .send(snapshot.body);
+      } finally {
+        request.raw.off("close", onClose);
+      }
     },
   );
 }

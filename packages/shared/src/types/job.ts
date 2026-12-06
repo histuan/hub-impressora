@@ -51,6 +51,7 @@ export const GcodeMetadataSchema = z.object({
   maxNozzleTemp: z.number().nonnegative().nullable(),
   maxBedTemp: z.number().nonnegative().nullable(),
   bounds: GcodeBoundsSchema,
+  printBounds: GcodeBoundsSchema.optional(),
   commandLines: z.number().int().nonnegative(),
   movementCommands: z.number().int().nonnegative(),
   totalLines: z.number().int().nonnegative(),

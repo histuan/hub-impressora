@@ -12,7 +12,7 @@ import { Link } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
 
 export function HistoryPage() {
-  const { printers, jobs } = useHub();
+  const { printers, jobs, initialDataLoaded, dataError, refreshAll } = useHub();
   const [filter, setFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -89,7 +89,12 @@ export function HistoryPage() {
     ) {
       return formatDuration(live.status.printDurationSec);
     }
-    return formatDuration(job.metadata?.estimatedTimeSec);
+    if (job.startedAt && (job.state === "printing" || job.state === "paused")) {
+      const elapsedSec = Math.max(0, (Date.now() - Date.parse(job.startedAt)) / 1000);
+      return formatDuration(elapsedSec);
+    }
+    // Never show slicer estimate as actual duration for failed/canceled/unstarted jobs
+    return "—";
   };
 
   const renderStatusBadge = (job: PrintJob) => {
@@ -229,7 +234,26 @@ export function HistoryPage() {
             </tr>
           </thead>
           <tbody>
-            {filtered.length === 0 ? (
+            {!initialDataLoaded && dataError ? (
+              <tr className="empty-row">
+                <td colSpan={7} className="empty-cell" role="alert">
+                  <div className="empty-cell-title">
+                    {STRINGS.dashboard.loadErrorTitle}
+                  </div>
+                  <div className="muted empty-cell-sub">
+                    {STRINGS.dashboard.loadErrorDesc} ({dataError})
+                  </div>
+                  <button
+                    type="button"
+                    className="btn pri sm"
+                    onClick={() => void refreshAll().catch(() => undefined)}
+                  >
+                    <Icon name="refresh" size="sm" />
+                    {STRINGS.dashboard.retryBtn}
+                  </button>
+                </td>
+              </tr>
+            ) : filtered.length === 0 ? (
               <tr className="empty-row">
                 <td colSpan={7} className="empty-cell">
                   <div className="empty-cell-title">

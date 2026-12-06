@@ -37,6 +37,7 @@ export function CameraView({
   const [spinning, setSpinning] = useState(false);
   const spinTimerRef = useRef<number | null>(null);
   const prevExternalTickRef = useRef(externalTick);
+  const manualRefreshPendingRef = useRef(false);
 
   const effectiveTick = tick + externalTick;
   const isActive =
@@ -57,6 +58,7 @@ export function CameraView({
   useEffect(() => {
     if (prevExternalTickRef.current !== externalTick) {
       prevExternalTickRef.current = externalTick;
+      manualRefreshPendingRef.current = true;
       setTick(Date.now());
     }
   }, [externalTick]);
@@ -79,6 +81,7 @@ export function CameraView({
   const handleManualRefresh = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
+      manualRefreshPendingRef.current = true;
       setTick(Date.now());
       setSpinning(true);
       if (spinTimerRef.current !== null) {
@@ -88,9 +91,8 @@ export function CameraView({
         spinTimerRef.current = null;
         setSpinning(false);
       }, 350);
-      onRefreshed?.();
     },
-    [onRefreshed],
+    [],
   );
 
   const handleExpandClick = useCallback(
@@ -119,8 +121,15 @@ export function CameraView({
           className="cam-img"
           src={snapshotUrl}
           alt={`Câmera de ${printer.profile.name}`}
-          onLoad={() => onLoadStateChange?.("loaded")}
+          onLoad={() => {
+            onLoadStateChange?.("loaded");
+            if (manualRefreshPendingRef.current) {
+              manualRefreshPendingRef.current = false;
+              onRefreshed?.();
+            }
+          }}
           onError={() => {
+            manualRefreshPendingRef.current = false;
             setFailed(true);
             onLoadStateChange?.("error");
           }}

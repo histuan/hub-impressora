@@ -9,6 +9,7 @@ export interface BedFootprintSvgProps {
   bedY: number;
   bedZ: number;
   printerShortName: string;
+  mode?: "part" | "machine_overflow";
 }
 
 export function BedFootprintSvg({
@@ -17,6 +18,7 @@ export function BedFootprintSvg({
   bedY,
   bedZ,
   printerShortName,
+  mode = "part",
 }: BedFootprintSvgProps) {
   const uid = useId().replace(/:/g, "");
   const fp = computeBedFootprint(bounds, bedX, bedY, bedZ);
@@ -67,10 +69,25 @@ export function BedFootprintSvg({
   const stroke = fitsXY ? "var(--accent-text)" : "var(--err)";
   const hatchId = `hatch-${uid}`;
   const clipId = `outside-${uid}`;
+  const labelInside = pw >= 54 && pd >= 18;
+  const labelX = labelInside
+    ? px + pw / 2
+    : Math.min(Math.max(px + pw / 2, ox + 28), ox + bw - 28);
+  const labelY = labelInside
+    ? py + pd / 2 + 4
+    : py + pd + 14 <= oy + bh - 4
+      ? py + pd + 13
+      : Math.max(oy + 12, py - 5);
+
+  const isMachineOverflow = mode === "machine_overflow";
 
   return (
     <div className="fit">
-      <div className="field-label">{STRINGS.upload.bedOccupancy}</div>
+      <div className="field-label">
+        {isMachineOverflow
+          ? STRINGS.upload.bedTravelOverflow
+          : STRINGS.upload.bedOccupancy}
+      </div>
       <div className="fit-svg-wrap">
         <svg
           viewBox={`0 0 ${W} ${H}`}
@@ -79,7 +96,9 @@ export function BedFootprintSvg({
           role="img"
           aria-label={
             fp.hasXY
-              ? `Planta da mesa ${bedX} por ${bedY} mm com peça de ${fp.widthMm} por ${fp.depthMm} mm`
+              ? isMachineOverflow
+                ? `Planta da mesa ${bedX} por ${bedY} mm com percurso da cabeça de ${fp.widthMm} por ${fp.depthMm} mm`
+                : `Planta da mesa ${bedX} por ${bedY} mm com peça de ${fp.widthMm} por ${fp.depthMm} mm`
               : `Planta da mesa ${bedX} por ${bedY} mm`
           }
         >
@@ -147,11 +166,12 @@ export function BedFootprintSvg({
                 />
               )}
               <text
-                x={px + pw / 2}
-                y={py + pd / 2 + 4}
+                x={labelX}
+                y={labelY}
                 textAnchor="middle"
                 fill={stroke}
                 fontWeight="700"
+                fontSize={labelInside ? "11" : "10"}
               >
                 {fp.widthMm} × {fp.depthMm}
               </text>
@@ -213,7 +233,9 @@ export function BedFootprintSvg({
           <small>{STRINGS.upload.bedClearance(fp.marginX, fp.marginY)}</small>
         ) : (
           <small className="err-txt">
-            {STRINGS.upload.bedOverflow(fp.overflowX, fp.overflowY)}
+            {isMachineOverflow
+              ? STRINGS.upload.bedTravelOverflowDetail(fp.overflowX, fp.overflowY)
+              : STRINGS.upload.bedOverflow(fp.overflowX, fp.overflowY)}
           </small>
         )}
       </div>

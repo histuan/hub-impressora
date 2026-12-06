@@ -36,7 +36,6 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
       spinTimerRef.current = null;
       setSpinning(false);
     }, 350);
-    showToast(STRINGS.camera.refreshedToast);
   };
 
   return (
@@ -73,6 +72,7 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
               printer={printer}
               autoRefreshMs={2500}
               externalTick={tick}
+              onRefreshed={() => showToast(STRINGS.camera.refreshedToast)}
             />
             <div className="cam-modal-meta">
               <div className="cam-modal-temps">

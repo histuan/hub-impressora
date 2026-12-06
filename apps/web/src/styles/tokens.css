@@ -8,39 +8,52 @@
 :root {
   color-scheme: light;
 
-  /* Raw palette: Light Theme (active) */
-  --bg-canvas-light: #eef1f5;
-  --bg-surface-light: #ffffff;
-  --bg-subtle-light: #f5f7fa;
-  --bg-well-light: #e5e9f0;
-  --border-subtle-light: #e8ecf2;
-  --border-default-light: #d8dfe8;
-  --border-strong-light: #b8c2cf;
-  --text-primary-light: #12151a;   /* 18.3:1 white · 16.1:1 canvas */
-  --text-secondary-light: #343b45; /* 11.3:1 white */
-  --text-muted-light: #505966;     /* 7.1:1 white · 6.3:1 canvas */
-  --accent-fill-light: #fdce4c;    /* Honey yellow <= 4% area · 12.3:1 w/ #12151A */
-  --accent-line-light: #e5b32e;    /* 2-3px hairlines & status dots over white */
-  --accent-hover-light: #eebd39;
-  --accent-active-light: #dda928;
-  --accent-text-light: #7a570a;    /* 6.6:1 AA white */
-  --status-ok-light: #1d663c;      /* 7.0:1 white */
-  --status-ok-bg-light: #eef7f2;
-  --status-ok-border-light: #b7d9c5;
-  --status-warn-light: #7a570a;    /* 6.6:1 white */
-  --status-warn-bg-light: #fcf8ec;
-  --status-warn-border-light: #e5ce96;
-  --status-err-light: #b42318;     /* 6.6:1 white */
-  --status-err-bg-light: #fdf2f2;
-  --status-err-border-light: #efc0bc;
-  --status-paused-light: #8a94a3;
+  /* Core base colors: edit a single token here to retheme its entire color family */
+  --lapin-yellow: #ffcc3d;          /* Primary yellow accent (<= 4% area · 12.2:1 w/ ink) */
+  --lapin-ink: #12151a;             /* Primary dark ink (18.3:1 white · 16.1:1 canvas) */
+  --lapin-surface: #ffffff;         /* Card & dialog surface */
+  --lapin-canvas: #eef1f5;          /* Cool-light workspace canvas */
+  --lapin-ok: #1d663c;              /* Ready / success green (7.0:1 white) */
+  --lapin-err: #b42318;             /* Error / hard block red (6.6:1 white) */
+  --lapin-paused: #8a94a3;          /* Paused / neutral slate */
+
+  /* Raw palette: Light Theme (derived from the base tokens above) */
+  --bg-canvas-light: var(--lapin-canvas);
+  --bg-surface-light: var(--lapin-surface);
+  --bg-subtle-light: color-mix(in oklab, var(--lapin-canvas) 55%, var(--lapin-surface));
+  --bg-well-light: color-mix(in oklab, var(--lapin-canvas) 94%, var(--lapin-ink));
+  --border-subtle-light: color-mix(in oklab, var(--lapin-canvas) 97%, var(--lapin-ink));
+  --border-default-light: color-mix(in oklab, var(--lapin-canvas) 91%, var(--lapin-ink));
+  --border-strong-light: color-mix(in oklab, var(--lapin-canvas) 80%, var(--lapin-ink));
+  --text-primary-light: var(--lapin-ink);
+  --text-secondary-light: color-mix(in oklab, var(--lapin-ink) 84%, var(--lapin-surface));
+  --text-muted-light: color-mix(in oklab, var(--lapin-ink) 72%, var(--lapin-surface));
+
+  /* Yellow family — all derived from --lapin-yellow */
+  --accent-fill-light: var(--lapin-yellow);
+  --accent-hover-light: color-mix(in srgb, var(--lapin-yellow) 92%, #000000);
+  --accent-line-light: color-mix(in srgb, var(--lapin-yellow) 88%, #000000);
+  --accent-active-light: color-mix(in srgb, var(--lapin-yellow) 84%, #000000);
+  --accent-text-light: color-mix(in srgb, var(--lapin-yellow) 45%, #000000); /* ~6.4:1 AA white */
+
+  /* Status families — derived from --lapin-ok, --lapin-yellow, --lapin-err */
+  --status-ok-light: var(--lapin-ok);
+  --status-ok-bg-light: color-mix(in oklab, var(--lapin-ok) 8%, var(--lapin-surface));
+  --status-ok-border-light: color-mix(in oklab, var(--lapin-ok) 35%, var(--border-default-light));
+  --status-warn-light: var(--accent-text-light);
+  --status-warn-bg-light: color-mix(in oklab, var(--lapin-yellow) 12%, var(--lapin-surface));
+  --status-warn-border-light: color-mix(in oklab, var(--lapin-yellow) 48%, var(--border-default-light));
+  --status-err-light: var(--lapin-err);
+  --status-err-bg-light: color-mix(in oklab, var(--lapin-err) 6%, var(--lapin-surface));
+  --status-err-border-light: color-mix(in oklab, var(--lapin-err) 35%, var(--border-default-light));
+  --status-paused-light: var(--lapin-paused);
 
   /* Reserved Dark Theme tokens (post-v1.0):
      --bg-canvas-dark: #111418; --bg-surface-dark: #181d23;
      --bg-subtle-dark: #20262f; --bg-well-dark: #28303b;
      --border-subtle-dark: #252c35; --border-default-dark: #303946; --border-strong-dark: #465263;
      --text-primary-dark: #f1f4f8; --text-secondary-dark: #c6ced8; --text-muted-dark: #909ba8;
-     --accent-fill-dark: #fdce4c; --accent-text-dark: #f7d774;
+     --accent-fill-dark: var(--lapin-yellow); --accent-text-dark: color-mix(in oklab, var(--lapin-yellow) 75%, #ffffff);
      --status-ok-dark: #4cc38a; --status-warn-dark: #f0b849; --status-err-dark: #f97066; */
 
   /* Semantic tokens */
@@ -54,7 +67,7 @@
   --text-primary: var(--text-primary-light);
   --text-secondary: var(--text-secondary-light);
   --text-muted: var(--text-muted-light);
-  --text-on-ink: #ffffff;
+  --text-on-ink: var(--lapin-surface);
   --accent: var(--accent-fill-light);
   --accent-line: var(--accent-line-light);
   --accent-hover: var(--accent-hover-light);
@@ -71,11 +84,25 @@
   --err-border: var(--status-err-border-light);
   --paused-bar: var(--status-paused-light);
 
-  --ink-hover: #252b34;
+  /* Derived translucent overlays, rings, borders & shadows */
+  --ink-hover: color-mix(in oklab, var(--text-primary) 90%, var(--text-on-ink));
+  --ink-border-soft: color-mix(in srgb, var(--text-primary) 16%, transparent);
+  --ink-border-med: color-mix(in srgb, var(--text-primary) 28%, transparent);
+  --on-ink-subtle: color-mix(in srgb, var(--text-on-ink) 18%, transparent);
+  --focus-ring-soft: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --halo-ok: color-mix(in srgb, var(--ok) 16%, transparent);
+  --halo-warn: color-mix(in srgb, var(--accent-line) 24%, transparent);
+  --halo-err: color-mix(in srgb, var(--err) 16%, transparent);
+  --backdrop-scrim: color-mix(in srgb, var(--text-primary) 56%, transparent);
+
   --brand-logo-bg: #ff6501; /* Exclusive to official LAPIN mark */
   --cam-bg: #12161b;        /* Fixed dark camera viewport */
-  --cam-overlay-bg: rgba(13, 17, 22, 0.84);
-  --cam-overlay-border: rgba(255, 255, 255, 0.16);
+  --cam-border: color-mix(in srgb, var(--text-primary) 18%, transparent);
+  --cam-top-sheen: color-mix(in srgb, var(--text-on-ink) 7%, transparent);
+  --cam-overlay-bg: color-mix(in srgb, var(--cam-bg) 84%, transparent);
+  --cam-overlay-hover: color-mix(in srgb, var(--cam-bg) 94%, var(--text-on-ink) 6%);
+  --cam-overlay-border: color-mix(in srgb, var(--text-on-ink) 16%, transparent);
+  --cam-overlay-border-hover: color-mix(in srgb, var(--text-on-ink) 30%, transparent);
   --cam-overlay-text: #f3f5f8;
   --cam-rec-dot: #f04438;
   --cam-paused-dot: #9aa4b2;
@@ -95,8 +122,10 @@
   --m-press: 90ms;
   --m-panel: 200ms;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --shadow-card: 0 1px 2px rgba(18, 21, 26, 0.05), 0 4px 14px rgba(18, 21, 26, 0.03);
-  --shadow-pop: 0 16px 38px rgba(18, 21, 26, 0.16), 0 2px 6px rgba(18, 21, 26, 0.06);
+  --shadow-xs: 0 1px 2px color-mix(in srgb, var(--text-primary) 3%, transparent);
+  --shadow-card: 0 1px 2px color-mix(in srgb, var(--text-primary) 5%, transparent), 0 4px 14px color-mix(in srgb, var(--text-primary) 3%, transparent);
+  --shadow-pop: 0 16px 38px color-mix(in srgb, var(--text-primary) 16%, transparent), 0 2px 6px color-mix(in srgb, var(--text-primary) 6%, transparent);
+  --shadow-dialog: 0 22px 52px color-mix(in srgb, var(--text-primary) 24%, transparent);
   accent-color: var(--text-primary);
 }
 
@@ -181,4 +210,14 @@ p {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+@media (forced-colors: active) {
+  .dot-online {
+    border: 1px solid CanvasText;
+  }
+  .btn.acc,
+  .btn.pri {
+    border: 1px solid ButtonText;
+  }
 }

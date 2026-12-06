@@ -858,4 +858,171 @@ describe("@lapam/hub deep security & reliability hardening", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("cleans orphan .gcode and thumbnails on concurrent failed uploads and blocks cancel/pause during in-flight startPrint", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-conc-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-9",
+      }),
+    );
+
+    try {
+      const login = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-9" },
+      });
+      const cookie = extractSessionCookie(login.headers["set-cookie"]);
+      const gcode = readFileSync(path.join(FIXTURES_DIR, "k1-max-orca.gcode"), "utf8");
+
+      // Two concurrent rejected uploads with the same SHA-256 (bed not confirmed)
+      const form1 = buildMultipartGcode("same-1.gcode", gcode);
+      const form2 = buildMultipartGcode("same-2.gcode", gcode);
+      const [res1, res2] = await Promise.all([
+        ctx.app.inject({
+          method: "POST",
+          url: "/api/printers/mock-k1-max/print",
+          headers: { cookie, "content-type": form1.contentType },
+          payload: form1.body,
+        }),
+        ctx.app.inject({
+          method: "POST",
+          url: "/api/printers/mock-k1-max/print",
+          headers: { cookie, "content-type": form2.contentType },
+          payload: form2.body,
+        }),
+      ]);
+      assert.equal(res1.statusCode, 409);
+      assert.equal(res2.statusCode, 409);
+
+      // Neither the .gcode nor any thumbnail file may leak on disk
+      const leftoverGcodes = readdirSync(tempDir).filter((f) => f.endsWith(".gcode"));
+      assert.deepEqual(leftoverGcodes, []);
+      const thumbsDir = path.join(tempDir, "thumbs");
+      assert.equal(existsSync(thumbsDir) ? readdirSync(thumbsDir).length : 0, 0);
+
+      // Confirm bed and hold adapter.startPrint in flight to test cancel/pause lock serialization
+      const confirmRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/bed/confirm",
+        headers: { cookie },
+        payload: { mode: "local", confirmedTwice: true },
+      });
+      assert.equal(confirmRes.statusCode, 200);
+
+      const mockAdapter = ctx.registry.getMockAdapter("mock-k1-max");
+      assert.ok(mockAdapter);
+      const origStart = mockAdapter.startPrint.bind(mockAdapter);
+      let releaseStart!: () => void;
+      let startEntered!: () => void;
+      const enteredPromise = new Promise<void>((r) => {
+        startEntered = r;
+      });
+      const gatePromise = new Promise<void>((r) => {
+        releaseStart = r;
+      });
+      mockAdapter.startPrint = async (input) => {
+        startEntered();
+        await gatePromise;
+        return origStart(input);
+      };
+
+      const startForm = buildMultipartGcode("inflight.gcode", gcode);
+      const startPromise = ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/print",
+        headers: { cookie, "content-type": startForm.contentType },
+        payload: startForm.body,
+      });
+
+      await enteredPromise;
+
+      const [cancelDuringStart, pauseDuringStart] = await Promise.all([
+        ctx.app.inject({
+          method: "POST",
+          url: "/api/printers/mock-k1-max/cancel",
+          headers: { cookie },
+        }),
+        ctx.app.inject({
+          method: "POST",
+          url: "/api/printers/mock-k1-max/pause",
+          headers: { cookie },
+        }),
+      ]);
+      assert.equal(cancelDuringStart.statusCode, 409);
+      assert.equal(cancelDuringStart.json().error.code, "PRINTER_START_CONFLICT");
+      assert.equal(pauseDuringStart.statusCode, 409);
+      assert.equal(pauseDuringStart.json().error.code, "PRINTER_START_CONFLICT");
+
+      releaseStart();
+      const startRes = await startPromise;
+      assert.equal(startRes.statusCode, 201);
+      assert.equal(startRes.json().job.state, "printing");
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects WebSocket connections exceeding per-user cap in preHandler with HTTP 429 before upgrade", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-wscap-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-10",
+      }),
+    );
+
+    const sockets: WebSocket[] = [];
+    try {
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const parsed = new URL(address);
+      const origin = `${parsed.protocol}//${parsed.host}`;
+      const wsUrl = `ws://${parsed.host}/api/ws`;
+
+      const login = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-10" },
+      });
+      const cookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      const WsCtor = WebSocket as unknown as new (
+        url: string,
+        opts: { headers: Record<string, string> },
+      ) => WebSocket;
+
+      for (let i = 0; i < 10; i += 1) {
+        const ws = new WsCtor(wsUrl, { headers: { cookie, origin } });
+        sockets.push(ws);
+        await new Promise<void>((resolve, reject) => {
+          ws.addEventListener("message", () => resolve(), { once: true });
+          ws.addEventListener("error", () => reject(new Error("WS failed to open")), {
+            once: true,
+          });
+        });
+      }
+
+      // 11th connection must be rejected in preHandler with HTTP 429 before upgrading
+      const overflowRes = await ctx.app.inject({
+        method: "GET",
+        url: "/api/ws",
+        headers: { cookie, origin, host: parsed.host },
+      });
+      assert.equal(overflowRes.statusCode, 429);
+      assert.equal(overflowRes.json().error.code, "RATE_LIMITED");
+    } finally {
+      for (const ws of sockets) {
+        ws.close();
+      }
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

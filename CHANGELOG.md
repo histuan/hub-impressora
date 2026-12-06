@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `@lapam/web`: unified all theme color derivations in `apps/web/src/styles/tokens.css` around single base tokens (`--lapin-yellow: #ffcc3d`, `--lapin-ink`, `--lapin-ok`, `--lapin-err`, `--lapin-surface`, `--lapin-canvas`) using `color-mix()`, removing all hardcoded hex and `rgba()` values from `apps/web/src/styles/app.css`.
+
+### Fixed
+- `@lapam/gcode` & `@lapam/web`: separated extruded `printBounds` (supporting `M82`/`M83`, `G92 E`, `G2`/`G3` arcs, and negative Cura/Creality Print raft layers `;LAYER:-3..-1`) from full machine travel `bounds` so `UploadPage` and `BedFootprintSvg` display true part dimensions and centered bed occupancy without relaxing physical bounds validation in `validator.ts`. Also aligned frontend `fitsZ` check with backend `minZ >= -1` tolerance, kept 2D bed plan labels explicit on machine-travel X/Y overflow, and adjusted small-part SVG label placement.
+- `@lapam/hub`: blocked `pause`/`resume`/`cancel` with `409 PRINTER_START_CONFLICT` while `startPrint` holds the per-printer lock, moved thumbnail writes after job persistence, fixed orphan `.gcode` cleanup when concurrent uploads with the same SHA-256 all fail, enforced per-user WebSocket cap (`429`) in `preHandler` before upgrade, and added total request deadline + client-disconnect `AbortSignal` teardown to `CameraProxyService`.
+- `@lapam/web`: gated WebSocket backoff reset on the first valid server event (`hub.hello`), fixed session teardown on self-password change and `onAuthProbe` epoch checks, added `AbortController` guards in `AdminPage`/`UploadPage`, separated `refreshAll()` error handling after printer create/update/delete, reset armed cancel state across printer navigation or idle transitions, stopped showing slicer `estimatedTimeSec` as actual duration for unstarted/failed jobs, surfaced initial load and audit errors instead of empty states, gated camera refresh toasts on `<img>` `onLoad`, and eliminated `1024×768` header overlap.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

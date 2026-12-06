@@ -182,13 +182,7 @@ export class PrintService {
         }
       }
 
-      let hasThumbnail = false;
-      if (analysis.metadata.thumbnail?.dataBase64) {
-        hasThumbnail = await this.gcodeStore.saveThumbnail(
-          sha,
-          analysis.metadata.thumbnail.dataBase64,
-        );
-      }
+      const candidateThumbnailBase64 = analysis.metadata.thumbnail?.dataBase64 ?? null;
 
       const nowMs = Date.now();
       const reserved = withImmediateTransaction(this.db, () => {
@@ -272,12 +266,16 @@ export class PrintService {
           filePath,
           state: "starting",
           metadata: validation.metadata,
-          hasThumbnail,
+          hasThumbnail: candidateThumbnailBase64 !== null,
         });
 
         return { job, previousBed, validation };
       });
       jobPersisted = true;
+
+      if (candidateThumbnailBase64 !== null) {
+        await this.gcodeStore.saveThumbnail(sha, candidateThumbnailBase64);
+      }
 
       try {
         await adapter.startPrint({
@@ -348,20 +346,19 @@ export class PrintService {
         this.jobsRepo.findById(reserved.job.id) ??
         reserved.job;
 
-      this.auditRepo.record({
-        userId: actor.id,
-        printerId,
-        action: "print.started",
-        details: {
-          jobId: printingJob.id,
-          filename,
-          sha256: printingJob.sha256,
-        },
-      });
-
       const publicJob = toPublicJob(printingJob);
       this.eventBus.emit({ type: "job.updated", job: publicJob });
       if (printingJob.state === "printing") {
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "print.started",
+          details: {
+            jobId: printingJob.id,
+            filename,
+            sha256: printingJob.sha256,
+          },
+        });
         this.eventBus.emit({
           type: "printer.bed_state",
           printerId,
@@ -392,6 +389,9 @@ export class PrintService {
   }
 
   async pausePrint(actor: SessionUser, printerId: string): Promise<void> {
+    if (this.printerLocks.has(printerId)) {
+      throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
+    }
     const profile = this.printerService.requirePrinter(printerId);
     const adapter = this.registry.getOrCreate(profile);
     await adapter.pause();
@@ -413,6 +413,9 @@ export class PrintService {
   }
 
   async resumePrint(actor: SessionUser, printerId: string): Promise<void> {
+    if (this.printerLocks.has(printerId)) {
+      throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
+    }
     const profile = this.printerService.requirePrinter(printerId);
     const adapter = this.registry.getOrCreate(profile);
     await adapter.resume();
@@ -434,6 +437,9 @@ export class PrintService {
   }
 
   async cancelPrint(actor: SessionUser, printerId: string): Promise<void> {
+    if (this.printerLocks.has(printerId)) {
+      throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
+    }
     const profile = this.printerService.requirePrinter(printerId);
     const adapter = this.registry.getOrCreate(profile);
     await adapter.cancel();

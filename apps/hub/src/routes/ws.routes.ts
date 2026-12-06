@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { AppError } from "@lapam/shared";
 import { assertSameOriginRequest } from "../auth/security-guards.js";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { SessionRevocationScope } from "../services/auth.service.js";
@@ -129,6 +130,12 @@ export async function registerWsRoutes(
       preHandler: async (request, reply) => {
         assertSameOriginRequest(request, { isWebSocket: true });
         await deps.requireAuth(request, reply);
+        const userId = request.sessionUser?.id ?? "";
+        if (!userId || !deps.wsRegistry.canAccept(userId)) {
+          throw new AppError("RATE_LIMITED", 429, {
+            reason: "Too many WebSocket connections",
+          });
+        }
       },
     },
     (socket, request) => {
