@@ -5,7 +5,7 @@ import fastifyWebsocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { ZodError } from "zod";
-import { AppError } from "@lapam/shared";
+import { AppError } from "@lapin/shared";
 import { AdapterRegistry } from "./adapters/registry.js";
 import {
   applySecurityHeaders,

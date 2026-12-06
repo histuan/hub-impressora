@@ -1,4 +1,4 @@
-import { HubEventSchema, type HubEvent } from "@lapam/shared";
+import { HubEventSchema, type HubEvent } from "@lapin/shared";
 import type { WsConnectionState } from "./types.js";
 
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;

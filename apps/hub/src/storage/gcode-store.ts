@@ -15,8 +15,8 @@ import {
   analyzeGcodeFile,
   analyzeGcodeStream,
   type GcodeAnalysis,
-} from "@lapam/gcode";
-import { AppError } from "@lapam/shared";
+} from "@lapin/gcode";
+import { AppError } from "@lapin/shared";
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);

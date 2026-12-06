@@ -8,9 +8,9 @@ To allow safe, frequent updates of the web UI and API without touching active US
 
 ```mermaid
 flowchart LR
-    Client["Browser (Phone / Desktop)"] -->|"HTTPS via Tailscale / Tailscale Funnel"| Hub["lapam-hub (Fastify + React + node:sqlite)"]
+    Client["Browser (Phone / Desktop)"] -->|"HTTPS via Tailscale / Tailscale Funnel"| Hub["lapin-hub (Fastify + React + node:sqlite)"]
     Hub -->|"HTTP + WS (:7125) over Pi Wi-Fi Hotspot"| K1["Creality K1 Max (Klipper + Moonraker)"]
-    Hub -->|"Local IPC (UNIX socket / 127.0.0.1)"| Daemon["lapam-serial-daemon (Isolated Node.js)"]
+    Hub -->|"Local IPC (UNIX socket / 127.0.0.1)"| Daemon["lapin-serial-daemon (Isolated Node.js)"]
     Daemon -->|"USB /dev/serial/by-path/* (115200 baud)"| Ender["Creality Ender-3 V2 (Marlin)"]
     Daemon -.->|"Future USB printers (powered USB hub)"| FutureUSB["Future Marlin USB Printers"]
     Hub -.->|"Future network printers"| FutureNet["Future Klipper / LAN Printers"]
@@ -20,17 +20,17 @@ flowchart LR
 
 ### Process Responsibilities
 
-1. **`lapam-hub` (`apps/hub` + built `apps/web`):**
+1. **`lapin-hub` (`apps/hub` + built `apps/web`):**
    - Serves the React SPA and REST/WebSocket API via Fastify.
    - Owns SQLite (`node:sqlite`, `WAL` mode, `foreign_keys = ON`).
    - Enforces authentication (`scrypt` + `HttpOnly` session cookies + roles `admin` / `member`).
    - Enforces physical safety locks (bed-state machine, streaming G-code validation, print start mutex).
-   - Connects directly to network printers (`MoonrakerAdapter`), delegates USB printers to `lapam-serial-daemon` (`MarlinIpcAdapter`), or simulates printers in development (`MockPrinterAdapter`).
+   - Connects directly to network printers (`MoonrakerAdapter`), delegates USB printers to `lapin-serial-daemon` (`MarlinIpcAdapter`), or simulates printers in development (`MockPrinterAdapter`).
    - Proxies camera MJPEG streams and snapshots behind session authentication.
-2. **`lapam-serial-daemon` (`apps/serial-daemon`):**
+2. **`lapin-serial-daemon` (`apps/serial-daemon`):**
    - Exclusively owns USB serial ports configured via `/dev/serial/by-path/*` (or `udev` symlinks).
    - Runs the Marlin streaming protocol (`N<line>`, XOR checksum, `Resend` recovery, `M155` auto-report parsing, `busy` watchdog, safe cancel/pause macros).
-   - Exposes a minimal local-only IPC interface (`127.0.0.1` or UNIX domain socket) consumed exclusively by `lapam-hub`.
+   - Exposes a minimal local-only IPC interface (`127.0.0.1` or UNIX domain socket) consumed exclusively by `lapin-hub`.
    - Refuses deploy restarts whenever any USB printer has an active job.
 
 ---

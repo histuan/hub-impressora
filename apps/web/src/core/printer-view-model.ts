@@ -1,4 +1,4 @@
-import type { PrinterProfile, PrinterStatus } from "@lapam/shared";
+import type { PrinterProfile, PrinterStatus } from "@lapin/shared";
 import { STRINGS } from "../strings/pt-br.js";
 import { formatClock, formatDuration } from "./formatters.js";
 

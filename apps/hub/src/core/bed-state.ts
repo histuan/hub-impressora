@@ -1,4 +1,4 @@
-import type { BedState, ErrorCode } from "@lapam/shared";
+import type { BedState, ErrorCode } from "@lapin/shared";
 
 export interface BedStateSnapshot {
   bedState: BedState;

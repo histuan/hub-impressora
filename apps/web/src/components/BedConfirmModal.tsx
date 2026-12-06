@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ConfirmBedInput, PrintJob } from "@lapam/shared";
+import type { ConfirmBedInput, PrintJob } from "@lapin/shared";
 import { HubApiError, type PrinterWithStatus } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
 import { STRINGS } from "../strings/pt-br.js";

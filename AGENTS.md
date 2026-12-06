@@ -41,8 +41,8 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
 
 - `packages/shared/` — pure TypeScript types, Zod schemas, error codes, and the `PrinterAdapter` contract (zero I/O).
 - `packages/gcode/` — streaming `.gcode` parser, thumbnail extractor, and safety validator against `PrinterProfile` (zero server deps).
-- `apps/hub/` — **Service 1 (`lapam-hub`)**: Fastify API, static frontend serving, `node:sqlite` (WAL), auth (`scrypt` + `HttpOnly` cookie), bed-state lock, queue, `MoonrakerAdapter`, `MarlinIpcAdapter`, `MockPrinterAdapter`, authenticated camera proxy.
-- `apps/serial-daemon/` — **Service 2 (`lapam-serial-daemon`)**: isolated owner of `/dev/serial/by-path/*` USB ports, Marlin line/checksum/Resend state machine, safe pause/cancel macros, local loopback/UNIX socket IPC.
+- `apps/hub/` — **Service 1 (`lapin-hub`)**: Fastify API, static frontend serving, `node:sqlite` (WAL), auth (`scrypt` + `HttpOnly` cookie), bed-state lock, queue, `MoonrakerAdapter`, `MarlinIpcAdapter`, `MockPrinterAdapter`, authenticated camera proxy.
+- `apps/serial-daemon/` — **Service 2 (`lapin-serial-daemon`)**: isolated owner of `/dev/serial/by-path/*` USB ports, Marlin line/checksum/Resend state machine, safe pause/cancel macros, local loopback/UNIX socket IPC.
 - `apps/web/` — React + Vite + TypeScript mobile-first SPA (Portuguese UI strings in `apps/web/src/strings/pt-br.ts`).
 
 ## Organization and Cohesion Rules
@@ -61,7 +61,7 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
 
 1. **Physical safety — bed lock:** never start a remote print unless the printer bed state is `clear_confirmed` (explicitly confirmed by an authenticated user and logged in `audit_log`).
 2. **Physical safety — G-code validation:** never bypass hard physical/thermal bounds validation (bed X/Y/Z limits, max hotend/bed temps, binary/truncated file rejection) before sending a job to any printer.
-3. **USB print protection:** `lapam-serial-daemon` must never be restarted by deploy scripts while any USB printer has an active job. Canceling a USB print must always execute the safe cooldown/park macro (`M104 S0`, `M140 S0`, `M106 S0`, lift Z, retract bed, `M84`).
+3. **USB print protection:** `lapin-serial-daemon` must never be restarted by deploy scripts while any USB printer has an active job. Canceling a USB print must always execute the safe cooldown/park macro (`M104 S0`, `M140 S0`, `M106 S0`, lift Z, retract bed, `M84`).
 4. **No unauthenticated access:** every API route, WebSocket stream, and camera proxy endpoint (except `/api/auth/login` and `/api/health`) requires a valid session. The system must remain safe when exposed via Tailscale Funnel.
 5. **Admin-only user provisioning (v1.0):** no public self-registration endpoint. Users are created by an `admin` (or initial bootstrap CLI).
 6. **Never load whole `.gcode` files into memory:** uploads, SHA-256 hashing, and validation must stream line-by-line/chunk-by-chunk (G-code files can exceed 150 MB on a Pi 4).

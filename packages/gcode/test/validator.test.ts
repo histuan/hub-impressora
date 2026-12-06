@@ -32,7 +32,7 @@ function fixturePath(filename: string): string {
   return path.resolve(import.meta.dirname, "..", "test", "fixtures", filename);
 }
 
-describe("@lapam/gcode validator", () => {
+describe("@lapin/gcode validator", () => {
   it("accepts K1 Max G-code on K1 Max (OrcaSlicer and Creality Print)", async () => {
     const orca = await analyzeGcodeFile(fixturePath("k1-max-orca.gcode"));
     const orcaResult = validateGcodeForPrinter(orca, K1_MAX_PROFILE);

@@ -8,7 +8,7 @@ import {
   type SessionUser,
   type UpdatePrinterInput,
   type UserRole,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   transitionToClearConfirmed,
@@ -73,7 +73,7 @@ export class PrinterService {
 
     this.printersRepo.create(
       {
-        name: "LAPAM K1 Max (Simulada)",
+        name: "LAPIN K1 Max (Simulada)",
         model: "Creality K1 Max",
         bedX: 300,
         bedY: 300,
@@ -93,7 +93,7 @@ export class PrinterService {
 
     this.printersRepo.create(
       {
-        name: "LAPAM Ender-3 V2 (Simulada)",
+        name: "LAPIN Ender-3 V2 (Simulada)",
         model: "Creality Ender-3 V2",
         bedX: 220,
         bedY: 220,

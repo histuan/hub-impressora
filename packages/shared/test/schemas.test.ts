@@ -8,10 +8,10 @@ import {
   HubEventSchema,
 } from "../dist/index.js";
 
-describe("@lapam/shared schemas", () => {
+describe("@lapin/shared schemas", () => {
   it("accepts a valid Moonraker K1 Max printer profile", () => {
     const parsed = CreatePrinterInputSchema.parse({
-      name: "LAPAM K1 Max",
+      name: "LAPIN K1 Max",
       model: "Creality K1 Max",
       bedX: 300,
       bedY: 300,
@@ -34,7 +34,7 @@ describe("@lapam/shared schemas", () => {
 
   it("rejects unstable /dev/ttyUSB0 paths for Marlin serial printers", () => {
     const result = CreatePrinterInputSchema.safeParse({
-      name: "LAPAM Ender-3 V2",
+      name: "LAPIN Ender-3 V2",
       model: "Creality Ender-3 V2",
       bedX: 220,
       bedY: 220,
@@ -50,9 +50,9 @@ describe("@lapam/shared schemas", () => {
     assert.equal(result.success, false);
   });
 
-  it("accepts /dev/serial/by-path/ and /dev/lapam- symlinks for Marlin serial printers", () => {
+  it("accepts /dev/serial/by-path/ and /dev/lapin- symlinks for Marlin serial printers", () => {
     const byPath = CreatePrinterInputSchema.safeParse({
-      name: "LAPAM Ender-3 V2",
+      name: "LAPIN Ender-3 V2",
       model: "Creality Ender-3 V2",
       bedX: 220,
       bedY: 220,
@@ -68,7 +68,7 @@ describe("@lapam/shared schemas", () => {
     assert.equal(byPath.success, true);
 
     const udev = CreatePrinterInputSchema.safeParse({
-      name: "LAPAM Ender-3 V2 #2",
+      name: "LAPIN Ender-3 V2 #2",
       model: "Creality Ender-3 V2",
       bedX: 220,
       bedY: 220,
@@ -77,7 +77,7 @@ describe("@lapam/shared schemas", () => {
       maxBedTemp: 100,
       connectionConfig: {
         type: "marlin-serial",
-        devicePath: "/dev/lapam-ender-2",
+        devicePath: "/dev/lapin-ender-2",
       },
     });
     assert.equal(udev.success, true);
@@ -172,7 +172,7 @@ describe("@lapam/shared schemas", () => {
 
     for (const badPath of [
       "/dev/serial/by-path/../../../etc/passwd",
-      "/dev/lapam-../sda",
+      "/dev/lapin-../sda",
       "/dev/serial/by-path/sub/dir",
       "/dev/ttyUSB0",
     ]) {

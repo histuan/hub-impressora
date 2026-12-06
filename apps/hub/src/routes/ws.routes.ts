@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { AppError } from "@lapam/shared";
+import { AppError } from "@lapin/shared";
 import { assertSameOriginRequest } from "../auth/security-guards.js";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { SessionRevocationScope } from "../services/auth.service.js";

@@ -1,12 +1,12 @@
 {
-  "name": "@lapam/web",
+  "name": "@lapin/web",
   "version": "0.4.0",
   "private": true,
   "type": "module",
   "dependencies": {
     "@fontsource-variable/inter": "^5.2.5",
     "@fontsource-variable/jetbrains-mono": "^5.2.5",
-    "@lapam/shared": "*",
+    "@lapin/shared": "*",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

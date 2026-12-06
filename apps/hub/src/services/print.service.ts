@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Readable } from "node:stream";
-import { validateGcodeForPrinter } from "@lapam/gcode";
+import { validateGcodeForPrinter } from "@lapin/gcode";
 import {
   AppError,
   type GcodeValidationResult,
   type PrintJob,
   type SessionUser,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
 import {

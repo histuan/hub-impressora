@@ -12,7 +12,7 @@ function fixturePath(filename: string): string {
   return path.resolve(import.meta.dirname, "..", "test", "fixtures", filename);
 }
 
-describe("@lapam/gcode streaming parser", () => {
+describe("@lapin/gcode streaming parser", () => {
   it("parses OrcaSlicer K1 Max metadata, macro temperatures, bounds, and highest-res PNG thumbnail", async () => {
     const analysis = await analyzeGcodeFile(fixturePath("k1-max-orca.gcode"));
 

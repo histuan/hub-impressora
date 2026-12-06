@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ERROR_CODES, type PrinterProfile, type PrinterStatus } from "@lapam/shared";
+import { ERROR_CODES, type PrinterProfile, type PrinterStatus } from "@lapin/shared";
 import {
   computeBedFootprint,
   formatDuration,
@@ -55,7 +55,7 @@ const SAMPLE_STATUS: PrinterStatus = {
   updatedAt: "2026-12-04T20:05:00.000Z",
 };
 
-describe("@lapam/web pure core and pt-BR strings", () => {
+describe("@lapin/web pure core and pt-BR strings", () => {
   it("parses and builds SPA routes safely", () => {
     assert.deepEqual(parseRoute("/"), { name: "dashboard" });
     assert.deepEqual(parseRoute("/upload", "?printer=mock-k1-max"), {

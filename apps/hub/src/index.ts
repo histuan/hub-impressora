@@ -10,7 +10,7 @@ async function main(): Promise<void> {
   const ctx = await createHubApp(config, { logger: true });
 
   const shutdown = async (signal: string): Promise<void> => {
-    ctx.app.log.info({ signal }, "Shutting down lapam-hub gracefully");
+    ctx.app.log.info({ signal }, "Shutting down lapin-hub gracefully");
     await ctx.close();
     process.exit(0);
   };
@@ -26,7 +26,7 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   main().catch((err) => {
-    console.error("Failed to start lapam-hub:", err);
+    console.error("Failed to start lapin-hub:", err);
     process.exit(1);
   });
 }

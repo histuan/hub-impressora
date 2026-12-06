@@ -6,7 +6,7 @@ import type {
   PrinterOperationalState,
   SlicerType,
   UserRole,
-} from "@lapam/shared";
+} from "@lapin/shared";
 
 export const STRINGS = {
   brand: {
@@ -409,7 +409,7 @@ export const STRINGS = {
       moonrakerUrl: "URL base do Moonraker",
       moonrakerApiKey: "API Key (opcional; deixe em branco para manter)",
       moonrakerMinStorage: "Espaço livre mínimo (MB)",
-      marlinDevicePath: "Caminho USB fixo (/dev/serial/by-path/... ou /dev/lapam-...)",
+      marlinDevicePath: "Caminho USB fixo (/dev/serial/by-path/... ou /dev/lapin-...)",
       marlinBaudRate: "Baud rate",
       marlinDaemonUrl: "URL do serial-daemon (opcional)",
       username: "Usuário (login)",

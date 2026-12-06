@@ -3,7 +3,7 @@ import type {
   GcodeValidationResult,
   PrinterOperationalState,
   PrinterProfile,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import { evaluateBedForPrint } from "./bed-state.js";
 
 export interface PrintGuardInput {

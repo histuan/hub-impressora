@@ -7,7 +7,7 @@ import type {
   SessionUser,
   UpdatePrinterInput,
   UserRole,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import { hubApi } from "../api/client.js";
 import { HubApiError } from "../api/types.js";
 import { Icon } from "../components/Icon.js";

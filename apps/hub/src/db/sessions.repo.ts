@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { SessionUser, UserRole } from "@lapam/shared";
+import type { SessionUser, UserRole } from "@lapin/shared";
 
 interface SessionWithUserRow {
   token_hash: string;

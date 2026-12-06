@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { PrintJob } from "@lapam/shared";
+import type { PrintJob } from "@lapin/shared";
 import type { PrinterWithStatus } from "../api/types.js";
 import { BedConfirmModal } from "../components/BedConfirmModal.js";
 import { CameraModal } from "../components/CameraModal.js";

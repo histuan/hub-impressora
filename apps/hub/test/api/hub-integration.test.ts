@@ -22,7 +22,7 @@ function buildMultipartGcode(filename: string, content: Buffer | string): {
   body: Buffer;
   contentType: string;
 } {
-  const boundary = "----LapamTestBoundary7MA4YWxkTrZu0gW";
+  const boundary = "----LapinTestBoundary7MA4YWxkTrZu0gW";
   const fileBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
   const header = Buffer.from(
     `--${boundary}\r\n` +
@@ -41,27 +41,27 @@ function extractSessionCookie(setCookieHeader: string | string[] | undefined): s
   const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
   assert.ok(raw, "Expected Set-Cookie header");
   const cookiePair = raw.split(";")[0];
-  assert.ok(cookiePair && cookiePair.startsWith("lapam_session="));
+  assert.ok(cookiePair && cookiePair.startsWith("lapin_session="));
   return cookiePair;
 }
 
-describe("@lapam/hub API integration", () => {
+describe("@lapin/hub API integration", () => {
   let ctx: HubAppContext;
   let tempDir: string;
   let adminCookie: string;
   let memberCookie: string;
 
   before(async () => {
-    tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-hub-test-"));
+    tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-hub-test-"));
     const config = loadHubConfig({
-      LAPAM_DB_PATH: ":memory:",
-      LAPAM_GCODE_DIR: tempDir,
-      LAPAM_COOKIE_SECURE: "false",
-      LAPAM_LOGIN_RATE_LIMIT_MAX: "50",
-      LAPAM_SEED_MOCK_PRINTERS: "true",
-      LAPAM_ADMIN_USERNAME: "admin",
-      LAPAM_ADMIN_PASSWORD: "admin-password-123",
-      LAPAM_ADMIN_DISPLAY_NAME: "Admin LAPAM",
+      LAPIN_DB_PATH: ":memory:",
+      LAPIN_GCODE_DIR: tempDir,
+      LAPIN_COOKIE_SECURE: "false",
+      LAPIN_LOGIN_RATE_LIMIT_MAX: "50",
+      LAPIN_SEED_MOCK_PRINTERS: "true",
+      LAPIN_ADMIN_USERNAME: "admin",
+      LAPIN_ADMIN_PASSWORD: "admin-password-123",
+      LAPIN_ADMIN_DISPLAY_NAME: "Admin LAPIN",
     });
     ctx = await createHubApp(config);
   });
@@ -180,7 +180,7 @@ describe("@lapam/hub API integration", () => {
         maxBedTemp: 100,
         connectionConfig: {
           type: "marlin-serial",
-          devicePath: "/dev/lapam-ender-2",
+          devicePath: "/dev/lapin-ender-2",
         },
       },
     });
@@ -369,7 +369,7 @@ describe("@lapam/hub API integration", () => {
     });
     assert.equal(snapshot.statusCode, 200);
     assert.match(String(snapshot.headers["content-type"]), /^image\/svg\+xml/);
-    assert.match(snapshot.body, /LAPAM K1 Max/);
+    assert.match(snapshot.body, /LAPIN K1 Max/);
 
     const mockAdapter = ctx.registry.getMockAdapter("mock-k1-max");
     assert.ok(mockAdapter);
@@ -386,14 +386,14 @@ describe("@lapam/hub API integration", () => {
 
   it("enforces login rate limiting and requires session cookie on WebSocket", async () => {
     // Dedicated instance with tight rate limit (2 req/min) to verify 429 deterministically
-    const tightDir = mkdtempSync(path.join(os.tmpdir(), "lapam-hub-rl-"));
+    const tightDir = mkdtempSync(path.join(os.tmpdir(), "lapin-hub-rl-"));
     const tightCtx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tightDir,
-        LAPAM_LOGIN_RATE_LIMIT_MAX: "2",
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "admin-password-123",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tightDir,
+        LAPIN_LOGIN_RATE_LIMIT_MAX: "2",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "admin-password-123",
       }),
     );
 
@@ -581,16 +581,16 @@ describe("@lapam/hub API integration", () => {
   });
 
   it("isolates login rate limits by X-Forwarded-For from loopback and verifies real WebSocket auth & events", async () => {
-    const netDir = mkdtempSync(path.join(os.tmpdir(), "lapam-hub-ws-"));
+    const netDir = mkdtempSync(path.join(os.tmpdir(), "lapin-hub-ws-"));
     const netCtx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: netDir,
-        LAPAM_HUB_HOST: "127.0.0.1",
-        LAPAM_HUB_PORT: "0",
-        LAPAM_LOGIN_RATE_LIMIT_MAX: "2",
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "admin-password-123",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: netDir,
+        LAPIN_HUB_HOST: "127.0.0.1",
+        LAPIN_HUB_PORT: "0",
+        LAPIN_LOGIN_RATE_LIMIT_MAX: "2",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "admin-password-123",
       }),
     );
 

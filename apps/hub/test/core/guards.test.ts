@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { GcodeValidationResult, PrinterProfile } from "@lapam/shared";
+import type { GcodeValidationResult, PrinterProfile } from "@lapin/shared";
 import { hashPassword, verifyPassword } from "../../dist/auth/password.js";
 import { evaluateBedForPrint } from "../../dist/core/bed-state.js";
 import { evaluatePrintStartGuard } from "../../dist/core/print-guard.js";
@@ -8,7 +8,7 @@ import { shouldRejectDuplicate } from "../../dist/core/queue-policy.js";
 
 const SAMPLE_PRINTER: PrinterProfile = {
   id: "p-1",
-  name: "LAPAM Ender-3 V2",
+  name: "LAPIN Ender-3 V2",
   model: "Creality Ender-3 V2",
   adapterType: "mock",
   connectionConfig: { type: "mock", preset: "ender-3-v2", speedMultiplier: 60 },
@@ -52,9 +52,9 @@ const VALID_GCODE: GcodeValidationResult = {
 
 describe("hub core guards & password hashing", () => {
   it("hashes and verifies passwords with scrypt and rejects mismatches", async () => {
-    const hash = await hashPassword("lapam-secure-pass-123");
+    const hash = await hashPassword("lapin-secure-pass-123");
     assert.ok(hash.startsWith("scrypt:"));
-    assert.equal(await verifyPassword("lapam-secure-pass-123", hash), true);
+    assert.equal(await verifyPassword("lapin-secure-pass-123", hash), true);
     assert.equal(await verifyPassword("wrong-password", hash), false);
     assert.equal(await verifyPassword("anything", "invalid-hash-format"), false);
   });

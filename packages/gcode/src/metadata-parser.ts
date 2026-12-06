@@ -1,4 +1,4 @@
-import type { GcodeMetadata, GcodeThumbnail, SlicerType } from "@lapam/shared";
+import type { GcodeMetadata, GcodeThumbnail, SlicerType } from "@lapin/shared";
 
 const END_COMMENT_RE = /^;\s*(EXECUTABLE_BLOCK_END|End of Gcode)/i;
 const LAYER_START_COMMENT_RE = /^;\s*(LAYER\s*:\s*-?\d+|LAYER_CHANGE)\b/i;

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const MARLIN_DEVICE_PATH_RE =
-  /^\/dev\/(?:serial\/by-path\/[A-Za-z0-9._:+-]+|lapam-[A-Za-z0-9._-]+)$/;
+  /^\/dev\/(?:serial\/by-path\/[A-Za-z0-9._:+-]+|lapin-[A-Za-z0-9._-]+)$/;
 
 export const HttpUrlSchema = z
   .string()
@@ -80,7 +80,7 @@ export const MarlinSerialConnectionConfigSchema = z.object({
         !value.includes(".."),
       {
         message:
-          "USB serial path must use /dev/serial/by-path/<id> or a /dev/lapam-<id> udev symlink without path traversal",
+          "USB serial path must use /dev/serial/by-path/<id> or a /dev/lapin-<id> udev symlink without path traversal",
       },
     ),
   baudRate: z.number().int().positive().default(115200),

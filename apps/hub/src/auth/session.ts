@@ -1,10 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { AppError, type SessionUser } from "@lapam/shared";
+import { AppError, type SessionUser } from "@lapin/shared";
 import type { HubConfig } from "../config.js";
 import type { SessionsRepository } from "../db/sessions.repo.js";
 
-export const SESSION_COOKIE_NAME = "lapam_session";
+export const SESSION_COOKIE_NAME = "lapin_session";
 
 declare module "fastify" {
   interface FastifyRequest {

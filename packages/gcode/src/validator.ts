@@ -2,7 +2,7 @@ import type {
   GcodeValidationResult,
   PrinterPhysicalLimits,
   ValidationIssue,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import type { GcodeAnalysis } from "./stream-reader.js";
 
 const XY_TOLERANCE_MM = 2;

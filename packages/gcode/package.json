@@ -1,5 +1,5 @@
 {
-  "name": "@lapam/gcode",
+  "name": "@lapin/gcode",
   "version": "0.2.0",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     }
   },
   "dependencies": {
-    "@lapam/shared": "*"
+    "@lapin/shared": "*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

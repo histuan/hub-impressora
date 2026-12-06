@@ -9,7 +9,7 @@ import {
   type SessionUser,
   type UpdatePrinterInput,
   type UpdateUserInput,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import {
   HubApiError,
   type AuditEntry,

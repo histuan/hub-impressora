@@ -2,7 +2,7 @@ import { lookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import { AppError } from "@lapam/shared";
+import { AppError } from "@lapin/shared";
 import { MockPrinterAdapter } from "../adapters/mock.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";

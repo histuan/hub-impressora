@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PrintJob } from "@lapam/shared";
+import type { PrintJob } from "@lapin/shared";
 import { hubApi } from "../api/client.js";
 import { Icon } from "../components/Icon.js";
 import { useHub } from "../context/HubContext.js";

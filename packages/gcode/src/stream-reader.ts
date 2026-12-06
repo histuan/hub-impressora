@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import type { GcodeMetadata } from "@lapam/shared";
+import type { GcodeMetadata } from "@lapin/shared";
 import { MetadataAccumulator } from "./metadata-parser.js";
 import { ThumbnailAccumulator } from "./thumbnail-extractor.js";
 

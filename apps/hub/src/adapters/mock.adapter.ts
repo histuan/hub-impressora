@@ -7,7 +7,7 @@ import {
   type PrinterOperationalState,
   type PrinterStatus,
   type StorageSpaceInfo,
-} from "@lapam/shared";
+} from "@lapin/shared";
 
 export interface MockAdapterCallbacks {
   onStatusChange?: (status: PrinterStatus) => void;

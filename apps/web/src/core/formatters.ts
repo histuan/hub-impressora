@@ -1,4 +1,4 @@
-import type { GcodeBounds, GcodeMetadata } from "@lapam/shared";
+import type { GcodeBounds, GcodeMetadata } from "@lapin/shared";
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {

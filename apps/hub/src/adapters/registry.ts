@@ -2,7 +2,7 @@ import {
   AppError,
   type PrinterAdapter,
   type PrinterProfile,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import { MockPrinterAdapter, type MockAdapterCallbacks } from "./mock.adapter.js";
 
 export class AdapterRegistry {

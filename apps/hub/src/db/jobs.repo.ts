@@ -5,7 +5,7 @@ import type {
   GcodeMetadata,
   JobState,
   PrintJob,
-} from "@lapam/shared";
+} from "@lapin/shared";
 
 interface JobRow {
   id: string;

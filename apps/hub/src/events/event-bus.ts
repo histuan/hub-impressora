@@ -1,4 +1,4 @@
-import type { HubEvent } from "@lapam/shared";
+import type { HubEvent } from "@lapin/shared";
 
 export type HubEventListener = (event: HubEvent) => void;
 

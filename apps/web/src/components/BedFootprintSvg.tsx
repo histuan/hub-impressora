@@ -1,5 +1,5 @@
 import { useId } from "react";
-import type { GcodeBounds } from "@lapam/shared";
+import type { GcodeBounds } from "@lapin/shared";
 import { computeBedFootprint } from "../core/formatters.js";
 import { STRINGS } from "../strings/pt-br.js";
 

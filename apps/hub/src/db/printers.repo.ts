@@ -7,7 +7,7 @@ import {
   type CreatePrinterInput,
   type PrinterProfile,
   type UpdatePrinterInput,
-} from "@lapam/shared";
+} from "@lapin/shared";
 
 interface PrinterRow {
   id: string;

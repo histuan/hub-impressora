@@ -1,17 +1,17 @@
 # Status — LAPIN Print Hub
 
 **Current state:** **v0.4.0 + post-audit hardening (Phase 3 LAPIN Web Interface complete & verified)**. End-to-end working Hub + Mobile-First SPA against simulated K1 Max and Ender-3 V2, repository connected to `origin/main`.
-- Lab branding is **`LAPIN` (Laboratório de Pesquisa e Inovação, TEC Unifor)** across docs and UI, with official mark at [`docs/design/lapin-logo.png`](./design/lapin-logo.png). Next dedicated step is the full code rename from `lapam` to `lapin` (see [`docs/HANDOFF.md`](./HANDOFF.md)).
-- Backend (`@lapam/shared`, `@lapam/gcode`, `@lapam/hub`) and mobile-first SPA (`@lapam/web`: React 19 + Vite 6 + offline Inter/JetBrains Mono + `v2.86` design system in pt-BR, served statically by `@lapam/hub` via `@fastify/static` v11) are implemented and hardened:
+- Lab branding is **`LAPIN` (Laboratório de Pesquisa e Inovação, TEC Unifor)** across code, packages (`@lapin/*`), env vars (`LAPIN_*`), cookies (`lapin_session`), Linux paths (`/dev/lapin-*`), `systemd` units (`lapin-*`), UI, and docs, with official mark at [`docs/design/lapin-logo.png`](./design/lapin-logo.png).
+- Backend (`@lapin/shared`, `@lapin/gcode`, `@lapin/hub`) and mobile-first SPA (`@lapin/web`: React 19 + Vite 6 + offline Inter/JetBrains Mono + `v2.86` design system in pt-BR, served statically by `@lapin/hub` via `@fastify/static` v11) are implemented and hardened:
   - G-code parser separates physical machine travel `bounds` (used exclusively by `validator.ts` hard safety bounds) from extruded part `printBounds` (excluding prime line and `END_GCODE` park/lift moves, while including Cura/Creality Print negative raft layers `;LAYER:-3..-1`), verified against real slicer output.
   - Design tokens in `apps/web/src/styles/tokens.css` are centralized around single base color tokens (`--lapin-yellow: #ffcc3d`, `--lapin-ok`, `--lapin-err`, `--lapin-ink`, `--lapin-surface`, `--lapin-canvas`) deriving hover/active/hairlines/tints/halos via `color-mix()` with zero hardcoded hex/`rgba()` outside `tokens.css`.
   - Security & reliability hardening verified by **Claude Opus 5.5 (High)** cross-model review (Round 1) + independent read-only audit of `5711f7a` (Round 2): CSRF/CSWSH Fetch Metadata + strict `Origin`/`Host`, strict CSP, camera proxy SSRF/DNS-pinning/SVG-XSS/total-deadline/client-abort guards, pre-upgrade WebSocket per-user cap (`429`) + hello-gated client backoff, concurrent orphan `.gcode`/thumbnail cleanup, `printerLocks` serialization on `pause`/`resume`/`cancel` during in-flight `startPrint`, session-revocation UI teardown, `1024×768` header fix, and **63/63 tests passing** with **0 vulnerabilities** in `npm audit`.
 - Visual identity (`v2.86` benchtop hardware-dashboard direction, now using `#FFCC3D` primary yellow via `--lapin-yellow`) is documented in [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md) and [`docs/design/prototype-v2.html`](./design/prototype-v2.html).
 
 **Next steps (ordered to maximize offline PC work before brief physical Raspberry Pi access; see [`docs/HANDOFF.md`](./HANDOFF.md)):**
-1. **Full code rename `LAPAM` -> `LAPIN`** in an isolated commit (`@lapin/*` workspaces, `LAPIN_*` env vars, `lapin_session` cookie, `/dev/lapin-*` paths, `lapin-hub`/`lapin-serial-daemon`/`lapin-ustreamer@` units, mock printer & admin seed names, docs, tests, CI).
-2. **Phase 4 (`v0.5.0`):** `apps/serial-daemon` isolated Marlin serial engine + `MarlinIpcAdapter` in `apps/hub` (100% tested on PC with simulated serial streams and injected faults).
-3. **Offline Raspberry Pi prep (PC-only before hardware day):** implement and mock-test `MoonrakerAdapter` (code portion of Phase 6) + prepare production `systemd` units, `udev` rules, `scripts/deploy-pi.sh`, and a concise lab bench checklist so physical Pi setup runs in a single focused session.
+1. **Phase 4 (`v0.5.0`):** `apps/serial-daemon` isolated Marlin serial engine + `MarlinIpcAdapter` in `apps/hub` (100% tested on PC with simulated serial streams and injected faults).
+2. **Offline Raspberry Pi prep (PC-only before hardware day):** implement and mock-test `MoonrakerAdapter` (code portion of Phase 6) + prepare production `systemd` units, `udev` rules, `scripts/deploy-pi.sh`, and a concise lab bench checklist so physical Pi setup runs in a single focused session.
+3. **Physical Raspberry Pi day (Phases 5, 6 physical, 7, and 8 in the lab):** execute the lab bench checklist on the Pi 4, K1 Max, and Ender-3 V2.
 
 ---
 
@@ -23,11 +23,11 @@ Run from the repository root (`c:\codiguinhos\Github\hub-impressora` or Linux/ma
 npm run check
 ```
 
-- Expected result (verified on v0.4.0 + post-audit hardening): **63/63 tests passing** (`@lapam/shared`: 8, `@lapam/gcode`: 26, `@lapam/hub`: 24, `@lapam/web`: 5) and `npm audit --audit-level=moderate` = **0 vulnerabilities**. All tests run against in-memory SQLite (`:memory:`) and mock adapters (zero real printers or serial ports).
+- Expected result (verified on v0.4.0 + post-audit hardening + LAPIN code rename): **63/63 tests passing** (`@lapin/shared`: 8, `@lapin/gcode`: 26, `@lapin/hub`: 24, `@lapin/web`: 5) and `npm audit --audit-level=moderate` = **0 vulnerabilities**. All tests run against in-memory SQLite (`:memory:`) and mock adapters (zero real printers or serial ports).
 - **Run full Hub + Web UI locally (simulated printers):**
-  1. Copy `.env.example` to `.env` and set a strong `LAPAM_ADMIN_PASSWORD=<strong-password>` (at least 8 characters; leave `LAPAM_COOKIE_SECURE=false` for local HTTP).
+  1. Copy `.env.example` to `.env` and set a strong `LAPIN_ADMIN_PASSWORD=<strong-password>` (at least 8 characters; leave `LAPIN_COOKIE_SECURE=false` for local HTTP).
   2. Run `npm run dev` (compiles everything and starts the Hub automatically loading `.env`) — or `npm start` if already built.
-  3. Open `http://localhost:3000` on desktop or mobile (or run `npm --workspace @lapam/web run dev` on `:5173` in a second terminal while `:3000` is running for instant Vite hot reload).
+  3. Open `http://localhost:3000` on desktop or mobile (or run `npm --workspace @lapin/web run dev` on `:5173` in a second terminal while `:3000` is running for instant Vite hot reload).
 - **Visual prototype reference:** [`docs/design/prototype-v2.html`](./design/prototype-v2.html) (standalone HTML/CSS/JS spec).
 
 ---
@@ -47,7 +47,7 @@ npm run check
 ## Active Decisions
 
 - **Language & runtime:** End-to-end **TypeScript (`strict`)** on **Node.js 24 LTS**, npm workspaces, `node:sqlite`, `node:test`, `node:crypto.scrypt`. No Rust, no Tauri, no OctoPrint.
-- **Process isolation:** Two independent `systemd` services on the Pi (`lapam-hub` and `lapam-serial-daemon`) so Hub updates never interrupt active USB prints.
+- **Process isolation:** Two independent `systemd` services on the Pi (`lapin-hub` and `lapin-serial-daemon`) so Hub updates never interrupt active USB prints.
 - **Cohesion rule:** Organize strictly by responsibility (routes / services / core / db / adapters); no artificial line-count caps.
 - **User provisioning (v1.0):** Admin-only user creation in the Hub UI (no public self-registration).
 - **Remote access:** Start with private **Tailscale** (R\$ 0, up to 6 users); architecture kept safe for **Tailscale Funnel** (free public HTTPS URL) or **Cloudflare Tunnel** later without code changes.

@@ -5,7 +5,7 @@ import {
   type LoginInput,
   type SessionUser,
   type UpdateUserInput,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import { hashPassword, verifyPassword } from "../auth/password.js";
 import { generateSessionToken, hashSessionToken } from "../auth/session.js";
 import type { HubConfig } from "../config.js";
@@ -59,7 +59,7 @@ export class AuthService {
 
     if (DISALLOWED_BOOTSTRAP_PASSWORDS.has(password.trim().toLowerCase())) {
       throw new Error(
-        "Refusing to bootstrap admin with an insecure placeholder password. Set a strong LAPAM_ADMIN_PASSWORD.",
+        "Refusing to bootstrap admin with an insecure placeholder password. Set a strong LAPIN_ADMIN_PASSWORD.",
       );
     }
 

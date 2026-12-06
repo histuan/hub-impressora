@@ -1,8 +1,8 @@
 {
-  "name": "lapam-print-hub",
+  "name": "lapin-print-hub",
   "version": "0.4.0",
   "private": true,
-  "description": "Multi-printer 3D hub for LAPAM (UNIFOR) running on Raspberry Pi 4",
+  "description": "Multi-printer 3D hub for LAPIN (UNIFOR) running on Raspberry Pi 4",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -13,7 +13,7 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "tsc -b && npm run build --workspace @lapam/web",
+    "build": "tsc -b && npm run build --workspace @lapin/web",
     "start": "node --env-file-if-exists=.env apps/hub/dist/index.js",
     "dev": "npm run build && npm start",
     "typecheck": "tsc -b --emitDeclarationOnly",

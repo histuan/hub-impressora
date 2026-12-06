@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Breaking:** renamed all workspace packages (`@lapam/*` -> `@lapin/*`, root `lapin-print-hub`), environment variables (`LAPAM_*` -> `LAPIN_*`), session cookie (`lapin_session`), default SQLite path (`./data/lapin-hub.db`), udev symlink allowlist and example rules (`/dev/lapin-*`, `deploy/udev/99-lapin-printers.rules.example`), `systemd` service names (`lapin-hub`, `lapin-serial-daemon`, `lapin-ustreamer@`), default seed names, tests, and active documentation to `LAPIN`. Existing local `.env` files must rename `LAPAM_*` variables to `LAPIN_*` and existing `./data/lapam-hub.db` databases should be renamed or configured via `LAPIN_DB_PATH`.
 - `@lapam/web`: unified all theme color derivations in `apps/web/src/styles/tokens.css` around single base tokens (`--lapin-yellow: #ffcc3d`, `--lapin-ink`, `--lapin-ok`, `--lapin-err`, `--lapin-surface`, `--lapin-canvas`) using `color-mix()`, removing all hardcoded hex and `rgba()` values from `apps/web/src/styles/app.css`.
 
 ### Fixed

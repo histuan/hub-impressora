@@ -14,7 +14,7 @@ import type {
   LoginInput,
   PrintJob,
   SessionUser,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import { hubApi, setUnauthorizedHandler } from "../api/client.js";
 import {
   HubApiError,

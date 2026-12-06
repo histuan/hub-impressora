@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { AppError } from "@lapam/shared";
+import { AppError } from "@lapin/shared";
 import type { PrintService } from "../services/print.service.js";
 
 export interface JobRoutesDeps {

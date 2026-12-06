@@ -93,4 +93,4 @@ Como placas Creality com chip **CH340** não têm número de série único, desc
 ls -l /dev/serial/by-path/
 ```
 
-Use esse caminho completo (ex.: `/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0`) ou crie uma regra em `/etc/udev/rules.d/99-lapam-printers.rules` (modelo em `deploy/udev/`) e etiquete fisicamente a porta USB no Pi.
+Use esse caminho completo (ex.: `/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0`) ou crie uma regra em `/etc/udev/rules.d/99-lapin-printers.rules` (modelo em `deploy/udev/`) e etiquete fisicamente a porta USB no Pi.

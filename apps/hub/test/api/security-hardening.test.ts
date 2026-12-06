@@ -37,7 +37,7 @@ function buildMultipartGcode(filename: string, content: Buffer | string): {
   body: Buffer;
   contentType: string;
 } {
-  const boundary = "----LapamSecurityBoundary9911";
+  const boundary = "----LapinSecurityBoundary9911";
   const fileBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
   const header = Buffer.from(
     `--${boundary}\r\n` +
@@ -56,19 +56,19 @@ function extractSessionCookie(setCookieHeader: string | string[] | undefined): s
   const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
   assert.ok(raw, "Expected Set-Cookie header");
   const cookiePair = raw.split(";")[0];
-  assert.ok(cookiePair && cookiePair.startsWith("lapam_session="));
+  assert.ok(cookiePair && cookiePair.startsWith("lapin_session="));
   return cookiePair;
 }
 
-describe("@lapam/hub deep security & reliability hardening", () => {
+describe("@lapin/hub deep security & reliability hardening", () => {
   it("sends security headers, CSP, nosniff, and no-store on private API routes and sandbox CSP on camera snapshots", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-headers-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-headers-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-1",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-1",
       }),
     );
 
@@ -113,15 +113,15 @@ describe("@lapam/hub deep security & reliability hardening", () => {
   });
 
   it("blocks cross-origin and same-site-different-port CSRF and CSWSH while allowing same-origin requests", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-csrf-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-csrf-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_HUB_HOST: "127.0.0.1",
-        LAPAM_HUB_PORT: "0",
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-2",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_HUB_HOST: "127.0.0.1",
+        LAPIN_HUB_PORT: "0",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-2",
       }),
     );
 
@@ -207,15 +207,15 @@ describe("@lapam/hub deep security & reliability hardening", () => {
   });
 
   it("revokes active WebSocket streams immediately on logout and rejects client WS messages", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-ws-revoke-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-ws-revoke-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_HUB_HOST: "127.0.0.1",
-        LAPAM_HUB_PORT: "0",
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-3",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_HUB_HOST: "127.0.0.1",
+        LAPIN_HUB_PORT: "0",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-3",
       }),
     );
 
@@ -293,16 +293,16 @@ describe("@lapam/hub deep security & reliability hardening", () => {
   });
 
   it("rejects placeholder bootstrap password, auto-secures cookies over HTTPS proxy, clears invalid cookies, enforces per-user login throttle, and blocks last-admin demotion", async () => {
-    const badDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-badboot-"));
+    const badDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-badboot-"));
     try {
       await assert.rejects(
         () =>
           createHubApp(
             loadHubConfig({
-              LAPAM_DB_PATH: ":memory:",
-              LAPAM_GCODE_DIR: badDir,
-              LAPAM_ADMIN_USERNAME: "admin",
-              LAPAM_ADMIN_PASSWORD: "change-me-strong-password",
+              LAPIN_DB_PATH: ":memory:",
+              LAPIN_GCODE_DIR: badDir,
+              LAPIN_ADMIN_USERNAME: "admin",
+              LAPIN_ADMIN_PASSWORD: "change-me-strong-password",
             }),
           ),
         /placeholder password/i,
@@ -311,17 +311,17 @@ describe("@lapam/hub deep security & reliability hardening", () => {
       rmSync(badDir, { recursive: true, force: true });
     }
 
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-auth-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-auth-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_HUB_HOST: "127.0.0.1",
-        LAPAM_HUB_PORT: "0",
-        LAPAM_COOKIE_SECURE: "false",
-        LAPAM_LOGIN_RATE_LIMIT_MAX: "5",
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-4",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_HUB_HOST: "127.0.0.1",
+        LAPIN_HUB_PORT: "0",
+        LAPIN_COOKIE_SECURE: "false",
+        LAPIN_LOGIN_RATE_LIMIT_MAX: "5",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-4",
       }),
     );
 
@@ -348,10 +348,10 @@ describe("@lapam/hub deep security & reliability hardening", () => {
       const badCookieRes = await ctx.app.inject({
         method: "GET",
         url: "/api/auth/me",
-        headers: { cookie: "lapam_session=" + "a".repeat(64) },
+        headers: { cookie: "lapin_session=" + "a".repeat(64) },
       });
       assert.equal(badCookieRes.statusCode, 401);
-      assert.match(String(badCookieRes.headers["set-cookie"]), /lapam_session=;/);
+      assert.match(String(badCookieRes.headers["set-cookie"]), /lapin_session=;/);
 
       // Distributed IP brute-force against same username hits per-username limit (max = 10)
       let hitUserRateLimit = false;
@@ -451,13 +451,13 @@ describe("@lapam/hub deep security & reliability hardening", () => {
     assert.ok(addr && typeof addr === "object");
     const camBase = `http://127.0.0.1:${addr.port}`;
 
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-cam-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-cam-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-5",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-5",
       }),
     );
 
@@ -556,16 +556,16 @@ describe("@lapam/hub deep security & reliability hardening", () => {
   });
 
   it("preserves job history on printer delete, serves lazy thumbnails without base64 bloat, reconciles interrupted jobs on restart, and handles 4xx/edge cases cleanly", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-persist-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-persist-"));
     const dbPath = path.join(tempDir, "hub.db");
     const gcodeDir = path.join(tempDir, "gcodes");
     const staleTmp = path.join(gcodeDir, ".tmp-crash-leftover.gcode");
 
     const cfg = loadHubConfig({
-      LAPAM_DB_PATH: dbPath,
-      LAPAM_GCODE_DIR: gcodeDir,
-      LAPAM_ADMIN_USERNAME: "admin",
-      LAPAM_ADMIN_PASSWORD: "strong-admin-password-6",
+      LAPIN_DB_PATH: dbPath,
+      LAPIN_GCODE_DIR: gcodeDir,
+      LAPIN_ADMIN_USERNAME: "admin",
+      LAPIN_ADMIN_PASSWORD: "strong-admin-password-6",
     });
 
     const ctx1 = await createHubApp(cfg);
@@ -746,15 +746,15 @@ describe("@lapam/hub deep security & reliability hardening", () => {
     }
   });
 
-  it("rejects oversized multipart uploads exceeding LAPAM_MAX_UPLOAD_BYTES with 413 on both validate and print without leaving files", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-size-"));
+  it("rejects oversized multipart uploads exceeding LAPIN_MAX_UPLOAD_BYTES with 413 on both validate and print without leaving files", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-size-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_MAX_UPLOAD_BYTES: "120",
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-7",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_MAX_UPLOAD_BYTES: "120",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-7",
       }),
     );
 
@@ -833,13 +833,13 @@ describe("@lapam/hub deep security & reliability hardening", () => {
       );
     }
 
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-spa-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-spa-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-8",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-8",
       }),
     );
 
@@ -860,13 +860,13 @@ describe("@lapam/hub deep security & reliability hardening", () => {
   });
 
   it("cleans orphan .gcode and thumbnails on concurrent failed uploads and blocks cancel/pause during in-flight startPrint", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-conc-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-conc-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-9",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-9",
       }),
     );
 
@@ -969,13 +969,13 @@ describe("@lapam/hub deep security & reliability hardening", () => {
   });
 
   it("rejects WebSocket connections exceeding per-user cap in preHandler with HTTP 429 before upgrade", async () => {
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-wscap-"));
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-wscap-"));
     const ctx = await createHubApp(
       loadHubConfig({
-        LAPAM_DB_PATH: ":memory:",
-        LAPAM_GCODE_DIR: tempDir,
-        LAPAM_ADMIN_USERNAME: "admin",
-        LAPAM_ADMIN_PASSWORD: "strong-admin-password-10",
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-10",
       }),
     );
 

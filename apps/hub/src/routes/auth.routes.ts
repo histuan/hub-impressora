@@ -3,7 +3,7 @@ import {
   CreateUserInputSchema,
   LoginInputSchema,
   UpdateUserInputSchema,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import {
   clearSessionCookie,
   isSecureCookieContext,

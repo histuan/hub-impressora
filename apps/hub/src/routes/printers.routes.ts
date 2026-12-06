@@ -3,7 +3,7 @@ import {
   ConfirmBedInputSchema,
   CreatePrinterInputSchema,
   UpdatePrinterInputSchema,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import type { PrintService } from "../services/print.service.js";
 import type { PrinterService } from "../services/printer.service.js";
 

@@ -4,7 +4,7 @@ import type {
   PrintJob,
   PrinterProfile,
   PrinterStatus,
-} from "@lapam/shared";
+} from "@lapin/shared";
 import { formatErrorCodeMessage } from "../strings/pt-br.js";
 
 export interface PrinterWithStatus {

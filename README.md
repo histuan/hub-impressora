@@ -14,8 +14,8 @@ Permite escolher a impressora, validar e enviar arquivos `.gcode`, confirmar vis
 
 O sistema roda em **dois serviços `systemd` independentes** no Raspberry Pi 4 para que atualizações da interface web ou da API nunca interrompam uma impressão USB em andamento:
 
-- **`apps/hub` (`lapam-hub`):** API Fastify + interface web React + banco `node:sqlite` (WAL) + autenticação + trava de "mesa livre" + proxy autenticado de câmeras + `MoonrakerAdapter`.
-- **`apps/serial-daemon` (`lapam-serial-daemon`):** processo isolado dono exclusivo das portas USB `/dev/serial/by-path/*`, implementando o protocolo serial Marlin (numeração `N`, checksum XOR, `Resend`, auto-report `M155`, watchdog `busy` e macro de cancelamento seguro).
+- **`apps/hub` (`lapin-hub`):** API Fastify + interface web React + banco `node:sqlite` (WAL) + autenticação + trava de "mesa livre" + proxy autenticado de câmeras + `MoonrakerAdapter`.
+- **`apps/serial-daemon` (`lapin-serial-daemon`):** processo isolado dono exclusivo das portas USB `/dev/serial/by-path/*`, implementando o protocolo serial Marlin (numeração `N`, checksum XOR, `Resend`, auto-report `M155`, watchdog `busy` e macro de cancelamento seguro).
 - **`packages/shared`:** contratos TypeScript, schemas Zod e códigos de erro compartilhados.
 - **`packages/gcode`:** parser e validador de `.gcode` em streaming (não carrega arquivos grandes na RAM do Pi).
 - **`apps/web`:** interface web responsiva em português do Brasil.
