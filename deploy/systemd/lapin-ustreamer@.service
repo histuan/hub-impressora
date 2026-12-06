@@ -1,0 +1,54 @@
+# LAPIN uStreamer on-demand USB webcam service template
+# Strictly bound to 127.0.0.1 (never exposed on LAN or 0.0.0.0); proxied behind lapin-hub auth.
+#
+# Per-camera setup on Raspberry Pi 4 (example instance: ender-1):
+#   sudo mkdir -p /etc/lapin
+#   sudo tee /etc/lapin/ustreamer-ender-1.env >/dev/null <<'EOF'
+#   USTREAMER_DEVICE=/dev/v4l/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.4:1.0-video-index0
+#   USTREAMER_PORT=8081
+#   USTREAMER_FORMAT=MJPEG
+#   USTREAMER_RESOLUTION=1280x720
+#   USTREAMER_FPS=15
+#   EOF
+#   sudo chmod 640 /etc/lapin/ustreamer-ender-1.env
+#   sudo chown root:histuan /etc/lapin/ustreamer-ender-1.env
+#   sudo cp /opt/lapin-print-hub/deploy/systemd/lapin-ustreamer@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lapin-ustreamer@ender-1.service
+
+[Unit]
+Description=LAPIN uStreamer USB Webcam (%i)
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+User=histuan
+Group=histuan
+SupplementaryGroups=video
+Environment=USTREAMER_DEVICE=/dev/video0
+Environment=USTREAMER_PORT=8081
+Environment=USTREAMER_FORMAT=MJPEG
+Environment=USTREAMER_RESOLUTION=1280x720
+Environment=USTREAMER_FPS=15
+EnvironmentFile=-/etc/lapin/ustreamer-%i.env
+ExecStart=/usr/bin/ustreamer --host=127.0.0.1 --port=${USTREAMER_PORT} --device=${USTREAMER_DEVICE} --format=${USTREAMER_FORMAT} --resolution=${USTREAMER_RESOLUTION} --desired-fps=${USTREAMER_FPS} --drop-same-frames=30 --persistent --slowdown
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Least-privilege hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

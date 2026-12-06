@@ -1,0 +1,45 @@
+# LAPIN Isolated Marlin USB Serial Daemon
+# Kept completely independent from lapin-hub.service so Web/API restarts never abort active USB prints.
+# Install on Raspberry Pi 4:
+#   sudo cp /opt/lapin-print-hub/deploy/systemd/lapin-serial-daemon.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lapin-serial-daemon.service
+
+[Unit]
+Description=LAPIN Isolated Marlin USB Serial Daemon
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+User=histuan
+Group=histuan
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/lapin-print-hub
+RuntimeDirectory=lapin-serial-daemon
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+Environment=NODE_ENV=production
+Environment=LAPIN_SERIAL_IPC_PATH=/run/lapin-serial-daemon/ipc.sock
+EnvironmentFile=/opt/lapin-print-hub/.env
+ExecStart=/usr/bin/node /opt/lapin-print-hub/apps/serial-daemon/dist/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Least-privilege hardening (keeps /dev/lapin-* and /dev/serial/by-path/* accessible via dialout)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+ReadWritePaths=/run/lapin-serial-daemon -/var/log/lapin-print-hub
+
+[Install]
+WantedBy=multi-user.target

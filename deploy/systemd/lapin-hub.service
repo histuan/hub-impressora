@@ -1,0 +1,43 @@
+# LAPIN Print Hub - systemd service for Web UI and API
+# Install on Raspberry Pi 4:
+#   sudo cp /opt/lapin-print-hub/deploy/systemd/lapin-hub.service /etc/systemd/system/
+#   sudo chmod 600 /opt/lapin-print-hub/.env && sudo chown histuan:histuan /opt/lapin-print-hub/.env
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lapin-hub.service
+
+[Unit]
+Description=LAPIN Print Hub (Web UI and API)
+After=network-online.target lapin-serial-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=histuan
+Group=histuan
+WorkingDirectory=/opt/lapin-print-hub
+Environment=NODE_ENV=production
+Environment=LAPIN_SERIAL_IPC_PATH=/run/lapin-serial-daemon/ipc.sock
+EnvironmentFile=/opt/lapin-print-hub/.env
+ExecStart=/usr/bin/node /opt/lapin-print-hub/apps/hub/dist/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# Least-privilege hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0027
+ReadWritePaths=/opt/lapin-print-hub/data -/var/log/lapin-print-hub -/run/lapin-serial-daemon
+
+[Install]
+WantedBy=multi-user.target
