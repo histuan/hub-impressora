@@ -1,0 +1,1107 @@
+import {
+  AppError,
+  type AdapterStartPrintRequest,
+  type CameraSource,
+  type MoonrakerConnectionConfig,
+  type PrinterAdapter,
+  type PrinterOperationalState,
+  type PrinterStatus,
+  type StorageSpaceInfo,
+} from "@lapin/shared";
+import {
+  DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES,
+  DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS,
+  DEFAULT_MOONRAKER_UPLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_MOONRAKER_UPLOAD_TIMEOUT_MS,
+  requestMoonrakerJson,
+  uploadGcodeStreamToMoonraker,
+} from "./moonraker-http.js";
+import {
+  asPlainRecord,
+  assertValidSha256,
+  buildMoonrakerHttpUrl,
+  buildMoonrakerWsUrl,
+  computeEstimatedTotalSec,
+  mapMoonrakerOperationalState,
+  normalizeMoonrakerBaseUrl,
+  parseDiskUsageResponse,
+  parseMoonrakerStatusPatch,
+  parseOneshotTokenResponse,
+  parseWebcamsListResponse,
+  resolveMoonrakerCameraUrl,
+  sanitizeMoonrakerText,
+  sanitizeUploadFilename,
+  type MoonrakerRawPrintState,
+  type MoonrakerStatusPatch,
+} from "./moonraker-protocol.js";
+
+export interface MoonrakerAdapterCallbacks {
+  onStatusChange?: (status: PrinterStatus) => void;
+  onJobCompleted?: (printerId: string, jobId: string) => void;
+  onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
+  onExternalPrintDetected?: (printerId: string, filename: string) => void;
+}
+
+export interface MoonrakerWebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: string, listener: (event: unknown) => void): void;
+  removeEventListener(type: string, listener: (event: unknown) => void): void;
+}
+
+export interface MoonrakerAdapterOptions {
+  requestTimeoutMs?: number;
+  statusPollTimeoutMs?: number;
+  offlinePollCooldownMs?: number;
+  uploadTimeoutMs?: number;
+  uploadIdleTimeoutMs?: number;
+  wsConnectTimeoutMs?: number;
+  wsSubscribeTimeoutMs?: number;
+  maxResponseBytes?: number;
+  maxWsMessageBytes?: number;
+  reconnectDelaysMs?: readonly number[];
+  autoConnect?: boolean;
+  createWebSocket?: (url: string) => MoonrakerWebSocketLike;
+  fallbackCameraUrl?: string | null;
+}
+
+const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [
+  1_000,
+  2_000,
+  5_000,
+  15_000,
+];
+const DEFAULT_STATUS_POLL_TIMEOUT_MS = 2_000;
+const DEFAULT_OFFLINE_POLL_COOLDOWN_MS = 5_000;
+const DEFAULT_MAX_WS_MESSAGE_BYTES = 256 * 1024;
+const WS_OPEN_READY_STATE = 1;
+
+const SUBSCRIBE_OBJECTS = {
+  print_stats: [
+    "state",
+    "filename",
+    "total_duration",
+    "print_duration",
+    "filament_used",
+    "message",
+  ],
+  display_status: ["progress"],
+  extruder: ["temperature", "target"],
+  heater_bed: ["temperature", "target"],
+} as const;
+
+export class MoonrakerAdapter implements PrinterAdapter {
+  public readonly printerId: string;
+  private readonly config: MoonrakerConnectionConfig;
+  private readonly baseUrl: URL;
+  private readonly callbacks: MoonrakerAdapterCallbacks;
+  private readonly requestTimeoutMs: number;
+  private readonly statusPollTimeoutMs: number;
+  private readonly offlinePollCooldownMs: number;
+  private readonly uploadTimeoutMs: number;
+  private readonly uploadIdleTimeoutMs: number;
+  private readonly wsConnectTimeoutMs: number;
+  private readonly wsSubscribeTimeoutMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly maxWsMessageBytes: number;
+  private readonly reconnectDelaysMs: readonly number[];
+  private readonly createWebSocket: (url: string) => MoonrakerWebSocketLike;
+  private readonly fallbackCameraUrl: string | null;
+
+  private readonly disposeController = new AbortController();
+  private disposed = false;
+
+  // Live telemetry state
+  private rawPrintState: MoonrakerRawPrintState | null = null;
+  private state: PrinterOperationalState = "offline";
+  private nozzleCurrent = 0;
+  private nozzleTarget = 0;
+  private bedCurrent = 0;
+  private bedTarget = 0;
+  private progress = 0;
+  private currentFilename: string | null = null;
+  private printDurationSec = 0;
+  private message: string | null = null;
+  private updatedAt = new Date().toISOString();
+
+  // Active Hub job tracking & external print guards
+  private activeHubJobId: string | null = null;
+  private startingHubJob = false;
+  private hubJobConfirmedPrinting = false;
+  private cancelRequested = false;
+  private externalPrintActive = false;
+
+  // WebSocket lifecycle state
+  private ws: MoonrakerWebSocketLike | null = null;
+  private wsGeneration = 0;
+  private wsSubscribed = false;
+  private pendingSubscribeId: number | null = null;
+  private nextRpcId = 1;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsSubscribeTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastOneshotToken: string | undefined = undefined;
+  private inFlightStatusPoll: Promise<void> | null = null;
+  private lastPollFailureMs = 0;
+
+  constructor(
+    printerId: string,
+    config: MoonrakerConnectionConfig,
+    callbacks: MoonrakerAdapterCallbacks = {},
+    options: MoonrakerAdapterOptions = {},
+  ) {
+    this.printerId = printerId;
+    this.config = config;
+    this.baseUrl = normalizeMoonrakerBaseUrl(config.baseUrl);
+    this.callbacks = callbacks;
+
+    this.requestTimeoutMs =
+      options.requestTimeoutMs ?? DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS;
+    this.statusPollTimeoutMs =
+      options.statusPollTimeoutMs ??
+      Math.min(this.requestTimeoutMs, DEFAULT_STATUS_POLL_TIMEOUT_MS);
+    this.offlinePollCooldownMs =
+      options.offlinePollCooldownMs ?? DEFAULT_OFFLINE_POLL_COOLDOWN_MS;
+    this.uploadTimeoutMs =
+      options.uploadTimeoutMs ?? DEFAULT_MOONRAKER_UPLOAD_TIMEOUT_MS;
+    this.uploadIdleTimeoutMs =
+      options.uploadIdleTimeoutMs ?? DEFAULT_MOONRAKER_UPLOAD_IDLE_TIMEOUT_MS;
+    this.wsConnectTimeoutMs =
+      options.wsConnectTimeoutMs ?? this.requestTimeoutMs;
+    this.wsSubscribeTimeoutMs =
+      options.wsSubscribeTimeoutMs ?? this.requestTimeoutMs;
+    this.maxResponseBytes =
+      options.maxResponseBytes ?? DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES;
+    this.maxWsMessageBytes =
+      options.maxWsMessageBytes ?? DEFAULT_MAX_WS_MESSAGE_BYTES;
+    this.reconnectDelaysMs =
+      options.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+        ? options.reconnectDelaysMs
+        : DEFAULT_RECONNECT_DELAYS_MS;
+    this.createWebSocket =
+      options.createWebSocket ??
+      ((url: string) => new globalThis.WebSocket(url) as unknown as MoonrakerWebSocketLike);
+    this.fallbackCameraUrl =
+      options.fallbackCameraUrl !== undefined
+        ? options.fallbackCameraUrl
+        : null;
+
+    if (options.autoConnect !== false) {
+      this.startWebSocketConnection();
+    }
+  }
+
+  async getStatus(): Promise<PrinterStatus> {
+    if (this.disposed) {
+      return this.snapshotStatus("offline");
+    }
+
+    if (this.wsSubscribed) {
+      return this.snapshotStatus();
+    }
+
+    // Avoid blocking UI/API requests repeatedly when Moonraker is powered off;
+    // the background WebSocket reconnect loop will restore live telemetry once reachable.
+    if (
+      this.lastPollFailureMs > 0 &&
+      Date.now() - this.lastPollFailureMs < this.offlinePollCooldownMs
+    ) {
+      return this.snapshotStatus();
+    }
+
+    if (!this.inFlightStatusPoll) {
+      this.inFlightStatusPoll = this.pollStatusOnce().finally(() => {
+        this.inFlightStatusPoll = null;
+      });
+    }
+    await this.inFlightStatusPoll;
+    return this.snapshotStatus();
+  }
+
+  private async pollStatusOnce(): Promise<void> {
+    try {
+      const url = buildMoonrakerHttpUrl(this.baseUrl, "/printer/objects/query", {
+        print_stats: "",
+        display_status: "",
+        extruder: "",
+        heater_bed: "",
+      });
+      const response = await requestMoonrakerJson({
+        method: "GET",
+        url,
+        ...(this.config.apiKey !== undefined
+          ? { apiKey: this.config.apiKey }
+          : {}),
+        timeoutMs: this.statusPollTimeoutMs,
+        maxResponseBytes: this.maxResponseBytes,
+        signal: this.disposeController.signal,
+      });
+
+      if (this.disposed || this.wsSubscribed) {
+        return;
+      }
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        this.lastPollFailureMs = Date.now();
+        this.markOffline("Moonraker unavailable");
+        return;
+      }
+
+      const root = asPlainRecord(response.body);
+      const result = asPlainRecord(root?.["result"]);
+      const patch = parseMoonrakerStatusPatch(
+        result?.["status"],
+        this.secretValues(),
+      );
+      if (!patch) {
+        this.lastPollFailureMs = Date.now();
+        this.markOffline("Invalid Moonraker status");
+        return;
+      }
+
+      this.lastPollFailureMs = 0;
+      this.applyStatusPatch(patch, false);
+    } catch {
+      if (this.disposed || this.wsSubscribed) {
+        return;
+      }
+      this.lastPollFailureMs = Date.now();
+      this.markOffline("Moonraker unavailable");
+    }
+  }
+
+  /**
+   * Re-attaches an already active Hub job after a lapin-hub restart so live WebSocket
+   * telemetry continues tracking completion/failure without falsely flagging an external print.
+   */
+  attachActiveJob(jobId: string, filename?: string | null): void {
+    if (this.disposed) {
+      return;
+    }
+    this.activeHubJobId = jobId;
+    this.startingHubJob = false;
+    this.hubJobConfirmedPrinting = true;
+    this.cancelRequested = false;
+    this.externalPrintActive = false;
+    if (filename !== undefined && this.currentFilename === null) {
+      this.currentFilename = filename;
+    }
+  }
+
+  async checkStorage(): Promise<StorageSpaceInfo> {
+    this.assertNotDisposed();
+
+    const url = buildMoonrakerHttpUrl(this.baseUrl, "/server/files/directory", {
+      path: "gcodes",
+    });
+
+    const response = await requestMoonrakerJson({
+      method: "GET",
+      url,
+      ...(this.config.apiKey !== undefined ? { apiKey: this.config.apiKey } : {}),
+      timeoutMs: this.requestTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      signal: this.disposeController.signal,
+    });
+
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "Moonraker authentication failed",
+      });
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "Moonraker storage check failed",
+      });
+    }
+
+    return parseDiskUsageResponse(response.body);
+  }
+
+  async startPrint(request: AdapterStartPrintRequest): Promise<void> {
+    this.assertNotDisposed();
+
+    const safeSha256 = assertValidSha256(request.sha256);
+    const safeFilename = sanitizeUploadFilename(request.filename);
+
+    // Defense-in-depth storage guard against K1 Max 8 GB internal storage lockup.
+    const storage = await this.checkStorage();
+    const minRequiredBytes = this.config.minFreeStorageMb * 1024 * 1024;
+    if (storage.freeBytes < minRequiredBytes) {
+      throw new AppError("PRINTER_STORAGE_LOW", 409, {
+        freeBytes: storage.freeBytes,
+        requiredBytes: minRequiredBytes,
+      });
+    }
+
+    // Reserve active Hub job BEFORE uploading so a rapid WebSocket `printing` event
+    // during upload completion is never misclassified as an external print.
+    this.startingHubJob = true;
+    this.activeHubJobId = request.jobId;
+    this.hubJobConfirmedPrinting = false;
+    this.cancelRequested = false;
+
+    const uploadUrl = buildMoonrakerHttpUrl(
+      this.baseUrl,
+      "/server/files/upload",
+    );
+
+    try {
+      const response = await uploadGcodeStreamToMoonraker({
+        url: uploadUrl,
+        ...(this.config.apiKey !== undefined
+          ? { apiKey: this.config.apiKey }
+          : {}),
+        filePath: request.filePath,
+        filename: safeFilename,
+        sha256: safeSha256,
+        root: "gcodes",
+        remotePath: "lapin",
+        print: true,
+        timeoutMs: this.uploadTimeoutMs,
+        idleTimeoutMs: this.uploadIdleTimeoutMs,
+        maxResponseBytes: this.maxResponseBytes,
+        signal: this.disposeController.signal,
+      });
+
+      if (response.statusCode === 422) {
+        throw new AppError("GCODE_CHECKSUM_MISMATCH", 422);
+      }
+      if (response.statusCode === 401 || response.statusCode === 403) {
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "Moonraker authentication failed",
+        });
+      }
+      if (response.statusCode === 503) {
+        throw new AppError("PRINTER_OFFLINE", 503, {
+          reason: "Moonraker printer unavailable",
+        });
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "Moonraker upload failed",
+        });
+      }
+
+      const uploadBody = asPlainRecord(response.body);
+      const uploadResult = asPlainRecord(uploadBody?.["result"]);
+      const printStarted =
+        uploadResult?.["print_started"] ?? uploadBody?.["print_started"];
+      if (printStarted === false) {
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "Moonraker uploaded file but did not start print",
+        });
+      }
+
+      this.startingHubJob = false;
+      this.externalPrintActive = false;
+
+      if (!this.hubJobConfirmedPrinting) {
+        this.rawPrintState = null;
+        this.state = "heating";
+        this.currentFilename = request.filename;
+        this.progress = 0;
+        this.printDurationSec = 0;
+        this.message = "Starting print";
+        this.updatedAt = new Date().toISOString();
+        this.emitStatus();
+      }
+    } catch (err) {
+      this.startingHubJob = false;
+      this.activeHubJobId = null;
+      this.hubJobConfirmedPrinting = false;
+      throw err;
+    }
+  }
+
+  async pause(): Promise<void> {
+    this.assertNotDisposed();
+    await this.sendPrintControlCommand("/printer/print/pause", "pause");
+    this.rawPrintState = "paused";
+    this.state = "paused";
+    this.message = "Paused";
+    this.updatedAt = new Date().toISOString();
+    this.emitStatus();
+  }
+
+  async resume(): Promise<void> {
+    this.assertNotDisposed();
+    await this.sendPrintControlCommand("/printer/print/resume", "resume");
+    this.rawPrintState = "printing";
+    this.state = "printing";
+    this.message = "Printing";
+    this.updatedAt = new Date().toISOString();
+    this.emitStatus();
+  }
+
+  async cancel(): Promise<void> {
+    this.assertNotDisposed();
+    this.cancelRequested = true;
+    try {
+      await this.sendPrintControlCommand("/printer/print/cancel", "cancel");
+    } catch (err) {
+      this.cancelRequested = false;
+      throw err;
+    }
+
+    this.activeHubJobId = null;
+    this.startingHubJob = false;
+    this.hubJobConfirmedPrinting = false;
+    this.externalPrintActive = false;
+    this.rawPrintState = "cancelled";
+    this.state = "idle";
+    this.progress = 0;
+    this.currentFilename = null;
+    this.printDurationSec = 0;
+    this.message = "Canceled";
+    this.updatedAt = new Date().toISOString();
+    this.emitStatus();
+  }
+
+  async getCameraSource(): Promise<CameraSource | null> {
+    if (this.disposed) {
+      return null;
+    }
+
+    try {
+      const url = buildMoonrakerHttpUrl(this.baseUrl, "/server/webcams/list");
+      const response = await requestMoonrakerJson({
+        method: "GET",
+        url,
+        ...(this.config.apiKey !== undefined
+          ? { apiKey: this.config.apiKey }
+          : {}),
+        timeoutMs: this.requestTimeoutMs,
+        maxResponseBytes: this.maxResponseBytes,
+        signal: this.disposeController.signal,
+      });
+
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        const discovered = parseWebcamsListResponse(
+          response.body,
+          this.baseUrl,
+        );
+        if (discovered) {
+          return discovered;
+        }
+      }
+    } catch {
+      // Fall through to configured fallback camera URL if Moonraker webcams endpoint fails.
+    }
+
+    if (this.fallbackCameraUrl) {
+      const resolvedFallback = resolveMoonrakerCameraUrl(
+        this.fallbackCameraUrl,
+        this.baseUrl,
+      );
+      if (resolvedFallback) {
+        return {
+          streamUrl: resolvedFallback,
+          snapshotUrl: resolvedFallback,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.wsGeneration += 1;
+    this.wsSubscribed = false;
+    this.pendingSubscribeId = null;
+    this.disposeController.abort();
+
+    this.clearAllTimers();
+    this.closeActiveWebSocket();
+  }
+
+  private async sendPrintControlCommand(
+    endpointPath: string,
+    action: "pause" | "resume" | "cancel",
+  ): Promise<void> {
+    const url = buildMoonrakerHttpUrl(this.baseUrl, endpointPath);
+    const response = await requestMoonrakerJson({
+      method: "POST",
+      url,
+      ...(this.config.apiKey !== undefined ? { apiKey: this.config.apiKey } : {}),
+      timeoutMs: this.requestTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      signal: this.disposeController.signal,
+    });
+
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "Moonraker authentication failed",
+      });
+    }
+    if (response.statusCode === 503) {
+      throw new AppError("PRINTER_OFFLINE", 503, {
+        reason: "Moonraker printer unavailable",
+      });
+    }
+    if (response.statusCode === 400 || response.statusCode === 409) {
+      throw new AppError("ADAPTER_ERROR", 409, {
+        reason: `Moonraker rejected ${action} command`,
+      });
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: `Moonraker ${action} failed`,
+      });
+    }
+  }
+
+  private startWebSocketConnection(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.clearReconnectTimer();
+    const generation = ++this.wsGeneration;
+    void this.connectWebSocket(generation);
+  }
+
+  private async connectWebSocket(generation: number): Promise<void> {
+    if (this.disposed || generation !== this.wsGeneration) {
+      return;
+    }
+
+    this.closeActiveWebSocket();
+    this.clearWsHandshakeTimers();
+    this.wsSubscribed = false;
+    this.pendingSubscribeId = null;
+
+    let oneshotToken: string | undefined;
+    if (this.config.apiKey) {
+      try {
+        oneshotToken = await this.fetchOneshotToken();
+        this.lastOneshotToken = oneshotToken;
+      } catch {
+        if (this.disposed || generation !== this.wsGeneration) {
+          return;
+        }
+        this.markOffline("Moonraker disconnected", true);
+        this.scheduleReconnect(generation);
+        return;
+      }
+    }
+
+    if (this.disposed || generation !== this.wsGeneration) {
+      return;
+    }
+
+    const wsUrl = buildMoonrakerWsUrl(this.baseUrl, oneshotToken);
+    let socket: MoonrakerWebSocketLike;
+    try {
+      socket = this.createWebSocket(wsUrl);
+    } catch {
+      this.markOffline("Moonraker disconnected", true);
+      this.scheduleReconnect(generation);
+      return;
+    }
+
+    this.ws = socket;
+
+    this.wsConnectTimer = setTimeout(() => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.handleWebSocketDisconnected(generation);
+    }, this.wsConnectTimeoutMs);
+    this.wsConnectTimer.unref();
+
+    const onOpen = () => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.clearWsConnectTimer();
+      this.sendSubscribe(socket, generation);
+    };
+
+    const onMessage = (event: unknown) => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.handleWebSocketMessage(event, generation);
+    };
+
+    const onError = () => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.handleWebSocketDisconnected(generation);
+    };
+
+    const onClose = () => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.handleWebSocketDisconnected(generation);
+    };
+
+    socket.addEventListener("open", onOpen);
+    socket.addEventListener("message", onMessage);
+    socket.addEventListener("error", onError);
+    socket.addEventListener("close", onClose);
+  }
+
+  private async fetchOneshotToken(): Promise<string> {
+    const url = buildMoonrakerHttpUrl(this.baseUrl, "/access/oneshot_token");
+    const response = await requestMoonrakerJson({
+      method: "GET",
+      url,
+      ...(this.config.apiKey !== undefined ? { apiKey: this.config.apiKey } : {}),
+      timeoutMs: this.requestTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      signal: this.disposeController.signal,
+    });
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "Moonraker oneshot token request failed",
+      });
+    }
+
+    return parseOneshotTokenResponse(response.body);
+  }
+
+  private sendSubscribe(
+    socket: MoonrakerWebSocketLike,
+    generation: number,
+  ): void {
+    const rpcId = this.nextRpcId++;
+    this.pendingSubscribeId = rpcId;
+
+    const requestPayload = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "printer.objects.subscribe",
+      params: {
+        objects: SUBSCRIBE_OBJECTS,
+      },
+      id: rpcId,
+    });
+
+    this.wsSubscribeTimer = setTimeout(() => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.handleWebSocketDisconnected(generation);
+    }, this.wsSubscribeTimeoutMs);
+    this.wsSubscribeTimer.unref();
+
+    try {
+      if (socket.readyState === WS_OPEN_READY_STATE) {
+        socket.send(requestPayload);
+      } else {
+        this.handleWebSocketDisconnected(generation);
+      }
+    } catch {
+      this.handleWebSocketDisconnected(generation);
+    }
+  }
+
+  private handleWebSocketMessage(event: unknown, generation: number): void {
+    const rawData = asPlainRecord(event)?.["data"];
+    if (typeof rawData !== "string") {
+      // Ignore unexpected binary frames from upstream safely.
+      return;
+    }
+
+    if (Buffer.byteLength(rawData, "utf8") > this.maxWsMessageBytes) {
+      // Reject oversized WS payload to protect Pi 4 memory.
+      this.handleWebSocketDisconnected(generation);
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+
+    const msg = asPlainRecord(parsed);
+    if (!msg) {
+      return;
+    }
+
+    // Response to `printer.objects.subscribe`
+    if (
+      this.pendingSubscribeId !== null &&
+      msg["id"] === this.pendingSubscribeId
+    ) {
+      this.clearWsSubscribeTimer();
+      this.pendingSubscribeId = null;
+
+      if (msg["error"] !== undefined) {
+        this.handleWebSocketDisconnected(generation);
+        return;
+      }
+
+      const result = asPlainRecord(msg["result"]);
+      const patch = parseMoonrakerStatusPatch(
+        result?.["status"],
+        this.secretValues(),
+      );
+      this.wsSubscribed = true;
+      this.reconnectAttempt = 0;
+      this.lastPollFailureMs = 0;
+
+      if (patch) {
+        this.applyStatusPatch(patch, true);
+      } else {
+        if (this.rawPrintState === null) {
+          this.rawPrintState = "standby";
+          this.state = "idle";
+          this.updatedAt = new Date().toISOString();
+          this.emitStatus();
+        }
+      }
+      return;
+    }
+
+    const method = msg["method"];
+    if (typeof method !== "string") {
+      return;
+    }
+
+    if (method === "notify_status_update") {
+      const params = msg["params"];
+      if (!Array.isArray(params) || params.length === 0) {
+        return;
+      }
+      const patch = parseMoonrakerStatusPatch(params[0], this.secretValues());
+      if (patch) {
+        this.applyStatusPatch(patch, true);
+      }
+      return;
+    }
+
+    if (method === "notify_klippy_disconnected") {
+      this.wsSubscribed = false;
+      this.markOffline("Klippy disconnected", true);
+      return;
+    }
+
+    if (method === "notify_klippy_ready") {
+      this.wsSubscribed = false;
+      if (
+        this.ws &&
+        this.ws.readyState === WS_OPEN_READY_STATE &&
+        this.pendingSubscribeId === null
+      ) {
+        this.sendSubscribe(this.ws, generation);
+      }
+      return;
+    }
+
+    if (method === "notify_klippy_shutdown") {
+      this.wsSubscribed = false;
+      const failedJobId = this.activeHubJobId;
+      this.activeHubJobId = null;
+      this.startingHubJob = false;
+      this.hubJobConfirmedPrinting = false;
+      this.externalPrintActive = false;
+      this.rawPrintState = "error";
+      this.state = "error";
+      this.message = "Klippy shutdown";
+      this.updatedAt = new Date().toISOString();
+      this.emitStatus();
+      if (failedJobId) {
+        this.callbacks.onJobFailed?.(
+          this.printerId,
+          failedJobId,
+          "Klippy shutdown",
+        );
+      }
+    }
+  }
+
+  private applyStatusPatch(
+    patch: MoonrakerStatusPatch,
+    emitChange: boolean,
+  ): void {
+    const prevRawState = this.rawPrintState;
+
+    if (patch.nozzleCurrent !== undefined) {
+      this.nozzleCurrent = patch.nozzleCurrent;
+    }
+    if (patch.nozzleTarget !== undefined) {
+      this.nozzleTarget = patch.nozzleTarget;
+    }
+    if (patch.bedCurrent !== undefined) {
+      this.bedCurrent = patch.bedCurrent;
+    }
+    if (patch.bedTarget !== undefined) {
+      this.bedTarget = patch.bedTarget;
+    }
+    if (patch.progress !== undefined) {
+      this.progress = patch.progress;
+    }
+    if (patch.filename !== undefined) {
+      this.currentFilename = patch.filename;
+    }
+    if (patch.printDurationSec !== undefined) {
+      this.printDurationSec = patch.printDurationSec;
+    } else if (patch.totalDurationSec !== undefined && this.printDurationSec === 0) {
+      this.printDurationSec = patch.totalDurationSec;
+    }
+    if (patch.message !== undefined) {
+      this.message = patch.message;
+    }
+    const reportedRawState = patch.rawPrintState;
+    if (reportedRawState !== undefined) {
+      this.rawPrintState = reportedRawState;
+    }
+
+    if (this.rawPrintState === null && this.activeHubJobId !== null) {
+      this.state = "heating";
+    } else {
+      this.state = mapMoonrakerOperationalState({
+        rawPrintState: this.rawPrintState,
+        nozzleCurrent: this.nozzleCurrent,
+        nozzleTarget: this.nozzleTarget,
+        bedCurrent: this.bedCurrent,
+        bedTarget: this.bedTarget,
+        progress: this.progress,
+        currentFilename: this.currentFilename,
+        printDurationSec: this.printDurationSec,
+        message: this.message,
+      });
+    }
+    this.updatedAt = new Date().toISOString();
+
+    let completedJobId: string | null = null;
+    let failedJob: { jobId: string; reason: string } | null = null;
+    let externalFilename: string | null = null;
+
+    if (reportedRawState === "printing") {
+      this.cancelRequested = false;
+      if (this.activeHubJobId !== null || this.startingHubJob) {
+        this.hubJobConfirmedPrinting = true;
+      } else if (!this.externalPrintActive) {
+        this.externalPrintActive = true;
+        externalFilename = this.currentFilename ?? "external.gcode";
+      }
+    } else if (reportedRawState === "complete") {
+      this.externalPrintActive = false;
+      this.cancelRequested = false;
+      if (this.activeHubJobId !== null && !this.startingHubJob) {
+        completedJobId = this.activeHubJobId;
+        this.activeHubJobId = null;
+        this.hubJobConfirmedPrinting = false;
+      }
+    } else if (reportedRawState === "error") {
+      this.externalPrintActive = false;
+      this.cancelRequested = false;
+      if (this.activeHubJobId !== null && !this.startingHubJob) {
+        failedJob = {
+          jobId: this.activeHubJobId,
+          reason:
+            sanitizeMoonrakerText(this.message, this.secretValues()) ??
+            "Moonraker print error",
+        };
+        this.activeHubJobId = null;
+        this.hubJobConfirmedPrinting = false;
+      }
+    } else if (reportedRawState === "cancelled") {
+      this.externalPrintActive = false;
+      if (this.cancelRequested) {
+        // Hub-initiated cancel already updated the job state; avoid duplicate failure callback.
+        this.cancelRequested = false;
+        this.activeHubJobId = null;
+        this.hubJobConfirmedPrinting = false;
+      } else if (this.activeHubJobId !== null && !this.startingHubJob) {
+        failedJob = {
+          jobId: this.activeHubJobId,
+          reason: "Print canceled on printer",
+        };
+        this.activeHubJobId = null;
+        this.hubJobConfirmedPrinting = false;
+      }
+    } else if (reportedRawState === "standby") {
+      this.externalPrintActive = false;
+      this.cancelRequested = false;
+      if (
+        this.activeHubJobId !== null &&
+        !this.startingHubJob &&
+        this.hubJobConfirmedPrinting &&
+        prevRawState !== "standby"
+      ) {
+        failedJob = {
+          jobId: this.activeHubJobId,
+          reason: "Printer returned to standby unexpectedly",
+        };
+        this.activeHubJobId = null;
+        this.hubJobConfirmedPrinting = false;
+      }
+    }
+
+    if (this.disposed) {
+      return;
+    }
+
+    if (emitChange) {
+      this.emitStatus();
+    }
+
+    if (externalFilename !== null) {
+      this.callbacks.onExternalPrintDetected?.(
+        this.printerId,
+        externalFilename,
+      );
+    }
+    if (completedJobId !== null) {
+      this.callbacks.onJobCompleted?.(this.printerId, completedJobId);
+    }
+    if (failedJob !== null) {
+      this.callbacks.onJobFailed?.(
+        this.printerId,
+        failedJob.jobId,
+        failedJob.reason,
+      );
+    }
+  }
+
+  private handleWebSocketDisconnected(generation: number): void {
+    if (this.disposed || generation !== this.wsGeneration) {
+      return;
+    }
+    // Bump generation so duplicate error+close events on the same socket run once.
+    this.wsGeneration += 1;
+    const nextGeneration = this.wsGeneration;
+
+    this.clearWsHandshakeTimers();
+    this.closeActiveWebSocket();
+    this.wsSubscribed = false;
+    this.pendingSubscribeId = null;
+
+    this.markOffline("Moonraker disconnected", true);
+    this.scheduleReconnect(nextGeneration);
+  }
+
+  private scheduleReconnect(generation: number): void {
+    if (this.disposed || generation !== this.wsGeneration) {
+      return;
+    }
+    this.clearReconnectTimer();
+    const index = Math.min(
+      this.reconnectAttempt,
+      this.reconnectDelaysMs.length - 1,
+    );
+    const delayMs = this.reconnectDelaysMs[index] ?? 15_000;
+    this.reconnectAttempt += 1;
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      void this.connectWebSocket(generation);
+    }, delayMs);
+    this.reconnectTimer.unref();
+  }
+
+  private markOffline(reason: string, emitChange = false): void {
+    const changed = this.state !== "offline" || this.message !== reason;
+    this.state = "offline";
+    this.message = reason;
+    this.updatedAt = new Date().toISOString();
+    if (emitChange && changed) {
+      this.emitStatus();
+    }
+  }
+
+  private snapshotStatus(
+    overrideState?: PrinterOperationalState,
+  ): PrinterStatus {
+    const effectiveState = overrideState ?? this.state;
+    return {
+      printerId: this.printerId,
+      state: effectiveState,
+      temperatures: {
+        nozzleCurrent: this.nozzleCurrent,
+        nozzleTarget: this.nozzleTarget,
+        bedCurrent: this.bedCurrent,
+        bedTarget: this.bedTarget,
+      },
+      progress: this.progress,
+      currentFilename: this.currentFilename,
+      printDurationSec: this.printDurationSec,
+      estimatedTotalSec: computeEstimatedTotalSec(
+        this.progress,
+        this.printDurationSec,
+      ),
+      message: this.message,
+      updatedAt: this.updatedAt,
+    };
+  }
+
+  private emitStatus(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.callbacks.onStatusChange?.(this.snapshotStatus());
+  }
+
+  private secretValues(): readonly (string | undefined)[] {
+    return [this.config.apiKey, this.lastOneshotToken];
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new AppError("ADAPTER_ERROR", 503, {
+        reason: "Moonraker adapter disposed",
+      });
+    }
+  }
+
+  private closeActiveWebSocket(): void {
+    const socket = this.ws;
+    this.ws = null;
+    if (!socket) {
+      return;
+    }
+    try {
+      socket.close();
+    } catch {
+      // Ignore close errors on already-closed or connecting sockets.
+    }
+  }
+
+  private clearWsConnectTimer(): void {
+    if (this.wsConnectTimer !== null) {
+      clearTimeout(this.wsConnectTimer);
+      this.wsConnectTimer = null;
+    }
+  }
+
+  private clearWsSubscribeTimer(): void {
+    if (this.wsSubscribeTimer !== null) {
+      clearTimeout(this.wsSubscribeTimer);
+      this.wsSubscribeTimer = null;
+    }
+  }
+
+  private clearWsHandshakeTimers(): void {
+    this.clearWsConnectTimer();
+    this.clearWsSubscribeTimer();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearAllTimers(): void {
+    this.clearWsHandshakeTimers();
+    this.clearReconnectTimer();
+  }
+}

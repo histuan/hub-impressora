@@ -9,7 +9,19 @@ A separação em dois serviços (`lapin-hub.service` e `lapin-serial-daemon.serv
    - A K1 Max continua imprimindo internamente; a Ender-3 V2 continua recebendo G-code sem interrupção através do `lapin-serial-daemon.service`.
 2. **Mudanças em `apps/serial-daemon`:**
    - **Nunca** reinicie `lapin-serial-daemon.service` enquanto houver qualquer impressora USB em estado `printing` ou `paused`.
-   - O script `scripts/deploy-pi.sh` (criado na Fase 8) consulta o status do daemon antes de reiniciar e aborta automaticamente se houver job USB ativo.
+   - O script `scripts/deploy-pi.sh` consulta `GET /v1/status` do daemon (via `/run/lapin-serial-daemon/ipc.sock` ou `LAPIN_SERIAL_DAEMON_URL`) em modo fail-closed e aborta automaticamente se houver job USB ativo ou se o daemon não responder HTTP `200` com `hasActiveJobs: false`.
+
+## Fluxo automatizado recomendado
+
+```bash
+cd /opt/lapin-print-hub
+./scripts/deploy-pi.sh
+```
+
+- Por padrão, o script atualiza o repositório, compila e reinicia **somente** `lapin-hub.service`.
+- Para reiniciar também `lapin-serial-daemon.service` (quando nenhuma impressão USB estiver ativa), use `./scripts/deploy-pi.sh --restart-serial-daemon`.
+- Para apenas validar se o daemon serial está seguro para reinício: `./scripts/deploy-pi.sh --check-daemon-only`.
+- Units `systemd` prontas para produção ficam em `deploy/systemd/` e o roteiro completo do dia de laboratório está em [`docs/ops/lab-bench-checklist.md`](./lab-bench-checklist.md).
 
 ## Fluxo manual de referência
 
