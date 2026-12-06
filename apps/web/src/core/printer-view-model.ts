@@ -1,4 +1,4 @@
-import type { PrinterProfile, PrinterStatus } from "@lapin/shared";
+import type { PrintJob, PrinterProfile, PrinterStatus } from "@lapin/shared";
 import { STRINGS } from "../strings/pt-br.js";
 import { formatClock, formatDuration } from "./formatters.js";
 
@@ -11,6 +11,226 @@ export type CardVisualState =
   | "offline";
 
 export type PrinterFilterKey = "all" | "printing" | "attention" | "ready";
+
+export type PrinterSortKey = "bay" | "attention" | "printing" | "ready";
+
+export const PRINTER_SORT_KEYS: readonly PrinterSortKey[] = [
+  "bay",
+  "attention",
+  "printing",
+  "ready",
+] as const;
+
+export const DASHBOARD_FLEET_SEARCH_THRESHOLD = 5;
+
+export const MAX_PRINTER_SUGGESTIONS = 6;
+
+export interface TextHighlightSegment {
+  text: string;
+  match: boolean;
+}
+
+export interface PrinterSuggestionItem {
+  printerId: string;
+  bayIndex: string;
+  name: string;
+  model: string;
+  adapterLabel: string;
+  matchedFilename: string | null;
+  visualState: CardVisualState;
+}
+
+export function isFleetSearchEnabled(printerCount: number): boolean {
+  return printerCount >= DASHBOARD_FLEET_SEARCH_THRESHOLD;
+}
+
+function normalizeForCompare(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+export function normalizeSearchText(value: string): string {
+  return normalizeForCompare(value).trim();
+}
+
+export function splitHighlightSegments(
+  text: string,
+  rawQuery: string,
+): TextHighlightSegment[] {
+  const query = normalizeSearchText(rawQuery);
+  if (!query || !text) {
+    return [{ text, match: false }];
+  }
+
+  const chars = Array.from(text);
+  let normalized = "";
+  const normToCharIdx: number[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const piece = normalizeForCompare(chars[i] ?? "");
+    for (let j = 0; j < piece.length; j++) {
+      normalized += piece[j];
+      normToCharIdx.push(i);
+    }
+  }
+
+  const startNorm = normalized.indexOf(query);
+  if (startNorm < 0) {
+    return [{ text, match: false }];
+  }
+  const endNorm = startNorm + query.length - 1;
+  const startChar = normToCharIdx[startNorm];
+  let endChar = normToCharIdx[endNorm];
+  if (startChar === undefined || endChar === undefined) {
+    return [{ text, match: false }];
+  }
+  // Keep trailing Unicode combining marks (e.g. NFD macOS filenames) attached to the matched grapheme
+  while (endChar + 1 < chars.length && /\p{M}/u.test(chars[endChar + 1] ?? "")) {
+    endChar += 1;
+  }
+
+  const before = chars.slice(0, startChar).join("");
+  const hit = chars.slice(startChar, endChar + 1).join("");
+  const after = chars.slice(endChar + 1).join("");
+  const segments: TextHighlightSegment[] = [];
+  if (before) segments.push({ text: before, match: false });
+  if (hit) segments.push({ text: hit, match: true });
+  if (after) segments.push({ text: after, match: false });
+  return segments;
+}
+
+export function buildPrinterSuggestions(
+  printers: readonly { profile: PrinterProfile; status: PrinterStatus }[],
+  latestJobByPrinter: ReadonlyMap<
+    string,
+    Pick<PrintJob, "filename" | "userDisplayName">
+  >,
+  rawQuery: string,
+  limit: number = MAX_PRINTER_SUGGESTIONS,
+): PrinterSuggestionItem[] {
+  const query = normalizeSearchText(rawQuery);
+  if (!query || limit <= 0) {
+    return [];
+  }
+
+  const scored: Array<{ score: number; item: PrinterSuggestionItem }> = [];
+  for (let idx = 0; idx < printers.length; idx++) {
+    const entry = printers[idx];
+    if (!entry) continue;
+    const { profile, status } = entry;
+    const bayIndex = String(idx + 1).padStart(2, "0");
+    const latestJob = latestJobByPrinter.get(profile.id);
+
+    if (!matchesPrinterSearch(profile, status, bayIndex, latestJob, query)) {
+      continue;
+    }
+
+    const normName = normalizeSearchText(profile.name);
+    const normModel = normalizeSearchText(profile.model);
+    const normCurrent = normalizeSearchText(status.currentFilename ?? "");
+    const normLast = normalizeSearchText(latestJob?.filename ?? "");
+
+    let score = 4;
+    if (normName.startsWith(query) || bayIndex === query) {
+      score = 0;
+    } else if (normName.includes(query)) {
+      score = 1;
+    } else if (normModel.includes(query)) {
+      score = 2;
+    } else if (normCurrent.includes(query) || normLast.includes(query)) {
+      score = 3;
+    }
+
+    const matchedFilename =
+      normCurrent && normCurrent.includes(query)
+        ? status.currentFilename
+        : normLast && normLast.includes(query)
+          ? (latestJob?.filename ?? null)
+          : null;
+
+    scored.push({
+      score,
+      item: {
+        printerId: profile.id,
+        bayIndex,
+        name: profile.name,
+        model: profile.model,
+        adapterLabel: STRINGS.labels.adapterType[profile.adapterType],
+        matchedFilename,
+        visualState: deriveCardVisualState(profile, status),
+      },
+    });
+  }
+
+  return scored
+    .sort(
+      (a, b) =>
+        a.score - b.score || a.item.bayIndex.localeCompare(b.item.bayIndex),
+    )
+    .slice(0, limit)
+    .map((entry) => entry.item);
+}
+
+export function matchesPrinterSearch(
+  profile: Pick<PrinterProfile, "name" | "model" | "adapterType">,
+  status: Pick<PrinterStatus, "currentFilename">,
+  bayIndex: string,
+  latestJob: Pick<PrintJob, "filename" | "userDisplayName"> | undefined,
+  rawQuery: string,
+): boolean {
+  const query = normalizeSearchText(rawQuery);
+  if (!query) return true;
+
+  const haystack = [
+    bayIndex,
+    STRINGS.printerCard.bayTitle(bayIndex),
+    profile.name,
+    profile.model,
+    STRINGS.labels.adapterType[profile.adapterType],
+    status.currentFilename ?? "",
+    latestJob?.filename ?? "",
+    latestJob?.userDisplayName ?? "",
+  ]
+    .map(normalizeSearchText)
+    .join(" ");
+
+  return haystack.includes(query);
+}
+
+function sortGroupRank(
+  visualState: CardVisualState,
+  sortKey: Exclude<PrinterSortKey, "bay">,
+): number {
+  const isPrinting = visualState === "printing" || visualState === "paused";
+  const isAttention =
+    visualState === "attention" ||
+    visualState === "error" ||
+    visualState === "offline";
+  const isReady = visualState === "ready";
+
+  if (sortKey === "attention") {
+    return isAttention ? 0 : isPrinting ? 1 : 2;
+  }
+  if (sortKey === "printing") {
+    return isPrinting ? 0 : isAttention ? 1 : 2;
+  }
+  return isReady ? 0 : isAttention ? 1 : 2;
+}
+
+export function sortDashboardPrinters<
+  T extends { bayIndex: string; visualState: CardVisualState },
+>(items: readonly T[], sortKey: PrinterSortKey): T[] {
+  if (sortKey === "bay") {
+    return [...items].sort((a, b) => a.bayIndex.localeCompare(b.bayIndex));
+  }
+  return [...items].sort(
+    (a, b) =>
+      sortGroupRank(a.visualState, sortKey) -
+        sortGroupRank(b.visualState, sortKey) ||
+      a.bayIndex.localeCompare(b.bayIndex),
+  );
+}
 
 export function deriveCardVisualState(
   profile: PrinterProfile,

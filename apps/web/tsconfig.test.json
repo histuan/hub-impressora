@@ -9,5 +9,12 @@
   "references": [
     { "path": "../../packages/shared" }
   ],
-  "include": ["src/core/**/*.ts", "src/strings/**/*.ts", "test/**/*.ts"]
+  "include": [
+    "src/api/types.ts",
+    "src/core/**/*.ts",
+    "src/pages/admin/printer-form-model.ts",
+    "src/pages/upload/upload-view-model.ts",
+    "src/strings/**/*.ts",
+    "test/**/*.ts"
+  ]
 }

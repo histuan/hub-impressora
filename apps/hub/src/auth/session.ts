@@ -1,6 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { AppError, type SessionUser } from "@lapin/shared";
+import {
+  AppError,
+  isAdminRole,
+  isMasterAdminRole,
+  type SessionUser,
+} from "@lapin/shared";
 import type { HubConfig } from "../config.js";
 import type { SessionsRepository } from "../db/sessions.repo.js";
 
@@ -81,8 +86,10 @@ export function createAuthHooks(
   ): Promise<void> {
     const resolved = resolveSessionFromRequest(request, sessionsRepo);
     if (!resolved) {
-      // Clear stale/revoked session cookie if the browser sent one
-      if (request.cookies[SESSION_COOKIE_NAME]) {
+      // Clear stale/revoked cookie only on /api/auth/me so concurrent in-flight requests
+      // from another tab carrying a just-rotated token never wipe the new cookie.
+      const pathname = request.url.split("?")[0] ?? "/";
+      if (pathname === "/api/auth/me" && request.cookies[SESSION_COOKIE_NAME]) {
         clearSessionCookie(reply, isSecureCookieContext(request, config));
       }
       throw new AppError("UNAUTHORIZED", 401);
@@ -97,10 +104,20 @@ export function createAuthHooks(
     reply: FastifyReply,
   ): Promise<void> {
     await requireAuth(request, reply);
-    if (request.sessionUser?.role !== "admin") {
+    if (!isAdminRole(request.sessionUser?.role)) {
       throw new AppError("FORBIDDEN", 403);
     }
   }
 
-  return { requireAuth, requireAdmin };
+  async function requireMasterAdmin(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<void> {
+    await requireAuth(request, reply);
+    if (!isMasterAdminRole(request.sessionUser?.role)) {
+      throw new AppError("FORBIDDEN", 403);
+    }
+  }
+
+  return { requireAuth, requireAdmin, requireMasterAdmin };
 }

@@ -1,0 +1,288 @@
+/* ==========================================================================
+   Native <dialog> Modals, Bed Confirmation Stepper & Checkboxes
+   ========================================================================== */
+
+dialog.dlg {
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  width: min(560px, calc(100vw - 24px));
+  max-block-size: calc(100dvh - 32px);
+  box-shadow: var(--shadow-dialog);
+}
+dialog.dlg.cam-dlg {
+  width: min(820px, calc(100vw - 24px));
+}
+dialog.dlg:modal {
+  overscroll-behavior: contain;
+}
+dialog.dlg:focus {
+  outline: none;
+}
+dialog.dlg::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--backdrop-scrim);
+}
+dialog.dlg[open] {
+  display: flex;
+  flex-direction: column;
+  animation: panel-in var(--m-panel) var(--ease);
+}
+dialog.dlg > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.dlg-h {
+  padding: 18px 20px 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.dlg-h h2 {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.dlg-sub {
+  margin: 3px 0 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.x {
+  margin-inline-start: auto;
+  min-inline-size: 36px;
+  min-block-size: 36px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  flex: none;
+}
+.x:hover {
+  background: var(--bg-subtle);
+  border-color: var(--text-primary);
+}
+
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 14px 20px 0;
+}
+.mode-btn {
+  padding: 9px 11px;
+  min-block-size: 42px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  text-align: start;
+  font-size: 0.8125rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-weight: 600;
+  transition: border-color var(--m-out) var(--ease), background-color var(--m-out) var(--ease);
+}
+.mode-btn:hover:not([disabled]) {
+  border-color: var(--text-primary);
+}
+.mode-btn[disabled] {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-color: var(--border-default);
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+.mode-sub {
+  display: block;
+  font-size: max(12px, 0.75rem);
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+.mode-btn[aria-pressed="true"] {
+  border-color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--text-primary);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.stepper {
+  list-style: none;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.stepper .n {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-sm);
+  border: 1.5px solid var(--border-control);
+  display: grid;
+  place-items: center;
+  font-size: max(12px, 0.75rem);
+  font-weight: 700;
+  flex: none;
+}
+.stepper .s {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.stepper .s.cur {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.stepper .s.cur .n {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: var(--text-on-ink);
+}
+.stepper .s.done .n {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: var(--text-on-ink);
+}
+.stepper .stepper-sep {
+  flex: 1;
+  height: 1px;
+  background: var(--border-default);
+}
+
+.dlg-b {
+  padding: 14px 20px 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dlg-b > p {
+  margin: 0;
+}
+.dlg-b .cam {
+  margin: 0;
+  aspect-ratio: 16 / 9;
+}
+.dlg-cam-hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+
+/* Confirmation checkboxes (used in modals & upload verdict footer) */
+.chk {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-md);
+  padding: 12px;
+  font-size: 0.84375rem;
+  cursor: pointer;
+}
+.chk input {
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  flex: none;
+}
+.chk:has(input:checked) {
+  border-color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+.chk:has(input:disabled) {
+  opacity: 0.62;
+  cursor: not-allowed;
+  background: var(--bg-subtle);
+}
+
+.sum {
+  border: 1px solid var(--border-default);
+  border-radius: var(--r-md);
+}
+.sum div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.84375rem;
+}
+.sum div:last-child {
+  border-bottom: 0;
+}
+.sum span {
+  color: var(--text-muted);
+}
+.sum .mono {
+  font-size: max(12px, 0.78125rem);
+}
+.dlg-f {
+  padding: 0 20px 18px;
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.cam-modal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.cam-modal-temps {
+  display: flex;
+  gap: 14px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .x {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+  .mode-btn {
+    min-block-size: 44px;
+  }
+}
+
+@media (max-width: 720px) {
+  .mode-switch {
+    grid-template-columns: 1fr;
+  }
+  dialog.dlg,
+  dialog.dlg.cam-dlg {
+    width: 100vw;
+    max-width: 100vw;
+    margin: auto 0 0 0;
+    border-radius: 14px 14px 0 0;
+    max-block-size: 92dvh;
+  }
+}
+
+@media (forced-colors: active) {
+  .mode-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

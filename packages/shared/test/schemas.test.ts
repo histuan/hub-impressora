@@ -2,10 +2,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   AppError,
+  ChangeMyPasswordInputSchema,
   ConfirmBedInputSchema,
   CreatePrinterInputSchema,
   CreateUserInputSchema,
   HubEventSchema,
+  isAdminRole,
+  isMasterAdminRole,
+  SessionUserSchema,
+  UpdateMyProfileInputSchema,
+  UserRoleSchema,
 } from "../dist/index.js";
 
 describe("@lapin/shared schemas", () => {
@@ -100,13 +106,22 @@ describe("@lapin/shared schemas", () => {
     );
   });
 
-  it("validates user creation and defaults role to member", () => {
+  it("validates user creation, role tiers, and defaults role to member", () => {
     const user = CreateUserInputSchema.parse({
       username: "john.doe",
       displayName: "John Doe",
       password: "strong-password-123",
     });
     assert.equal(user.role, "member");
+    assert.equal(UserRoleSchema.safeParse("master_admin").success, true);
+    assert.equal(UserRoleSchema.safeParse("admin").success, true);
+    assert.equal(UserRoleSchema.safeParse("member").success, true);
+    assert.equal(UserRoleSchema.safeParse("superadmin").success, false);
+    assert.equal(isMasterAdminRole("master_admin"), true);
+    assert.equal(isMasterAdminRole("admin"), false);
+    assert.equal(isAdminRole("master_admin"), true);
+    assert.equal(isAdminRole("admin"), true);
+    assert.equal(isAdminRole("member"), false);
   });
 
   it("serializes AppError into structured API error body", () => {
@@ -185,5 +200,41 @@ describe("@lapin/shared schemas", () => {
         `Expected devicePath to reject ${badPath}`,
       );
     }
+  });
+
+  it("validates self-profile, password change, and session avatarUpdatedAt schemas", () => {
+    const profile = UpdateMyProfileInputSchema.parse({
+      displayName: "  John Doe  ",
+    });
+    assert.equal(profile.displayName, "John Doe");
+    assert.equal(
+      UpdateMyProfileInputSchema.safeParse({ displayName: "   " }).success,
+      false,
+    );
+
+    assert.equal(
+      ChangeMyPasswordInputSchema.safeParse({
+        currentPassword: "old-password",
+        newPassword: "short",
+      }).success,
+      false,
+    );
+    assert.equal(
+      ChangeMyPasswordInputSchema.safeParse({
+        currentPassword: "old-password",
+        newPassword: "new-strong-password-123",
+      }).success,
+      true,
+    );
+
+    const parsedUser = SessionUserSchema.parse({
+      id: "u1",
+      username: "john.doe",
+      displayName: "John Doe",
+      role: "member",
+      active: true,
+      createdAt: "2026-12-06T12:00:00.000Z",
+    });
+    assert.equal(parsedUser.avatarUpdatedAt, null);
   });
 });

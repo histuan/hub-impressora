@@ -3,6 +3,7 @@ export type AppRoute =
   | { name: "printer-detail"; printerId: string }
   | { name: "upload"; preselectPrinterId?: string }
   | { name: "history" }
+  | { name: "profile" }
   | { name: "admin" };
 
 export function parseRoute(pathname: string, search: string = ""): AppRoute {
@@ -19,6 +20,9 @@ export function parseRoute(pathname: string, search: string = ""): AppRoute {
   }
   if (clean === "/history") {
     return { name: "history" };
+  }
+  if (clean === "/profile") {
+    return { name: "profile" };
   }
   if (clean === "/admin") {
     return { name: "admin" };
@@ -47,6 +51,8 @@ export function buildRoutePath(route: AppRoute): string {
         : "/upload";
     case "history":
       return "/history";
+    case "profile":
+      return "/profile";
     case "admin":
       return "/admin";
     case "printer-detail":

@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { isAdminRole } from "@lapin/shared";
 import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { Icon, IconSprite } from "./components/Icon.js";
 import { MobileNav } from "./components/MobileNav.js";
@@ -11,21 +12,25 @@ import { DashboardPage } from "./pages/DashboardPage.js";
 import { HistoryPage } from "./pages/HistoryPage.js";
 import { LoginPage } from "./pages/LoginPage.js";
 import { PrinterDetailPage } from "./pages/PrinterDetailPage.js";
+import { ProfilePage } from "./pages/ProfilePage.js";
 import { UploadPage } from "./pages/UploadPage.js";
 import { STRINGS } from "./strings/pt-br.js";
 
 function AppShell() {
-  const { authChecked, bootstrapError, retryBootstrap, user } = useHub();
+  const { authChecked, bootstrapError, retryBootstrap, user, printers } = useHub();
   const { route, navigate } = useRouter();
+  const mainRef = useRef<HTMLElement | null>(null);
+  const firstRouteRenderRef = useRef(true);
 
-  // Discrete keyboard navigation shortcuts (1-4), disabled while typing or in modal
+  // Accessible modifier keyboard navigation shortcuts (Alt+1..4), disabled while typing or in modal
   useEffect(() => {
     if (!user) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (
+        !e.altKey ||
         e.ctrlKey ||
         e.metaKey ||
-        e.altKey ||
+        e.shiftKey ||
         document.querySelector("dialog[open]")
       ) {
         return;
@@ -36,16 +41,76 @@ function AppShell() {
         (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
       if (typing) return;
 
-      if (e.key === "1") navigate({ name: "dashboard" });
-      else if (e.key === "2") navigate({ name: "upload" });
-      else if (e.key === "3") navigate({ name: "history" });
-      else if (e.key === "4" && user.role === "admin") {
+      if (e.key === "1") {
+        e.preventDefault();
+        navigate({ name: "dashboard" });
+      } else if (e.key === "2") {
+        e.preventDefault();
+        navigate({ name: "upload" });
+      } else if (e.key === "3") {
+        e.preventDefault();
+        navigate({ name: "history" });
+      } else if (e.key === "4" && isAdminRole(user.role)) {
+        e.preventDefault();
         navigate({ name: "admin" });
+      } else if (e.key === "5") {
+        e.preventDefault();
+        navigate({ name: "profile" });
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [user, navigate]);
+
+  const activePrinterName =
+    route.name === "printer-detail"
+      ? printers.find((p) => p.profile.id === route.printerId)?.profile.name
+      : undefined;
+
+  useEffect(() => {
+    if (!user) {
+      document.title = STRINGS.titles.login;
+      return;
+    }
+    switch (route.name) {
+      case "dashboard":
+        document.title = STRINGS.titles.dashboard;
+        break;
+      case "upload":
+        document.title = STRINGS.titles.upload;
+        break;
+      case "history":
+        document.title = STRINGS.titles.history;
+        break;
+      case "profile":
+        document.title = STRINGS.titles.profile;
+        break;
+      case "admin":
+        document.title = STRINGS.titles.admin;
+        break;
+      case "printer-detail":
+        document.title = activePrinterName
+          ? STRINGS.titles.printerDetail(activePrinterName)
+          : STRINGS.titles.dashboard;
+        break;
+    }
+  }, [user, route.name, activePrinterName]);
+
+  const isAuthenticated = Boolean(user);
+  const routeKey =
+    route.name === "printer-detail" ? `printer-detail:${route.printerId}` : route.name;
+  useEffect(() => {
+    if (!isAuthenticated) {
+      firstRouteRenderRef.current = true;
+      return;
+    }
+    if (firstRouteRenderRef.current) {
+      firstRouteRenderRef.current = false;
+      return;
+    }
+    mainRef.current?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, [routeKey, isAuthenticated]);
 
   if (!authChecked) {
     return (
@@ -66,7 +131,7 @@ function AppShell() {
             <Icon name="alert" size="sm" />
             <div>
               <strong>{STRINGS.login.bootstrapErrorTitle}</strong>
-              <p style={{ margin: "4px 0 0" }}>
+              <p>
                 {STRINGS.login.bootstrapErrorDesc} ({bootstrapError})
               </p>
             </div>
@@ -100,7 +165,7 @@ function AppShell() {
         {STRINGS.skipToContent}
       </a>
       <Topbar />
-      <main id="conteudo">
+      <main id="conteudo" ref={mainRef} tabIndex={-1}>
         {route.name === "dashboard" && <DashboardPage />}
         {route.name === "printer-detail" && (
           <PrinterDetailPage printerId={route.printerId} />
@@ -109,8 +174,17 @@ function AppShell() {
           <UploadPage preselectPrinterId={route.preselectPrinterId} />
         )}
         {route.name === "history" && <HistoryPage />}
+        {route.name === "profile" && <ProfilePage />}
         {route.name === "admin" && <AdminPage />}
       </main>
+      <footer className="app-footer">
+        <div className="app-footer-in">
+          <span>
+            <strong>{STRINGS.brand.fullTitle}</strong> · {STRINGS.brand.subtitle}
+          </span>
+          <span>{STRINGS.brand.institution}</span>
+        </div>
+      </footer>
       <MobileNav />
       <Toast />
     </>

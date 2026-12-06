@@ -105,6 +105,7 @@ describe("@lapin/hub API integration", () => {
       payload: { username: "admin", password: "admin-password-123" },
     });
     assert.equal(loginRes.statusCode, 200);
+    assert.equal(loginRes.json().user.role, "master_admin");
     const setCookie = loginRes.headers["set-cookie"];
     const cookieStr = Array.isArray(setCookie) ? setCookie[0]! : String(setCookie);
     assert.match(cookieStr, /HttpOnly/i);
@@ -163,6 +164,179 @@ describe("@lapin/hub API integration", () => {
       },
     });
     assert.equal(forbiddenPrinter.statusCode, 403);
+  });
+
+  it("enforces master_admin vs regular admin RBAC hierarchy (multiple master admins, restricted removals, preserved job history)", async () => {
+    // Master admin creates a second master_admin (no limit) and a regular admin
+    const createMaster2 = await ctx.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: adminCookie },
+      payload: {
+        username: "master.two",
+        displayName: "Master Two",
+        password: "master-two-password",
+        role: "master_admin",
+      },
+    });
+    assert.equal(createMaster2.statusCode, 201);
+    assert.equal(createMaster2.json().user.role, "master_admin");
+    const master2Id = createMaster2.json().user.id as string;
+
+    const createRegAdmin = await ctx.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: adminCookie },
+      payload: {
+        username: "regular.admin",
+        displayName: "Regular Admin",
+        password: "regular-admin-password",
+        role: "admin",
+      },
+    });
+    assert.equal(createRegAdmin.statusCode, 201);
+    assert.equal(createRegAdmin.json().user.role, "admin");
+    const regAdminId = createRegAdmin.json().user.id as string;
+
+    const regLogin = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "regular.admin", password: "regular-admin-password" },
+    });
+    assert.equal(regLogin.statusCode, 200);
+    const regAdminCookie = extractSessionCookie(regLogin.headers["set-cookie"]);
+
+    // Regular admin CAN add a member and add/edit a printer
+    const regCreateMember = await ctx.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: regAdminCookie },
+      payload: {
+        username: "lab.student",
+        displayName: "Lab Student",
+        password: "student-password-123",
+        role: "member",
+      },
+    });
+    assert.equal(regCreateMember.statusCode, 201);
+    const studentId = regCreateMember.json().user.id as string;
+
+    const regEditMemberName = await ctx.app.inject({
+      method: "PATCH",
+      url: `/api/users/${studentId}`,
+      headers: { cookie: regAdminCookie },
+      payload: { displayName: "Lab Student Updated" },
+    });
+    assert.equal(regEditMemberName.statusCode, 200);
+    assert.equal(regEditMemberName.json().user.displayName, "Lab Student Updated");
+
+    const regCreatePrinter = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie: regAdminCookie },
+      payload: {
+        name: "Regular Admin Printer",
+        model: "Creality Ender-3 V2",
+        bedX: 220,
+        bedY: 220,
+        bedZ: 250,
+        maxNozzleTemp: 250,
+        maxBedTemp: 100,
+        connectionConfig: { type: "mock", preset: "ender-3-v2" },
+      },
+    });
+    assert.equal(regCreatePrinter.statusCode, 201);
+    const tempPrinterId = regCreatePrinter.json().printer.id as string;
+
+    // Regular admin CANNOT add admins/master_admins, promote members, deactivate members, edit admins, delete users, or delete printers
+    const regCreateAdmin = await ctx.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: regAdminCookie },
+      payload: {
+        username: "sneaky.admin",
+        displayName: "Sneaky Admin",
+        password: "sneaky-password-123",
+        role: "admin",
+      },
+    });
+    assert.equal(regCreateAdmin.statusCode, 403);
+
+    const regPromoteMember = await ctx.app.inject({
+      method: "PATCH",
+      url: `/api/users/${studentId}`,
+      headers: { cookie: regAdminCookie },
+      payload: { role: "admin" },
+    });
+    assert.equal(regPromoteMember.statusCode, 403);
+
+    const regDeactivateMember = await ctx.app.inject({
+      method: "PATCH",
+      url: `/api/users/${studentId}`,
+      headers: { cookie: regAdminCookie },
+      payload: { active: false },
+    });
+    assert.equal(regDeactivateMember.statusCode, 403);
+
+    const regEditMaster = await ctx.app.inject({
+      method: "PATCH",
+      url: `/api/users/${master2Id}`,
+      headers: { cookie: regAdminCookie },
+      payload: { displayName: "Hacked Master" },
+    });
+    assert.equal(regEditMaster.statusCode, 403);
+
+    const regDeleteMember = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/users/${studentId}`,
+      headers: { cookie: regAdminCookie },
+    });
+    assert.equal(regDeleteMember.statusCode, 403);
+
+    const regDeletePrinter = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/printers/${tempPrinterId}`,
+      headers: { cookie: regAdminCookie },
+    });
+    assert.equal(regDeletePrinter.statusCode, 403);
+
+    // Master admin CAN delete printers, delete members, delete regular admins, and delete another master admin
+    const masterDeletePrinter = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/printers/${tempPrinterId}`,
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(masterDeletePrinter.statusCode, 204);
+
+    const masterDeleteMember = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/users/${studentId}`,
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(masterDeleteMember.statusCode, 204);
+
+    const masterDeleteRegAdmin = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/users/${regAdminId}`,
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(masterDeleteRegAdmin.statusCode, 204);
+
+    // Revoked regular admin cookie must immediately fail with 401
+    const afterDeleteMe = await ctx.app.inject({
+      method: "GET",
+      url: "/api/auth/me",
+      headers: { cookie: regAdminCookie },
+    });
+    assert.equal(afterDeleteMe.statusCode, 401);
+
+    // Master admin can remove second master admin while another active master remains
+    const masterDeleteMaster2 = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/users/${master2Id}`,
+      headers: { cookie: adminCookie },
+    });
+    assert.equal(masterDeleteMaster2.statusCode, 204);
   });
 
   it("supports admin printer CRUD including future Moonraker/Marlin printers without breaking listing", async () => {
@@ -354,22 +528,29 @@ describe("@lapin/hub API integration", () => {
     });
   });
 
-  it("marks bed occupied when an external print is detected and serves authenticated mock camera snapshots", async () => {
+  it("marks bed occupied when an external print is detected and reports no-camera state cleanly when cameraUrl is absent", async () => {
     await ctx.app.inject({
       method: "POST",
       url: "/api/printers/mock-k1-max/bed/confirm",
       headers: { cookie: adminCookie },
-      payload: { mode: "remote_camera", confirmedTwice: true },
+      payload: { mode: "local", confirmedTwice: true },
     });
+
+    const k1Before = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers/mock-k1-max",
+      headers: { cookie: memberCookie },
+    });
+    assert.equal(k1Before.statusCode, 200);
+    assert.equal(k1Before.json().printer.hasCamera, false);
 
     const snapshot = await ctx.app.inject({
       method: "GET",
       url: "/api/printers/mock-k1-max/camera/snapshot",
       headers: { cookie: memberCookie },
     });
-    assert.equal(snapshot.statusCode, 200);
-    assert.match(String(snapshot.headers["content-type"]), /^image\/svg\+xml/);
-    assert.match(snapshot.body, /LAPIN K1 Max/);
+    assert.equal(snapshot.statusCode, 404);
+    assert.equal(snapshot.json().error.code, "CAMERA_NOT_CONFIGURED");
 
     const mockAdapter = ctx.registry.getMockAdapter("mock-k1-max");
     assert.ok(mockAdapter);

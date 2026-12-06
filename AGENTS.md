@@ -11,7 +11,7 @@ Start every coding session by reading **only**:
 
 Read other docs **only when the task touches their domain**:
 - System boundaries, data flow, state machines → `docs/ARCHITECTURE.md`
-- Visual identity, UI tokens, and HTML prototype → `docs/design/VISUAL_IDENTITY.md` and `docs/design/prototype-v2.html`
+- Visual identity, UI tokens, and HTML prototype → `docs/design/VISUAL_IDENTITY.md`, `docs/design/prototype-v2.html`, and `docs/design/UNIFOR_PROPOSALS.md`
 - Known pitfalls and hardware/network risks → `docs/EDGE_CASES.md` and `docs/GOTCHAS.md`
 - Creality K1 Max / Moonraker integration → `docs/protocols/moonraker.md`
 - Ender-3 V2 / Marlin serial protocol → `docs/protocols/marlin-serial.md`
@@ -54,7 +54,11 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
   - `core/` — pure deterministic domain logic (zero `fs`, `fetch`, SQL, or hardware imports).
   - `db/` — isolated SQLite repositories and numbered SQL migrations.
   - `adapters/` — the only layer talking to Moonraker, the serial daemon, or mocks.
-- **UI strings:** keep all user-facing labels in `apps/web/src/strings/pt-br.ts`. The backend returns structured error codes (`ErrorCode`), never localized UI prose.
+- **UI strings:** keep all user-facing labels (including `aria-label` and `alt`) in `apps/web/src/strings/pt-br.ts`. The backend returns structured error codes (`ErrorCode`), never localized UI prose.
+- **Frontend module map (`apps/web/src/`):**
+  - `styles/`: modular domain CSS imported in deterministic cascade order in `main.tsx` (`tokens.css` -> `primitives.css` -> `shell.css` -> `login.css` -> `camera.css` -> `printers.css` -> `tables.css` -> `detail.css` -> `upload.css` -> `admin.css` -> `profile.css` -> `modals.css`). Keep `tokens.css` component-agnostic and co-locate all responsive, `@container`, `pointer: coarse`, and `forced-colors` rules inside their owning domain stylesheet. Never use raw hex/`rgba()` outside `tokens.css`.
+  - `components/` and `hooks/`: reusable UI primitives (`PrinterStatusBadge`, `ThermalStrip`, `PrinterStateCallout`, `PrintProgressBlock`, `RoleBadge`, `UserAvatar`, `FontScaleControl`, `PrinterSearchBox`, `JobThumbnail`, `StateFeedback`, `ConfirmDangerModal`, `PasswordInput`, `CancelPrintModal`, `BedConfirmModal`, `CameraView`, `CameraModal`, `ModalDialog`) and `hooks/usePrinterJobControls.ts`. Use direct file imports (no barrel `index.ts`).
+  - `pages/`: concise route orchestrators (`DashboardPage`, `HistoryPage`, `LoginPage`, `PrinterDetailPage`, `ProfilePage`, `UploadPage`, `AdminPage`) delegating domain sections/modals/view-models to `pages/admin/`, `pages/upload/`, and `pages/printer-detail/` (pure view-models including `core/font-scale.ts` and `core/printer-view-model.ts` covered in `apps/web/test/web-core.test.ts`).
 - **Dependencies:** justify every new runtime dependency in one line. Prefer Node 24 built-ins (`node:sqlite`, `node:test`, `node:crypto`) to avoid ARM64 native compilation overhead.
 
 ## Rules That Must Never Be Broken

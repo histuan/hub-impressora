@@ -18,7 +18,6 @@ export interface MockAdapterCallbacks {
 
 export class MockPrinterAdapter implements PrinterAdapter {
   public readonly printerId: string;
-  private readonly printerName: string;
   private readonly config: MockConnectionConfig;
   private readonly callbacks: MockAdapterCallbacks;
 
@@ -37,12 +36,11 @@ export class MockPrinterAdapter implements PrinterAdapter {
 
   constructor(
     printerId: string,
-    printerName: string,
+    _printerName: string,
     config: MockConnectionConfig,
     callbacks: MockAdapterCallbacks = {},
   ) {
     this.printerId = printerId;
-    this.printerName = printerName;
     this.config = config;
     this.callbacks = callbacks;
   }
@@ -106,10 +104,7 @@ export class MockPrinterAdapter implements PrinterAdapter {
   }
 
   async getCameraSource(): Promise<CameraSource | null> {
-    return {
-      streamUrl: `mock://camera/${this.printerId}`,
-      snapshotUrl: `mock://camera/${this.printerId}/snapshot`,
-    };
+    return null;
   }
 
   async checkStorage(): Promise<StorageSpaceInfo | null> {
@@ -124,23 +119,6 @@ export class MockPrinterAdapter implements PrinterAdapter {
 
   async dispose(): Promise<void> {
     this.stopSimulationLoop();
-  }
-
-  renderMockSnapshotSvg(): string {
-    const status = this.snapshotStatus();
-    const pct = Math.round(status.progress * 100);
-    return [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">`,
-      `<rect width="640" height="360" fill="#111827"/>`,
-      `<rect x="24" y="24" width="592" height="312" rx="12" fill="#1f2937" stroke="#374151" stroke-width="2"/>`,
-      `<text x="48" y="76" fill="#f9fafb" font-family="sans-serif" font-size="24" font-weight="bold">${escapeXml(this.printerName)} (SIMULADA)</text>`,
-      `<text x="48" y="122" fill="#93c5fd" font-family="monospace" font-size="18">Estado: ${escapeXml(status.state)} | Progresso: ${pct}%</text>`,
-      `<text x="48" y="160" fill="#fca5a5" font-family="monospace" font-size="18">Bico: ${status.temperatures.nozzleCurrent.toFixed(1)}C / ${status.temperatures.nozzleTarget}C</text>`,
-      `<text x="48" y="196" fill="#fde68a" font-family="monospace" font-size="18">Mesa: ${status.temperatures.bedCurrent.toFixed(1)}C / ${status.temperatures.bedTarget}C</text>`,
-      `<text x="48" y="242" fill="#d1d5db" font-family="monospace" font-size="15">Arquivo: ${escapeXml(status.currentFilename ?? "Nenhum")}</text>`,
-      `<text x="48" y="308" fill="#6b7280" font-family="monospace" font-size="13">${escapeXml(status.updatedAt)}</text>`,
-      `</svg>`,
-    ].join("");
   }
 
   injectFault(reason: string): void {
@@ -259,12 +237,4 @@ export class MockPrinterAdapter implements PrinterAdapter {
   private emitStatus(): void {
     this.callbacks.onStatusChange?.(this.snapshotStatus());
   }
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
 }

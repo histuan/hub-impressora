@@ -12,6 +12,10 @@ export interface PrinterRoutesDeps {
   printService: PrintService;
   requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
   requireAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  requireMasterAdmin: (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ) => Promise<void>;
 }
 
 export async function registerPrinterRoutes(
@@ -68,7 +72,7 @@ export async function registerPrinterRoutes(
 
   app.delete<{ Params: { id: string } }>(
     "/api/printers/:id",
-    { preHandler: deps.requireAdmin },
+    { preHandler: deps.requireMasterAdmin },
     async (request, reply) => {
       await deps.printerService.deletePrinter(
         request.sessionUser!,

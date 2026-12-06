@@ -3,7 +3,11 @@ import type { ConfirmBedInput, PrintJob } from "@lapin/shared";
 import { HubApiError, type PrinterWithStatus } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
 import { STRINGS } from "../strings/pt-br.js";
-import { CameraView, type CameraLoadState } from "./CameraView.js";
+import {
+  CameraView,
+  printerHasCamera,
+  type CameraLoadState,
+} from "./CameraView.js";
 import { Icon } from "./Icon.js";
 import { ModalDialog } from "./ModalDialog.js";
 
@@ -43,19 +47,20 @@ export function BedConfirmModal({
     };
   }, []);
 
+  const hasCamera = printer ? printerHasCamera(printer) : false;
   const printerId = printer?.profile.id;
   useEffect(() => {
     if (printerId) {
-      setMode("remote_camera");
+      setMode(hasCamera ? "remote_camera" : "local");
       setStep(1);
       setCheck1(false);
       setCheck2(false);
       setSubmitting(false);
       submittingRef.current = false;
       setErrorMsg(null);
-      setCamState("loading");
+      setCamState(hasCamera ? "loading" : "unavailable");
     }
-  }, [printerId]);
+  }, [printerId, hasCamera]);
 
   const handleCamStateChange = useCallback((state: CameraLoadState) => {
     setCamState(state);
@@ -118,10 +123,10 @@ export function BedConfirmModal({
         <>
           <div className="dlg-h">
             <div>
-              <div className="field-label">
-                {STRINGS.printerCard.bayTitle(bayIndex)} · {printer.profile.name}
-              </div>
               <h2 id="bed-dlg-title">{STRINGS.bedModal.title}</h2>
+              <p className="dlg-sub">
+                {STRINGS.printerCard.bayTitle(bayIndex)} · {printer.profile.name}
+              </p>
             </div>
             <button
               type="button"
@@ -143,17 +148,28 @@ export function BedConfirmModal({
               <button
                 type="button"
                 className="mode-btn"
+                disabled={!hasCamera}
                 aria-pressed={mode === "remote_camera"}
+                title={
+                  hasCamera ? undefined : STRINGS.bedModal.modeCameraUnavailable
+                }
                 onClick={() => {
-                  if (mode !== "remote_camera") {
+                  if (hasCamera && mode !== "remote_camera") {
                     setMode("remote_camera");
                     setCheck1(false);
                     setErrorMsg(null);
                   }
                 }}
               >
-                <Icon name="camera" size="sm" />
-                {STRINGS.bedModal.modeCamera}
+                <Icon name={hasCamera ? "camera" : "camera-off"} size="sm" />
+                <span>
+                  {STRINGS.bedModal.modeCamera}
+                  {!hasCamera && (
+                    <small className="mode-sub">
+                      {STRINGS.bedModal.modeCameraUnavailable}
+                    </small>
+                  )}
+                </span>
               </button>
               <button
                 type="button"
@@ -173,19 +189,25 @@ export function BedConfirmModal({
             </div>
           )}
 
-          <div className="stepper">
-            <span className={`s ${step === 1 ? "cur" : "done"}`}>
-              <span className="n">
+          <ol className="stepper">
+            <li
+              className={`s ${step === 1 ? "cur" : "done"}`}
+              aria-current={step === 1 ? "step" : undefined}
+            >
+              <span className="n" aria-hidden="true">
                 {step === 2 ? <Icon name="check" size="xs" /> : "1"}
               </span>
               {STRINGS.bedModal.step1}
-            </span>
-            <hr />
-            <span className={`s ${step === 2 ? "cur" : ""}`}>
-              <span className="n">2</span>
+            </li>
+            <li className="stepper-sep" aria-hidden="true" />
+            <li
+              className={`s ${step === 2 ? "cur" : ""}`}
+              aria-current={step === 2 ? "step" : undefined}
+            >
+              <span className="n" aria-hidden="true">2</span>
               {STRINGS.bedModal.step2}
-            </span>
-          </div>
+            </li>
+          </ol>
 
           {step === 1 ? (
             <div className="dlg-b">
@@ -202,6 +224,10 @@ export function BedConfirmModal({
                       <Icon name="alert" size="sm" />
                       <span>{STRINGS.bedModal.camFailedWarn}</span>
                     </div>
+                  ) : camState === "loading" ? (
+                    <p className="dlg-cam-hint" role="status">
+                      {STRINGS.bedModal.camLoadingHint}
+                    </p>
                   ) : (
                     <p className="dlg-cam-hint">{STRINGS.bedModal.camHint}</p>
                   )}
@@ -209,7 +235,11 @@ export function BedConfirmModal({
               ) : (
                 <div className="state-callout neutral">
                   <h3>{STRINGS.bedModal.localTitle}</h3>
-                  <p>{STRINGS.bedModal.localDesc}</p>
+                  <p>
+                    {hasCamera
+                      ? STRINGS.bedModal.localDesc
+                      : STRINGS.bedModal.noCameraLocalNote}
+                  </p>
                 </div>
               )}
 
@@ -285,7 +315,6 @@ export function BedConfirmModal({
             <button
               type="button"
               className="btn sec"
-              autoFocus
               disabled={submitting}
               onClick={() => {
                 if (step === 2) {

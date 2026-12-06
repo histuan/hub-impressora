@@ -2,6 +2,7 @@ export interface SqlMigration {
   readonly version: number;
   readonly name: string;
   readonly sql: string;
+  readonly disableForeignKeys?: boolean;
 }
 
 export const MIGRATION_001_INIT: SqlMigration = {

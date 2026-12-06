@@ -99,12 +99,9 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         url: "/api/printers/mock-k1-max/camera/snapshot",
         headers: { cookie },
       });
-      assert.equal(cam.statusCode, 200);
+      assert.equal(cam.statusCode, 404);
+      assert.equal(cam.json().error.code, "CAMERA_NOT_CONFIGURED");
       assert.equal(cam.headers["x-content-type-options"], "nosniff");
-      assert.equal(
-        cam.headers["content-security-policy"],
-        "default-src 'none'; sandbox",
-      );
       assert.equal(cam.headers["cache-control"], "no-store");
     } finally {
       await ctx.close();
@@ -371,29 +368,29 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       }
       assert.equal(hitUserRateLimit, true);
 
-      // Last-admin protection: two admins cannot both be demoted/deactivated
+      // Last-master-admin protection: sole active master admin cannot be deactivated, demoted, or deleted
       const admin1Cookie = extractSessionCookie(setCookie);
-      const createdAdmin2 = await ctx.app.inject({
+      const createdMaster2 = await ctx.app.inject({
         method: "POST",
         url: "/api/users",
         headers: { cookie: admin1Cookie },
         payload: {
-          username: "admin2",
-          displayName: "Admin Two",
+          username: "master2",
+          displayName: "Master Two",
           password: "second-admin-password",
-          role: "admin",
+          role: "master_admin",
         },
       });
-      assert.equal(createdAdmin2.statusCode, 201);
-      const admin2Id = createdAdmin2.json().user.id as string;
+      assert.equal(createdMaster2.statusCode, 201);
+      const master2Id = createdMaster2.json().user.id as string;
 
-      const demoteAdmin2 = await ctx.app.inject({
+      const demoteMaster2 = await ctx.app.inject({
         method: "PATCH",
-        url: `/api/users/${admin2Id}`,
+        url: `/api/users/${master2Id}`,
         headers: { cookie: admin1Cookie },
-        payload: { role: "member" },
+        payload: { role: "admin" },
       });
-      assert.equal(demoteAdmin2.statusCode, 200);
+      assert.equal(demoteMaster2.statusCode, 200);
 
       const meRes = await ctx.app.inject({
         method: "GET",
@@ -408,6 +405,13 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         payload: { active: false },
       });
       assert.equal(demoteSelf.statusCode, 403);
+
+      const deleteSelf = await ctx.app.inject({
+        method: "DELETE",
+        url: `/api/users/${admin1Id}`,
+        headers: { cookie: admin1Cookie },
+      });
+      assert.equal(deleteSelf.statusCode, 403);
     } finally {
       await ctx.close();
       rmSync(tempDir, { recursive: true, force: true });
@@ -1023,6 +1027,325 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       }
       await ctx.close();
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades v2 databases cleanly via migration 003, promotes earliest admin to master_admin, and preserves job history on user delete", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { MIGRATION_001_INIT } = await import("../../dist/db/migrations/001_init.js");
+    const { MIGRATION_002_PRESERVE_JOB_HISTORY } = await import(
+      "../../dist/db/migrations/002_preserve_job_history.js"
+    );
+    const { hashPassword } = await import("../../dist/auth/password.js");
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-mig3-"));
+    const dbPath = path.join(tempDir, "legacy-v2.db");
+    const gcodeDir = path.join(tempDir, "gcodes");
+
+    // Seed a legacy v2 SQLite database directly (pre-master_admin schema)
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec("PRAGMA foreign_keys = ON;");
+    legacyDb.exec(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+    legacyDb.exec(MIGRATION_001_INIT.sql);
+    legacyDb
+      .prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+      .run(1, MIGRATION_001_INIT.name, "2026-12-01T00:00:00.000Z");
+    legacyDb.exec(MIGRATION_002_PRESERVE_JOB_HISTORY.sql);
+    legacyDb
+      .prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+      .run(2, MIGRATION_002_PRESERVE_JOB_HISTORY.name, "2026-12-02T00:00:00.000Z");
+
+    const passHash = await hashPassword("legacy-admin-password");
+    legacyDb
+      .prepare(
+        "INSERT INTO users (id, username, display_name, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+      )
+      .run("u-first", "admin", "First Admin", passHash, "admin", "2026-12-01T01:00:00.000Z");
+    legacyDb
+      .prepare(
+        "INSERT INTO users (id, username, display_name, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+      )
+      .run("u-second", "admin2", "Second Admin", passHash, "admin", "2026-12-01T02:00:00.000Z");
+    legacyDb
+      .prepare(
+        "INSERT INTO users (id, username, display_name, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+      )
+      .run("u-member", "member1", "Former Member", passHash, "member", "2026-12-01T03:00:00.000Z");
+    legacyDb
+      .prepare(
+        `INSERT INTO jobs (id, printer_id, printer_name, user_id, user_display_name, filename, sha256, file_path, state, metadata_json, has_thumbnail, started_at, finished_at, error_code, created_at)
+         VALUES ('j-legacy', 'mock-k1-max', 'LAPIN K1 Max', 'u-member', 'Former Member', 'part.gcode', 'abc', '/tmp/part.gcode', 'completed', NULL, 0, '2026-12-01T04:00:00.000Z', '2026-12-01T05:00:00.000Z', NULL, '2026-12-01T04:00:00.000Z')`,
+      )
+      .run();
+    legacyDb.close();
+
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: dbPath,
+        LAPIN_GCODE_DIR: gcodeDir,
+      }),
+    );
+
+    try {
+      const loginFirst = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "legacy-admin-password" },
+      });
+      assert.equal(loginFirst.statusCode, 200);
+      assert.equal(loginFirst.json().user.role, "master_admin");
+      const masterCookie = extractSessionCookie(loginFirst.headers["set-cookie"]);
+
+      const loginSecond = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin2", password: "legacy-admin-password" },
+      });
+      assert.equal(loginSecond.statusCode, 200);
+      assert.equal(loginSecond.json().user.role, "admin");
+
+      // Master admin deletes member who owns historical job -> succeeds with 204 and preserves job history
+      const delMember = await ctx.app.inject({
+        method: "DELETE",
+        url: "/api/users/u-member",
+        headers: { cookie: masterCookie },
+      });
+      assert.equal(delMember.statusCode, 204);
+
+      const jobsRes = await ctx.app.inject({
+        method: "GET",
+        url: "/api/jobs",
+        headers: { cookie: masterCookie },
+      });
+      assert.equal(jobsRes.statusCode, 200);
+      const preservedJob = (
+        jobsRes.json().jobs as Array<{ id: string; userDisplayName: string }>
+      ).find((j) => j.id === "j-legacy");
+      assert.ok(preservedJob);
+      assert.equal(preservedJob.userDisplayName, "Former Member");
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks regular admin from reactivating deactivated members, closes active WS on user deletion with 4401, and rolls back migration 003 on FK violations", async () => {
+    // 1. Regular admin must receive 403 trying to reactivate a deactivated member & deleted user's WS closes with 4401
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-rbac-ws-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "master",
+        LAPIN_ADMIN_PASSWORD: "strong-master-password-11",
+      }),
+    );
+
+    try {
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const parsed = new URL(address);
+      const origin = `${parsed.protocol}//${parsed.host}`;
+      const wsUrl = `ws://${parsed.host}/api/ws`;
+
+      const masterLogin = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "master", password: "strong-master-password-11" },
+      });
+      const masterCookie = extractSessionCookie(masterLogin.headers["set-cookie"]);
+
+      const createAdmin = await ctx.app.inject({
+        method: "POST",
+        url: "/api/users",
+        headers: { cookie: masterCookie },
+        payload: {
+          username: "regadmin",
+          displayName: "Regular Admin",
+          password: "regadmin-password-123",
+          role: "admin",
+        },
+      });
+      assert.equal(createAdmin.statusCode, 201);
+
+      const createMember = await ctx.app.inject({
+        method: "POST",
+        url: "/api/users",
+        headers: { cookie: masterCookie },
+        payload: {
+          username: "suspended_member",
+          displayName: "Suspended Member",
+          password: "member-password-123",
+          role: "member",
+        },
+      });
+      assert.equal(createMember.statusCode, 201);
+      const memberId = createMember.json().user.id as string;
+
+      // Member opens live WS before being deleted
+      const memberLogin = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "suspended_member", password: "member-password-123" },
+      });
+      const memberCookie = extractSessionCookie(memberLogin.headers["set-cookie"]);
+
+      const WsCtor = WebSocket as unknown as new (
+        url: string,
+        opts: { headers: Record<string, string> },
+      ) => WebSocket;
+      const memberWs = new WsCtor(wsUrl, {
+        headers: { cookie: memberCookie, origin },
+      });
+      await new Promise<void>((resolve, reject) => {
+        memberWs.addEventListener("message", () => resolve(), { once: true });
+        memberWs.addEventListener("error", () => reject(new Error("Member WS failed")), {
+          once: true,
+        });
+      });
+
+      const closeCodePromise = new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for WS close")), 3000);
+        memberWs.addEventListener(
+          "close",
+          (ev) => {
+            clearTimeout(timer);
+            resolve(ev.code);
+          },
+          { once: true },
+        );
+      });
+
+      // Master deactivates member -> WS closes with 4401
+      const deactivateRes = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/users/${memberId}`,
+        headers: { cookie: masterCookie },
+        payload: { active: false },
+      });
+      assert.equal(deactivateRes.statusCode, 200);
+      assert.equal(await closeCodePromise, 4401);
+
+      // Regular admin attempts to reactivate the member -> MUST be 403 FORBIDDEN
+      const adminLogin = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "regadmin", password: "regadmin-password-123" },
+      });
+      const adminCookie = extractSessionCookie(adminLogin.headers["set-cookie"]);
+
+      const reactivateRes = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/users/${memberId}`,
+        headers: { cookie: adminCookie },
+        payload: { active: true },
+      });
+      assert.equal(reactivateRes.statusCode, 403);
+      assert.equal(reactivateRes.json().error.code, "FORBIDDEN");
+
+      // Re-activate by master, open a fresh WS, then DELETE user -> WS must close with 4401
+      const masterReactivate = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/users/${memberId}`,
+        headers: { cookie: masterCookie },
+        payload: { active: true },
+      });
+      assert.equal(masterReactivate.statusCode, 200);
+
+      const memberLogin2 = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "suspended_member", password: "member-password-123" },
+      });
+      const memberCookie2 = extractSessionCookie(memberLogin2.headers["set-cookie"]);
+
+      const memberWs2 = new WsCtor(wsUrl, {
+        headers: { cookie: memberCookie2, origin },
+      });
+      await new Promise<void>((resolve, reject) => {
+        memberWs2.addEventListener("message", () => resolve(), { once: true });
+        memberWs2.addEventListener("error", () => reject(new Error("Member WS2 failed")), {
+          once: true,
+        });
+      });
+      const deleteClosePromise = new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for delete WS close")), 3000);
+        memberWs2.addEventListener(
+          "close",
+          (ev) => {
+            clearTimeout(timer);
+            resolve(ev.code);
+          },
+          { once: true },
+        );
+      });
+
+      const delRes = await ctx.app.inject({
+        method: "DELETE",
+        url: `/api/users/${memberId}`,
+        headers: { cookie: masterCookie },
+      });
+      assert.equal(delRes.statusCode, 204);
+      assert.equal(await deleteClosePromise, 4401);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    // 2. Migration 003 rolls back atomically when PRAGMA foreign_key_check finds violations
+    const { DatabaseSync } = await import("node:sqlite");
+    const { openDatabase } = await import("../../dist/db/database.js");
+    const { MIGRATION_001_INIT } = await import("../../dist/db/migrations/001_init.js");
+    const { MIGRATION_002_PRESERVE_JOB_HISTORY } = await import(
+      "../../dist/db/migrations/002_preserve_job_history.js"
+    );
+
+    const fkDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-fk-rollback-"));
+    const fkDbPath = path.join(fkDir, "corrupt-v2.db");
+    try {
+      const broken = new DatabaseSync(fkDbPath);
+      broken.exec("PRAGMA foreign_keys = OFF;");
+      broken.exec(`
+        CREATE TABLE schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+      broken.exec(MIGRATION_001_INIT.sql);
+      broken
+        .prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+        .run(1, MIGRATION_001_INIT.name, "2026-12-01T00:00:00.000Z");
+      broken.exec(MIGRATION_002_PRESERVE_JOB_HISTORY.sql);
+      broken
+        .prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+        .run(2, MIGRATION_002_PRESERVE_JOB_HISTORY.name, "2026-12-02T00:00:00.000Z");
+      // Insert orphan session pointing to a non-existent user -> FK violation!
+      broken
+        .prepare(
+          "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ('orphan-hash', 'missing-user', '2099-01-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z')",
+        )
+        .run();
+      broken.close();
+
+      assert.throws(() => openDatabase(fkDbPath), /Foreign key check failed/);
+
+      // Verify schema_migrations did NOT commit version 3
+      const verify = new DatabaseSync(fkDbPath);
+      const versions = (
+        verify.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{
+          version: number;
+        }>
+      ).map((r) => r.version);
+      verify.close();
+      assert.deepEqual(versions, [1, 2]);
+    } finally {
+      rmSync(fkDir, { recursive: true, force: true });
     }
   });
 });

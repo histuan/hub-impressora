@@ -97,9 +97,9 @@ export function BedFootprintSvg({
           aria-label={
             fp.hasXY
               ? isMachineOverflow
-                ? `Planta da mesa ${bedX} por ${bedY} mm com percurso da cabeça de ${fp.widthMm} por ${fp.depthMm} mm`
-                : `Planta da mesa ${bedX} por ${bedY} mm com peça de ${fp.widthMm} por ${fp.depthMm} mm`
-              : `Planta da mesa ${bedX} por ${bedY} mm`
+                ? STRINGS.upload.bedPlanAriaTravel(bedX, bedY, fp.widthMm, fp.depthMm)
+                : STRINGS.upload.bedPlanAriaPart(bedX, bedY, fp.widthMm, fp.depthMm)
+              : STRINGS.upload.bedPlanAria(bedX, bedY)
           }
         >
           <defs>

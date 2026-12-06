@@ -166,7 +166,7 @@ export async function createHubApp(
     return payload;
   });
 
-  app.setErrorHandler((err, _request, reply) => {
+  app.setErrorHandler((err, request, reply) => {
     if (err instanceof AppError) {
       return reply.code(err.statusCode).send(err.toApiBody());
     }
@@ -183,8 +183,15 @@ export async function createHubApp(
       fastifyErr.code === "FST_REQ_FILE_TOO_LARGE" ||
       fastifyErr.code === "FST_ERR_CTP_BODY_TOO_LARGE"
     ) {
+      const pathname = request.url.split("?")[0] ?? "/";
+      const code =
+        pathname === "/api/auth/me/avatar"
+          ? "AVATAR_TOO_LARGE"
+          : fastifyErr.code === "FST_ERR_CTP_BODY_TOO_LARGE"
+            ? "VALIDATION_ERROR"
+            : "GCODE_UPLOAD_TOO_LARGE";
       return reply.code(413).send({
-        error: { code: "GCODE_UPLOAD_TOO_LARGE" },
+        error: { code },
       });
     }
     if (fastifyErr.statusCode === 429) {
@@ -214,7 +221,10 @@ export async function createHubApp(
     });
   });
 
-  const { requireAuth, requireAdmin } = createAuthHooks(sessionsRepo, config);
+  const { requireAuth, requireAdmin, requireMasterAdmin } = createAuthHooks(
+    sessionsRepo,
+    config,
+  );
 
   await registerHealthRoutes(app);
   await registerAuthRoutes(app, {
@@ -222,16 +232,23 @@ export async function createHubApp(
     config,
     requireAuth,
     requireAdmin,
+    requireMasterAdmin,
   });
   await registerPrinterRoutes(app, {
     printerService,
     printService,
     requireAuth,
     requireAdmin,
+    requireMasterAdmin,
   });
   await registerJobRoutes(app, { printService, requireAuth });
   await registerCameraRoutes(app, { cameraService, requireAuth });
-  await registerWsRoutes(app, { eventBus, wsRegistry, requireAuth });
+  await registerWsRoutes(app, {
+    eventBus,
+    wsRegistry,
+    sessionsRepo,
+    requireAuth,
+  });
   await registerStaticRoutes(app, config);
 
   let closed = false;

@@ -41,14 +41,12 @@ interface HubContextValue {
   health: HealthResponse | null;
   printers: PrinterWithStatus[];
   jobs: PrintJob[];
-  loadingData: boolean;
   initialDataLoaded: boolean;
   dataError: string | null;
   loggingOut: boolean;
   wsState: WsConnectionState;
   toast: ToastState | null;
   showToast: (message: string, tone?: "ok" | "err", durationMs?: number) => void;
-  hideToast: () => void;
   login: (input: LoginInput) => Promise<void>;
   logout: () => Promise<void>;
   invalidateSession: (expired?: boolean) => void;
@@ -73,7 +71,6 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [printers, setPrinters] = useState<PrinterWithStatus[]>([]);
   const [jobs, setJobs] = useState<PrintJob[]>([]);
-  const [loadingData, setLoadingData] = useState(false);
   const [initialDataLoaded, setInitialDataLoaded] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -130,7 +127,6 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setJobs([]);
       setDataError(null);
       setInitialDataLoaded(false);
-      setLoadingData(false);
       setSessionExpiredNotice(expired);
       navigate({ name: "dashboard" }, { replace: true });
     },
@@ -143,15 +139,27 @@ export function HubProvider({ children }: { children: ReactNode }) {
     const controller = new AbortController();
     refreshAbortRef.current = controller;
 
-    setLoadingData(true);
     try {
-      const [printerList, jobList, healthRes] = await Promise.all([
+      const [printerList, jobList, healthRes, meRes] = await Promise.all([
         hubApi.listPrinters(controller.signal),
         hubApi.listJobs({ limit: 100 }, controller.signal),
         hubApi.getHealth(controller.signal).catch(() => null),
+        hubApi.getMe(controller.signal).catch(() => undefined),
       ]);
       if (epoch !== authEpochRef.current || controller.signal.aborted) {
         return;
+      }
+      if (meRes === null) {
+        clearAuthenticatedState(true);
+        return;
+      }
+      if (meRes !== undefined) {
+        setUser((prev) => {
+          if (prev && prev.id !== meRes.id) {
+            return meRes;
+          }
+          return meRes;
+        });
       }
       setPrinters(printerList);
       setJobs(jobList);
@@ -169,10 +177,6 @@ export function HubProvider({ children }: { children: ReactNode }) {
         err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
       );
       throw err;
-    } finally {
-      if (epoch === authEpochRef.current && !controller.signal.aborted) {
-        setLoadingData(false);
-      }
     }
   }, []);
 
@@ -312,6 +316,19 @@ export function HubProvider({ children }: { children: ReactNode }) {
             clearAuthenticatedState(true);
             return false;
           }
+          if (me.id !== userId) {
+            // Another tab logged in as a different user: reset scoped state and let useEffect([userId]) reconnect
+            authEpochRef.current += 1;
+            refreshAbortRef.current?.abort();
+            refreshAbortRef.current = null;
+            setPrinters([]);
+            setJobs([]);
+            setDataError(null);
+            setInitialDataLoaded(false);
+            setUser(me);
+            return false;
+          }
+          setUser(me);
           return true;
         } catch {
           // Network unreachable (e.g., Pi restarting) — keep retrying only for the same session epoch
@@ -424,14 +441,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       health,
       printers,
       jobs,
-      loadingData,
       initialDataLoaded,
       dataError,
       loggingOut,
       wsState,
       toast,
       showToast,
-      hideToast,
       login,
       logout,
       invalidateSession,
@@ -452,14 +467,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       health,
       printers,
       jobs,
-      loadingData,
       initialDataLoaded,
       dataError,
       loggingOut,
       wsState,
       toast,
       showToast,
-      hideToast,
       login,
       logout,
       invalidateSession,

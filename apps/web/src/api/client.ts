@@ -1,12 +1,15 @@
 import {
   ApiErrorBodySchema,
+  type ChangeMyPasswordInput,
   type ConfirmBedInput,
   type CreatePrinterInput,
   type CreateUserInput,
+  type ErrorCode,
   type LoginInput,
   type PrintJob,
   type PrinterProfile,
   type SessionUser,
+  type UpdateMyProfileInput,
   type UpdatePrinterInput,
   type UpdateUserInput,
 } from "@lapin/shared";
@@ -26,11 +29,12 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   formData?: FormData;
   signal?: AbortSignal | undefined;
   notifyUnauthorized?: boolean;
+  default413Code?: ErrorCode;
 }
 
 async function requestJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
@@ -97,7 +101,7 @@ async function requestJson<T>(url: string, options: RequestOptions = {}): Promis
         : response.status === 403
           ? "FORBIDDEN"
           : response.status === 413
-            ? "GCODE_UPLOAD_TOO_LARGE"
+            ? (options.default413Code ?? "GCODE_UPLOAD_TOO_LARGE")
             : response.status === 429
               ? "RATE_LIMITED"
               : "INTERNAL_ERROR",
@@ -144,6 +148,63 @@ export const hubApi = {
       method: "POST",
       notifyUnauthorized: false,
     });
+  },
+
+  updateMyProfile: async (
+    input: UpdateMyProfileInput,
+    signal?: AbortSignal,
+  ): Promise<SessionUser> => {
+    const data = await requestJson<{ user: SessionUser }>("/api/auth/me", {
+      method: "PATCH",
+      body: input,
+      signal,
+    });
+    return data.user;
+  },
+
+  changeMyPassword: async (
+    input: ChangeMyPasswordInput,
+    signal?: AbortSignal,
+  ): Promise<SessionUser> => {
+    const data = await requestJson<{ user: SessionUser }>(
+      "/api/auth/me/password",
+      {
+        method: "POST",
+        body: input,
+        signal,
+      },
+    );
+    return data.user;
+  },
+
+  uploadMyAvatar: async (
+    blob: Blob,
+    filename = "avatar.webp",
+    signal?: AbortSignal,
+  ): Promise<SessionUser> => {
+    const formData = new FormData();
+    formData.append("file", blob, filename);
+    const data = await requestJson<{ user: SessionUser }>(
+      "/api/auth/me/avatar",
+      {
+        method: "PUT",
+        formData,
+        signal,
+        default413Code: "AVATAR_TOO_LARGE",
+      },
+    );
+    return data.user;
+  },
+
+  deleteMyAvatar: async (signal?: AbortSignal): Promise<SessionUser> => {
+    const data = await requestJson<{ user: SessionUser }>(
+      "/api/auth/me/avatar",
+      {
+        method: "DELETE",
+        signal,
+      },
+    );
+    return data.user;
   },
 
   listPrinters: async (signal?: AbortSignal): Promise<PrinterWithStatus[]> => {
@@ -325,9 +386,18 @@ export const hubApi = {
     return data.user;
   },
 
+  deleteUser: async (id: string): Promise<void> => {
+    await requestJson<void>(`/api/users/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+
   cameraSnapshotUrl: (printerId: string, cacheBust: number): string =>
     `/api/printers/${encodeURIComponent(printerId)}/camera/snapshot?t=${cacheBust}`,
 
   jobThumbnailUrl: (jobId: string): string =>
     `/api/jobs/${encodeURIComponent(jobId)}/thumbnail`,
+
+  userAvatarUrl: (userId: string, updatedAt: string): string =>
+    `/api/users/${encodeURIComponent(userId)}/avatar?v=${encodeURIComponent(updatedAt)}`,
 };

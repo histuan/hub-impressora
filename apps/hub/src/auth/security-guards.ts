@@ -61,6 +61,16 @@ export function assertSameOriginRequest(
       throw new AppError("FORBIDDEN", 403, { reason: "Unsupported Origin scheme" });
     }
 
+    const expectedProto =
+      request.protocol === "http" || request.protocol === "https"
+        ? `${request.protocol}:`
+        : null;
+    if (expectedProto && originUrl.protocol !== expectedProto) {
+      throw new AppError("FORBIDDEN", 403, {
+        reason: "Origin protocol does not match target protocol",
+      });
+    }
+
     const expectedHost = (request.host || request.headers.host || "")
       .trim()
       .toLowerCase();
@@ -92,6 +102,9 @@ export function applySecurityHeaders(
   }
   if (!reply.hasHeader("referrer-policy")) {
     reply.header("referrer-policy", "no-referrer");
+  }
+  if (!reply.hasHeader("cross-origin-resource-policy")) {
+    reply.header("cross-origin-resource-policy", "same-origin");
   }
   if (!reply.hasHeader("permissions-policy")) {
     reply.header("permissions-policy", "camera=(), microphone=(), geolocation=()");

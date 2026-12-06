@@ -65,11 +65,21 @@ export class HubSocketClient {
     ws.addEventListener("close", (ev) => {
       if (this.disposed || this.ws !== ws) return;
       this.ws = null;
-      // Policy violation or auth error: probe auth immediately so stale UI logs out cleanly
+      // Session rotated (e.g. password changed on this browser): reconnect with fresh cookie
+      if (ev.code === 4402) {
+        this.scheduleReconnect();
+        return;
+      }
+      // Policy violation or auth error: probe auth immediately; reconnect if a fresh valid cookie exists
       if (ev.code === 1008 || ev.code === 4401) {
         this.callbacks.onStateChange("disconnected");
         if (this.callbacks.onAuthProbe) {
-          void this.callbacks.onAuthProbe();
+          void this.callbacks.onAuthProbe().then((stillAuthenticated) => {
+            if (this.disposed) return;
+            if (stillAuthenticated) {
+              this.scheduleReconnect();
+            }
+          });
         }
         return;
       }

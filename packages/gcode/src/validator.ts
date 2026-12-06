@@ -1,23 +1,17 @@
-import type {
-  GcodeValidationResult,
-  PrinterPhysicalLimits,
-  ValidationIssue,
+import {
+  normalizePrinterModel,
+  printerModelsMatch,
+  type GcodeValidationResult,
+  type PrinterPhysicalLimits,
+  type ValidationIssue,
 } from "@lapin/shared";
 import type { GcodeAnalysis } from "./stream-reader.js";
 
+export { normalizePrinterModel };
+export const modelsMatch = printerModelsMatch;
+
 const XY_TOLERANCE_MM = 2;
 const Z_TOLERANCE_MM = 1;
-
-const IGNORED_BRAND_TOKENS = new Set([
-  "creality",
-  "bambu",
-  "bambulab",
-  "prusa",
-  "anycubic",
-  "elegoo",
-  "voron",
-  "sovol",
-]);
 
 export interface PrinterValidationProfile extends PrinterPhysicalLimits {
   model: string;
@@ -124,30 +118,6 @@ export function validateGcodeForPrinter(
     warnings,
     metadata,
   };
-}
-
-export function normalizePrinterModel(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/\b\d+(?:\.\d+)?\s*(?:mm\s*)?nozzle\b/g, " ")
-    .replace(/\b\d+(?:\.\d+)?\s*mm\b/g, " ")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-
-  const tokens = cleaned
-    .split(/\s+/)
-    .filter((token) => token.length > 0 && !IGNORED_BRAND_TOKENS.has(token));
-
-  return tokens.join(" ");
-}
-
-export function modelsMatch(gcodeModel: string, profileModel: string): boolean {
-  const normalizedGcode = normalizePrinterModel(gcodeModel);
-  const normalizedProfile = normalizePrinterModel(profileModel);
-  if (normalizedGcode.length === 0 || normalizedProfile.length === 0) {
-    return false;
-  }
-  return normalizedGcode === normalizedProfile;
 }
 
 function checkBounds(

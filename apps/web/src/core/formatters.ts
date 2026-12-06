@@ -145,15 +145,6 @@ export function resolveBedPlan(
   return { bounds: metadata.printBounds, mode: "part" };
 }
 
-export function selectBedPlanBounds(
-  metadata: Pick<GcodeMetadata, "bounds" | "printBounds">,
-  bedX: number,
-  bedY: number,
-  bedZ: number,
-): GcodeBounds {
-  return resolveBedPlan(metadata, bedX, bedY, bedZ).bounds;
-}
-
 export function computeBedFootprint(
   bounds: GcodeBounds,
   bedX: number,

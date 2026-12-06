@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 
 export interface ModalDialogProps {
   open: boolean;
@@ -6,6 +6,7 @@ export interface ModalDialogProps {
   labelledBy: string;
   className?: string;
   closedBy?: "any" | "closerequest" | "none";
+  initialFocusRef?: RefObject<HTMLElement | null>;
   children: ReactNode;
 }
 
@@ -21,6 +22,7 @@ export function ModalDialog({
   labelledBy,
   className = "",
   closedBy = "any",
+  initialFocusRef,
   children,
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -36,15 +38,29 @@ export function ModalDialog({
     if (open) {
       if (!dialog.open) {
         dialog.showModal();
+        const focusTarget =
+          initialFocusRef?.current ??
+          dialog.querySelector<HTMLElement>("[data-autofocus]");
+        if (focusTarget) {
+          focusTarget.focus();
+        } else {
+          dialog.focus({ preventScroll: true });
+        }
       }
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open, closedBy]);
+  }, [open, closedBy, initialFocusRef]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+
+    const handleCancel = (ev: Event) => {
+      if (closedBy === "none") {
+        ev.preventDefault();
+      }
+    };
 
     const handleClose = () => {
       dialog.returnValue = "";
@@ -53,6 +69,7 @@ export function ModalDialog({
       }
     };
 
+    dialog.addEventListener("cancel", handleCancel);
     dialog.addEventListener("close", handleClose);
 
     // Fallback light-dismiss when native closedBy is unavailable (e.g. Safari)
@@ -60,6 +77,7 @@ export function ModalDialog({
       closedBy === "any" && !("closedBy" in HTMLDialogElement.prototype);
     if (!needsFallback) {
       return () => {
+        dialog.removeEventListener("cancel", handleCancel);
         dialog.removeEventListener("close", handleClose);
       };
     }
@@ -89,6 +107,7 @@ export function ModalDialog({
     dialog.addEventListener("pointerup", onPointerUp);
 
     return () => {
+      dialog.removeEventListener("cancel", handleCancel);
       dialog.removeEventListener("close", handleClose);
       dialog.removeEventListener("pointerdown", onPointerDown);
       dialog.removeEventListener("pointerup", onPointerUp);
@@ -98,6 +117,7 @@ export function ModalDialog({
   return (
     <dialog
       ref={dialogRef}
+      tabIndex={-1}
       className={className ? `dlg ${className}` : "dlg"}
       aria-labelledby={labelledBy}
     >

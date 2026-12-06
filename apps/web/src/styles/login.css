@@ -1,0 +1,94 @@
+/* ==========================================================================
+   Login View & Fatal Error Shell
+   ========================================================================== */
+
+.login-shell {
+  min-block-size: 100dvb;
+  display: grid;
+  place-items: center;
+  padding: var(--s-6) var(--s-4);
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--lapin-ink) 8%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 22px 22px;
+}
+.login-card {
+  width: min(432px, 100%);
+  padding: 32px 28px 26px;
+  background: var(--bg-surface);
+  border: 1px solid var(--card-edge);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-card-hover);
+  overflow: clip;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.login-card::before {
+  content: "";
+  display: block;
+  block-size: 4px;
+  margin: -32px -28px 6px;
+  background: var(--accent);
+}
+.login-card .empty-state {
+  border: 0;
+  padding: 8px 0;
+}
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.login-brand .brand-logo {
+  width: 44px;
+  height: 44px;
+}
+.login-brand h1 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.22;
+}
+.login-brand p {
+  margin: 2px 0 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.login-form .field input[type="text"],
+.login-form .field input[type="password"] {
+  min-block-size: 44px;
+  padding-inline-start: 13px;
+}
+.login-form .field input[type="text"]:not(.pw-input),
+.login-form .field input[type="password"]:not(.pw-input) {
+  padding-inline-end: 13px;
+}
+.login-form .btn.pri {
+  min-block-size: 44px;
+  margin-top: 2px;
+}
+.login-foot {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: max(12px, 0.78125rem);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+@media (max-width: 360px) {
+  .login-card {
+    padding: 24px 18px 20px;
+  }
+  .login-card::before {
+    margin: -24px -18px 6px;
+  }
+}

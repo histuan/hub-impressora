@@ -3,7 +3,6 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { AppError } from "@lapin/shared";
-import { MockPrinterAdapter } from "../adapters/mock.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
 import type { PrinterService } from "./printer.service.js";
@@ -49,23 +48,15 @@ export class CameraProxyService {
     const profile = this.printerService.requirePrinter(printerId);
     let snapshotUrl: string | null = profile.cameraUrl;
 
-    if (profile.adapterType === "mock" && !snapshotUrl) {
-      const adapter = this.registry.getOrCreate(profile);
-      if (adapter instanceof MockPrinterAdapter) {
-        return {
-          contentType: "image/svg+xml; charset=utf-8",
-          body: Buffer.from(adapter.renderMockSnapshotSvg(), "utf8"),
-        };
-      }
-    }
-
     if (!snapshotUrl) {
       const adapter = this.registry.getOrCreate(profile);
       const source = await adapter.getCameraSource();
       snapshotUrl = source?.snapshotUrl ?? null;
     }
     if (!snapshotUrl) {
-      throw new AppError("ADAPTER_ERROR", 404, { reason: "No camera configured" });
+      throw new AppError("CAMERA_NOT_CONFIGURED", 404, {
+        reason: "No camera configured",
+      });
     }
 
     const target = await validateCameraUpstreamUrl(snapshotUrl);

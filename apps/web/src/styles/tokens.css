@@ -1,60 +1,52 @@
 /* ==========================================================================
-   LAPIN Print Hub — Design System & Semantic Tokens (v2.86)
-   - Light mode default for v1.0 (`color-scheme: light`).
-   - All components consume semantic tokens so post-v1.0 automatic OS dark mode
-     (`color-scheme: light dark` + `light-dark()` + `prefers-color-scheme`) can
-     be enabled solely in :root.
+   LAPIN Print Hub - Design System & Semantic Tokens (v3.1)
+   - Master brand color: LAPIN yellow (#FFCC3D), unified across all graphic accents.
+   - Component-agnostic file: only :root tokens, base reset, a11y utilities, and
+     reduced-motion guard live here. Component rules live in their domain CSS.
    ========================================================================== */
 :root {
   color-scheme: light;
 
   /* Core base colors: edit a single token here to retheme its entire color family */
-  --lapin-yellow: #ffcc3d;          /* Primary yellow accent (<= 4% area · 12.2:1 w/ ink) */
-  --lapin-ink: #12151a;             /* Primary dark ink (18.3:1 white · 16.1:1 canvas) */
-  --lapin-surface: #ffffff;         /* Card & dialog surface */
-  --lapin-canvas: #eef1f5;          /* Cool-light workspace canvas */
+  --lapin-yellow: #ffcc3d;          /* Master brand accent (<= 4% area · 12.2:1 w/ ink) */
+  --lapin-ink: #141922;             /* Deep cool graphite ink (17.6:1 white · 15.6:1 canvas) */
+  --lapin-surface: #ffffff;         /* Elevated card & dialog surface */
+  --lapin-canvas: #eef2f7;          /* Crisp cool-slate academic workspace canvas */
   --lapin-ok: #1d663c;              /* Ready / success green (7.0:1 white) */
   --lapin-err: #b42318;             /* Error / hard block red (6.6:1 white) */
-  --lapin-paused: #8a94a3;          /* Paused / neutral slate */
+  --lapin-paused: #7b8696;          /* Paused / neutral slate */
 
   /* Raw palette: Light Theme (derived from the base tokens above) */
   --bg-canvas-light: var(--lapin-canvas);
   --bg-surface-light: var(--lapin-surface);
-  --bg-subtle-light: color-mix(in oklab, var(--lapin-canvas) 55%, var(--lapin-surface));
-  --bg-well-light: color-mix(in oklab, var(--lapin-canvas) 94%, var(--lapin-ink));
-  --border-subtle-light: color-mix(in oklab, var(--lapin-canvas) 97%, var(--lapin-ink));
-  --border-default-light: color-mix(in oklab, var(--lapin-canvas) 91%, var(--lapin-ink));
-  --border-strong-light: color-mix(in oklab, var(--lapin-canvas) 80%, var(--lapin-ink));
+  --bg-subtle-light: color-mix(in oklab, var(--lapin-canvas) 48%, var(--lapin-surface));
+  --bg-well-light: color-mix(in oklab, var(--lapin-canvas) 90%, var(--lapin-ink));
+  --border-subtle-light: color-mix(in oklab, var(--lapin-canvas) 93%, var(--lapin-ink));
+  --border-default-light: color-mix(in oklab, var(--lapin-canvas) 87%, var(--lapin-ink));
+  --border-strong-light: color-mix(in oklab, var(--lapin-canvas) 75%, var(--lapin-ink));
+  --border-control-light: #767f8c;  /* WCAG 1.4.11 non-text contrast: 4.05:1 white · 3.84:1 subtle */
+  --gauge-track-light: #263040;     /* High-contrast instrument track: 8.84:1 with #FFCC3D */
   --text-primary-light: var(--lapin-ink);
   --text-secondary-light: color-mix(in oklab, var(--lapin-ink) 84%, var(--lapin-surface));
-  --text-muted-light: color-mix(in oklab, var(--lapin-ink) 72%, var(--lapin-surface));
+  --text-muted-light: color-mix(in oklab, var(--lapin-ink) 70%, var(--lapin-surface));
 
-  /* Yellow family — all derived from --lapin-yellow */
+  /* Master yellow family - all derived from --lapin-yellow */
   --accent-fill-light: var(--lapin-yellow);
-  --accent-hover-light: color-mix(in srgb, var(--lapin-yellow) 92%, #000000);
-  --accent-line-light: color-mix(in srgb, var(--lapin-yellow) 88%, #000000);
-  --accent-active-light: color-mix(in srgb, var(--lapin-yellow) 84%, #000000);
-  --accent-text-light: color-mix(in srgb, var(--lapin-yellow) 45%, #000000); /* ~6.4:1 AA white */
+  --accent-hover-light: color-mix(in srgb, var(--lapin-yellow) 91%, #000000);
+  --accent-active-light: color-mix(in srgb, var(--lapin-yellow) 83%, #000000);
+  --accent-text-light: color-mix(in srgb, var(--lapin-yellow) 44%, #000000); /* ~6.5:1 AA on white */
 
-  /* Status families — derived from --lapin-ok, --lapin-yellow, --lapin-err */
+  /* Status families - derived from --lapin-ok, --lapin-yellow, --lapin-err */
   --status-ok-light: var(--lapin-ok);
   --status-ok-bg-light: color-mix(in oklab, var(--lapin-ok) 8%, var(--lapin-surface));
-  --status-ok-border-light: color-mix(in oklab, var(--lapin-ok) 35%, var(--border-default-light));
+  --status-ok-border-light: color-mix(in oklab, var(--lapin-ok) 32%, var(--border-default-light));
   --status-warn-light: var(--accent-text-light);
-  --status-warn-bg-light: color-mix(in oklab, var(--lapin-yellow) 12%, var(--lapin-surface));
+  --status-warn-bg-light: color-mix(in oklab, var(--lapin-yellow) 14%, var(--lapin-surface));
   --status-warn-border-light: color-mix(in oklab, var(--lapin-yellow) 48%, var(--border-default-light));
   --status-err-light: var(--lapin-err);
   --status-err-bg-light: color-mix(in oklab, var(--lapin-err) 6%, var(--lapin-surface));
-  --status-err-border-light: color-mix(in oklab, var(--lapin-err) 35%, var(--border-default-light));
+  --status-err-border-light: color-mix(in oklab, var(--lapin-err) 32%, var(--border-default-light));
   --status-paused-light: var(--lapin-paused);
-
-  /* Reserved Dark Theme tokens (post-v1.0):
-     --bg-canvas-dark: #111418; --bg-surface-dark: #181d23;
-     --bg-subtle-dark: #20262f; --bg-well-dark: #28303b;
-     --border-subtle-dark: #252c35; --border-default-dark: #303946; --border-strong-dark: #465263;
-     --text-primary-dark: #f1f4f8; --text-secondary-dark: #c6ced8; --text-muted-dark: #909ba8;
-     --accent-fill-dark: var(--lapin-yellow); --accent-text-dark: color-mix(in oklab, var(--lapin-yellow) 75%, #ffffff);
-     --status-ok-dark: #4cc38a; --status-warn-dark: #f0b849; --status-err-dark: #f97066; */
 
   /* Semantic tokens */
   --bg-canvas: var(--bg-canvas-light);
@@ -64,12 +56,13 @@
   --border-subtle: var(--border-subtle-light);
   --border-default: var(--border-default-light);
   --border-strong: var(--border-strong-light);
+  --border-control: var(--border-control-light);
+  --gauge-track: var(--gauge-track-light);
   --text-primary: var(--text-primary-light);
   --text-secondary: var(--text-secondary-light);
   --text-muted: var(--text-muted-light);
   --text-on-ink: var(--lapin-surface);
   --accent: var(--accent-fill-light);
-  --accent-line: var(--accent-line-light);
   --accent-hover: var(--accent-hover-light);
   --accent-active: var(--accent-active-light);
   --accent-text: var(--accent-text-light);
@@ -84,48 +77,92 @@
   --err-border: var(--status-err-border-light);
   --paused-bar: var(--status-paused-light);
 
-  /* Derived translucent overlays, rings, borders & shadows */
-  --ink-hover: color-mix(in oklab, var(--text-primary) 90%, var(--text-on-ink));
+  /* Derived translucent overlays, rings, highlights & tactile edges */
+  --ink-hover: color-mix(in oklab, var(--text-primary) 88%, var(--text-on-ink));
   --ink-border-soft: color-mix(in srgb, var(--text-primary) 16%, transparent);
-  --ink-border-med: color-mix(in srgb, var(--text-primary) 28%, transparent);
+  --card-edge: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  --card-edge-hover: color-mix(in srgb, var(--text-primary) 16%, transparent);
   --on-ink-subtle: color-mix(in srgb, var(--text-on-ink) 18%, transparent);
-  --focus-ring-soft: color-mix(in srgb, var(--text-primary) 8%, transparent);
-  --halo-ok: color-mix(in srgb, var(--ok) 16%, transparent);
-  --halo-warn: color-mix(in srgb, var(--accent-line) 24%, transparent);
-  --halo-err: color-mix(in srgb, var(--err) 16%, transparent);
-  --backdrop-scrim: color-mix(in srgb, var(--text-primary) 56%, transparent);
+  --btn-highlight: color-mix(in srgb, var(--lapin-surface) 18%, transparent);
+  --selection-bg: color-mix(in srgb, var(--lapin-yellow) 44%, transparent);
+  --focus-ring-soft: color-mix(in srgb, var(--text-primary) 11%, transparent);
+  --halo-ok: color-mix(in srgb, var(--ok) 18%, transparent);
+  --halo-warn: color-mix(in srgb, var(--accent) 34%, transparent);
+  --halo-err: color-mix(in srgb, var(--err) 18%, transparent);
+  --backdrop-scrim: color-mix(in srgb, var(--text-primary) 54%, transparent);
 
   --brand-logo-bg: #ff6501; /* Exclusive to official LAPIN mark */
-  --cam-bg: #12161b;        /* Fixed dark camera viewport */
-  --cam-border: color-mix(in srgb, var(--text-primary) 18%, transparent);
-  --cam-top-sheen: color-mix(in srgb, var(--text-on-ink) 7%, transparent);
-  --cam-overlay-bg: color-mix(in srgb, var(--cam-bg) 84%, transparent);
+  --cam-bg: #12171e;        /* Fixed dark camera chamber */
+  --cam-surface: #181f29;   /* Recessed matte chamber interior */
+  --cam-border: color-mix(in srgb, var(--text-primary) 20%, transparent);
+  --cam-top-sheen: color-mix(in srgb, var(--text-on-ink) 8%, transparent);
+  --cam-overlay-bg: color-mix(in srgb, var(--cam-bg) 86%, transparent);
   --cam-overlay-hover: color-mix(in srgb, var(--cam-bg) 94%, var(--text-on-ink) 6%);
   --cam-overlay-border: color-mix(in srgb, var(--text-on-ink) 16%, transparent);
-  --cam-overlay-border-hover: color-mix(in srgb, var(--text-on-ink) 30%, transparent);
+  --cam-overlay-border-hover: color-mix(in srgb, var(--text-on-ink) 32%, transparent);
   --cam-overlay-text: #f3f5f8;
+  --cam-overlay-muted: #adb6c4;
   --cam-rec-dot: #f04438;
   --cam-paused-dot: #9aa4b2;
 
-  --s-2: 8px;
+  /* Spacing scale */
   --s-3: 12px;
   --s-4: 16px;
   --s-5: 20px;
   --s-6: 24px;
-  --sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+
+  /* Typography: unified UNIFOR geometric-grotesque kinship (Satoshi -> Plus Jakarta Sans) */
+  --display: "Satoshi", "Plus Jakarta Sans Variable", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+  --sans: "Satoshi", "Plus Jakarta Sans Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
   --mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+
+  /* Crisp institutional radii */
   --r-lg: 10px;
   --r-md: 7px;
   --r-sm: 5px;
-  --m-in: 150ms;
+
+  /* Responsive motion tokens */
+  --m-in: 160ms;
   --m-out: 120ms;
   --m-press: 90ms;
   --m-panel: 200ms;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --shadow-xs: 0 1px 2px color-mix(in srgb, var(--text-primary) 3%, transparent);
-  --shadow-card: 0 1px 2px color-mix(in srgb, var(--text-primary) 5%, transparent), 0 4px 14px color-mix(in srgb, var(--text-primary) 3%, transparent);
-  --shadow-pop: 0 16px 38px color-mix(in srgb, var(--text-primary) 16%, transparent), 0 2px 6px color-mix(in srgb, var(--text-primary) 6%, transparent);
-  --shadow-dialog: 0 22px 52px color-mix(in srgb, var(--text-primary) 24%, transparent);
+
+  /* Layered physical elevation shadows (contact + ambient + key) */
+  --shadow-xs:
+    0 1px 2px color-mix(in srgb, var(--lapin-ink) 7%, transparent),
+    0 1px 3px color-mix(in srgb, var(--lapin-ink) 5%, transparent);
+  --shadow-topbar:
+    0 1px 2px color-mix(in srgb, var(--lapin-ink) 6%, transparent),
+    0 6px 18px -6px color-mix(in srgb, var(--lapin-ink) 9%, transparent);
+  --shadow-card:
+    0 1px 2px color-mix(in srgb, var(--lapin-ink) 7%, transparent),
+    0 4px 12px -2px color-mix(in srgb, var(--lapin-ink) 7%, transparent),
+    0 14px 30px -10px color-mix(in srgb, var(--lapin-ink) 8%, transparent);
+  --shadow-card-hover:
+    0 2px 4px color-mix(in srgb, var(--lapin-ink) 8%, transparent),
+    0 10px 22px -4px color-mix(in srgb, var(--lapin-ink) 10%, transparent),
+    0 20px 38px -12px color-mix(in srgb, var(--lapin-ink) 10%, transparent);
+  --shadow-btn:
+    0 1px 2px color-mix(in srgb, var(--lapin-ink) 12%, transparent),
+    0 2px 5px -1px color-mix(in srgb, var(--lapin-ink) 8%, transparent),
+    inset 0 1px 0 var(--btn-highlight);
+  --shadow-btn-sec:
+    0 1px 2px color-mix(in srgb, var(--lapin-ink) 6%, transparent),
+    0 1px 1px color-mix(in srgb, var(--lapin-ink) 4%, transparent);
+  --shadow-well:
+    inset 0 1px 2px color-mix(in srgb, var(--lapin-ink) 7%, transparent);
+  --shadow-cam:
+    inset 0 1px 0 var(--cam-top-sheen),
+    inset 0 0 0 1px var(--cam-border),
+    0 2px 8px -2px color-mix(in srgb, var(--lapin-ink) 14%, transparent);
+  --shadow-pop:
+    0 4px 10px color-mix(in srgb, var(--lapin-ink) 10%, transparent),
+    0 18px 40px -6px color-mix(in srgb, var(--lapin-ink) 18%, transparent);
+  --shadow-dialog:
+    0 8px 20px color-mix(in srgb, var(--lapin-ink) 16%, transparent),
+    0 28px 64px -10px color-mix(in srgb, var(--lapin-ink) 28%, transparent);
+
   accent-color: var(--text-primary);
 }
 
@@ -144,6 +181,7 @@ body {
 
 html {
   scrollbar-gutter: stable;
+  scrollbar-color: var(--border-strong) transparent;
 }
 
 body {
@@ -153,8 +191,24 @@ body {
   font-size: 0.9375rem;
   line-height: 1.5;
   text-align: start;
+  caret-color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--display);
+}
+
+::selection {
+  background: var(--selection-bg);
+  color: var(--text-primary);
+}
+
+a {
+  text-underline-offset: 3px;
 }
 
 button,
@@ -192,6 +246,7 @@ p {
   font-weight: 600;
   font-size: 0.875rem;
   border-radius: var(--r-sm);
+  box-shadow: var(--shadow-pop);
   translate: 0 -160%;
   transition: translate var(--m-out) var(--ease);
 }
@@ -200,6 +255,7 @@ p {
   translate: 0 0;
 }
 
+/* Reserved accessibility utility for visually hidden screen-reader labels */
 .sr-only {
   position: absolute;
   width: 1px;
@@ -207,17 +263,17 @@ p {
   padding: 0;
   margin: -1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }
 
-@media (forced-colors: active) {
-  .dot-online {
-    border: 1px solid CanvasText;
-  }
-  .btn.acc,
-  .btn.pri {
-    border: 1px solid ButtonText;
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AppError } from "@lapin/shared";
 import { assertSameOriginRequest } from "../auth/security-guards.js";
+import type { SessionsRepository } from "../db/sessions.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { SessionRevocationScope } from "../services/auth.service.js";
 
@@ -78,12 +79,20 @@ export class WsSessionRegistry {
   }
 
   revoke(scope: SessionRevocationScope): void {
+    const closeCode = scope.closeCode ?? 4401;
+    const closeReason = scope.closeReason ?? "Session revoked";
     for (const entry of this.connections) {
+      if (
+        scope.excludeTokenHash &&
+        entry.tokenHash === scope.excludeTokenHash
+      ) {
+        continue;
+      }
       if (
         (scope.tokenHash && entry.tokenHash === scope.tokenHash) ||
         (scope.userId && entry.userId === scope.userId)
       ) {
-        this.closeEntry(entry, 4401, "Session revoked");
+        this.closeEntry(entry, closeCode, closeReason);
       }
     }
   }
@@ -114,6 +123,7 @@ export class WsSessionRegistry {
 export interface WsRoutesDeps {
   eventBus: HubEventBus;
   wsRegistry: WsSessionRegistry;
+  sessionsRepo: SessionsRepository;
   requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
@@ -141,15 +151,27 @@ export async function registerWsRoutes(
     (socket, request) => {
       const userId = request.sessionUser?.id ?? "";
       const tokenHash = request.sessionTokenHash ?? "";
-      const expiresAtMs = request.sessionExpiresAt
-        ? Date.parse(request.sessionExpiresAt)
-        : Date.now();
 
-      if (!userId || !tokenHash || !deps.wsRegistry.canAccept(userId)) {
+      if (!userId || !tokenHash) {
+        socket.close(4401, "Session revoked");
+        return;
+      }
+
+      const liveSession = deps.sessionsRepo.findValidSession(
+        tokenHash,
+        new Date().toISOString(),
+      );
+      if (!liveSession || liveSession.user.id !== userId) {
+        socket.close(4401, "Session revoked");
+        return;
+      }
+
+      if (!deps.wsRegistry.canAccept(userId)) {
         socket.close(4429, "Too many WebSocket connections");
         return;
       }
 
+      const expiresAtMs = Date.parse(liveSession.expiresAt);
       const tracked: TrackedSocket = {
         socket,
         tokenHash,

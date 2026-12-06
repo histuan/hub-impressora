@@ -49,13 +49,13 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
         <>
           <div className="dlg-h">
             <div>
-              <div className="field-label">
+              <h2 id="cam-modal-title">{printer.profile.name}</h2>
+              <p className="dlg-sub">
                 {STRINGS.camera.modalSub(
                   bayIndex,
                   STRINGS.labels.adapterType[printer.profile.adapterType],
                 )}
-              </div>
-              <h2 id="cam-modal-title">{printer.profile.name}</h2>
+              </p>
             </div>
             <button
               type="button"
@@ -90,7 +90,9 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
                   printer.status.state === "paused") && (
                   <span>
                     {Math.round(printer.status.progress * 100)}%
-                    {printer.status.state === "paused" ? " (pausada)" : ""}
+                    {printer.status.state === "paused"
+                      ? STRINGS.camera.pausedSuffix
+                      : ""}
                   </span>
                 )}
               </div>

@@ -3,6 +3,7 @@ import lapinLogo from "../assets/lapin-logo.png";
 import { HubApiError } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
 import { Icon } from "../components/Icon.js";
+import { PasswordInput } from "../components/PasswordInput.js";
 import { STRINGS } from "../strings/pt-br.js";
 
 export function LoginPage() {
@@ -69,6 +70,7 @@ export function LoginPage() {
             <label htmlFor="login-username">{STRINGS.login.usernameLabel}</label>
             <input
               id="login-username"
+              name="username"
               type="text"
               autoComplete="username"
               autoCapitalize="none"
@@ -84,9 +86,9 @@ export function LoginPage() {
 
           <div className="field">
             <label htmlFor="login-password">{STRINGS.login.passwordLabel}</label>
-            <input
+            <PasswordInput
               id="login-password"
-              type="password"
+              name="password"
               autoComplete="current-password"
               required
               maxLength={128}

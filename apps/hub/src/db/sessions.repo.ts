@@ -10,6 +10,7 @@ interface SessionWithUserRow {
   role: UserRole;
   active: number;
   created_at: string;
+  avatar_updated_at: string | null;
 }
 
 export class SessionsRepository {
@@ -31,9 +32,11 @@ export class SessionsRepository {
     const row = this.db
       .prepare(
         `SELECT s.token_hash, s.expires_at,
-                u.id, u.username, u.display_name, u.role, u.active, u.created_at
+                u.id, u.username, u.display_name, u.role, u.active, u.created_at,
+                a.updated_at AS avatar_updated_at
          FROM sessions s
          INNER JOIN users u ON u.id = s.user_id
+         LEFT JOIN user_avatars a ON a.user_id = u.id
          WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1`,
       )
       .get(tokenHash, nowIso) as SessionWithUserRow | undefined;
@@ -51,6 +54,7 @@ export class SessionsRepository {
         role: row.role,
         active: row.active === 1,
         createdAt: row.created_at,
+        avatarUpdatedAt: row.avatar_updated_at ?? null,
       },
     };
   }

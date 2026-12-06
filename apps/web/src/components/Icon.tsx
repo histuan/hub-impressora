@@ -24,7 +24,12 @@ export type IconName =
   | "edit"
   | "logout"
   | "arrow-left"
-  | "wrench";
+  | "wrench"
+  | "eye"
+  | "eye-off"
+  | "camera-off"
+  | "chevron-right"
+  | "chevron-down";
 
 export function IconSprite() {
   return (
@@ -115,6 +120,22 @@ export function IconSprite() {
       </symbol>
       <symbol id="i-wrench" viewBox="0 0 24 24">
         <path d="M14.7 6.3a4.5 4.5 0 0 0-5.8 5.8L4 17l3 3 4.9-4.9a4.5 4.5 0 0 0 5.8-5.8l-2.6 2.6-2.2-2.2 2.6-2.6z" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24">
+        <path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" />
+        <circle cx="12" cy="12" r="3" />
+      </symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24">
+        <path d="M3 3l18 18M10.6 10.6a3 3 0 0 0 4.2 4.2M9.9 5.3A9.9 9.9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16.8 16.8 0 0 1-4.1 4.8M6.6 6.6A16.7 16.7 0 0 0 2.5 12s3.5 6.5 9.5 6.5a9.7 9.7 0 0 0 3.2-.5" />
+      </symbol>
+      <symbol id="i-camera-off" viewBox="0 0 24 24">
+        <path d="M3 3l18 18M9.5 5.5H15l2 2.5h3v9.5M4 8h2.5M4 8v11h14.5M10.4 10.4a3.5 3.5 0 0 0 4.8 4.8" />
+      </symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24">
+        <path d="M9 6l6 6-6 6" />
+      </symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24">
+        <path d="M6 9l6 6 6-6" />
       </symbol>
     </svg>
   );

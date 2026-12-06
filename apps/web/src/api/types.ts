@@ -10,6 +10,7 @@ import { formatErrorCodeMessage } from "../strings/pt-br.js";
 export interface PrinterWithStatus {
   profile: PrinterProfile;
   status: PrinterStatus;
+  hasCamera?: boolean;
 }
 
 export interface AuditEntry {

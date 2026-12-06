@@ -1,0 +1,186 @@
+/* ==========================================================================
+   Camera Feed Viewport & No-Camera Chamber
+   Imported before printers.css, detail.css, and modals.css so container-
+   specific overrides remain explicit and predictable.
+   ========================================================================== */
+
+.cam {
+  position: relative;
+  margin: 0;
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: var(--cam-bg);
+  aspect-ratio: 16 / 8.4;
+  border: 1px solid var(--cam-border);
+  box-shadow: var(--shadow-cam);
+}
+.cam.cam-clickable {
+  cursor: zoom-in;
+}
+.cam.cam-empty {
+  background: radial-gradient(
+    circle at 50% 42%,
+    color-mix(in srgb, var(--cam-surface) 92%, var(--text-on-ink) 8%),
+    var(--cam-bg)
+  );
+  display: grid;
+  place-items: center;
+}
+.cam-empty-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 18px 20px;
+  text-align: center;
+  border: 1px dashed color-mix(in srgb, var(--text-on-ink) 14%, transparent);
+  border-radius: var(--r-md);
+  margin: 12px;
+  max-width: calc(100% - 24px);
+}
+.cam-empty-ic {
+  width: 42px;
+  height: 42px;
+  border-radius: var(--r-md);
+  background: var(--cam-overlay-bg);
+  border: 1px solid var(--cam-overlay-border);
+  color: var(--cam-overlay-muted);
+  display: grid;
+  place-items: center;
+}
+.cam-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 30ch;
+}
+.cam-empty-copy strong {
+  font-family: var(--display);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--cam-overlay-text);
+  letter-spacing: -0.01em;
+}
+.cam-empty-copy span {
+  font-size: max(12px, 0.78125rem);
+  color: var(--cam-overlay-muted);
+  line-height: 1.4;
+}
+.cam-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: scale 240ms var(--ease);
+}
+@media (hover: hover) and (pointer: fine) {
+  .cam.cam-clickable:hover .cam-img {
+    scale: 1.015;
+  }
+}
+.cam-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--cam-overlay-text);
+  font-size: 0.8125rem;
+  padding: 18px;
+  text-align: center;
+}
+.cam-tag {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: max(12px, 0.75rem);
+  font-weight: 600;
+  color: var(--cam-overlay-text);
+  background: var(--cam-overlay-bg);
+  border: 1px solid var(--cam-overlay-border);
+  padding: 3px 9px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+.cam-tag.cam-tag-off {
+  color: var(--cam-overlay-muted);
+}
+.rec {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cam-rec-dot);
+  flex: none;
+}
+.rec.paused {
+  background: var(--cam-paused-dot);
+}
+.cam-tools {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cam-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-block-size: 30px;
+  padding: 3px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--cam-overlay-border);
+  background: var(--cam-overlay-bg);
+  color: var(--cam-overlay-text);
+  font-size: max(12px, 0.75rem);
+  font-weight: 600;
+  transition: background-color var(--m-out) var(--ease), border-color var(--m-out) var(--ease);
+}
+.cam-btn.icon-only {
+  min-inline-size: 30px;
+  padding: 0;
+  justify-content: center;
+}
+.cam-btn:hover {
+  background: var(--cam-overlay-hover);
+  border-color: var(--cam-overlay-border-hover);
+}
+.cam-btn:focus-visible {
+  outline-color: var(--cam-overlay-text);
+}
+
+@media (pointer: coarse) {
+  .cam-btn {
+    min-block-size: 44px;
+  }
+}
+
+@media (max-width: 720px) {
+  .cam-tools {
+    top: 6px;
+    right: 6px;
+  }
+  .cam-tools .cam-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 6px;
+  }
+  .cam-tools .cam-btn .cam-btn-lbl {
+    display: none;
+  }
+  .cam-fallback .cam-btn {
+    min-block-size: 44px;
+    padding: 8px 14px;
+  }
+}

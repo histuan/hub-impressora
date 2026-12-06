@@ -28,7 +28,7 @@ export class ErrorBoundary extends Component<
       return (
         <div className="login-shell">
           <main className="login-card" role="alert">
-            <div className="empty-state" style={{ padding: "8px 0" }}>
+            <div className="empty-state">
               <h1>{STRINGS.errorBoundary.title}</h1>
               <p>{STRINGS.errorBoundary.desc}</p>
               <button

@@ -1,15 +1,24 @@
-import { useMemo, useState } from "react";
-import type { PrintJob } from "@lapin/shared";
+import { useEffect, useMemo, useState } from "react";
+import { isAdminRole, type PrintJob } from "@lapin/shared";
 import type { PrinterWithStatus } from "../api/types.js";
 import { BedConfirmModal } from "../components/BedConfirmModal.js";
 import { CameraModal } from "../components/CameraModal.js";
 import { Icon } from "../components/Icon.js";
 import { PrinterCard } from "../components/PrinterCard.js";
+import { PrinterSearchBox } from "../components/PrinterSearchBox.js";
+import { LoadErrorState } from "../components/StateFeedback.js";
 import { useHub } from "../context/HubContext.js";
 import {
+  buildPrinterSuggestions,
   deriveCardVisualState,
+  isFleetSearchEnabled,
   matchesPrinterFilter,
+  matchesPrinterSearch,
+  PRINTER_SORT_KEYS,
+  sortDashboardPrinters,
   type PrinterFilterKey,
+  type PrinterSortKey,
+  type PrinterSuggestionItem,
 } from "../core/printer-view-model.js";
 import { Link } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
@@ -18,6 +27,9 @@ export function DashboardPage() {
   const { user, printers, jobs, initialDataLoaded, dataError, refreshAll } =
     useHub();
   const [filter, setFilter] = useState<PrinterFilterKey>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedPrinterId, setSelectedPrinterId] = useState<string | null>(null);
+  const [sortKey, setSortKey] = useState<PrinterSortKey>("bay");
   const [bedModalTarget, setBedModalTarget] = useState<{
     printerId: string;
     bayIndex: string;
@@ -53,17 +65,96 @@ export function DashboardPage() {
     return c;
   }, [printers]);
 
-  const visiblePrinters = useMemo(
+  const fleetSearchActive = isFleetSearchEnabled(printers.length);
+
+  const printersById = useMemo(() => {
+    const map = new Map<string, PrinterWithStatus>();
+    for (const item of printers) {
+      map.set(item.profile.id, item);
+    }
+    return map;
+  }, [printers]);
+
+  // Clear hidden search/selection state whenever fleet drops below threshold
+  useEffect(() => {
+    if (!fleetSearchActive) {
+      setSearchQuery("");
+      setSelectedPrinterId(null);
+      setSortKey("bay");
+    }
+  }, [fleetSearchActive]);
+
+  // Clear selectedPrinterId if that printer was deleted via Admin/WS
+  const effectiveSelectedPrinterId =
+    selectedPrinterId && printersById.has(selectedPrinterId)
+      ? selectedPrinterId
+      : null;
+
+  useEffect(() => {
+    if (selectedPrinterId && !printersById.has(selectedPrinterId)) {
+      setSelectedPrinterId(null);
+    }
+  }, [selectedPrinterId, printersById]);
+
+  const searchSuggestions = useMemo(
     () =>
-      printers
-        .map((item, idx) => ({
-          item,
-          bayIndex: String(idx + 1).padStart(2, "0"),
-          visualState: deriveCardVisualState(item.profile, item.status),
-        }))
-        .filter(({ visualState }) => matchesPrinterFilter(visualState, filter)),
-    [printers, filter],
+      fleetSearchActive
+        ? buildPrinterSuggestions(printers, latestJobByPrinter, searchQuery)
+        : [],
+    [fleetSearchActive, printers, latestJobByPrinter, searchQuery],
   );
+
+  const handleSearchChange = (nextValue: string) => {
+    setSearchQuery(nextValue);
+    setSelectedPrinterId(null);
+  };
+
+  const handleSelectSuggestion = (suggestion: PrinterSuggestionItem) => {
+    setSearchQuery(suggestion.name);
+    setSelectedPrinterId(suggestion.printerId);
+    if (!matchesPrinterFilter(suggestion.visualState, filter)) {
+      setFilter("all");
+    }
+  };
+
+  const visiblePrinters = useMemo(() => {
+    const filtered = printers
+      .map((item, idx) => ({
+        item,
+        bayIndex: String(idx + 1).padStart(2, "0"),
+        visualState: deriveCardVisualState(item.profile, item.status),
+      }))
+      .filter(({ item, bayIndex, visualState }) => {
+        if (!matchesPrinterFilter(visualState, filter)) {
+          return false;
+        }
+        if (!fleetSearchActive) {
+          return true;
+        }
+        if (effectiveSelectedPrinterId) {
+          return item.profile.id === effectiveSelectedPrinterId;
+        }
+        return matchesPrinterSearch(
+          item.profile,
+          item.status,
+          bayIndex,
+          latestJobByPrinter.get(item.profile.id),
+          searchQuery,
+        );
+      });
+
+    return fleetSearchActive
+      ? sortDashboardPrinters(filtered, sortKey)
+      : filtered;
+  }, [
+    printers,
+    filter,
+    fleetSearchActive,
+    effectiveSelectedPrinterId,
+    latestJobByPrinter,
+    searchQuery,
+    sortKey,
+  ]);
 
   const activeBedPrinter: PrinterWithStatus | null = bedModalTarget
     ? printers.find((p) => p.profile.id === bedModalTarget.printerId) ?? null
@@ -78,54 +169,96 @@ export function DashboardPage() {
     "attention",
     "ready",
   ];
+  const kpiDotClass: Record<PrinterFilterKey, string> = {
+    all: "kpi-dot",
+    printing: "kpi-dot run",
+    attention: "kpi-dot warn",
+    ready: "kpi-dot ok",
+  };
+  const hasActiveSearch = fleetSearchActive && searchQuery.trim().length > 0;
 
   return (
     <div className="panel-inner">
-      <div className="ph">
-        <h1>{STRINGS.dashboard.title}</h1>
-        <p>{STRINGS.dashboard.subtitle}</p>
-      </div>
-
-      <div className="toolbar">
-        <div
-          className="seg"
-          role="group"
-          aria-label={STRINGS.dashboard.filterAria}
-        >
-          {filterKeys.map((key) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={filter === key}
-              onClick={() => setFilter(key)}
-            >
-              {STRINGS.dashboard.filters[key]}
-              <span className="cnt">{counts[key]}</span>
-            </button>
-          ))}
+      <div className="ph ph-dashboard">
+        <div className="ph-row">
+          <div className="ph-head-copy">
+            <h1>{STRINGS.dashboard.title}</h1>
+            <p>{STRINGS.dashboard.subtitle}</p>
+          </div>
+          <Link className="btn pri ph-cta" to={{ name: "upload" }}>
+            <Icon name="upload" size="sm" />
+            <span className="ph-cta-full">{STRINGS.dashboard.sendCta}</span>
+            <span className="ph-cta-short">{STRINGS.nav.uploadShort}</span>
+          </Link>
         </div>
-
-        <Link className="btn pri" to={{ name: "upload" }}>
-          <Icon name="upload" />
-          {STRINGS.dashboard.sendCta}
-        </Link>
       </div>
+
+      <div
+        className="kpi-strip"
+        role="group"
+        aria-label={STRINGS.dashboard.filterAria}
+      >
+        {filterKeys.map((key) => (
+          <button
+            key={key}
+            type="button"
+            className={`kpi-btn${counts[key] === 0 ? " is-zero" : ""}`}
+            aria-pressed={filter === key}
+            onClick={() => {
+              setFilter(key);
+              setSelectedPrinterId(null);
+            }}
+          >
+            <span className="kpi-meta">
+              <span className={kpiDotClass[key]} aria-hidden="true" />
+              <span className="kpi-lbl">{STRINGS.dashboard.filters[key]}</span>
+            </span>
+            <span className="kpi-val">{counts[key]}</span>
+          </button>
+        ))}
+      </div>
+
+      {fleetSearchActive && (
+        <div
+          className="fleet-tools"
+          role="search"
+          aria-label={STRINGS.dashboard.fleetToolsAria}
+        >
+          <PrinterSearchBox
+            value={searchQuery}
+            suggestions={searchSuggestions}
+            printersById={printersById}
+            onChange={handleSearchChange}
+            onSelectSuggestion={handleSelectSuggestion}
+          />
+          <div className="fleet-tools-r">
+            <span className="fleet-result-count">
+              {STRINGS.dashboard.resultCount(
+                visiblePrinters.length,
+                printers.length,
+              )}
+            </span>
+            <select
+              className="filter-select"
+              value={sortKey}
+              onChange={(e) => setSortKey(e.target.value as PrinterSortKey)}
+              aria-label={STRINGS.dashboard.sortAria}
+            >
+              {PRINTER_SORT_KEYS.map((key) => (
+                <option key={key} value={key}>
+                  {STRINGS.dashboard.sortOptions[key]}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
 
       {!initialDataLoaded && dataError && printers.length === 0 ? (
-        <div className="empty-state" role="alert">
-          <h2>{STRINGS.dashboard.loadErrorTitle}</h2>
-          <p>
-            {STRINGS.dashboard.loadErrorDesc} ({dataError})
-          </p>
-          <button
-            type="button"
-            className="btn pri sm"
-            onClick={() => void refreshAll().catch(() => undefined)}
-          >
-            <Icon name="refresh" size="sm" />
-            {STRINGS.dashboard.retryBtn}
-          </button>
-        </div>
+        <LoadErrorState
+          errorDetail={dataError}
+          onRetry={() => void refreshAll().catch(() => undefined)}
+        />
       ) : !initialDataLoaded && printers.length === 0 ? (
         <div className="empty-state" role="status">
           <p>{STRINGS.dashboard.loadingPrinters}</p>
@@ -152,27 +285,38 @@ export function DashboardPage() {
           <h2>
             {printers.length === 0
               ? STRINGS.dashboard.emptyAllTitle
-              : filter === "all"
-                ? STRINGS.dashboard.emptyAllTitle
-                : STRINGS.dashboard.emptyByFilter[filter].title}
+              : hasActiveSearch
+                ? STRINGS.dashboard.emptySearchTitle
+                : filter === "all"
+                  ? STRINGS.dashboard.emptyAllTitle
+                  : STRINGS.dashboard.emptyByFilter[filter].title}
           </h2>
           <p>
             {printers.length === 0
               ? STRINGS.dashboard.emptyAllDesc
-              : filter === "all"
-                ? STRINGS.dashboard.emptyAllDesc
-                : STRINGS.dashboard.emptyByFilter[filter].desc}
+              : hasActiveSearch
+                ? STRINGS.dashboard.emptySearchDesc
+                : filter === "all"
+                  ? STRINGS.dashboard.emptyAllDesc
+                  : STRINGS.dashboard.emptyByFilter[filter].desc}
           </p>
-          {filter !== "all" && printers.length > 0 && (
+          {(filter !== "all" || hasActiveSearch) && printers.length > 0 && (
             <button
               type="button"
               className="btn sec sm"
-              onClick={() => setFilter("all")}
+              onClick={() => {
+                setFilter("all");
+                setSearchQuery("");
+                setSelectedPrinterId(null);
+                setSortKey("bay");
+              }}
             >
-              {STRINGS.dashboard.emptyFilterShowAll}
+              {hasActiveSearch
+                ? STRINGS.dashboard.emptySearchClear
+                : STRINGS.dashboard.emptyFilterShowAll}
             </button>
           )}
-          {printers.length === 0 && user?.role === "admin" && (
+          {printers.length === 0 && isAdminRole(user?.role) && (
             <Link className="btn pri sm" to={{ name: "admin" }}>
               <Icon name="plus" size="sm" />
               {STRINGS.dashboard.addStripAction}
@@ -181,7 +325,7 @@ export function DashboardPage() {
         </div>
       )}
 
-      {user?.role === "admin" && (
+      {isAdminRole(user?.role) && printers.length > 0 && (
         <div className="add-strip">
           <div className="add-strip-l">
             <div className="add-ic">

@@ -3,10 +3,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MIGRATION_001_INIT, type SqlMigration } from "./migrations/001_init.js";
 import { MIGRATION_002_PRESERVE_JOB_HISTORY } from "./migrations/002_preserve_job_history.js";
+import { MIGRATION_003_MASTER_ADMIN_AND_USER_DELETE } from "./migrations/003_master_admin_and_user_delete.js";
+import { MIGRATION_004_USER_AVATARS } from "./migrations/004_user_avatars.js";
 
 const MIGRATIONS: readonly SqlMigration[] = [
   MIGRATION_001_INIT,
   MIGRATION_002_PRESERVE_JOB_HISTORY,
+  MIGRATION_003_MASTER_ADMIN_AND_USER_DELETE,
+  MIGRATION_004_USER_AVATARS,
 ];
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -15,16 +19,35 @@ export function openDatabase(dbPath: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA foreign_keys = ON;");
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
 
-  if (dbPath !== ":memory:") {
-    db.exec("PRAGMA journal_mode = WAL;");
-    db.exec("PRAGMA synchronous = FULL;");
-    db.exec("PRAGMA busy_timeout = 5000;");
+    if (dbPath !== ":memory:") {
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA synchronous = FULL;");
+      db.exec("PRAGMA busy_timeout = 5000;");
+    }
+
+    runMigrations(db);
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore secondary close error while propagating startup/migration failure.
+    }
+    throw err;
   }
+}
 
-  runMigrations(db);
-  return db;
+export function isSqliteUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const record = err as { errcode?: unknown; message?: unknown };
+  if (record.errcode === 2067) return true;
+  return (
+    typeof record.message === "string" &&
+    /UNIQUE constraint failed/i.test(record.message)
+  );
 }
 
 export function withImmediateTransaction<T>(
@@ -68,13 +91,30 @@ function runMigrations(db: DatabaseSync): void {
     if (appliedVersions.has(migration.version)) {
       continue;
     }
-    withImmediateTransaction(db, () => {
-      db.exec(migration.sql);
-      insertStmt.run(
-        migration.version,
-        migration.name,
-        new Date().toISOString(),
-      );
-    });
+    if (migration.disableForeignKeys) {
+      db.exec("PRAGMA foreign_keys = OFF;");
+    }
+    try {
+      withImmediateTransaction(db, () => {
+        db.exec(migration.sql);
+        if (migration.disableForeignKeys) {
+          const violations = db.prepare("PRAGMA foreign_key_check;").all();
+          if (violations.length > 0) {
+            throw new Error(
+              `Foreign key check failed after migration ${migration.name}`,
+            );
+          }
+        }
+        insertStmt.run(
+          migration.version,
+          migration.name,
+          new Date().toISOString(),
+        );
+      });
+    } finally {
+      if (migration.disableForeignKeys) {
+        db.exec("PRAGMA foreign_keys = ON;");
+      }
+    }
   }
 }

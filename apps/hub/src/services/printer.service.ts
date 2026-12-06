@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   AppError,
+  isAdminRole,
+  isMasterAdminRole,
   type ConfirmBedInput,
   type CreatePrinterInput,
   type PrinterProfile,
@@ -15,7 +17,10 @@ import {
   transitionToOccupied,
 } from "../core/bed-state.js";
 import type { AuditEntry, AuditRepository } from "../db/audit.repo.js";
-import { withImmediateTransaction } from "../db/database.js";
+import {
+  isSqliteUniqueConstraintError,
+  withImmediateTransaction,
+} from "../db/database.js";
 import type { JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
@@ -23,6 +28,7 @@ import type { HubEventBus } from "../events/event-bus.js";
 export interface PrinterWithStatus {
   profile: PrinterProfile;
   status: PrinterStatus;
+  hasCamera: boolean;
 }
 
 export function sanitizePrinterProfile(
@@ -36,7 +42,7 @@ export function sanitizePrinterProfile(
   }
 
   let safeCameraUrl = profile.cameraUrl;
-  if (safeCameraUrl && viewerRole !== "admin") {
+  if (safeCameraUrl && !isAdminRole(viewerRole)) {
     // Strip any query string tokens from camera URLs when returning to non-admin users.
     try {
       const parsed = new URL(safeCameraUrl);
@@ -120,6 +126,7 @@ export class PrinterService {
       profiles.map(async (profile) => ({
         profile: sanitizePrinterProfile(profile, viewerRole),
         status: await this.safeGetStatus(profile),
+        hasCamera: await this.safeHasCamera(profile),
       })),
     );
   }
@@ -129,8 +136,15 @@ export class PrinterService {
     viewerRole: UserRole = "member",
   ): Promise<PrinterWithStatus> {
     const profile = this.requirePrinter(printerId);
-    const status = await this.safeGetStatus(profile);
-    return { profile: sanitizePrinterProfile(profile, viewerRole), status };
+    const [status, hasCamera] = await Promise.all([
+      this.safeGetStatus(profile),
+      this.safeHasCamera(profile),
+    ]);
+    return {
+      profile: sanitizePrinterProfile(profile, viewerRole),
+      status,
+      hasCamera,
+    };
   }
 
   requirePrinter(printerId: string): PrinterProfile {
@@ -268,6 +282,11 @@ export class PrinterService {
   }
 
   async deletePrinter(actor: SessionUser, printerId: string): Promise<void> {
+    if (!isMasterAdminRole(actor.role)) {
+      throw new AppError("FORBIDDEN", 403, {
+        reason: "Only a master admin can delete printers",
+      });
+    }
     const existing = this.requirePrinter(printerId);
     if (this.printerLocks.has(printerId)) {
       throw new AppError("PRINTER_BUSY", 409, { printerId });
@@ -392,7 +411,7 @@ export class PrinterService {
     limit = 50,
     viewerRole: UserRole = "member",
   ): AuditEntry[] {
-    if (viewerRole !== "admin") {
+    if (!isAdminRole(viewerRole)) {
       this.requirePrinter(printerId);
     }
     return this.auditRepo.listRecent(limit, printerId);
@@ -409,6 +428,19 @@ export class PrinterService {
       status.state === "paused"
     ) {
       throw new AppError("PRINTER_BUSY", 409, { state: status.state });
+    }
+  }
+
+  private async safeHasCamera(profile: PrinterProfile): Promise<boolean> {
+    if (profile.cameraUrl !== null && profile.cameraUrl.trim().length > 0) {
+      return true;
+    }
+    try {
+      const adapter = this.registry.getOrCreate(profile);
+      const source = await adapter.getCameraSource();
+      return Boolean(source?.snapshotUrl || source?.streamUrl);
+    } catch {
+      return false;
     }
   }
 
@@ -435,14 +467,4 @@ export class PrinterService {
       };
     }
   }
-}
-
-function isSqliteUniqueConstraintError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const record = err as { errcode?: unknown; message?: unknown };
-  if (record.errcode === 2067) return true;
-  return (
-    typeof record.message === "string" &&
-    /UNIQUE constraint failed/i.test(record.message)
-  );
 }

@@ -1,3 +1,4 @@
+import { isAdminRole } from "@lapin/shared";
 import { useHub } from "../context/HubContext.js";
 import { Link, useRouter } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
@@ -16,31 +17,38 @@ export function MobileNav() {
         aria-current={isPrintersActive ? "page" : undefined}
       >
         <Icon name="printer" />
-        {STRINGS.nav.printers}
+        <span className="bnav-lbl">{STRINGS.nav.printersShort}</span>
       </Link>
       <Link
         to={{ name: "upload" }}
         aria-current={route.name === "upload" ? "page" : undefined}
       >
         <Icon name="upload" />
-        {STRINGS.nav.uploadShort}
+        <span className="bnav-lbl">{STRINGS.nav.uploadShort}</span>
       </Link>
       <Link
         to={{ name: "history" }}
         aria-current={route.name === "history" ? "page" : undefined}
       >
         <Icon name="history" />
-        {STRINGS.nav.history}
+        <span className="bnav-lbl">{STRINGS.nav.history}</span>
       </Link>
-      {user?.role === "admin" && (
+      {isAdminRole(user?.role) && (
         <Link
           to={{ name: "admin" }}
           aria-current={route.name === "admin" ? "page" : undefined}
         >
           <Icon name="shield" />
-          {STRINGS.nav.admin}
+          <span className="bnav-lbl">{STRINGS.nav.admin}</span>
         </Link>
       )}
+      <Link
+        to={{ name: "profile" }}
+        aria-current={route.name === "profile" ? "page" : undefined}
+      >
+        <Icon name="user" />
+        <span className="bnav-lbl">{STRINGS.nav.profile}</span>
+      </Link>
     </nav>
   );
 }

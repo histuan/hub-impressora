@@ -1,0 +1,179 @@
+/* ==========================================================================
+   Printer Detail Page (/printers/:id)
+   ========================================================================== */
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: var(--s-5);
+  align-items: stretch;
+}
+.detail-cam-card {
+  container-type: inline-size;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.detail-cam-card .cam {
+  margin: 0;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  box-shadow: none;
+  aspect-ratio: 16 / 9;
+  flex: 1 0 auto;
+}
+.detail-cam-card .cam.cam-empty {
+  min-block-size: 210px;
+}
+.detail-cam-foot {
+  margin-top: auto;
+}
+.detail-info-card {
+  display: flex;
+  flex-direction: column;
+}
+.detail-info-card .detail-section:last-child {
+  flex: 1;
+}
+.detail-section {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.detail-section + .detail-section {
+  border-top: 1px solid var(--border-subtle);
+}
+.detail-section h2 {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 700;
+}
+.detail-empty-msg {
+  margin: 0;
+  font-size: 0.84375rem;
+}
+.detail-lower {
+  margin-top: var(--s-5);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-5);
+  align-items: stretch;
+}
+
+/* Technical specification definition grid */
+.tech-grid {
+  padding: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 18px;
+}
+.tech-grid div {
+  min-width: 0;
+}
+.tech-grid dt {
+  font-size: max(12px, 0.75rem);
+  color: var(--text-muted);
+  margin: 0;
+}
+.tech-grid dd {
+  margin: 2px 0 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tech-path {
+  font-family: var(--mono);
+  font-size: max(12px, 0.75rem);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.copy-btn {
+  flex: none;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  padding: 3px;
+  border: 1px solid var(--border-control);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  transition: color var(--m-out) var(--ease), border-color var(--m-out) var(--ease);
+}
+.copy-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--text-primary);
+}
+.copy-btn.copied {
+  color: var(--ok);
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+/* Security audit & recent jobs timeline */
+.audit-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.audit-list li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.8125rem;
+}
+.audit-list li:first-child {
+  padding-top: 0;
+}
+.audit-list li:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.audit-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.audit-main b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.audit-time {
+  color: var(--text-muted);
+  font-size: max(12px, 0.75rem);
+  white-space: nowrap;
+  flex: none;
+}
+
+@media (max-width: 1020px) {
+  .detail-grid,
+  .detail-lower {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .copy-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+
+@media (max-width: 420px) {
+  .tech-grid {
+    grid-template-columns: 1fr;
+  }
+}

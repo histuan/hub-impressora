@@ -1,0 +1,56 @@
+/* ==========================================================================
+   Admin Panel (/admin)
+   ========================================================================== */
+
+.role-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  margin-bottom: var(--s-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.role-banner.is-master {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.role-banner svg {
+  flex: none;
+  color: var(--accent-text);
+}
+.admin-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-5);
+}
+.admin-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.admin-card-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+}
+.admin-card-head p {
+  margin: 2px 0 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}

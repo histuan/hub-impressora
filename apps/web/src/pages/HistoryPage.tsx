@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PrintJob } from "@lapin/shared";
-import { hubApi } from "../api/client.js";
 import { Icon } from "../components/Icon.js";
+import { JobThumbnail } from "../components/JobThumbnail.js";
+import { TableErrorRow, TableStatusRow } from "../components/StateFeedback.js";
 import { useHub } from "../context/HubContext.js";
 import {
   formatDuration,
@@ -9,18 +10,21 @@ import {
   getInitials,
 } from "../core/formatters.js";
 import { Link } from "../lib/router.js";
-import { STRINGS } from "../strings/pt-br.js";
+import { formatErrorCodeString, STRINGS } from "../strings/pt-br.js";
+
+type HistoryStatusFilter = "all" | "active" | "completed" | "issues";
 
 export function HistoryPage() {
   const { printers, jobs, initialDataLoaded, dataError, refreshAll } = useHub();
-  const [filter, setFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>("all");
+  const [printerFilter, setPrinterFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  // Discrete keyboard shortcuts: '/' focuses search, 'Esc' clears query
+  // Accessible modifier keyboard shortcuts: Alt+/ or Ctrl+K focuses search, Esc clears query
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector("dialog[open]")) {
+      if (document.querySelector("dialog[open]")) {
         return;
       }
       const el = document.activeElement;
@@ -29,11 +33,10 @@ export function HistoryPage() {
         setQuery("");
         return;
       }
-      const typing =
-        el instanceof HTMLElement &&
-        (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
-      if (typing) return;
-      if (e.key === "/") {
+      if (
+        (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "/") ||
+        ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k")
+      ) {
         e.preventDefault();
         searchRef.current?.focus();
       }
@@ -47,13 +50,34 @@ export function HistoryPage() {
     [printers],
   );
 
+  // If the selected printer was deleted via WebSocket, fall back cleanly to "all"
+  const effectivePrinterFilter =
+    printerFilter === "all" || printerById.has(printerFilter)
+      ? printerFilter
+      : "all";
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return jobs.filter((job) => {
-      if (filter === "issues") {
+      if (
+        effectivePrinterFilter !== "all" &&
+        job.printerId !== effectivePrinterFilter
+      ) {
+        return false;
+      }
+      if (statusFilter === "active") {
+        if (
+          job.state !== "queued" &&
+          job.state !== "starting" &&
+          job.state !== "printing" &&
+          job.state !== "paused"
+        ) {
+          return false;
+        }
+      } else if (statusFilter === "completed") {
+        if (job.state !== "completed") return false;
+      } else if (statusFilter === "issues") {
         if (job.state !== "failed" && job.state !== "canceled") return false;
-      } else if (filter !== "all") {
-        if (job.printerId !== filter) return false;
       }
       if (!q) return true;
       const printerName =
@@ -66,7 +90,7 @@ export function HistoryPage() {
         printerName.toLowerCase().includes(q)
       );
     });
-  }, [jobs, filter, query, printerById]);
+  }, [jobs, statusFilter, effectivePrinterFilter, query, printerById]);
 
   const completedCount = filtered.filter((j) => j.state === "completed").length;
   const issueCount = filtered.filter(
@@ -176,40 +200,62 @@ export function HistoryPage() {
         >
           <button
             type="button"
-            aria-pressed={filter === "all"}
-            onClick={() => setFilter("all")}
+            aria-pressed={statusFilter === "all"}
+            onClick={() => setStatusFilter("all")}
           >
             {STRINGS.history.filterAll}
           </button>
-          {printers.map((p) => (
-            <button
-              key={p.profile.id}
-              type="button"
-              aria-pressed={filter === p.profile.id}
-              onClick={() => setFilter(p.profile.id)}
-            >
-              {p.profile.name}
-            </button>
-          ))}
           <button
             type="button"
-            aria-pressed={filter === "issues"}
-            onClick={() => setFilter("issues")}
+            aria-pressed={statusFilter === "active"}
+            onClick={() => setStatusFilter("active")}
+          >
+            {STRINGS.history.filterActive}
+          </button>
+          <button
+            type="button"
+            aria-pressed={statusFilter === "completed"}
+            onClick={() => setStatusFilter("completed")}
+          >
+            {STRINGS.history.filterCompleted}
+          </button>
+          <button
+            type="button"
+            aria-pressed={statusFilter === "issues"}
+            onClick={() => setStatusFilter("issues")}
           >
             {STRINGS.history.filterIssues}
           </button>
         </div>
 
-        <div className="search-box">
-          <Icon name="search" size="sm" />
-          <input
-            ref={searchRef}
-            type="search"
-            placeholder={STRINGS.history.searchPlaceholder}
-            aria-label={STRINGS.history.searchAria}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+        <div className="hist-right-controls">
+          {printers.length > 0 && (
+            <select
+              className="filter-select"
+              aria-label={STRINGS.history.printerFilterAria}
+              value={effectivePrinterFilter}
+              onChange={(e) => setPrinterFilter(e.target.value)}
+            >
+              <option value="all">{STRINGS.history.allPrintersOption}</option>
+              {printers.map((p) => (
+                <option key={p.profile.id} value={p.profile.id}>
+                  {p.profile.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="search-box">
+            <Icon name="search" size="sm" />
+            <input
+              ref={searchRef}
+              type="search"
+              placeholder={STRINGS.history.searchPlaceholder}
+              aria-label={STRINGS.history.searchAria}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
         </div>
       </div>
 
@@ -235,39 +281,38 @@ export function HistoryPage() {
           </thead>
           <tbody>
             {!initialDataLoaded && dataError ? (
-              <tr className="empty-row">
-                <td colSpan={7} className="empty-cell" role="alert">
-                  <div className="empty-cell-title">
-                    {STRINGS.dashboard.loadErrorTitle}
-                  </div>
-                  <div className="muted empty-cell-sub">
-                    {STRINGS.dashboard.loadErrorDesc} ({dataError})
-                  </div>
-                  <button
-                    type="button"
-                    className="btn pri sm"
-                    onClick={() => void refreshAll().catch(() => undefined)}
-                  >
-                    <Icon name="refresh" size="sm" />
-                    {STRINGS.dashboard.retryBtn}
-                  </button>
-                </td>
-              </tr>
+              <TableErrorRow
+                colSpan={7}
+                errorDetail={dataError}
+                onRetry={() => void refreshAll().catch(() => undefined)}
+              />
+            ) : !initialDataLoaded && jobs.length === 0 ? (
+              <TableStatusRow
+                colSpan={7}
+                message={STRINGS.history.loadingHistory}
+                isLoading
+              />
             ) : filtered.length === 0 ? (
               <tr className="empty-row">
                 <td colSpan={7} className="empty-cell">
                   <div className="empty-cell-title">
-                    {STRINGS.history.emptyTitle}
+                    {jobs.length === 0
+                      ? STRINGS.history.emptyNoJobsTitle
+                      : STRINGS.history.emptyTitle}
                   </div>
                   <div className="muted empty-cell-sub">
-                    {STRINGS.history.emptyDesc}
+                    {jobs.length === 0
+                      ? STRINGS.history.emptyNoJobsDesc
+                      : STRINGS.history.emptyDesc}
                   </div>
-                  {(filter !== "all" || query) && (
+                  {jobs.length > 0 &&
+                    (statusFilter !== "all" || printerFilter !== "all" || query) && (
                     <button
                       type="button"
                       className="btn sec sm"
                       onClick={() => {
-                        setFilter("all");
+                        setStatusFilter("all");
+                        setPrinterFilter("all");
                         setQuery("");
                       }}
                     >
@@ -287,23 +332,7 @@ export function HistoryPage() {
                   <tr key={job.id}>
                     <th scope="row" className="hc-file">
                       <span className="hist-file">
-                        <span className="hist-th">
-                          {job.hasThumbnail ? (
-                            <img
-                              src={hubApi.jobThumbnailUrl(job.id)}
-                              alt=""
-                              aria-hidden="true"
-                            />
-                          ) : job.metadata?.thumbnail ? (
-                            <img
-                              src={`data:image/png;base64,${job.metadata.thumbnail.dataBase64}`}
-                              alt=""
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <Icon name="printer" size="sm" />
-                          )}
-                        </span>
+                        <JobThumbnail job={job} className="hist-th" as="span" />
                         <span className="mono">{job.filename}</span>
                       </span>
                     </th>
@@ -340,7 +369,9 @@ export function HistoryPage() {
                       <span>
                         {renderStatusBadge(job)}
                         {job.errorCode && (
-                          <span className="note-sub mono">{job.errorCode}</span>
+                          <span className="note-sub">
+                            {formatErrorCodeString(job.errorCode)}
+                          </span>
                         )}
                       </span>
                     </td>
@@ -348,6 +379,12 @@ export function HistoryPage() {
                       {printerEntry ? (
                         <Link
                           className="btn sec xs"
+                          aria-label={STRINGS.history.actionAria(
+                            isActive
+                              ? STRINGS.history.actionTrack
+                              : STRINGS.history.actionInspect,
+                            job.filename,
+                          )}
                           to={{
                             name: "printer-detail",
                             printerId: printerEntry.profile.id,
