@@ -413,6 +413,41 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
         .status.state,
       "idle",
     );
+
+    // 6. Live cameraUrl update & clear reflects immediately without recreating the Marlin adapter
+    const adapterBeforeCam = hub2.registry.get(reboundId);
+    assert.ok(adapterBeforeCam);
+    const setCam = await hub2.app.inject({
+      method: "PATCH",
+      url: `/api/printers/${reboundId}`,
+      headers: { cookie },
+      payload: { cameraUrl: "http://127.0.0.1:8081/snapshot" },
+    });
+    assert.equal(setCam.statusCode, 200);
+    assert.equal(hub2.registry.get(reboundId), adapterBeforeCam);
+    assert.deepEqual(await adapterBeforeCam.getCameraSource(), {
+      streamUrl: "http://127.0.0.1:8081/snapshot",
+      snapshotUrl: "http://127.0.0.1:8081/snapshot",
+    });
+
+    const clearCam = await hub2.app.inject({
+      method: "PATCH",
+      url: `/api/printers/${reboundId}`,
+      headers: { cookie },
+      payload: { cameraUrl: null },
+    });
+    assert.equal(clearCam.statusCode, 200);
+    assert.equal(hub2.registry.get(reboundId), adapterBeforeCam);
+    assert.equal(await adapterBeforeCam.getCameraSource(), null);
+    const afterClear = await hub2.app.inject({
+      method: "GET",
+      url: `/api/printers/${reboundId}`,
+      headers: { cookie },
+    });
+    assert.equal(
+      (afterClear.json() as { printer: { hasCamera: boolean } }).printer.hasCamera,
+      false,
+    );
   });
 
   it("preserves fatal Thermal Runaway error across dashboard GET /api/printers polls and auto-recovers after real daemon restart", async () => {

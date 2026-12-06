@@ -107,7 +107,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private readonly maxWsMessageBytes: number;
   private readonly reconnectDelaysMs: readonly number[];
   private readonly createWebSocket: (url: string) => MoonrakerWebSocketLike;
-  private readonly fallbackCameraUrl: string | null;
+  private fallbackCameraUrl: string | null;
 
   private readonly disposeController = new AbortController();
   private disposed = false;
@@ -290,6 +290,26 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
   }
 
+  /**
+   * Releases an attached Hub job when startup reconciliation marks it failed/offline,
+   * preventing stale job IDs from firing callbacks if the printer reconnects later.
+   */
+  detachActiveJob(jobId?: string): void {
+    if (jobId === undefined || this.activeHubJobId === jobId) {
+      this.activeHubJobId = null;
+      this.startingHubJob = false;
+      this.hubJobConfirmedPrinting = false;
+      this.cancelRequested = false;
+    }
+  }
+
+  /**
+   * Synchronizes live `profile.cameraUrl` updates without tearing down an active WebSocket/print.
+   */
+  setFallbackCameraUrl(cameraUrl: string | null): void {
+    this.fallbackCameraUrl = cameraUrl;
+  }
+
   async checkStorage(): Promise<StorageSpaceInfo> {
     this.assertNotDisposed();
 
@@ -465,30 +485,37 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return null;
     }
 
-    try {
-      const url = buildMoonrakerHttpUrl(this.baseUrl, "/server/webcams/list");
-      const response = await requestMoonrakerJson({
-        method: "GET",
-        url,
-        ...(this.config.apiKey !== undefined
-          ? { apiKey: this.config.apiKey }
-          : {}),
-        timeoutMs: this.requestTimeoutMs,
-        maxResponseBytes: this.maxResponseBytes,
-        signal: this.disposeController.signal,
-      });
+    const inOfflineCooldown =
+      this.state === "offline" &&
+      this.lastPollFailureMs > 0 &&
+      Date.now() - this.lastPollFailureMs < this.offlinePollCooldownMs;
 
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        const discovered = parseWebcamsListResponse(
-          response.body,
-          this.baseUrl,
-        );
-        if (discovered) {
-          return discovered;
+    if (!inOfflineCooldown) {
+      try {
+        const url = buildMoonrakerHttpUrl(this.baseUrl, "/server/webcams/list");
+        const response = await requestMoonrakerJson({
+          method: "GET",
+          url,
+          ...(this.config.apiKey !== undefined
+            ? { apiKey: this.config.apiKey }
+            : {}),
+          timeoutMs: this.statusPollTimeoutMs,
+          maxResponseBytes: this.maxResponseBytes,
+          signal: this.disposeController.signal,
+        });
+
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          const discovered = parseWebcamsListResponse(
+            response.body,
+            this.baseUrl,
+          );
+          if (discovered) {
+            return discovered;
+          }
         }
+      } catch {
+        // Fall through to configured fallback camera URL if Moonraker webcams endpoint fails.
       }
-    } catch {
-      // Fall through to configured fallback camera URL if Moonraker webcams endpoint fails.
     }
 
     if (this.fallbackCameraUrl) {

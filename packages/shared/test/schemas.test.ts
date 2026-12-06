@@ -187,6 +187,8 @@ describe("@lapin/shared schemas", () => {
 
     for (const badPath of [
       "/dev/serial/by-path/../../../etc/passwd",
+      "/dev/serial/by-path/.",
+      "/dev/lapin-.",
       "/dev/lapin-../sda",
       "/dev/serial/by-path/sub/dir",
       "/dev/ttyUSB0",
@@ -198,6 +200,60 @@ describe("@lapin/shared schemas", () => {
         }).success,
         false,
         `Expected devicePath to reject ${badPath}`,
+      );
+    }
+
+    for (const badBaud of [0, 1200, 9599, 1_000_001]) {
+      assert.equal(
+        CreatePrinterInputSchema.safeParse({
+          ...base,
+          connectionConfig: {
+            type: "marlin-serial",
+            devicePath: "/dev/lapin-ender-1",
+            baudRate: badBaud,
+          },
+        }).success,
+        false,
+        `Expected baudRate to reject ${badBaud}`,
+      );
+    }
+
+    for (const badDaemonUrl of [
+      "https://127.0.0.1:3001",
+      "http://192.168.50.10:3001",
+      "http://evil.example:3001",
+      "http://user:pass@127.0.0.1:3001",
+    ]) {
+      assert.equal(
+        CreatePrinterInputSchema.safeParse({
+          ...base,
+          connectionConfig: {
+            type: "marlin-serial",
+            devicePath: "/dev/lapin-ender-1",
+            daemonUrl: badDaemonUrl,
+          },
+        }).success,
+        false,
+        `Expected marlin daemonUrl to reject ${badDaemonUrl}`,
+      );
+    }
+
+    for (const okDaemonUrl of [
+      "http://127.0.0.1:3001",
+      "http://localhost:3001",
+      "http://[::1]:3001",
+    ]) {
+      assert.equal(
+        CreatePrinterInputSchema.safeParse({
+          ...base,
+          connectionConfig: {
+            type: "marlin-serial",
+            devicePath: "/dev/lapin-ender-1",
+            daemonUrl: okDaemonUrl,
+          },
+        }).success,
+        true,
+        `Expected marlin daemonUrl to accept ${okDaemonUrl}`,
       );
     }
   });

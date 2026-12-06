@@ -18,6 +18,10 @@ export class AdapterRegistry {
     private readonly options: AdapterRegistryOptions = {},
   ) {}
 
+  get(printerId: string): PrinterAdapter | undefined {
+    return this.adapters.get(printerId);
+  }
+
   getOrCreate(profile: PrinterProfile): PrinterAdapter {
     const existing = this.adapters.get(profile.id);
     if (existing) {

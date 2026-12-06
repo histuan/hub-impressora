@@ -255,6 +255,7 @@ export function PrinterFormModal({
                     id="pf-baud"
                     type="number"
                     min={9600}
+                    max={1000000}
                     required
                     value={form.marlinBaudRate}
                     onChange={(e) =>
@@ -269,7 +270,7 @@ export function PrinterFormModal({
                   <input
                     id="pf-daemon"
                     type="url"
-                    placeholder="http://127.0.0.1:3100"
+                    placeholder="http://127.0.0.1:3001"
                     value={form.marlinDaemonUrl}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, marlinDaemonUrl: e.target.value }))

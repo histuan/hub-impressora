@@ -65,7 +65,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
-## Phase 4 — Isolated Marlin Serial Daemon (`v0.5.0`)
+## Phase 4 — Isolated Marlin Serial Daemon (`v0.5.0`) ✅
 
 **Goal:** Build `apps/serial-daemon` and `MarlinIpcAdapter`, fully tested against simulated serial streams before touching physical hardware.
 

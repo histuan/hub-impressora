@@ -24,3 +24,4 @@ coverage/
 # OS / Editor noise
 .DS_Store
 Thumbs.db
+.worktrees/

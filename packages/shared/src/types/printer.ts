@@ -1,7 +1,54 @@
 import { z } from "zod";
 
-const MARLIN_DEVICE_PATH_RE =
-  /^\/dev\/(?:serial\/by-path\/[A-Za-z0-9._:+-]+|lapin-[A-Za-z0-9._-]+)$/;
+// Require first char after `by-path/` or `lapin-` to be alphanumeric/`_`/`+`/`-`
+// so `/dev/serial/by-path/.` and traversal sequences are rejected consistently across Hub & serial-daemon.
+export const MARLIN_DEVICE_PATH_RE =
+  /^\/dev\/(?:serial\/by-path\/[A-Za-z0-9_+-][A-Za-z0-9._:+-]*|lapin-[A-Za-z0-9_+-][A-Za-z0-9._-]*)$/;
+
+function isLoopbackIpOrHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  if (lower === "localhost") {
+    return true;
+  }
+  const bare =
+    lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
+  if (bare === "::1" || bare === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  const ipv4Parts = bare.split(".");
+  if (ipv4Parts.length === 4 && ipv4Parts[0] === "127") {
+    return ipv4Parts.every(
+      (part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255,
+    );
+  }
+  return false;
+}
+
+export const LoopbackHttpUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2048)
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "http:" &&
+          parsed.hostname.length > 0 &&
+          parsed.username === "" &&
+          parsed.password === "" &&
+          isLoopbackIpOrHost(parsed.hostname)
+        );
+      } catch {
+        return false;
+      }
+    },
+    {
+      message:
+        "Serial daemon URL must use http:// targeting local loopback (127.0.0.1, localhost, or [::1]) without embedded credentials",
+    },
+  );
 
 export const HttpUrlSchema = z
   .string()
@@ -83,8 +130,8 @@ export const MarlinSerialConnectionConfigSchema = z.object({
           "USB serial path must use /dev/serial/by-path/<id> or a /dev/lapin-<id> udev symlink without path traversal",
       },
     ),
-  baudRate: z.number().int().positive().default(115200),
-  daemonUrl: HttpUrlSchema.optional(),
+  baudRate: z.number().int().min(9600).max(1_000_000).default(115200),
+  daemonUrl: LoopbackHttpUrlSchema.optional(),
 });
 export type MarlinSerialConnectionConfig = z.infer<
   typeof MarlinSerialConnectionConfigSchema

@@ -1,10 +1,8 @@
 import net from "node:net";
+import { MARLIN_DEVICE_PATH_RE } from "@lapin/shared";
 import { z } from "zod";
 
-// Require first char after `by-path/` or `lapin-` to be alphanumeric/`_`/`+`/`-`
-// so `/dev/serial/by-path/.` and traversal sequences are rejected strictly.
-export const MARLIN_DEVICE_PATH_RE =
-  /^\/dev\/(?:serial\/by-path\/[A-Za-z0-9_+-][A-Za-z0-9._:+-]*|lapin-[A-Za-z0-9_+-][A-Za-z0-9._-]*)$/;
+export { MARLIN_DEVICE_PATH_RE };
 
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();

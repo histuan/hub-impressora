@@ -167,6 +167,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   private readonly clientConfig: SerialDaemonClientConfig;
   private readonly callbacks: MockAdapterCallbacks;
   private readonly target: ResolvedIpcTarget;
+  private cameraUrl: string | null;
 
   private lastStatus: PrinterStatus;
   private knownActiveJobId: string | null = null;
@@ -199,6 +200,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     this.clientConfig = clientConfig;
     this.callbacks = callbacks;
     this.target = resolveSerialIpcTarget(this.connectionConfig, clientConfig);
+    this.cameraUrl = profile.cameraUrl;
     this.lastStatus = {
       printerId: profile.id,
       state: "offline",
@@ -349,13 +351,20 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
   }
 
+  /**
+   * Synchronizes live `profile.cameraUrl` updates without tearing down an active SSE/print session.
+   */
+  setCameraUrl(cameraUrl: string | null): void {
+    this.cameraUrl = cameraUrl;
+  }
+
   async getCameraSource(): Promise<CameraSource | null> {
-    if (!this.profile.cameraUrl) {
+    if (!this.cameraUrl) {
       return null;
     }
     return {
-      streamUrl: this.profile.cameraUrl,
-      snapshotUrl: this.profile.cameraUrl,
+      streamUrl: this.cameraUrl,
+      snapshotUrl: this.cameraUrl,
     };
   }
 

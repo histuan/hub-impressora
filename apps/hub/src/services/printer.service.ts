@@ -12,6 +12,7 @@ import {
   type UserRole,
 } from "@lapin/shared";
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
+import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   transitionToClearConfirmed,
@@ -137,10 +138,8 @@ export class PrinterService {
     viewerRole: UserRole = "member",
   ): Promise<PrinterWithStatus> {
     const profile = this.requirePrinter(printerId);
-    const [status, hasCamera] = await Promise.all([
-      this.safeGetStatus(profile),
-      this.safeHasCamera(profile),
-    ]);
+    const status = await this.safeGetStatus(profile);
+    const hasCamera = await this.safeHasCamera(profile);
     return {
       profile: sanitizePrinterProfile(profile, viewerRole),
       status,
@@ -281,6 +280,13 @@ export class PrinterService {
 
       if (adapterNeedsReset) {
         await this.registry.remove(printerId);
+      } else if (patch.cameraUrl !== undefined) {
+        const existingAdapter = this.registry.get(printerId);
+        if (existingAdapter instanceof MoonrakerAdapter) {
+          existingAdapter.setFallbackCameraUrl(updated.cameraUrl);
+        } else if (existingAdapter instanceof MarlinIpcAdapter) {
+          existingAdapter.setCameraUrl(updated.cameraUrl);
+        }
       }
 
       this.eventBus.emit({

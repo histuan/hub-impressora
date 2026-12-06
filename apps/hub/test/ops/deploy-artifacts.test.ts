@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import {
+  SerialDaemonConfigSchema,
+  startSerialDaemon,
+  type SerialTransport,
+} from "../../../serial-daemon/dist/index.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..", "..");
 
@@ -325,5 +331,163 @@ describe("Raspberry Pi production deploy artifacts", () => {
       false,
       ".env parser must never execute shell command substitution",
     );
+  });
+
+  it("verifies scripts/deploy-pi.sh --check-daemon-only against a real lapin-serial-daemon across idle, active USB print, wrong token, and post-completion", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available for real daemon deploy check");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-deploy-real-daemon-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const gcodeDir = path.join(tmpDir, "gcodes");
+    fs.mkdirSync(gcodeDir, { recursive: true });
+    const gcodeContent = "G28\nG90\nG1 X20 Y20 Z0.2 F1500\nG1 X40 Y40 E1.0 F1200\nM84\n";
+    const gcodePath = path.join(gcodeDir, "deploy-check.gcode");
+    fs.writeFileSync(gcodePath, gcodeContent, "utf8");
+    const gcodeSha = crypto.createHash("sha256").update(gcodeContent, "utf8").digest("hex");
+
+    const emptyEnvFile = path.join(tmpDir, "empty.env");
+    fs.writeFileSync(emptyEnvFile, "", "utf8");
+
+    let heldAck: (() => void) | null = null;
+    class HoldableFakeTransport implements SerialTransport {
+      private openFlag = false;
+      private readonly lineListeners = new Set<(line: string) => void>();
+      private readonly errorListeners = new Set<(err: Error) => void>();
+      private readonly closeListeners = new Set<() => void>();
+      constructor(
+        public readonly devicePath: string,
+        public readonly baudRate: number,
+      ) {}
+      isOpen(): boolean {
+        return this.openFlag;
+      }
+      async open(): Promise<void> {
+        this.openFlag = true;
+        queueMicrotask(() => {
+          if (this.openFlag) {
+            for (const l of this.lineListeners) l("start");
+          }
+        });
+      }
+      async write(data: string): Promise<void> {
+        if (!this.openFlag) throw new Error("EIO");
+        if (data.includes("G1 X40 Y40")) {
+          heldAck = () => {
+            if (this.openFlag) {
+              for (const l of this.lineListeners) l("ok");
+            }
+          };
+          return;
+        }
+        queueMicrotask(() => {
+          if (this.openFlag) {
+            for (const l of this.lineListeners) l("ok");
+          }
+        });
+      }
+      async close(): Promise<void> {
+        this.openFlag = false;
+        for (const l of this.closeListeners) l();
+      }
+      onLine(l: (line: string) => void): () => void {
+        this.lineListeners.add(l);
+        return () => this.lineListeners.delete(l);
+      }
+      onError(l: (err: Error) => void): () => void {
+        this.errorListeners.add(l);
+        return () => this.errorListeners.delete(l);
+      }
+      onClose(l: () => void): () => void {
+        this.closeListeners.add(l);
+        return () => this.closeListeners.delete(l);
+      }
+    }
+
+    const token = "real-deploy-daemon-ipc-token-0123456";
+    const daemon = await startSerialDaemon(
+      SerialDaemonConfigSchema.parse({
+        ipcHost: "127.0.0.1",
+        ipcPort: 0,
+        ipcToken: token,
+        gcodeBaseDir: gcodeDir,
+        dtrSettleMs: 20,
+        commandTimeoutMs: 3000,
+        cancelMacroTimeoutMs: 1500,
+        statusEmitThrottleMs: 0,
+      }),
+      (dev, baud) => new HoldableFakeTransport(dev, baud),
+      { log: () => {} },
+    );
+    cleanups.push(() => daemon.forceClose());
+    assert.ok("url" in daemon.ipc.address);
+    const daemonUrl = daemon.ipc.address.url;
+
+    const runDeployCheck = (ipcToken = token) =>
+      runBashAsync(
+        bashExe,
+        [scriptPath, "--check-daemon-only", "--env-file", emptyEnvFile],
+        {
+          ...process.env,
+          LAPIN_SERIAL_IPC_PATH: "",
+          LAPIN_SERIAL_DAEMON_URL: daemonUrl,
+          LAPIN_SERIAL_IPC_TOKEN: ipcToken,
+        },
+      );
+
+    // 1. Real daemon idle -> exit 0
+    let res = await runDeployCheck();
+    assert.equal(res.status, 0, `Expected idle real daemon pass, got: ${res.stderr}`);
+
+    // 2. Wrong token against real daemon -> fail-closed (non-zero)
+    const wrong = await runDeployCheck("wrong-secret-token-999999999999");
+    assert.notEqual(wrong.status, 0);
+    assert.equal(
+      `${wrong.stdout}\n${wrong.stderr}`.includes("wrong-secret-token-999999999999"),
+      false,
+    );
+
+    // 3. Start real USB print on real daemon -> deploy-pi.sh MUST fail-closed (non-zero)!
+    await daemon.manager.ensurePrinter({
+      printerId: "ender-deploy-e2e",
+      devicePath: "/dev/lapin-ender-deploy",
+      baudRate: 115200,
+      limits: { bedX: 220, bedY: 220, bedZ: 250 },
+    });
+    await daemon.manager.startPrint("ender-deploy-e2e", {
+      jobId: "job-deploy-active",
+      filename: "deploy-check.gcode",
+      filePath: gcodePath,
+      sha256: gcodeSha,
+    });
+
+    const waitStart = Date.now();
+    while (!heldAck && Date.now() - waitStart < 3000) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(heldAck, "Expected real daemon print to pause at held move");
+
+    res = await runDeployCheck();
+    assert.notEqual(
+      res.status,
+      0,
+      "deploy-pi.sh MUST abort serial-daemon restart while real USB print is active",
+    );
+
+    // 4. Finish real USB print -> deploy-pi.sh passes again (exit 0)
+    const release = heldAck as () => void;
+    heldAck = null;
+    release();
+
+    const waitDone = Date.now();
+    while (daemon.manager.hasActiveJobs() && Date.now() - waitDone < 3000) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(daemon.manager.hasActiveJobs(), false);
+
+    res = await runDeployCheck();
+    assert.equal(res.status, 0, `Expected pass after print finished, got: ${res.stderr}`);
   });
 });

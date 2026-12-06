@@ -8,6 +8,8 @@ import {
   type SessionUser,
 } from "@lapin/shared";
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
+import { sanitizeUploadFilename } from "../adapters/moonraker-protocol.js";
+import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
 import {
@@ -60,10 +62,12 @@ export class PrintService {
       const profile = this.printersRepo.findById(job.printerId);
       let adapterActive = false;
       let reconciledOutcome: "completed" | "canceled" | "failed" | null = null;
+      let reconciledViaCallback = false;
 
       if (profile) {
+        let adapter: ReturnType<AdapterRegistry["getOrCreate"]> | null = null;
         try {
-          const adapter = this.registry.getOrCreate(profile);
+          adapter = this.registry.getOrCreate(profile);
           if (adapter instanceof MarlinIpcAdapter) {
             const snap = await adapter.getReconciliationSnapshot();
             if (snap.activeJobId === job.id) {
@@ -79,6 +83,55 @@ export class PrintService {
             } else if (snap.lastTerminalJob?.jobId === job.id) {
               reconciledOutcome = snap.lastTerminalJob.outcome;
             }
+          } else if (adapter instanceof MoonrakerAdapter) {
+            if (job.state !== "starting") {
+              // Re-attach synchronously BEFORE polling so live WS/HTTP updates
+              // never misclassify an active Hub print as an external print and keep tracking completion.
+              adapter.attachActiveJob(job.id, job.filename);
+              const status = await adapter.getStatus();
+              const freshJob = this.jobsRepo.findById(job.id);
+              if (!freshJob || !ACTIVE_JOB_STATES.has(freshJob.state)) {
+                reconciledViaCallback = true;
+              } else {
+                adapterActive =
+                  status.state === "printing" ||
+                  status.state === "heating" ||
+                  status.state === "paused";
+                if (!adapterActive) {
+                  adapter.detachActiveJob(job.id);
+                }
+              }
+            } else {
+              // For `starting` jobs (crash mid-upload), only re-attach when Moonraker is
+              // actively printing this uploaded file; never mistake an older `complete` print.
+              const status = await adapter.getStatus();
+              const isActivelyPrinting =
+                status.state === "printing" ||
+                status.state === "heating" ||
+                status.state === "paused";
+              if (
+                isActivelyPrinting &&
+                matchesMoonrakerUploadFilename(
+                  status.currentFilename,
+                  job.filename,
+                )
+              ) {
+                adapter.attachActiveJob(job.id, job.filename);
+                adapterActive = true;
+                this.jobsRepo.updateStateIfCurrent(
+                  job.id,
+                  "starting",
+                  "printing",
+                  { startedAt: new Date().toISOString() },
+                );
+                this.printersRepo.updateBedState(
+                  job.printerId,
+                  "printing",
+                  profile.bedConfirmedBy,
+                  profile.bedConfirmedAt,
+                );
+              }
+            }
           } else if (job.state !== "starting") {
             const status = await adapter.getStatus();
             adapterActive =
@@ -87,8 +140,15 @@ export class PrintService {
               status.state === "paused";
           }
         } catch {
+          if (adapter instanceof MoonrakerAdapter) {
+            adapter.detachActiveJob(job.id);
+          }
           adapterActive = false;
         }
+      }
+
+      if (reconciledViaCallback) {
+        continue;
       }
 
       if (reconciledOutcome !== null) {
@@ -595,6 +655,22 @@ export class PrintService {
       });
     }
   }
+}
+
+const ACTIVE_JOB_STATES = new Set(["queued", "starting", "printing", "paused"]);
+
+function matchesMoonrakerUploadFilename(
+  reportedFilename: string | null,
+  expectedFilename: string,
+): boolean {
+  if (!reportedFilename) return false;
+  const safeExpected = sanitizeUploadFilename(expectedFilename).toLowerCase();
+  const normalizedReported = reportedFilename.replaceAll("\\", "/").toLowerCase();
+  return (
+    normalizedReported === safeExpected ||
+    normalizedReported === `lapin/${safeExpected}` ||
+    normalizedReported.endsWith(`/${safeExpected}`)
+  );
 }
 
 async function drainStreamQuietly(stream: Readable): Promise<void> {

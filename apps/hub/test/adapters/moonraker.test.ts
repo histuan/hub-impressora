@@ -1408,4 +1408,341 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
         err.statusCode === 400,
     );
   });
+
+  it("respects offlinePollCooldownMs in getCameraSource and updates fallbackCameraUrl live without restarting adapter", async () => {
+    let hitCount = 0;
+    const stallServer = http.createServer((_req, _res) => {
+      hitCount += 1;
+      // Intentionally stall
+    });
+    await new Promise<void>((resolve) =>
+      stallServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    disposables.push(
+      () => new Promise<void>((resolve) => stallServer.close(() => resolve())),
+    );
+    const addr = stallServer.address();
+    assert.ok(addr && typeof addr !== "string");
+
+    const adapter = new MoonrakerAdapter(
+      "k1-cam-cooldown",
+      {
+        type: "moonraker",
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        minFreeStorageMb: 500,
+      },
+      {},
+      {
+        autoConnect: false,
+        statusPollTimeoutMs: 120,
+        offlinePollCooldownMs: 2_000,
+        fallbackCameraUrl: "http://127.0.0.1:8081/snapshot",
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    assert.equal((await adapter.getStatus()).state, "offline");
+    assert.equal(hitCount, 1);
+
+    // getCameraSource during offline cooldown must return fallback immediately without stalling
+    const t0 = Date.now();
+    const cam1 = await adapter.getCameraSource();
+    assert.deepEqual(cam1, {
+      streamUrl: "http://127.0.0.1:8081/snapshot",
+      snapshotUrl: "http://127.0.0.1:8081/snapshot",
+    });
+    assert.equal(hitCount, 1);
+    assert.ok(Date.now() - t0 < 50);
+
+    // Clearing fallbackCameraUrl live immediately clears getCameraSource()
+    adapter.setFallbackCameraUrl(null);
+    assert.equal(await adapter.getCameraSource(), null);
+
+    // Hub PATCH cameraUrl updates existing Moonraker adapter live (no stale hasCamera)
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+    server.setWebcams([]);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-mr-cam-live-"));
+    disposables.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const hub = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: path.join(tmpDir, "gcodes"),
+        LAPIN_SEED_MOCK_PRINTERS: "false",
+        LAPIN_COOKIE_SECURE: "false",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "AdminPassword123!",
+      }),
+    );
+    disposables.push(() => hub.close());
+
+    const loginRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "AdminPassword123!" },
+    });
+    const cookie = (loginRes.headers["set-cookie"] as string).split(";")[0]!;
+
+    const created = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 Live Cam",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: server.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: "http://127.0.0.1:8081/snapshot",
+      },
+    });
+    assert.equal(created.statusCode, 201);
+    const printerId = (created.json() as { printer: { id: string } }).printer.id;
+
+    const beforePatch = await hub.app.inject({
+      method: "GET",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+    });
+    assert.equal(
+      (beforePatch.json() as { printer: { hasCamera: boolean } }).printer.hasCamera,
+      true,
+    );
+    const adapterBefore = hub.registry.get(printerId);
+    assert.ok(adapterBefore);
+
+    const clearPatch = await hub.app.inject({
+      method: "PATCH",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+      payload: { cameraUrl: null },
+    });
+    assert.equal(clearPatch.statusCode, 200);
+    // Must keep the exact same adapter instance (never tear down active prints)
+    assert.equal(hub.registry.get(printerId), adapterBefore);
+
+    const afterPatch = await hub.app.inject({
+      method: "GET",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+    });
+    assert.equal(
+      (afterPatch.json() as { printer: { hasCamera: boolean } }).printer.hasCamera,
+      false,
+    );
+  });
+
+  it("reconciles active, completed-during-downtime, stale-starting, and offline Moonraker jobs cleanly across Hub restarts", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+    server.setUploadBehavior("checksum-check");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-mr-reconcile-"));
+    disposables.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const dbPath = path.join(tmpDir, "hub.db");
+    const gcodeDir = path.join(tmpDir, "gcodes");
+
+    const startHub = () =>
+      createHubApp(
+        loadHubConfig({
+          LAPIN_DB_PATH: dbPath,
+          LAPIN_GCODE_DIR: gcodeDir,
+          LAPIN_SEED_MOCK_PRINTERS: "false",
+          LAPIN_COOKIE_SECURE: "false",
+          LAPIN_ADMIN_USERNAME: "admin",
+          LAPIN_ADMIN_PASSWORD: "AdminPassword123!",
+        }),
+      );
+
+    const gcodeBody = [
+      "; generated by OrcaSlicer",
+      "; printer_model = Creality K1 Max",
+      "G28",
+      "G90",
+      "M140 S60",
+      "M104 S220",
+      "G1 X50 Y50 Z0.2 F1500",
+      "G1 X90 Y90 E2.0 F1200",
+      "M104 S0",
+      "M140 S0",
+      "M84",
+      "",
+    ].join("\n");
+
+    const makeMultipart = (filename: string, content: string) => {
+      const boundary = "----LapinMrReconcileBoundary";
+      const payload = [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="file"; filename="${filename}"`,
+        "Content-Type: application/octet-stream",
+        "",
+        content,
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
+      return {
+        body: Buffer.from(payload, "utf8"),
+        contentType: `multipart/form-data; boundary=${boundary}`,
+      };
+    };
+
+    // 1. Hub #1 starts a print on Moonraker, then restarts mid-print
+    const hub1 = await startHub();
+    const loginRes = await hub1.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "AdminPassword123!" },
+    });
+    const cookie = (loginRes.headers["set-cookie"] as string).split(";")[0]!;
+
+    const created = await hub1.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 Restart Test",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: server.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(created.statusCode, 201);
+    const printerId = (created.json() as { printer: { id: string } }).printer.id;
+
+    await hub1.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+
+    const mp1 = makeMultipart("part1.gcode", gcodeBody);
+    const start1 = await hub1.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": mp1.contentType },
+      payload: mp1.body,
+    });
+    assert.equal(start1.statusCode, 201);
+    const job1Id = (start1.json() as { job: { id: string } }).job.id;
+
+    // Moonraker reports active printing while Hub #1 shuts down
+    server.setQueryStatus({
+      print_stats: {
+        state: "printing",
+        filename: "lapin/part1.gcode",
+        total_duration: 120,
+        print_duration: 100,
+        message: "",
+      },
+      display_status: { progress: 0.45 },
+      extruder: { temperature: 220, target: 220 },
+      heater_bed: { temperature: 60, target: 60 },
+    });
+    await hub1.close();
+
+    // 2. Hub #2 starts up mid-print -> must re-attach without false external_print_detected
+    const hub2 = await startHub();
+    const auditMid = hub2.services.printers.getAuditLog(printerId, 50, "master_admin");
+    assert.equal(
+      auditMid.some((e) => e.action === "printer.external_print_detected"),
+      false,
+      "Re-attached Moonraker print must never trigger external_print_detected",
+    );
+    assert.equal(hub2.services.printers.requirePrinter(printerId).bedState, "printing");
+
+    await waitFor(() => server.getState().activeWsCount >= 1);
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/part1.gcode" },
+      display_status: { progress: 1 },
+    });
+    await waitFor(
+      () => hub2.services.printers.requirePrinter(printerId).bedState === "occupied",
+    );
+    const job1After = hub2.services.prints.listJobs(10, printerId).find((j) => j.id === job1Id);
+    assert.equal(job1After?.state, "completed");
+
+    // 3. Job completes WHILE Hub is down -> Hub #3 reconciles as `completed` (never overwritten to `failed`)
+    await hub2.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    server.setQueryStatus({
+      print_stats: {
+        state: "standby",
+        filename: "",
+        total_duration: 0,
+        print_duration: 0,
+        message: "",
+      },
+      display_status: { progress: 0 },
+      extruder: { temperature: 30, target: 0 },
+      heater_bed: { temperature: 28, target: 0 },
+    });
+    const mp2 = makeMultipart("part2.gcode", `${gcodeBody}; v2\n`);
+    const start2 = await hub2.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": mp2.contentType },
+      payload: mp2.body,
+    });
+    assert.equal(start2.statusCode, 201);
+    const job2Id = (start2.json() as { job: { id: string } }).job.id;
+    await hub2.close();
+
+    // Moonraker finished printing while Hub was stopped
+    server.setQueryStatus({
+      print_stats: {
+        state: "complete",
+        filename: "lapin/part2.gcode",
+        total_duration: 300,
+        print_duration: 280,
+        message: "",
+      },
+      display_status: { progress: 1 },
+      extruder: { temperature: 45, target: 0 },
+      heater_bed: { temperature: 35, target: 0 },
+    });
+
+    const hub3 = await startHub();
+    const job2After = hub3.services.prints.listJobs(10, printerId).find((j) => j.id === job2Id);
+    assert.equal(job2After?.state, "completed");
+    assert.equal(hub3.services.printers.requirePrinter(printerId).bedState, "occupied");
+
+    // 4. Stale `starting` job when Moonraker still shows `complete` from an older file MUST fail (never false completed)
+    hub3.db
+      .prepare(
+        `INSERT INTO jobs (id, printer_id, printer_name, user_id, user_display_name, filename, sha256, file_path, state, has_thumbnail, created_at)
+         VALUES ('job-stale-starting', ?, 'K1 Restart Test', 'u1', 'Admin', 'part3.gcode', '0000000000000000000000000000000000000000000000000000000000000000', '/tmp/p3.gcode', 'starting', 0, ?)`,
+      )
+      .run(printerId, new Date().toISOString());
+    await hub3.close();
+
+    const hub4 = await startHub();
+    disposables.push(() => hub4.close());
+    const staleJob = hub4.services.prints
+      .listJobs(10, printerId)
+      .find((j) => j.id === "job-stale-starting");
+    assert.equal(staleJob?.state, "failed");
+    assert.equal(hub4.services.printers.requirePrinter(printerId).bedState, "unknown");
+  });
 });
