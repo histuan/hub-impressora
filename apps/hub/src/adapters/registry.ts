@@ -4,6 +4,7 @@ import {
   type PrinterProfile,
 } from "@lapin/shared";
 import { MockPrinterAdapter, type MockAdapterCallbacks } from "./mock.adapter.js";
+import { MoonrakerAdapter } from "./moonraker.adapter.js";
 
 export class AdapterRegistry {
   private readonly adapters = new Map<string, PrinterAdapter>();
@@ -57,9 +58,12 @@ export class AdapterRegistry {
           this.callbacks,
         );
       case "moonraker":
-        throw new AppError("ADAPTER_ERROR", 501, {
-          reason: "MoonrakerAdapter will be implemented in Phase 6",
-        });
+        return new MoonrakerAdapter(
+          profile.id,
+          profile.connectionConfig,
+          this.callbacks,
+          { fallbackCameraUrl: profile.cameraUrl },
+        );
       case "marlin-serial":
         throw new AppError("ADAPTER_ERROR", 501, {
           reason: "MarlinIpcAdapter will be implemented in Phase 4",
