@@ -500,4 +500,52 @@ describe("@lapin/gcode validator", () => {
     assert.ok(cmds.includes("PID_CALIBRATE"));
     assert.ok(cmds.includes("EMERGENCY_STOP"));
   });
+
+  it("blocks bare-CR (\\r) smuggling while allowing split-chunk CRLF, and blocks M118/M110/M155", async () => {
+    const bareCrSmuggle =
+      "; printer_model = Creality Ender-3 V2\n; harmless\rM104 S400\rM211 S0\nG1 X10 Y10 Z0.2\nM84\n";
+    const aCr = await analyzeGcodeStream(Readable.from([bareCrSmuggle]));
+    assert.equal(aCr.isBinary, true);
+    const rCr = validateGcodeForPrinter(aCr, ENDER3_V2_PROFILE);
+    assert.equal(rCr.ok, false);
+    assert.ok(rCr.errors.some((e) => e.code === "GCODE_BINARY_UNSUPPORTED"));
+
+    // Legitimate CRLF split across chunk boundary MUST still pass cleanly
+    const aCrlfSplit = await analyzeGcodeStream(
+      Readable.from([
+        Buffer.from("; printer_model = Creality Ender-3 V2\r", "utf8"),
+        Buffer.from("\nG1 X20 Y20 Z0.2 F1200\r", "utf8"),
+        Buffer.from("\nM84\r\n", "utf8"),
+      ]),
+    );
+    assert.equal(aCrlfSplit.isBinary, false);
+    const rCrlfSplit = validateGcodeForPrinter(aCrlfSplit, ENDER3_V2_PROFILE);
+    assert.equal(rCrlfSplit.ok, true);
+
+    // Serial protocol spoofing/desync commands (including leading-zero + decimal-subcode + IEEE-754 rounding variants) MUST be blocked
+    const serialSpoof = [
+      "; printer_model = Creality Ender-3 V2",
+      "M118 ok",
+      "M0118.1 ok",
+      "M118.999999999999999 ok",
+      "M0110.1 N0",
+      "M0155.1 S0",
+      "M104.1 S400",
+      "M104.999999999999999 S410",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aSpoof = await analyzeGcodeStream(Readable.from([serialSpoof]));
+    const rSpoof = validateGcodeForPrinter(aSpoof, ENDER3_V2_PROFILE);
+    assert.equal(rSpoof.ok, false);
+    const spoofCmds = rSpoof.errors
+      .filter((e) => e.code === "GCODE_DANGEROUS_COMMAND")
+      .map((e) => e.params?.["command"]);
+    assert.ok(spoofCmds.includes("M118"));
+    assert.ok(spoofCmds.includes("M110"));
+    assert.ok(spoofCmds.includes("M155"));
+    assert.equal(aSpoof.metadata.maxNozzleTemp, 410);
+    assert.ok(rSpoof.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+  });
 });

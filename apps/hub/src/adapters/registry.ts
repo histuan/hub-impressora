@@ -1,15 +1,22 @@
+import type { PrinterAdapter, PrinterProfile } from "@lapin/shared";
 import {
-  AppError,
-  type PrinterAdapter,
-  type PrinterProfile,
-} from "@lapin/shared";
+  MarlinIpcAdapter,
+  type SerialDaemonClientConfig,
+} from "./marlin-ipc.adapter.js";
 import { MockPrinterAdapter, type MockAdapterCallbacks } from "./mock.adapter.js";
 import { MoonrakerAdapter } from "./moonraker.adapter.js";
+
+export interface AdapterRegistryOptions {
+  serialDaemon?: SerialDaemonClientConfig;
+}
 
 export class AdapterRegistry {
   private readonly adapters = new Map<string, PrinterAdapter>();
 
-  constructor(private readonly callbacks: MockAdapterCallbacks) {}
+  constructor(
+    private readonly callbacks: MockAdapterCallbacks,
+    private readonly options: AdapterRegistryOptions = {},
+  ) {}
 
   getOrCreate(profile: PrinterProfile): PrinterAdapter {
     const existing = this.adapters.get(profile.id);
@@ -65,9 +72,11 @@ export class AdapterRegistry {
           { fallbackCameraUrl: profile.cameraUrl },
         );
       case "marlin-serial":
-        throw new AppError("ADAPTER_ERROR", 501, {
-          reason: "MarlinIpcAdapter will be implemented in Phase 4",
-        });
+        return new MarlinIpcAdapter(
+          profile,
+          this.callbacks,
+          this.options.serialDaemon,
+        );
     }
   }
 }

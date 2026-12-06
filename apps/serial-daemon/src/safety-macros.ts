@@ -1,0 +1,182 @@
+import type { PrinterPhysicalLimits } from "@lapin/shared";
+
+export type MotionLimits = Pick<PrinterPhysicalLimits, "bedX" | "bedY" | "bedZ">;
+
+export interface SavedMotionState {
+  absolutePositioning: boolean;
+  relativeExtrusion: boolean;
+  homedX: boolean;
+  homedY: boolean;
+  homedZ: boolean;
+  lastX: number | null;
+  lastY: number | null;
+  lastZ: number | null;
+  lastFeedrate: number | null;
+  zLiftApplied: number;
+  retractedE: number;
+  parkedXY: boolean;
+}
+
+const DEFAULT_LIMITS: MotionLimits = {
+  bedX: 220,
+  bedY: 220,
+  bedZ: 250,
+};
+
+// Marlin default PREVENT_COLD_EXTRUSION threshold is 170°C.
+const MIN_EXTRUSION_TEMP_C = 170;
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+function formatCoord(value: number): string {
+  return Number(value.toFixed(3)).toString();
+}
+
+/**
+ * Deterministic safe cancel & cooldown macro (AGENTS.md Rule 3 / docs/protocols/marlin-serial.md).
+ * Heaters and fan are ALWAYS turned off first before any motion.
+ * Park coordinates are clamped against the printer's physical bed limits so smaller printers never crash an axis.
+ */
+export function buildSafeCancelMacro(limits?: Partial<MotionLimits>): string[] {
+  const bedY =
+    limits?.bedY !== undefined && Number.isFinite(limits.bedY) && limits.bedY > 0
+      ? limits.bedY
+      : DEFAULT_LIMITS.bedY;
+  const bedZ =
+    limits?.bedZ !== undefined && Number.isFinite(limits.bedZ) && limits.bedZ > 0
+      ? limits.bedZ
+      : DEFAULT_LIMITS.bedZ;
+
+  const liftZ = clampNumber(10, 0, Math.floor(bedZ));
+  // Present bed forward safely: 200 mm on 220+ mm beds, or bedY - 10 mm on smaller beds.
+  const parkY = clampNumber(
+    bedY >= 210 ? 200 : Math.max(0, Math.floor(bedY - 10)),
+    0,
+    Math.floor(bedY),
+  );
+
+  return [
+    "M104 S0",
+    "M140 S0",
+    "M106 S0",
+    "G91",
+    `G1 Z${formatCoord(liftZ)} F600`,
+    "G90",
+    `G1 X0 Y${formatCoord(parkY)} F3000`,
+    "M84",
+  ];
+}
+
+/**
+ * Deterministic safe pause macro:
+ * - Only retracts filament (explicit `M83`) when hotend is above cold-extrusion threshold.
+ * - Clamps Z lift against `bedZ - lastZ` so the gantry never hits top stop and drifts on resume.
+ * - Only parks X0 Y0 when axes have been homed (prevents crashing an unhomed axis).
+ */
+export function buildSafePauseMacro(
+  limits?: Partial<MotionLimits>,
+  motion?: Partial<SavedMotionState>,
+  nozzleCurrent = 200,
+): {
+  commands: string[];
+  zLiftApplied: number;
+  retractedE: number;
+  parkedXY: boolean;
+} {
+  const bedZ =
+    limits?.bedZ !== undefined && Number.isFinite(limits.bedZ) && limits.bedZ > 0
+      ? limits.bedZ
+      : DEFAULT_LIMITS.bedZ;
+
+  const remainingZ =
+    motion?.lastZ !== undefined && motion.lastZ !== null && Number.isFinite(motion.lastZ)
+      ? Math.max(0, bedZ - motion.lastZ)
+      : bedZ;
+  const liftZ = clampNumber(10, 0, Math.floor(remainingZ));
+
+  const canRetract = Number.isFinite(nozzleCurrent) && nozzleCurrent >= MIN_EXTRUSION_TEMP_C;
+  const retractedE = canRetract ? 2 : 0;
+  // Default to allowing X/Y park only if explicitly homed (or when called standalone without motion context)
+  const parkedXY =
+    motion === undefined ? true : Boolean(motion.homedX && motion.homedY);
+
+  const commands: string[] = [];
+
+  if (retractedE > 0) {
+    commands.push("M83");
+    commands.push(`G1 E-${formatCoord(retractedE)} F1800`);
+  }
+
+  if (liftZ > 0) {
+    commands.push("G91");
+    commands.push(`G1 Z${formatCoord(liftZ)} F600`);
+  }
+
+  if (parkedXY) {
+    commands.push("G90");
+    commands.push("G1 X0 Y0 F3000");
+  }
+
+  return { commands, zLiftApplied: liftZ, retractedE, parkedXY };
+}
+
+/**
+ * Deterministic safe resume macro:
+ * - Returns toolhead to last known X/Y (if parked), lowers Z using absolute Z when known
+ *   (immune to physical endstop clamping drift), primes retracted filament with explicit `M83`,
+ *   and restores `G90`/`G91`, `M82`/`M83`, and `F`.
+ */
+export function buildSafeResumeMacro(
+  saved: SavedMotionState,
+  limits?: Partial<MotionLimits>,
+): string[] {
+  const bedX =
+    limits?.bedX !== undefined && Number.isFinite(limits.bedX) && limits.bedX > 0
+      ? limits.bedX
+      : DEFAULT_LIMITS.bedX;
+  const bedY =
+    limits?.bedY !== undefined && Number.isFinite(limits.bedY) && limits.bedY > 0
+      ? limits.bedY
+      : DEFAULT_LIMITS.bedY;
+  const bedZ =
+    limits?.bedZ !== undefined && Number.isFinite(limits.bedZ) && limits.bedZ > 0
+      ? limits.bedZ
+      : DEFAULT_LIMITS.bedZ;
+
+  const commands: string[] = [];
+
+  if (saved.parkedXY && saved.lastX !== null && saved.lastY !== null) {
+    const x = clampNumber(saved.lastX, 0, bedX);
+    const y = clampNumber(saved.lastY, 0, bedY);
+    commands.push("G90");
+    commands.push(`G1 X${formatCoord(x)} Y${formatCoord(y)} F3000`);
+  }
+
+  if (saved.zLiftApplied > 0) {
+    if (saved.lastZ !== null && Number.isFinite(saved.lastZ)) {
+      const targetZ = clampNumber(saved.lastZ, 0, bedZ);
+      commands.push("G90");
+      commands.push(`G1 Z${formatCoord(targetZ)} F600`);
+    } else {
+      commands.push("G91");
+      commands.push(`G1 Z-${formatCoord(saved.zLiftApplied)} F600`);
+    }
+  }
+
+  if (saved.retractedE > 0) {
+    commands.push("M83");
+    commands.push(`G1 E${formatCoord(saved.retractedE)} F1800`);
+  }
+
+  commands.push(saved.absolutePositioning ? "G90" : "G91");
+  commands.push(saved.relativeExtrusion ? "M83" : "M82");
+
+  if (saved.lastFeedrate !== null && saved.lastFeedrate > 0) {
+    commands.push(`G1 F${formatCoord(saved.lastFeedrate)}`);
+  }
+
+  return commands;
+}

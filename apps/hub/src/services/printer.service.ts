@@ -11,6 +11,7 @@ import {
   type UpdatePrinterInput,
   type UserRole,
 } from "@lapin/shared";
+import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   transitionToClearConfirmed,
@@ -263,7 +264,22 @@ export class PrinterService {
         return next;
       });
 
-      if (patch.connectionConfig !== undefined || patch.name !== undefined) {
+      const adapterNeedsReset =
+        patch.connectionConfig !== undefined ||
+        patch.name !== undefined ||
+        patch.bedX !== undefined ||
+        patch.bedY !== undefined ||
+        patch.bedZ !== undefined;
+
+      if (
+        existingPre.adapterType === "marlin-serial" &&
+        patch.connectionConfig !== undefined &&
+        patch.connectionConfig.type !== "marlin-serial"
+      ) {
+        await this.unregisterMarlinPrinterBestEffort(existingPre);
+      }
+
+      if (adapterNeedsReset) {
         await this.registry.remove(printerId);
       }
 
@@ -312,6 +328,9 @@ export class PrinterService {
         });
       });
 
+      if (existing.adapterType === "marlin-serial") {
+        await this.unregisterMarlinPrinterBestEffort(existing);
+      }
       await this.registry.remove(printerId);
       this.eventBus.emit({
         type: "printer.changed",
@@ -441,6 +460,19 @@ export class PrinterService {
       return Boolean(source?.snapshotUrl || source?.streamUrl);
     } catch {
       return false;
+    }
+  }
+
+  private async unregisterMarlinPrinterBestEffort(
+    profile: PrinterProfile,
+  ): Promise<void> {
+    try {
+      const adapter = this.registry.getOrCreate(profile);
+      if (adapter instanceof MarlinIpcAdapter) {
+        await adapter.unregisterFromDaemon();
+      }
+    } catch {
+      // Best-effort cleanup; never fail admin delete/update if daemon is temporarily offline.
     }
   }
 

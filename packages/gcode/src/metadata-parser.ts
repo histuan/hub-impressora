@@ -13,7 +13,10 @@ const END_COMMAND_NAMES = new Set([
 ]);
 const DANGEROUS_STANDARD_COMMANDS = new Set([
   "G20", // Inch mode (scales all coordinates 25.4x)
+  "M110", // Line-number reset (can desync Marlin serial protocol)
   "M112", // Emergency halt
+  "M118", // Raw serial echo (can spoof ok/temps/errors on Marlin serial link)
+  "M155", // Temperature auto-report override (can blind telemetry)
   "M211", // Software endstops disable
   "M206", // Persistent home offset shift
   "M303", // PID autotune (arbitrary thermal override)
@@ -184,23 +187,34 @@ export class MetadataAccumulator {
     if (stdMatch !== null) {
       const letter = (stdMatch[1] ?? "").toUpperCase();
       const numPart = stdMatch[2] ?? "";
-      const normalizedNum = Number.isFinite(Number(numPart))
-        ? String(Number(numPart))
+      const parsedNum = Number(numPart);
+      const normalizedNum = Number.isFinite(parsedNum)
+        ? String(parsedNum)
         : numPart;
       const cmd = `${letter}${normalizedNum}`;
+      const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
+      const baseCmd = `${letter}${intPart}`;
       const params = parseGcodeParams(stdMatch[3] ?? "");
 
-      if (DANGEROUS_STANDARD_COMMANDS.has(cmd)) {
+      if (
+        DANGEROUS_STANDARD_COMMANDS.has(cmd) ||
+        DANGEROUS_STANDARD_COMMANDS.has(baseCmd)
+      ) {
         if (this.dangerousCommands.size < 20) {
-          this.dangerousCommands.add(cmd);
+          this.dangerousCommands.add(baseCmd);
         }
         return;
       }
-      if (cmd === "M104" || cmd === "M109") {
+      if (baseCmd === "M104" || baseCmd === "M109") {
         this.handleTempParams(params, "nozzle");
-      } else if (cmd === "M140" || cmd === "M190") {
+      } else if (baseCmd === "M140" || baseCmd === "M190") {
         this.handleTempParams(params, "bed");
-      } else if (cmd === "G0" || cmd === "G1" || cmd === "G2" || cmd === "G3") {
+      } else if (
+        baseCmd === "G0" ||
+        baseCmd === "G1" ||
+        baseCmd === "G2" ||
+        baseCmd === "G3"
+      ) {
         for (const param of params) {
           if (param.letter === "X") {
             const nextLogical =
@@ -430,25 +444,31 @@ export class MetadataAccumulator {
     if (stdMatch !== null) {
       const letter = (stdMatch[1] ?? "").toUpperCase();
       const numPart = stdMatch[2] ?? "";
-      const normalizedNum = Number.isFinite(Number(numPart))
-        ? String(Number(numPart))
+      const parsedNum = Number(numPart);
+      const normalizedNum = Number.isFinite(parsedNum)
+        ? String(parsedNum)
         : numPart;
       const cmd = `${letter}${normalizedNum}`;
+      const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
+      const baseCmd = `${letter}${intPart}`;
       const params = parseGcodeParams(stdMatch[3] ?? "");
 
-      if (DANGEROUS_STANDARD_COMMANDS.has(cmd)) {
+      if (
+        DANGEROUS_STANDARD_COMMANDS.has(cmd) ||
+        DANGEROUS_STANDARD_COMMANDS.has(baseCmd)
+      ) {
         if (this.dangerousCommands.size < 20) {
-          this.dangerousCommands.add(cmd);
+          this.dangerousCommands.add(baseCmd);
         }
         return;
       }
 
-      if (END_COMMAND_NAMES.has(cmd)) {
+      if (END_COMMAND_NAMES.has(baseCmd)) {
         this.markEndIfAfterMovement();
         this.inPrintLayers = false;
       }
 
-      switch (cmd) {
+      switch (baseCmd) {
         case "G90":
           this.positioningMode = "absolute";
           if (!this.explicitExtrusionMode) {

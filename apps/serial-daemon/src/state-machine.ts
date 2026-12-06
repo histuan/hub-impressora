@@ -1,0 +1,1669 @@
+import type {
+  PrinterOperationalState,
+  PrinterStatus,
+  PrinterTemperatures,
+} from "@lapin/shared";
+import type { SerialDaemonConfig } from "./config.js";
+import {
+  openAndValidateGcodeFile,
+  StreamingGcodeLineSource,
+} from "./gcode-line-source.js";
+import {
+  formatMarlinFrame,
+  parseMarlinResponse,
+  type MarlinParsedLine,
+} from "./protocol.js";
+import {
+  buildSafeCancelMacro,
+  buildSafePauseMacro,
+  buildSafeResumeMacro,
+  type MotionLimits,
+  type SavedMotionState,
+} from "./safety-macros.js";
+import type {
+  SerialTransport,
+  SerialTransportFactory,
+} from "./serial-transport.js";
+
+export interface MarlinSessionCallbacks {
+  onStatusChange?: (snapshot: MarlinPrinterSnapshot) => void;
+  onJobCompleted?: (printerId: string, jobId: string) => void;
+  onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
+  onJobCanceled?: (printerId: string, jobId: string) => void;
+}
+
+export interface TerminalJobRecord {
+  jobId: string;
+  outcome: "completed" | "failed" | "canceled";
+  reason: string | null;
+  finishedAt: string;
+}
+
+export interface MarlinPrinterSnapshot {
+  printerId: string;
+  devicePath: string;
+  baudRate: number;
+  firmwareName: string | null;
+  activeJobId: string | null;
+  lastTerminalJob: TerminalJobRecord | null;
+  status: PrinterStatus;
+}
+
+export interface StartSerialPrintParams {
+  jobId: string;
+  filename: string;
+  filePath: string;
+  sha256: string;
+}
+
+interface SentFrameEntry {
+  lineNumber: number;
+  command: string;
+  frame: string;
+}
+
+type InFlightOutcome = "ok" | "resend_triggered";
+
+interface InFlightCommand {
+  lineNumber: number | null;
+  command: string;
+  allowResend: boolean;
+  extendWatchdogOnBusy: boolean;
+  pendingResendLine: number | null;
+  rejectedByProtocol: string | null;
+  watchdogTimer: ReturnType<typeof setTimeout> | null;
+  resendFlushTimer: ReturnType<typeof setTimeout> | null;
+  resolve: (outcome: InFlightOutcome) => void;
+  reject: (err: Error) => void;
+}
+
+interface DeferredWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+const HEAT_WAIT_CMD_RE = /^(?:M109|M190)\b/i;
+const INTERRUPTIBLE_WAIT_CMD_RE = /^(?:M109|M190|M0|M1|G4)\b/i;
+const HEAT_SET_NOZZLE_RE = /^M10[49]\b.*\b[SR](\d+(?:\.\d+)?)/i;
+const HEAT_SET_BED_RE = /^M1[49]0\b.*\b[SR](\d+(?:\.\d+)?)/i;
+const MOVE_CMD_RE = /^G0?([0123])\b/i;
+const WORD_X_RE = /\bX(-?\d+(?:\.\d+)?)/i;
+const WORD_Y_RE = /\bY(-?\d+(?:\.\d+)?)/i;
+const WORD_Z_RE = /\bZ(-?\d+(?:\.\d+)?)/i;
+const WORD_F_RE = /\bF(\d+(?:\.\d+)?)/i;
+
+export class MarlinPrinterSession {
+  public readonly printerId: string;
+  private devicePath: string;
+  private baudRate: number;
+  private limits: MotionLimits;
+  private readonly config: SerialDaemonConfig;
+  private readonly transportFactory: SerialTransportFactory;
+  private readonly callbacks: MarlinSessionCallbacks;
+
+  private transport: SerialTransport | null = null;
+  private unbindTransport: Array<() => void> = [];
+  private connectPromise: Promise<void> | null = null;
+  private bootWaitResolve: (() => void) | null = null;
+
+  private state: PrinterOperationalState = "offline";
+  private firmwareName: string | null = null;
+  private temperatures: PrinterTemperatures = {
+    nozzleCurrent: 0,
+    nozzleTarget: 0,
+    bedCurrent: 0,
+    bedTarget: 0,
+  };
+  private progress = 0;
+  private currentFilename: string | null = null;
+  private activeJobId: string | null = null;
+  private jobStartedAtMs: number | null = null;
+  private message: string | null = null;
+  private lastTerminalJob: TerminalJobRecord | null = null;
+  private lastStatusEmitMs = 0;
+
+  private lineSource: StreamingGcodeLineSource | null = null;
+  private nextLineNumber = 1;
+  private lastSentLineNumber = 0;
+  private readonly history = new Map<number, SentFrameEntry>();
+  private readonly historyOrder: number[] = [];
+  private readonly resendCounts = new Map<number, number>();
+  private resendQueue: SentFrameEntry[] = [];
+
+  private inFlight: InFlightCommand | null = null;
+  private startingPrint = false;
+  private printLoopPromise: Promise<void> | null = null;
+  private pauseRequested = false;
+  private resuming = false;
+  private pauseWaiters: DeferredWaiter[] = [];
+  private resumeWaiter: DeferredWaiter | null = null;
+  private resumeDoneWaiters: DeferredWaiter[] = [];
+  private cancelRequested = false;
+  private cancelPromise: Promise<void> | null = null;
+  private cancelMacroPromise: Promise<void> | null = null;
+  private fatalErrorReason: string | null = null;
+  private disposed = false;
+
+  private motionState: SavedMotionState = createInitialMotionState();
+
+  constructor(
+    printerId: string,
+    devicePath: string,
+    baudRate: number,
+    limits: MotionLimits,
+    config: SerialDaemonConfig,
+    transportFactory: SerialTransportFactory,
+    callbacks: MarlinSessionCallbacks = {},
+  ) {
+    this.printerId = printerId;
+    this.devicePath = devicePath;
+    this.baudRate = baudRate;
+    this.limits = { ...limits };
+    this.config = config;
+    this.transportFactory = transportFactory;
+    this.callbacks = callbacks;
+  }
+
+  getDevicePath(): string {
+    return this.devicePath;
+  }
+
+  getBaudRate(): number {
+    return this.baudRate;
+  }
+
+  hasActiveJob(): boolean {
+    return (
+      this.startingPrint ||
+      this.activeJobId !== null ||
+      this.printLoopPromise !== null ||
+      this.cancelPromise !== null ||
+      this.cancelMacroPromise !== null ||
+      this.state === "heating" ||
+      this.state === "printing" ||
+      this.state === "paused"
+    );
+  }
+
+  updateConfig(devicePath: string, baudRate: number, limits: MotionLimits): void {
+    if (this.hasActiveJob()) {
+      throw new Error("PRINTER_BUSY");
+    }
+    const connectionChanged =
+      this.devicePath !== devicePath || this.baudRate !== baudRate;
+    this.devicePath = devicePath;
+    this.baudRate = baudRate;
+    this.limits = { ...limits };
+    if (connectionChanged && this.transport) {
+      void this.closeTransportQuietly();
+      this.state = "offline";
+      this.emitStatus(true);
+    }
+  }
+
+  getSnapshot(): MarlinPrinterSnapshot {
+    const durationSec =
+      this.jobStartedAtMs !== null
+        ? Math.max(0, Math.round((Date.now() - this.jobStartedAtMs) / 1000))
+        : 0;
+    const estimatedTotalSec =
+      durationSec > 5 && this.progress > 0.02
+        ? Math.round(durationSec / this.progress)
+        : null;
+
+    return {
+      printerId: this.printerId,
+      devicePath: this.devicePath,
+      baudRate: this.baudRate,
+      firmwareName: this.firmwareName,
+      activeJobId: this.activeJobId,
+      lastTerminalJob: this.lastTerminalJob,
+      status: {
+        printerId: this.printerId,
+        state: this.state,
+        temperatures: { ...this.temperatures },
+        progress: Number(this.progress.toFixed(4)),
+        currentFilename: this.currentFilename,
+        printDurationSec: durationSec,
+        estimatedTotalSec,
+        message: this.message,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  async ensureConnected(): Promise<void> {
+    if (this.disposed) {
+      throw new Error("SESSION_DISPOSED");
+    }
+    if (
+      this.transport?.isOpen() &&
+      this.state !== "offline" &&
+      this.state !== "error"
+    ) {
+      return;
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    this.connectPromise = this.performConnectAndHandshake().finally(() => {
+      this.connectPromise = null;
+    });
+    return this.connectPromise;
+  }
+
+  async startPrint(params: StartSerialPrintParams): Promise<void> {
+    if (this.disposed) {
+      throw new Error("SESSION_DISPOSED");
+    }
+    if (this.hasActiveJob()) {
+      throw new Error("PRINTER_BUSY");
+    }
+
+    // Reserve synchronously BEFORE any await so shutdown, updateConfig, and concurrent
+    // startPrint calls immediately see hasActiveJob() === true (AGENTS.md Rule 3).
+    this.startingPrint = true;
+    try {
+      // Open and validate an immutable FileHandle BEFORE async connect/handshake (eliminates TOCTOU).
+      const opened = await openAndValidateGcodeFile(
+        params.filePath,
+        this.config.gcodeBaseDir,
+      );
+
+      try {
+        await this.ensureConnected();
+        if (this.disposed) {
+          throw new Error("SESSION_DISPOSED");
+        }
+        if (
+          this.activeJobId !== null ||
+          this.printLoopPromise !== null ||
+          this.cancelPromise !== null ||
+          this.cancelMacroPromise !== null
+        ) {
+          throw new Error("PRINTER_BUSY");
+        }
+        if (!this.transport?.isOpen() || this.state !== "idle") {
+          throw new Error("PRINTER_OFFLINE");
+        }
+      } catch (err) {
+        await opened.handle.close().catch(() => {});
+        throw err;
+      }
+
+      this.resetJobBuffers();
+      this.lineSource = new StreamingGcodeLineSource(
+        opened.handle,
+        opened.totalBytes,
+      );
+      this.activeJobId = params.jobId;
+      this.currentFilename = params.filename;
+      this.progress = 0;
+      this.jobStartedAtMs = Date.now();
+      this.message = null;
+      this.pauseRequested = false;
+      this.resuming = false;
+      this.cancelRequested = false;
+      this.fatalErrorReason = null;
+      this.state = "printing";
+      this.emitStatus(true);
+
+      try {
+        await this.sendM110Sync(this.config.commandTimeoutMs);
+        if (this.cancelRequested || this.disposed) {
+          // cancel() arrived concurrently during M110 N0 and owns finalization.
+          return;
+        }
+        if (this.fatalErrorReason !== null) {
+          throw new Error(this.fatalErrorReason);
+        }
+        this.nextLineNumber = 1;
+        this.lastSentLineNumber = 0;
+        this.history.clear();
+        this.historyOrder.length = 0;
+        this.resendCounts.clear();
+        this.resendQueue = [];
+      } catch (err) {
+        if (this.cancelRequested || this.disposed) {
+          // cancel() preempted M110 N0 and owns cleanup/finalization; never leave state stuck in "error".
+          return;
+        }
+        const reason = sanitizeReason(err, "handshake_m110_failed");
+        await this.cleanupLineSource();
+        this.rejectWaiters(this.pauseWaiters, new Error(reason));
+        this.rejectWaiters(this.resumeDoneWaiters, new Error(reason));
+        this.activeJobId = null;
+        this.currentFilename = null;
+        this.jobStartedAtMs = null;
+        this.state = this.transport?.isOpen() ? "error" : "offline";
+        this.message = reason;
+        this.emitStatus(true);
+        throw err;
+      }
+
+      this.printLoopPromise = this.runPrintLoop(params.jobId).finally(() => {
+        this.printLoopPromise = null;
+      });
+    } finally {
+      this.startingPrint = false;
+    }
+  }
+
+  async pause(): Promise<void> {
+    if (!this.activeJobId) {
+      throw new Error("NO_ACTIVE_JOB");
+    }
+    if (this.fatalErrorReason !== null) {
+      throw new Error(this.fatalErrorReason);
+    }
+    if (this.state === "paused" && !this.resuming) {
+      return;
+    }
+    if (this.resuming) {
+      throw new Error("PRINTER_RESUMING");
+    }
+    if (this.state === "heating") {
+      throw new Error("CANNOT_PAUSE_WHILE_HEATING");
+    }
+    if (this.cancelRequested) {
+      throw new Error("PRINT_CANCELING");
+    }
+
+    this.pauseRequested = true;
+    return new Promise<void>((resolve, reject) => {
+      this.pauseWaiters.push({ resolve, reject });
+    });
+  }
+
+  async resume(): Promise<void> {
+    if (!this.activeJobId || this.state !== "paused") {
+      throw new Error("PRINTER_NOT_PAUSED");
+    }
+    if (this.fatalErrorReason !== null) {
+      throw new Error(this.fatalErrorReason);
+    }
+    if (this.cancelRequested) {
+      throw new Error("PRINT_CANCELING");
+    }
+
+    this.pauseRequested = false;
+    this.resuming = true;
+
+    const donePromise = new Promise<void>((resolve, reject) => {
+      this.resumeDoneWaiters.push({ resolve, reject });
+    });
+
+    if (this.resumeWaiter) {
+      const waiter = this.resumeWaiter;
+      this.resumeWaiter = null;
+      waiter.resolve();
+    }
+
+    return donePromise;
+  }
+
+  async cancel(): Promise<void> {
+    if (!this.activeJobId) {
+      return;
+    }
+    if (this.cancelPromise) {
+      return this.cancelPromise;
+    }
+
+    const cancelingJobId = this.activeJobId;
+    this.cancelRequested = true;
+    this.pauseRequested = false;
+    this.resuming = false;
+    this.rejectWaiters(this.pauseWaiters, new Error("PRINT_CANCELED"));
+    this.rejectWaiters(this.resumeDoneWaiters, new Error("PRINT_CANCELED"));
+
+    // Assign cancelPromise SYNCHRONOUSLY before any await so concurrent cancel() calls
+    // share one serialized teardown and never run two safe-cancel macros simultaneously.
+    this.cancelPromise = (async () => {
+      await this.cleanupLineSource();
+
+      if (this.resumeWaiter) {
+        const waiter = this.resumeWaiter;
+        this.resumeWaiter = null;
+        waiter.resolve();
+      }
+
+      // If error-recovery safe cancel macro is already running, NEVER preempt its own in-flight commands.
+      if (!this.cancelMacroPromise && this.inFlight && this.transport?.isOpen()) {
+        const shouldSendM108 =
+          INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command) ||
+          this.state === "heating" ||
+          Boolean(this.message?.startsWith("busy:"));
+
+        if (shouldSendM108) {
+          try {
+            await this.transport.write("M108\n");
+          } catch {
+            // Best-effort break; safe cancel macro handles transport error below.
+          }
+        }
+
+        const abortGraceMs = Math.min(
+          500,
+          Math.max(50, Math.floor(this.config.cancelMacroTimeoutMs / 4)),
+        );
+        await this.waitForInFlightOrPreempt(abortGraceMs);
+      }
+
+      if (this.printLoopPromise) {
+        await this.printLoopPromise.catch(() => {});
+      }
+
+      if (!this.disposed && this.activeJobId === cancelingJobId) {
+        await this.executeSafeCancelMacro();
+      }
+
+      if (!this.disposed && this.activeJobId === cancelingJobId) {
+        this.finalizeTerminalJob(cancelingJobId, "canceled", null);
+      }
+    })().finally(() => {
+      this.cancelPromise = null;
+    });
+
+    return this.cancelPromise;
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.bootWaitResolve) {
+      this.bootWaitResolve();
+    }
+    await this.cleanupLineSource();
+    this.rejectWaiters(this.pauseWaiters, new Error("SESSION_DISPOSED"));
+    this.rejectWaiters(this.resumeDoneWaiters, new Error("SESSION_DISPOSED"));
+    if (this.resumeWaiter) {
+      const waiter = this.resumeWaiter;
+      this.resumeWaiter = null;
+      waiter.reject(new Error("SESSION_DISPOSED"));
+    }
+    this.abortInFlight(new Error("SESSION_DISPOSED"));
+    await this.closeTransportQuietly();
+    this.state = "offline";
+  }
+
+  private async performConnectAndHandshake(): Promise<void> {
+    await this.closeTransportQuietly();
+
+    const transport = this.transportFactory(this.devicePath, this.baudRate);
+    this.transport = transport;
+    this.unbindTransport = [
+      transport.onLine((line) => this.handleIncomingLine(line)),
+      transport.onError((err) => this.handleTransportFailure(err)),
+      transport.onClose(() => this.handleTransportClose()),
+    ];
+
+    this.state = "offline";
+    this.message = "connecting";
+
+    try {
+      await transport.open();
+      await this.waitForDtrBoot();
+      if (this.disposed) {
+        throw new Error("SESSION_DISPOSED");
+      }
+
+      this.resetJobBuffers();
+      await this.sendM110Sync(this.config.commandTimeoutMs);
+
+      this.nextLineNumber = 1;
+      await this.sendSingleCommand(this.allocateLineNumber(), "M115", {
+        timeoutMs: this.config.commandTimeoutMs,
+        allowResend: false,
+      });
+      await this.sendSingleCommand(this.allocateLineNumber(), "M155 S2", {
+        timeoutMs: this.config.commandTimeoutMs,
+        allowResend: false,
+      });
+
+      if (!this.disposed && this.transport === transport && transport.isOpen()) {
+        this.state = "idle";
+        this.message = null;
+        this.emitStatus(true);
+      }
+    } catch (err) {
+      await this.closeTransportQuietly();
+      if (!this.disposed) {
+        this.state = "offline";
+        this.message = sanitizeReason(err, "serial_connect_failed");
+        this.emitStatus(true);
+      }
+      throw err;
+    }
+  }
+
+  private async sendM110Sync(timeoutMs: number): Promise<void> {
+    const maxAttempts = 2;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (this.disposed || !this.transport?.isOpen()) {
+        throw new Error("USB_DISCONNECTED");
+      }
+      try {
+        await this.sendSingleCommand(0, "M110 N0", {
+          timeoutMs,
+          allowResend: false,
+        });
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (this.cancelRequested || this.disposed) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("M110_SYNC_FAILED");
+  }
+
+  private waitForDtrBoot(): Promise<void> {
+    if (this.config.dtrSettleMs <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.bootWaitResolve = null;
+        resolve();
+      };
+      const timer = setTimeout(done, this.config.dtrSettleMs);
+      this.bootWaitResolve = done;
+    });
+  }
+
+  /**
+   * Sends a numbered command with full Resend rewind + retry draining.
+   * Used identically by both the main print loop and safe pause/resume macros.
+   */
+  private async sendReliableCommand(
+    command: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const lineNumber = this.allocateLineNumber();
+    const frame = formatMarlinFrame(lineNumber, command);
+    const initialEntry: SentFrameEntry = { lineNumber, command, frame };
+    this.recordHistory(initialEntry);
+    this.lastSentLineNumber = Math.max(this.lastSentLineNumber, lineNumber);
+
+    let pending: SentFrameEntry | undefined = initialEntry;
+
+    while (pending) {
+      if (this.cancelRequested || this.disposed) {
+        return;
+      }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
+
+      const outcome = await this.sendPreparedFrame(pending, {
+        timeoutMs,
+        allowResend: true,
+        extendWatchdogOnBusy: true,
+      });
+
+      if (outcome === "ok") {
+        this.resendCounts.delete(pending.lineNumber);
+        if (this.message?.startsWith("busy:")) {
+          this.message = null;
+        }
+        pending = this.resendQueue.shift();
+      } else {
+        // Resend rewound this.resendQueue starting at the requested line.
+        pending = this.resendQueue.shift();
+      }
+    }
+  }
+
+  private async runPrintLoop(jobId: string): Promise<void> {
+    try {
+      while (
+        !this.cancelRequested &&
+        !this.disposed &&
+        this.activeJobId === jobId
+      ) {
+        if (this.fatalErrorReason !== null) {
+          throw new Error(this.fatalErrorReason);
+        }
+        if (this.pauseRequested) {
+          await this.handlePauseBoundary(jobId);
+          if (
+            this.cancelRequested ||
+            this.disposed ||
+            this.activeJobId !== jobId
+          ) {
+            return;
+          }
+          if (this.fatalErrorReason !== null) {
+            throw new Error(this.fatalErrorReason);
+          }
+        }
+
+        const next = this.lineSource
+          ? await this.lineSource.nextCommand()
+          : null;
+        // Re-check lifecycle immediately after disk await: USB disconnect, cancel, or dispose
+        // may have terminated the job while nextCommand() was pending.
+        if (
+          this.cancelRequested ||
+          this.disposed ||
+          this.activeJobId !== jobId
+        ) {
+          return;
+        }
+        if (this.fatalErrorReason !== null) {
+          throw new Error(this.fatalErrorReason);
+        }
+        if (!next) {
+          break;
+        }
+
+        this.progress = this.lineSource
+          ? this.lineSource.getProgress()
+          : this.progress;
+
+        const isHeatWait = HEAT_WAIT_CMD_RE.test(next.command);
+        this.updatePreCommandTargets(next.command);
+        if (isHeatWait && this.state !== "heating") {
+          this.state = "heating";
+          this.emitStatus(true);
+        } else if (!isHeatWait && this.state !== "printing") {
+          this.state = "printing";
+          this.emitStatus(true);
+        }
+
+        await this.sendReliableCommand(
+          next.command,
+          this.config.commandTimeoutMs,
+        );
+
+        if (
+          this.cancelRequested ||
+          this.disposed ||
+          this.activeJobId !== jobId
+        ) {
+          return;
+        }
+
+        this.updateMotionStateFromCommand(next.command);
+        if (isHeatWait && this.state === "heating") {
+          this.state = "printing";
+          this.emitStatus(true);
+        } else {
+          this.emitStatus(false);
+        }
+      }
+
+      if (
+        this.cancelRequested ||
+        this.disposed ||
+        this.activeJobId !== jobId
+      ) {
+        return;
+      }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
+
+      this.progress = 1;
+      await this.cleanupLineSource();
+      if (
+        this.cancelRequested ||
+        this.disposed ||
+        this.activeJobId !== jobId
+      ) {
+        return;
+      }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
+      this.finalizeTerminalJob(jobId, "completed", null);
+    } catch (err) {
+      if (this.cancelRequested || this.disposed) {
+        return;
+      }
+
+      const reason = sanitizeReason(err, "serial_print_failed");
+      await this.cleanupLineSource();
+      this.resuming = false;
+      this.rejectWaiters(this.pauseWaiters, new Error(reason));
+      this.rejectWaiters(this.resumeDoneWaiters, new Error(reason));
+
+      if (this.transport?.isOpen()) {
+        await this.executeSafeCancelMacro();
+      }
+
+      if (!this.disposed && this.activeJobId === jobId) {
+        this.finalizeTerminalJob(jobId, "failed", reason);
+      }
+    }
+  }
+
+  private async handlePauseBoundary(jobId: string): Promise<void> {
+    const pausePlan = buildSafePauseMacro(
+      this.limits,
+      this.motionState,
+      this.temperatures.nozzleCurrent,
+    );
+    const savedBeforePause: SavedMotionState = {
+      ...this.motionState,
+      zLiftApplied: pausePlan.zLiftApplied,
+      retractedE: pausePlan.retractedE,
+      parkedXY: pausePlan.parkedXY,
+    };
+
+    try {
+      for (const cmd of pausePlan.commands) {
+        if (
+          this.cancelRequested ||
+          this.disposed ||
+          this.activeJobId !== jobId
+        ) {
+          return;
+        }
+        await this.sendReliableCommand(cmd, this.config.commandTimeoutMs);
+      }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
+      if (
+        this.cancelRequested ||
+        this.disposed ||
+        this.activeJobId !== jobId
+      ) {
+        return;
+      }
+      this.state = "paused";
+      this.message = "paused";
+      this.emitStatus(true);
+      this.resolveWaiters(this.pauseWaiters);
+    } catch (err) {
+      this.rejectWaiters(
+        this.pauseWaiters,
+        err instanceof Error ? err : new Error(String(err)),
+      );
+      throw err;
+    }
+
+    // Wait for resume(), cancel(), fatal firmware error, or USB disconnect.
+    await new Promise<void>((resolve, reject) => {
+      if (this.fatalErrorReason !== null) {
+        reject(new Error(this.fatalErrorReason));
+        return;
+      }
+      if (
+        this.cancelRequested ||
+        this.disposed ||
+        this.activeJobId !== jobId ||
+        !this.pauseRequested
+      ) {
+        resolve();
+        return;
+      }
+      this.resumeWaiter = { resolve, reject };
+    });
+
+    if (this.fatalErrorReason !== null) {
+      this.resuming = false;
+      throw new Error(this.fatalErrorReason);
+    }
+    if (
+      this.cancelRequested ||
+      this.disposed ||
+      this.activeJobId !== jobId
+    ) {
+      this.resuming = false;
+      return;
+    }
+
+    try {
+      const resumeCommands = buildSafeResumeMacro(savedBeforePause, this.limits);
+      for (const cmd of resumeCommands) {
+        if (this.fatalErrorReason !== null) {
+          throw new Error(this.fatalErrorReason);
+        }
+        if (
+          this.cancelRequested ||
+          this.disposed ||
+          this.activeJobId !== jobId
+        ) {
+          this.resuming = false;
+          return;
+        }
+        await this.sendReliableCommand(cmd, this.config.commandTimeoutMs);
+      }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
+      if (
+        this.cancelRequested ||
+        this.disposed ||
+        this.activeJobId !== jobId
+      ) {
+        this.resuming = false;
+        return;
+      }
+
+      this.motionState = {
+        ...savedBeforePause,
+        zLiftApplied: 0,
+        retractedE: 0,
+        parkedXY: false,
+      };
+      this.resuming = false;
+      this.state = "printing";
+      this.message = null;
+      this.emitStatus(true);
+      this.resolveWaiters(this.resumeDoneWaiters);
+    } catch (err) {
+      this.resuming = false;
+      this.rejectWaiters(
+        this.resumeDoneWaiters,
+        err instanceof Error ? err : new Error(String(err)),
+      );
+      throw err;
+    }
+  }
+
+  private async executeSafeCancelMacro(): Promise<void> {
+    if (this.cancelMacroPromise) {
+      return this.cancelMacroPromise;
+    }
+
+    this.cancelMacroPromise = this.runSafeCancelMacroOnce().finally(() => {
+      this.cancelMacroPromise = null;
+    });
+    return this.cancelMacroPromise;
+  }
+
+  private async runSafeCancelMacroOnce(): Promise<void> {
+    const transport = this.transport;
+    if (!transport?.isOpen()) {
+      return;
+    }
+
+    const macro = buildSafeCancelMacro(this.limits);
+    const perCommandTimeoutMs = Math.max(
+      100,
+      Math.floor(this.config.cancelMacroTimeoutMs / (macro.length + 3)),
+    );
+
+    this.resendQueue = [];
+    this.nextLineNumber = 1;
+
+    // 1. Re-synchronize line counter with M110 N0 (retried once on checksum/line error).
+    // extendWatchdogOnBusy MUST be false so M109/M155 temp or busy spam can never starve heater-off failsafe!
+    let synced = false;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (!transport.isOpen()) return;
+      try {
+        await this.sendSingleCommand(0, "M110 N0", {
+          timeoutMs: perCommandTimeoutMs,
+          allowResend: false,
+          extendWatchdogOnBusy: false,
+        });
+        synced = true;
+        break;
+      } catch {
+        // Retry once, then fall back to unnumbered heater-off commands below.
+      }
+    }
+
+    let heaterOffFailure = !synced;
+
+    if (synced) {
+      for (let i = 0; i < macro.length; i += 1) {
+        const cmd = macro[i]!;
+        if (!transport.isOpen()) {
+          break;
+        }
+        const isHeaterOff = i < 3; // M104 S0, M140 S0, M106 S0
+        const maxTries = isHeaterOff ? 2 : 1;
+        let cmdOk = false;
+        for (let t = 0; t < maxTries; t += 1) {
+          if (!transport.isOpen()) break;
+          try {
+            const lineNo = this.allocateLineNumber();
+            await this.sendSingleCommand(lineNo, cmd, {
+              timeoutMs: perCommandTimeoutMs,
+              allowResend: false,
+              extendWatchdogOnBusy: false,
+            });
+            cmdOk = true;
+            break;
+          } catch {
+            // If a numbered heater-off line was rejected, try re-syncing M110 N0 once
+            if (isHeaterOff && t + 1 < maxTries && transport.isOpen()) {
+              try {
+                await this.sendSingleCommand(0, "M110 N0", {
+                  timeoutMs: perCommandTimeoutMs,
+                  allowResend: false,
+                  extendWatchdogOnBusy: false,
+                });
+                this.nextLineNumber = 1;
+              } catch {
+                // Fall through to unnumbered fallback below.
+              }
+            }
+          }
+        }
+        if (!cmdOk && isHeaterOff) {
+          heaterOffFailure = true;
+        }
+      }
+    }
+
+    // 2. Unnumbered failsafe: if numbered M110/heater-off sync failed at any point,
+    // send raw unnumbered heater-off commands which Marlin executes regardless of LastN.
+    if (heaterOffFailure && transport.isOpen()) {
+      for (const safeCmd of ["M104 S0\n", "M140 S0\n", "M106 S0\n"]) {
+        if (!transport.isOpen()) break;
+        try {
+          await transport.write(safeCmd);
+        } catch {
+          break;
+        }
+      }
+    }
+
+    this.temperatures.nozzleTarget = 0;
+    this.temperatures.bedTarget = 0;
+  }
+
+  private finalizeTerminalJob(
+    jobId: string,
+    outcome: "completed" | "failed" | "canceled",
+    reason: string | null,
+  ): void {
+    if (this.disposed) {
+      return;
+    }
+    const finishedAt = new Date().toISOString();
+    this.lastTerminalJob = {
+      jobId,
+      outcome,
+      reason,
+      finishedAt,
+    };
+    this.activeJobId = null;
+    this.currentFilename = null;
+    this.jobStartedAtMs = null;
+    this.pauseRequested = false;
+    this.resuming = false;
+    this.cancelRequested = false;
+    this.fatalErrorReason = null;
+    this.resendQueue = [];
+
+    const terminalWaiterErr = new Error(
+      outcome === "canceled" ? "PRINT_CANCELED" : `JOB_${outcome.toUpperCase()}`,
+    );
+    this.rejectWaiters(this.pauseWaiters, terminalWaiterErr);
+    this.rejectWaiters(this.resumeDoneWaiters, terminalWaiterErr);
+
+    if (outcome === "failed") {
+      this.state = this.transport?.isOpen() ? "error" : "offline";
+      this.message = reason;
+    } else {
+      this.state = this.transport?.isOpen() ? "idle" : "offline";
+      this.message = null;
+    }
+
+    this.emitStatus(true);
+
+    if (outcome === "completed") {
+      this.callbacks.onJobCompleted?.(this.printerId, jobId);
+    } else if (outcome === "failed") {
+      this.callbacks.onJobFailed?.(
+        this.printerId,
+        jobId,
+        reason ?? "serial_print_failed",
+      );
+    } else {
+      this.callbacks.onJobCanceled?.(this.printerId, jobId);
+    }
+  }
+
+  private handleIncomingLine(rawLine: string): void {
+    if (this.disposed) {
+      return;
+    }
+    const parsed = parseMarlinResponse(rawLine);
+
+    if (parsed.kind === "boot" && this.bootWaitResolve) {
+      this.bootWaitResolve();
+      return;
+    }
+
+    if (parsed.kind === "firmware") {
+      this.firmwareName = parsed.firmwareName;
+      return;
+    }
+
+    if (parsed.kind === "temperature") {
+      this.applyTemperatures(parsed.temperatures);
+      // During M109/M190 heating on Marlin builds without HOST_KEEPALIVE_FEATURE,
+      // temperature reports prove the firmware is alive and heating — NEVER extend
+      // watchdog for non-heat or cancel-macro commands.
+      if (
+        this.state === "heating" &&
+        this.inFlight &&
+        this.inFlight.extendWatchdogOnBusy &&
+        HEAT_WAIT_CMD_RE.test(this.inFlight.command)
+      ) {
+        this.resetInFlightWatchdog(this.config.busyTimeoutMs);
+      }
+      this.emitStatus(true);
+      return;
+    }
+
+    if (parsed.kind === "ok") {
+      if (parsed.temperatures) {
+        this.applyTemperatures(parsed.temperatures);
+      }
+      this.handleOkResponse(parsed.lineNumber);
+      return;
+    }
+
+    if (parsed.kind === "busy") {
+      this.handleBusyResponse(parsed.detail);
+      return;
+    }
+
+    if (parsed.kind === "protocol_error") {
+      this.handleProtocolError(parsed.reason);
+      return;
+    }
+
+    if (parsed.kind === "resend") {
+      this.handleResendResponse(parsed.lineNumber);
+      return;
+    }
+
+    if (parsed.kind === "fatal_error") {
+      this.handleFatalFirmwareError(parsed);
+      return;
+    }
+  }
+
+  private handleOkResponse(okLineNumber: number | null): void {
+    const current = this.inFlight;
+    if (!current) {
+      return;
+    }
+    // If firmware explicitly echoes `ok N<n>`, ignore stale acks for a previous line.
+    if (
+      okLineNumber !== null &&
+      current.lineNumber !== null &&
+      okLineNumber !== current.lineNumber &&
+      current.pendingResendLine === null &&
+      current.rejectedByProtocol === null
+    ) {
+      return;
+    }
+    this.clearInFlightTimers(current);
+    this.inFlight = null;
+    if (current.rejectedByProtocol !== null) {
+      current.reject(new Error(current.rejectedByProtocol));
+      return;
+    }
+    if (current.pendingResendLine !== null) {
+      current.resolve("resend_triggered");
+      return;
+    }
+    current.resolve("ok");
+  }
+
+  private handleProtocolError(reason: string): void {
+    const current = this.inFlight;
+    if (!current) return;
+    if (!current.allowResend) {
+      // Never allow a rejected non-resendable command (e.g. M110 N0 / cancel macro)
+      // to resolve as "ok" when Marlin emits the trailing `ok` after `Resend:`.
+      current.rejectedByProtocol = `MARLIN_PROTOCOL_REJECTED: ${reason}`;
+      this.scheduleProtocolRejectionFlush(current);
+      return;
+    }
+    this.resetInFlightWatchdog(this.config.commandTimeoutMs);
+  }
+
+  private handleBusyResponse(detail: string): void {
+    if (this.inFlight?.extendWatchdogOnBusy) {
+      this.resetInFlightWatchdog(this.config.busyTimeoutMs);
+    }
+    this.message = `busy: ${detail}`;
+    this.emitStatus(true);
+  }
+
+  private handleResendResponse(requestedLine: number): void {
+    const current = this.inFlight;
+    if (!current) {
+      return;
+    }
+    if (!current.allowResend) {
+      current.rejectedByProtocol = `MARLIN_PROTOCOL_REJECTED: Resend ${requestedLine}`;
+      this.scheduleProtocolRejectionFlush(current);
+      return;
+    }
+
+    const retries = (this.resendCounts.get(requestedLine) ?? 0) + 1;
+    this.resendCounts.set(requestedLine, retries);
+
+    if (retries > this.config.maxResendRetriesPerLine) {
+      this.abortInFlight(
+        new Error(
+          `MARLIN_RESEND_LIMIT_EXCEEDED: line ${requestedLine} exceeded ${this.config.maxResendRetriesPerLine} retries`,
+        ),
+      );
+      return;
+    }
+
+    if (!this.history.has(requestedLine)) {
+      this.abortInFlight(
+        new Error(
+          `MARLIN_RESEND_OUT_OF_WINDOW: line ${requestedLine} is not in history buffer`,
+        ),
+      );
+      return;
+    }
+
+    const rewound: SentFrameEntry[] = [];
+    const upperBound = Math.max(
+      this.lastSentLineNumber,
+      current.lineNumber ?? requestedLine,
+    );
+    for (let n = requestedLine; n <= upperBound; n += 1) {
+      const entry = this.history.get(n);
+      if (!entry) {
+        this.abortInFlight(
+          new Error(
+            `MARLIN_RESEND_OUT_OF_WINDOW: missing line ${n} during rewind from ${requestedLine}`,
+          ),
+        );
+        return;
+      }
+      rewound.push(entry);
+    }
+
+    this.resendQueue = rewound;
+    current.pendingResendLine = requestedLine;
+    this.resetInFlightWatchdog(this.config.commandTimeoutMs);
+
+    if (current.resendFlushTimer) {
+      clearTimeout(current.resendFlushTimer);
+    }
+    current.resendFlushTimer = setTimeout(() => {
+      if (this.inFlight === current) {
+        this.clearInFlightTimers(current);
+        this.inFlight = null;
+        current.resolve("resend_triggered");
+      }
+    }, this.config.resendFlushGraceMs);
+  }
+
+  private scheduleProtocolRejectionFlush(current: InFlightCommand): void {
+    if (current.resendFlushTimer) {
+      clearTimeout(current.resendFlushTimer);
+    }
+    current.resendFlushTimer = setTimeout(() => {
+      if (this.inFlight === current) {
+        this.clearInFlightTimers(current);
+        this.inFlight = null;
+        current.reject(
+          new Error(current.rejectedByProtocol ?? "MARLIN_PROTOCOL_REJECTED"),
+        );
+      }
+    }, this.config.resendFlushGraceMs);
+  }
+
+  private handleFatalFirmwareError(
+    parsed: Extract<MarlinParsedLine, { kind: "fatal_error" }>,
+  ): void {
+    const err = new Error(`MARLIN_FATAL_ERROR: ${parsed.reason}`);
+    this.fatalErrorReason = err.message;
+
+    if (this.inFlight) {
+      this.abortInFlight(err);
+      return;
+    }
+
+    // If paused inside runPrintLoop, reject resumeWaiter so runPrintLoop's catch block
+    // runs executeSafeCancelMacro() and finalizes the job as "failed" ONCE (never running resume!).
+    if (this.resumeWaiter) {
+      const waiter = this.resumeWaiter;
+      this.resumeWaiter = null;
+      waiter.reject(err);
+      return;
+    }
+
+    // If runPrintLoop (or startPrint) owns the active job, leave lineSource intact so
+    // runPrintLoop's fatalErrorReason guard throws into its catch block (never hitting EOF/completed).
+    if (this.printLoopPromise || this.activeJobId) {
+      this.rejectWaiters(this.pauseWaiters, err);
+      this.rejectWaiters(this.resumeDoneWaiters, err);
+      return;
+    }
+
+    // Idle printer received asynchronous fatal error (e.g. sensor fault while idle)
+    this.state = "error";
+    this.message = err.message;
+    this.emitStatus(true);
+  }
+
+  private handleTransportFailure(err: Error): void {
+    const reason = sanitizeReason(err, "serial_io_error");
+    this.handleTransportDisconnect(`SERIAL_IO_ERROR: ${reason}`);
+  }
+
+  private handleTransportClose(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (
+      !this.activeJobId &&
+      this.state === "offline" &&
+      this.message?.startsWith("SERIAL_IO_ERROR:")
+    ) {
+      return;
+    }
+    this.handleTransportDisconnect("USB_DISCONNECTED");
+  }
+
+  private handleTransportDisconnect(reason: string): void {
+    const err = new Error(reason);
+    if (this.bootWaitResolve) {
+      this.bootWaitResolve();
+    }
+    void this.cleanupLineSource();
+    this.rejectWaiters(this.pauseWaiters, err);
+    this.rejectWaiters(this.resumeDoneWaiters, err);
+
+    if (this.resumeWaiter) {
+      const waiter = this.resumeWaiter;
+      this.resumeWaiter = null;
+      waiter.reject(err);
+    }
+
+    if (this.inFlight) {
+      this.abortInFlight(err);
+    }
+
+    if (this.activeJobId && !this.cancelRequested) {
+      this.finalizeTerminalJob(this.activeJobId, "failed", reason);
+    } else if (!this.activeJobId) {
+      this.state = "offline";
+      this.message = reason;
+      this.emitStatus(true);
+    }
+  }
+
+  private async sendSingleCommand(
+    lineNumber: number,
+    command: string,
+    options: {
+      timeoutMs: number;
+      allowResend: boolean;
+      extendWatchdogOnBusy?: boolean;
+    },
+  ): Promise<InFlightOutcome> {
+    const frame = formatMarlinFrame(lineNumber, command);
+    const entry: SentFrameEntry = { lineNumber, command, frame };
+    if (options.allowResend) {
+      this.recordHistory(entry);
+    }
+    return this.sendPreparedFrame(entry, {
+      timeoutMs: options.timeoutMs,
+      allowResend: options.allowResend,
+      extendWatchdogOnBusy: options.extendWatchdogOnBusy ?? true,
+    });
+  }
+
+  private async sendPreparedFrame(
+    entry: SentFrameEntry,
+    options: {
+      timeoutMs: number;
+      allowResend: boolean;
+      extendWatchdogOnBusy: boolean;
+    },
+  ): Promise<InFlightOutcome> {
+    const transport = this.transport;
+    if (!transport?.isOpen()) {
+      throw new Error("USB_DISCONNECTED");
+    }
+    if (this.inFlight) {
+      throw new Error("CONCURRENT_IN_FLIGHT_COMMAND");
+    }
+
+    return new Promise<InFlightOutcome>((resolve, reject) => {
+      const cmd: InFlightCommand = {
+        lineNumber: entry.lineNumber,
+        command: entry.command,
+        allowResend: options.allowResend,
+        extendWatchdogOnBusy: options.extendWatchdogOnBusy,
+        pendingResendLine: null,
+        rejectedByProtocol: null,
+        watchdogTimer: null,
+        resendFlushTimer: null,
+        resolve,
+        reject,
+      };
+
+      this.inFlight = cmd;
+      this.resetInFlightWatchdog(options.timeoutMs);
+
+      transport.write(entry.frame).catch((writeErr: unknown) => {
+        if (this.inFlight === cmd) {
+          this.clearInFlightTimers(cmd);
+          this.inFlight = null;
+          reject(
+            writeErr instanceof Error
+              ? writeErr
+              : new Error(String(writeErr)),
+          );
+        }
+      });
+    });
+  }
+
+  private resetInFlightWatchdog(timeoutMs: number): void {
+    const current = this.inFlight;
+    if (!current) return;
+    if (current.watchdogTimer) {
+      clearTimeout(current.watchdogTimer);
+    }
+    current.watchdogTimer = setTimeout(() => {
+      if (this.inFlight === current) {
+        this.clearInFlightTimers(current);
+        this.inFlight = null;
+        current.reject(
+          new Error(
+            `MARLIN_WATCHDOG_TIMEOUT: no ok/busy within ${timeoutMs}ms for '${current.command}'`,
+          ),
+        );
+      }
+    }, timeoutMs);
+  }
+
+  private clearInFlightTimers(cmd: InFlightCommand): void {
+    if (cmd.watchdogTimer) {
+      clearTimeout(cmd.watchdogTimer);
+      cmd.watchdogTimer = null;
+    }
+    if (cmd.resendFlushTimer) {
+      clearTimeout(cmd.resendFlushTimer);
+      cmd.resendFlushTimer = null;
+    }
+  }
+
+  private abortInFlight(err: Error): void {
+    const current = this.inFlight;
+    if (!current) return;
+    this.clearInFlightTimers(current);
+    this.inFlight = null;
+    current.reject(err);
+  }
+
+  private waitForInFlightOrPreempt(graceMs: number): Promise<void> {
+    if (!this.inFlight) {
+      return Promise.resolve();
+    }
+    const target = this.inFlight;
+    return new Promise<void>((resolve) => {
+      const checkInterval = setInterval(() => {
+        if (this.inFlight !== target) {
+          clearInterval(checkInterval);
+          clearTimeout(timer);
+          resolve();
+        }
+      }, 15);
+      const timer = setTimeout(() => {
+        clearInterval(checkInterval);
+        if (this.inFlight === target) {
+          this.abortInFlight(new Error("PRINT_CANCELED_PREEMPT"));
+        }
+        resolve();
+      }, graceMs);
+    });
+  }
+
+  private allocateLineNumber(): number {
+    const n = this.nextLineNumber;
+    this.nextLineNumber += 1;
+    return n;
+  }
+
+  private recordHistory(entry: SentFrameEntry): void {
+    if (!this.history.has(entry.lineNumber)) {
+      this.historyOrder.push(entry.lineNumber);
+    }
+    this.history.set(entry.lineNumber, entry);
+
+    while (this.historyOrder.length > this.config.historyBufferSize) {
+      const oldest = this.historyOrder.shift();
+      if (oldest !== undefined) {
+        this.history.delete(oldest);
+        this.resendCounts.delete(oldest);
+      }
+    }
+  }
+
+  private resetJobBuffers(): void {
+    this.nextLineNumber = 1;
+    this.lastSentLineNumber = 0;
+    this.history.clear();
+    this.historyOrder.length = 0;
+    this.resendCounts.clear();
+    this.resendQueue = [];
+    this.motionState = createInitialMotionState();
+  }
+
+  private updatePreCommandTargets(command: string): void {
+    const nozzleMatch = HEAT_SET_NOZZLE_RE.exec(command);
+    if (nozzleMatch) {
+      const target = Number(nozzleMatch[1]);
+      if (Number.isFinite(target)) {
+        this.temperatures.nozzleTarget = target;
+      }
+    }
+    const bedMatch = HEAT_SET_BED_RE.exec(command);
+    if (bedMatch) {
+      const target = Number(bedMatch[1]);
+      if (Number.isFinite(target)) {
+        this.temperatures.bedTarget = target;
+      }
+    }
+  }
+
+  private updateMotionStateFromCommand(command: string): void {
+    const upper = command.toUpperCase();
+    if (/^G90\b/.test(upper)) {
+      this.motionState.absolutePositioning = true;
+      return;
+    }
+    if (/^G91\b/.test(upper)) {
+      this.motionState.absolutePositioning = false;
+      return;
+    }
+    if (/^M82\b/.test(upper)) {
+      this.motionState.relativeExtrusion = false;
+      return;
+    }
+    if (/^M83\b/.test(upper)) {
+      this.motionState.relativeExtrusion = true;
+      return;
+    }
+    if (/^G28\b/.test(upper)) {
+      const hasX = /\bX\b|\bX-?\d/.test(upper);
+      const hasY = /\bY\b|\bY-?\d/.test(upper);
+      const hasZ = /\bZ\b|\bZ-?\d/.test(upper);
+      const homeAll = !hasX && !hasY && !hasZ;
+      if (homeAll || hasX) {
+        this.motionState.homedX = true;
+        this.motionState.lastX = 0;
+      }
+      if (homeAll || hasY) {
+        this.motionState.homedY = true;
+        this.motionState.lastY = 0;
+      }
+      if (homeAll || hasZ) {
+        this.motionState.homedZ = true;
+        this.motionState.lastZ = 0;
+      }
+      return;
+    }
+    if (/^G92\b/.test(upper)) {
+      const xm = WORD_X_RE.exec(upper);
+      const ym = WORD_Y_RE.exec(upper);
+      const zm = WORD_Z_RE.exec(upper);
+      if (xm && Number.isFinite(Number(xm[1]))) {
+        this.motionState.lastX = Number(xm[1]);
+      }
+      if (ym && Number.isFinite(Number(ym[1]))) {
+        this.motionState.lastY = Number(ym[1]);
+      }
+      if (zm && Number.isFinite(Number(zm[1]))) {
+        this.motionState.lastZ = Number(zm[1]);
+      }
+      return;
+    }
+
+    if (MOVE_CMD_RE.test(upper)) {
+      const xm = WORD_X_RE.exec(upper);
+      const ym = WORD_Y_RE.exec(upper);
+      const zm = WORD_Z_RE.exec(upper);
+      const fm = WORD_F_RE.exec(upper);
+
+      if (xm) {
+        const val = Number(xm[1]);
+        if (Number.isFinite(val)) {
+          this.motionState.lastX = this.motionState.absolutePositioning
+            ? val
+            : (this.motionState.lastX ?? 0) + val;
+        }
+      }
+      if (ym) {
+        const val = Number(ym[1]);
+        if (Number.isFinite(val)) {
+          this.motionState.lastY = this.motionState.absolutePositioning
+            ? val
+            : (this.motionState.lastY ?? 0) + val;
+        }
+      }
+      if (zm) {
+        const val = Number(zm[1]);
+        if (Number.isFinite(val)) {
+          this.motionState.lastZ = this.motionState.absolutePositioning
+            ? val
+            : (this.motionState.lastZ ?? 0) + val;
+        }
+      }
+      if (fm) {
+        const val = Number(fm[1]);
+        if (Number.isFinite(val) && val > 0) {
+          this.motionState.lastFeedrate = val;
+        }
+      }
+    }
+  }
+
+  private applyTemperatures(partial: Partial<PrinterTemperatures>): void {
+    if (partial.nozzleCurrent !== undefined) {
+      this.temperatures.nozzleCurrent = partial.nozzleCurrent;
+    }
+    if (partial.nozzleTarget !== undefined) {
+      this.temperatures.nozzleTarget = partial.nozzleTarget;
+    }
+    if (partial.bedCurrent !== undefined) {
+      this.temperatures.bedCurrent = partial.bedCurrent;
+    }
+    if (partial.bedTarget !== undefined) {
+      this.temperatures.bedTarget = partial.bedTarget;
+    }
+  }
+
+  private resolveWaiters(waiters: DeferredWaiter[]): void {
+    for (const w of waiters.splice(0)) {
+      w.resolve();
+    }
+  }
+
+  private rejectWaiters(waiters: DeferredWaiter[], err: Error): void {
+    for (const w of waiters.splice(0)) {
+      w.reject(err);
+    }
+  }
+
+  private async cleanupLineSource(): Promise<void> {
+    const src = this.lineSource;
+    this.lineSource = null;
+    if (src) {
+      await src.close();
+    }
+  }
+
+  private async closeTransportQuietly(): Promise<void> {
+    if (this.bootWaitResolve) {
+      this.bootWaitResolve();
+    }
+    if (this.inFlight) {
+      this.abortInFlight(new Error("TRANSPORT_CLOSED"));
+    }
+    for (const unbind of this.unbindTransport.splice(0)) {
+      unbind();
+    }
+    const transport = this.transport;
+    this.transport = null;
+    if (transport) {
+      try {
+        await transport.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+  }
+
+  private emitStatus(immediate: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    const now = Date.now();
+    if (
+      !immediate &&
+      this.config.statusEmitThrottleMs > 0 &&
+      now - this.lastStatusEmitMs < this.config.statusEmitThrottleMs
+    ) {
+      return;
+    }
+    this.lastStatusEmitMs = now;
+    this.callbacks.onStatusChange?.(this.getSnapshot());
+  }
+}
+
+function createInitialMotionState(): SavedMotionState {
+  return {
+    absolutePositioning: true,
+    relativeExtrusion: false,
+    homedX: false,
+    homedY: false,
+    homedZ: false,
+    lastX: null,
+    lastY: null,
+    lastZ: null,
+    lastFeedrate: null,
+    zLiftApplied: 0,
+    retractedE: 0,
+    parkedXY: false,
+  };
+}
+
+function sanitizeReason(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.replace(/[\r\n]+/g, " ").slice(0, 160);
+  }
+  return fallback;
+}

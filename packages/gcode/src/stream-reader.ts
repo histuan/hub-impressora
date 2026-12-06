@@ -73,10 +73,20 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
 
     for (let i = 0; i < text.length; i++) {
       if (text.charCodeAt(i) === 10) {
-        const line = text.slice(lineStart, i);
+        const rawLine = text.slice(lineStart, i);
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.includes("\r")) {
+          isBinary = true;
+          carry = "";
+          break;
+        }
         processLine(line, metadataAcc, thumbnailAcc);
         lineStart = i + 1;
       }
+    }
+
+    if (isBinary) {
+      continue;
     }
 
     carry = text.slice(lineStart);
@@ -89,7 +99,11 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
   if (!isBinary) {
     const remainder = carry + decoder.end();
     if (remainder.length > 0) {
-      processLine(remainder, metadataAcc, thumbnailAcc);
+      if (remainder.includes("\r")) {
+        isBinary = true;
+      } else {
+        processLine(remainder, metadataAcc, thumbnailAcc);
+      }
     }
   }
 
@@ -105,11 +119,10 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
 }
 
 function processLine(
-  rawLine: string,
+  line: string,
   metadataAcc: MetadataAccumulator,
   thumbnailAcc: ThumbnailAccumulator,
 ): void {
-  const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
   thumbnailAcc.feedLine(line);
   metadataAcc.feedLine(line);
 }
