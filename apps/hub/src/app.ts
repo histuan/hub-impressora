@@ -72,20 +72,35 @@ export async function createHubApp(
   let printerService!: PrinterService;
   let printService!: PrintService;
 
-  const registry = new AdapterRegistry({
-    onStatusChange: (status) => {
-      eventBus.emit({ type: "printer.status", status });
+  const registry = new AdapterRegistry(
+    {
+      onStatusChange: (status) => {
+        eventBus.emit({ type: "printer.status", status });
+      },
+      onJobCompleted: (printerId, jobId) => {
+        printService.handleAdapterJobCompleted(printerId, jobId);
+      },
+      onJobFailed: (printerId, jobId, reason) => {
+        printService.handleAdapterJobFailed(printerId, jobId, reason);
+      },
+      onExternalPrintDetected: (printerId, filename) => {
+        printerService.handleExternalPrintDetected(printerId, filename);
+      },
     },
-    onJobCompleted: (printerId, jobId) => {
-      printService.handleAdapterJobCompleted(printerId, jobId);
+    {
+      serialDaemon: {
+        ...(config.serialDaemonIpcPath
+          ? { ipcPath: config.serialDaemonIpcPath }
+          : {}),
+        ...(config.serialDaemonUrl
+          ? { daemonUrl: config.serialDaemonUrl }
+          : {}),
+        ...(config.serialDaemonToken
+          ? { ipcToken: config.serialDaemonToken }
+          : {}),
+      },
     },
-    onJobFailed: (printerId, jobId, reason) => {
-      printService.handleAdapterJobFailed(printerId, jobId, reason);
-    },
-    onExternalPrintDetected: (printerId, filename) => {
-      printerService.handleExternalPrintDetected(printerId, filename);
-    },
-  });
+  );
 
   const authService = new AuthService(
     db,

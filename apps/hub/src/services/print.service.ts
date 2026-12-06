@@ -7,6 +7,7 @@ import {
   type PrintJob,
   type SessionUser,
 } from "@lapin/shared";
+import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
 import {
@@ -58,21 +59,59 @@ export class PrintService {
     for (const job of activeJobs) {
       const profile = this.printersRepo.findById(job.printerId);
       let adapterActive = false;
+      let reconciledOutcome: "completed" | "canceled" | "failed" | null = null;
 
-      if (profile && job.state !== "starting") {
+      if (profile) {
         try {
           const adapter = this.registry.getOrCreate(profile);
-          const status = await adapter.getStatus();
-          adapterActive =
-            status.state === "printing" ||
-            status.state === "heating" ||
-            status.state === "paused";
+          if (adapter instanceof MarlinIpcAdapter) {
+            const snap = await adapter.getReconciliationSnapshot();
+            if (snap.activeJobId === job.id) {
+              adapterActive = true;
+              if (job.state === "starting") {
+                this.jobsRepo.updateStateIfCurrent(
+                  job.id,
+                  "starting",
+                  "printing",
+                  { startedAt: new Date().toISOString() },
+                );
+              }
+            } else if (snap.lastTerminalJob?.jobId === job.id) {
+              reconciledOutcome = snap.lastTerminalJob.outcome;
+            }
+          } else if (job.state !== "starting") {
+            const status = await adapter.getStatus();
+            adapterActive =
+              status.state === "printing" ||
+              status.state === "heating" ||
+              status.state === "paused";
+          }
         } catch {
           adapterActive = false;
         }
       }
 
-      if (!adapterActive) {
+      if (reconciledOutcome !== null) {
+        const finishedAt = new Date().toISOString();
+        this.jobsRepo.updateState(job.id, reconciledOutcome, {
+          finishedAt,
+          ...(reconciledOutcome === "failed"
+            ? { errorCode: "ADAPTER_ERROR" }
+            : {}),
+        });
+        this.markBedOccupied(job.printerId);
+        this.auditRepo.record({
+          userId: null,
+          printerId: job.printerId,
+          action:
+            reconciledOutcome === "completed"
+              ? "print.completed"
+              : reconciledOutcome === "canceled"
+                ? "print.canceled"
+                : "print.failed",
+          details: { jobId: job.id, reason: "hub_restarted_reconciled" },
+        });
+      } else if (!adapterActive) {
         const finishedAt = new Date().toISOString();
         this.jobsRepo.updateState(job.id, "failed", {
           finishedAt,

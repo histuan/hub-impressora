@@ -1,0 +1,1004 @@
+import http, { type ClientRequest, type IncomingMessage } from "node:http";
+import net from "node:net";
+import {
+  AppError,
+  PrinterStatusSchema,
+  type AdapterStartPrintRequest,
+  type CameraSource,
+  type MarlinSerialConnectionConfig,
+  type PrinterAdapter,
+  type PrinterProfile,
+  type PrinterStatus,
+} from "@lapin/shared";
+import type { MockAdapterCallbacks } from "./mock.adapter.js";
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS = 20_000;
+const CANCEL_REQUEST_TIMEOUT_MS = 20_000;
+const DEFAULT_SSE_INACTIVITY_TIMEOUT_MS = 45_000;
+const MAX_IPC_RESPONSE_BYTES = 256 * 1024;
+const MAX_SSE_BUFFER_BYTES = 128 * 1024;
+const SSE_RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000] as const;
+const MAX_TRACKED_TERMINAL_JOBS = 32;
+
+export interface SerialDaemonClientConfig {
+  ipcPath?: string;
+  daemonUrl?: string;
+  ipcToken?: string;
+  requestTimeoutMs?: number;
+  cancelTimeoutMs?: number;
+  sseInactivityTimeoutMs?: number;
+}
+
+export type ResolvedIpcTarget =
+  | { kind: "unix"; socketPath: string; allowOperatorToken: boolean }
+  | {
+      kind: "tcp";
+      hostname: string;
+      port: number;
+      allowOperatorToken: boolean;
+    };
+
+export interface TerminalJobPayload {
+  jobId: string;
+  outcome: "completed" | "failed" | "canceled";
+  reason: string | null;
+  finishedAt: string;
+}
+
+export interface DaemonSnapshotPayload {
+  printerId: string;
+  activeJobId: string | null;
+  lastTerminalJob: TerminalJobPayload | null;
+  status: PrinterStatus;
+}
+
+interface DaemonStatusPayload {
+  ok?: boolean;
+  printers?: DaemonSnapshotPayload[];
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  if (lower === "localhost") {
+    return true;
+  }
+  const bare =
+    lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
+  if (bare === "::1" || bare === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (net.isIPv4(bare)) {
+    return bare.startsWith("127.");
+  }
+  return false;
+}
+
+function parseLoopbackHttpUrl(
+  rawUrl: string,
+  allowOperatorToken: boolean,
+): ResolvedIpcTarget {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new AppError("VALIDATION_ERROR", 400, {
+      reason: "invalid_serial_daemon_url",
+    });
+  }
+  if (
+    parsed.protocol !== "http:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !isLoopbackHostname(parsed.hostname)
+  ) {
+    throw new AppError("VALIDATION_ERROR", 400, {
+      reason: "serial_daemon_url_must_be_loopback_http",
+    });
+  }
+  const port = parsed.port !== "" ? Number.parseInt(parsed.port, 10) : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new AppError("VALIDATION_ERROR", 400, {
+      reason: "invalid_serial_daemon_port",
+    });
+  }
+  const rawHost =
+    parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+  // Pin "localhost" directly to 127.0.0.1 to prevent DNS/hosts rebinding.
+  const hostname =
+    rawHost.toLowerCase() === "localhost" ? "127.0.0.1" : rawHost;
+  return { kind: "tcp", hostname, port, allowOperatorToken };
+}
+
+/**
+ * Resolves the local IPC endpoint for lapin-serial-daemon.
+ * Precedence matches lapin-serial-daemon and keeps operator env authoritative:
+ *   1. Operator `LAPIN_SERIAL_IPC_PATH` (UNIX socket)
+ *   2. Operator `LAPIN_SERIAL_DAEMON_URL` (loopback HTTP)
+ *   3. Printer-level `connectionConfig.daemonUrl` (loopback HTTP ONLY, NEVER receives operator token)
+ *   4. Platform default (`ipc.sock` on POSIX, `127.0.0.1:3001` on Windows)
+ */
+export function resolveSerialIpcTarget(
+  connectionConfig: MarlinSerialConnectionConfig,
+  clientConfig: SerialDaemonClientConfig = {},
+): ResolvedIpcTarget {
+  // Always validate printer-supplied daemonUrl if present (reject SSRF early).
+  const validatedPrinterTarget = connectionConfig.daemonUrl
+    ? parseLoopbackHttpUrl(connectionConfig.daemonUrl, false)
+    : null;
+
+  if (clientConfig.ipcPath) {
+    return {
+      kind: "unix",
+      socketPath: clientConfig.ipcPath,
+      allowOperatorToken: true,
+    };
+  }
+
+  if (clientConfig.daemonUrl) {
+    return parseLoopbackHttpUrl(clientConfig.daemonUrl, true);
+  }
+
+  if (validatedPrinterTarget) {
+    return validatedPrinterTarget;
+  }
+
+  if (process.platform !== "win32") {
+    return {
+      kind: "unix",
+      socketPath: "/run/lapin-serial-daemon/ipc.sock",
+      allowOperatorToken: true,
+    };
+  }
+  return {
+    kind: "tcp",
+    hostname: "127.0.0.1",
+    port: 3001,
+    allowOperatorToken: true,
+  };
+}
+
+export class MarlinIpcAdapter implements PrinterAdapter {
+  public readonly printerId: string;
+  private readonly profile: PrinterProfile;
+  private readonly connectionConfig: MarlinSerialConnectionConfig;
+  private readonly clientConfig: SerialDaemonClientConfig;
+  private readonly callbacks: MockAdapterCallbacks;
+  private readonly target: ResolvedIpcTarget;
+
+  private lastStatus: PrinterStatus;
+  private knownActiveJobId: string | null = null;
+  private registered = false;
+  private ensurePromise: Promise<DaemonSnapshotPayload> | null = null;
+  private sseStarted = false;
+  private sseRequest: ClientRequest | null = null;
+  private sseResponse: IncomingMessage | null = null;
+  private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseInactivityTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseReconnectAttempt = 0;
+  private disposed = false;
+
+  private readonly emittedTerminalJobs = new Set<string>();
+  private readonly emittedTerminalOrder: string[] = [];
+
+  constructor(
+    profile: PrinterProfile,
+    callbacks: MockAdapterCallbacks = {},
+    clientConfig: SerialDaemonClientConfig = {},
+  ) {
+    if (profile.connectionConfig.type !== "marlin-serial") {
+      throw new AppError("VALIDATION_ERROR", 400, {
+        reason: "expected_marlin_serial_connection",
+      });
+    }
+    this.printerId = profile.id;
+    this.profile = profile;
+    this.connectionConfig = profile.connectionConfig;
+    this.clientConfig = clientConfig;
+    this.callbacks = callbacks;
+    this.target = resolveSerialIpcTarget(this.connectionConfig, clientConfig);
+    this.lastStatus = {
+      printerId: profile.id,
+      state: "offline",
+      temperatures: {
+        nozzleCurrent: 0,
+        nozzleTarget: 0,
+        bedCurrent: 0,
+        bedTarget: 0,
+      },
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getStatus(): Promise<PrinterStatus> {
+    this.assertNotDisposed();
+    const snapshot = await this.fetchCurrentSnapshot();
+    this.assertNotDisposed();
+    this.reconcileSnapshotJobState(snapshot);
+    this.ensureSseConnected();
+    this.updateCachedStatus(snapshot.status);
+    return {
+      ...this.lastStatus,
+      temperatures: { ...this.lastStatus.temperatures },
+    };
+  }
+
+  /**
+   * Returns full reconciliation state (`activeJobId`, `lastTerminalJob`, `status`)
+   * so `PrintService.reconcileInterruptedJobsOnStartup()` accurately handles prints that
+   * continued, completed, failed, or were canceled during a Hub restart.
+   */
+  async getReconciliationSnapshot(): Promise<DaemonSnapshotPayload> {
+    this.assertNotDisposed();
+    const snapshot = await this.fetchCurrentSnapshot();
+    this.assertNotDisposed();
+    this.ensureSseConnected();
+    this.updateCachedStatus(snapshot.status);
+    if (snapshot.activeJobId !== null) {
+      this.knownActiveJobId = snapshot.activeJobId;
+    }
+    return snapshot;
+  }
+
+  async startPrint(request: AdapterStartPrintRequest): Promise<void> {
+    this.assertNotDisposed();
+    await this.ensureRegisteredOnDaemon();
+    this.assertNotDisposed();
+    this.ensureSseConnected();
+
+    const body = await this.requestJson(
+      "POST",
+      `/v1/printers/${encodeURIComponent(this.printerId)}/print`,
+      {
+        jobId: request.jobId,
+        filename: request.filename,
+        filePath: request.filePath,
+        sha256: request.sha256,
+      },
+      this.clientConfig.requestTimeoutMs ?? DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS,
+    );
+    this.assertNotDisposed();
+
+    const snapshot = parseSnapshotEnvelope(body);
+    // Avoid reverting state if a fast SSE terminal event already resolved this job before HTTP returned.
+    if (!this.emittedTerminalJobs.has(request.jobId)) {
+      this.knownActiveJobId = request.jobId;
+      this.reconcileSnapshotJobState(snapshot);
+      this.updateCachedStatus(snapshot.status);
+      this.callbacks.onStatusChange?.(this.lastStatus);
+    }
+  }
+
+  async pause(): Promise<void> {
+    this.assertNotDisposed();
+    await this.ensureRegisteredOnDaemon();
+    this.assertNotDisposed();
+    const body = await this.requestJson(
+      "POST",
+      `/v1/printers/${encodeURIComponent(this.printerId)}/pause`,
+      undefined,
+      this.clientConfig.cancelTimeoutMs ?? CANCEL_REQUEST_TIMEOUT_MS,
+    );
+    this.assertNotDisposed();
+    const snapshot = parseSnapshotEnvelope(body);
+    this.updateCachedStatus(snapshot.status);
+    this.callbacks.onStatusChange?.(this.lastStatus);
+  }
+
+  async resume(): Promise<void> {
+    this.assertNotDisposed();
+    await this.ensureRegisteredOnDaemon();
+    this.assertNotDisposed();
+    const body = await this.requestJson(
+      "POST",
+      `/v1/printers/${encodeURIComponent(this.printerId)}/resume`,
+      undefined,
+      this.clientConfig.cancelTimeoutMs ?? CANCEL_REQUEST_TIMEOUT_MS,
+    );
+    this.assertNotDisposed();
+    const snapshot = parseSnapshotEnvelope(body);
+    this.updateCachedStatus(snapshot.status);
+    this.callbacks.onStatusChange?.(this.lastStatus);
+  }
+
+  async cancel(): Promise<void> {
+    this.assertNotDisposed();
+    await this.ensureRegisteredOnDaemon();
+    this.assertNotDisposed();
+    const body = await this.requestJson(
+      "POST",
+      `/v1/printers/${encodeURIComponent(this.printerId)}/cancel`,
+      undefined,
+      this.clientConfig.cancelTimeoutMs ?? CANCEL_REQUEST_TIMEOUT_MS,
+    );
+    this.assertNotDisposed();
+    const snapshot = parseSnapshotEnvelope(body);
+    this.knownActiveJobId = null;
+    this.updateCachedStatus(snapshot.status);
+    this.callbacks.onStatusChange?.(this.lastStatus);
+  }
+
+  /**
+   * Explicitly releases the printer's devicePath on lapin-serial-daemon.
+   * Called ONLY on admin printer deletion or adapter-type switch, NEVER on Hub shutdown/dispose.
+   */
+  async unregisterFromDaemon(): Promise<void> {
+    try {
+      await this.requestJson(
+        "DELETE",
+        `/v1/printers/${encodeURIComponent(this.printerId)}`,
+        undefined,
+        this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+      this.registered = false;
+    } catch (err) {
+      if (
+        err instanceof AppError &&
+        (err.code === "SERIAL_DAEMON_UNAVAILABLE" || err.statusCode === 404)
+      ) {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async getCameraSource(): Promise<CameraSource | null> {
+    if (!this.profile.cameraUrl) {
+      return null;
+    }
+    return {
+      streamUrl: this.profile.cameraUrl,
+      snapshotUrl: this.profile.cameraUrl,
+    };
+  }
+
+  /**
+   * Tears down Hub-side SSE and timers ONLY.
+   * NEVER cancels or deletes the printer on lapin-serial-daemon so Hub restarts
+   * preserve active USB prints uninterrupted (AGENTS.md Rule 3).
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.sseStarted = false;
+    this.clearSseTimers();
+    if (this.sseResponse) {
+      this.sseResponse.destroy();
+      this.sseResponse = null;
+    }
+    if (this.sseRequest) {
+      this.sseRequest.destroy();
+      this.sseRequest = null;
+    }
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new AppError("ADAPTER_ERROR", 500, { reason: "adapter_disposed" });
+    }
+  }
+
+  /**
+   * Uses lightweight `GET /v1/printers/:id/status` once registered;
+   * automatically falls back to `POST /ensure` on initial connect or after daemon restart (404).
+   */
+  private async fetchCurrentSnapshot(): Promise<DaemonSnapshotPayload> {
+    if (this.registered) {
+      try {
+        const body = await this.requestJson(
+          "GET",
+          `/v1/printers/${encodeURIComponent(this.printerId)}/status`,
+          undefined,
+          this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+        );
+        return parseSnapshotEnvelope(body);
+      } catch (err) {
+        if (err instanceof AppError && err.statusCode === 404) {
+          this.registered = false;
+        } else {
+          throw err;
+        }
+      }
+    }
+    return this.ensureRegisteredOnDaemon();
+  }
+
+  private async ensureRegisteredOnDaemon(): Promise<DaemonSnapshotPayload> {
+    if (this.ensurePromise) {
+      return this.ensurePromise;
+    }
+    this.ensurePromise = this.requestJson(
+      "POST",
+      `/v1/printers/${encodeURIComponent(this.printerId)}/ensure`,
+      {
+        devicePath: this.connectionConfig.devicePath,
+        baudRate: this.connectionConfig.baudRate,
+        limits: {
+          bedX: this.profile.bedX,
+          bedY: this.profile.bedY,
+          bedZ: this.profile.bedZ,
+        },
+      },
+      this.clientConfig.requestTimeoutMs ?? DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS,
+    )
+      .then((body) => {
+        this.registered = true;
+        return parseSnapshotEnvelope(body);
+      })
+      .finally(() => {
+        this.ensurePromise = null;
+      });
+    return this.ensurePromise;
+  }
+
+  private buildRequestOptions(
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+  ): http.RequestOptions {
+    const finalHeaders: Record<string, string> = { ...headers };
+    if (this.target.allowOperatorToken && this.clientConfig.ipcToken) {
+      finalHeaders["x-lapin-ipc-token"] = this.clientConfig.ipcToken;
+    }
+    if (this.target.kind === "unix") {
+      return {
+        socketPath: this.target.socketPath,
+        path,
+        method,
+        headers: finalHeaders,
+      };
+    }
+    return {
+      hostname: this.target.hostname,
+      port: this.target.port,
+      path,
+      method,
+      headers: finalHeaders,
+    };
+  }
+
+  private requestJson(
+    method: string,
+    path: string,
+    payload: unknown,
+    timeoutMs: number,
+  ): Promise<unknown> {
+    const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
+    const headers: Record<string, string> = {
+      accept: "application/json",
+    };
+    if (bodyStr !== undefined) {
+      headers["content-type"] = "application/json";
+      headers["content-length"] = String(Buffer.byteLength(bodyStr, "utf8"));
+    }
+
+    const reqOptions = this.buildRequestOptions(method, path, headers);
+
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      const done = (err: unknown, result?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(result);
+      };
+
+      const req = http.request(reqOptions, (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_IPC_RESPONSE_BYTES) {
+            res.destroy();
+            done(
+              new AppError("ADAPTER_ERROR", 502, {
+                reason: "ipc_response_too_large",
+              }),
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        res.on("end", () => {
+          const statusCode = res.statusCode ?? 502;
+          const text = Buffer.concat(chunks).toString("utf8");
+          let parsed: unknown = null;
+          if (text.length > 0) {
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              done(
+                new AppError("ADAPTER_ERROR", 502, {
+                  reason: "ipc_invalid_json",
+                }),
+              );
+              return;
+            }
+          }
+
+          if (statusCode >= 200 && statusCode < 300) {
+            done(null, parsed);
+            return;
+          }
+
+          done(mapIpcHttpError(statusCode, parsed));
+        });
+
+        res.on("error", () => {
+          done(new AppError("SERIAL_DAEMON_UNAVAILABLE", 503));
+        });
+      });
+
+      const timer = setTimeout(() => {
+        req.destroy();
+        done(
+          new AppError("SERIAL_DAEMON_UNAVAILABLE", 503, {
+            reason: "ipc_timeout",
+          }),
+        );
+      }, timeoutMs);
+
+      req.on("error", () => {
+        done(new AppError("SERIAL_DAEMON_UNAVAILABLE", 503));
+      });
+
+      if (bodyStr !== undefined) {
+        req.write(bodyStr, "utf8");
+      }
+      req.end();
+    });
+  }
+
+  private ensureSseConnected(): void {
+    if (this.disposed || this.sseStarted) {
+      return;
+    }
+    this.sseStarted = true;
+    this.connectSse();
+  }
+
+  private connectSse(): void {
+    if (this.disposed) {
+      return;
+    }
+
+    const reqOptions = this.buildRequestOptions("GET", "/v1/events", {
+      accept: "text/event-stream",
+    });
+
+    let disconnected = false;
+    const handleDisconnected = () => {
+      if (disconnected) return;
+      disconnected = true;
+      this.clearSseInactivityTimer();
+      this.registered = false;
+      this.sseResponse = null;
+      this.sseRequest = null;
+      this.scheduleSseReconnect();
+    };
+
+    const req = http.request(reqOptions, (res) => {
+      if (this.disposed) {
+        res.destroy();
+        return;
+      }
+      if ((res.statusCode ?? 500) !== 200) {
+        res.resume();
+        res.destroy();
+        handleDisconnected();
+        return;
+      }
+
+      this.sseReconnectAttempt = 0;
+      this.sseResponse = res;
+      this.resetSseInactivityTimer(res);
+      let buffer = "";
+
+      res.on("data", (chunk: Buffer) => {
+        if (this.disposed) return;
+        this.resetSseInactivityTimer(res);
+        buffer += chunk.toString("utf8").replace(/\r\n/g, "\n");
+        if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+          buffer = "";
+          res.destroy();
+          handleDisconnected();
+          return;
+        }
+
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const rawEvent = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          this.handleSseFrame(rawEvent);
+          boundary = buffer.indexOf("\n\n");
+        }
+      });
+
+      res.on("end", handleDisconnected);
+      res.on("close", handleDisconnected);
+      res.on("error", handleDisconnected);
+    });
+
+    this.sseRequest = req;
+    req.on("error", handleDisconnected);
+    req.on("close", () => {
+      if (!this.sseResponse) {
+        handleDisconnected();
+      }
+    });
+    // Guard against a wedged daemon accepting TCP without ever sending HTTP response headers.
+    this.armSsePreHeadersTimeout(req);
+    req.end();
+  }
+
+  private armSsePreHeadersTimeout(req: ClientRequest): void {
+    this.clearSseInactivityTimer();
+    const timeoutMs =
+      this.clientConfig.sseInactivityTimeoutMs ??
+      DEFAULT_SSE_INACTIVITY_TIMEOUT_MS;
+    if (timeoutMs <= 0) return;
+    this.sseInactivityTimer = setTimeout(() => {
+      this.sseInactivityTimer = null;
+      if (!this.disposed && this.sseRequest === req && !this.sseResponse) {
+        req.destroy();
+      }
+    }, timeoutMs);
+    this.sseInactivityTimer.unref();
+  }
+
+  private resetSseInactivityTimer(res: IncomingMessage): void {
+    this.clearSseInactivityTimer();
+    const timeoutMs =
+      this.clientConfig.sseInactivityTimeoutMs ??
+      DEFAULT_SSE_INACTIVITY_TIMEOUT_MS;
+    if (timeoutMs <= 0) return;
+    this.sseInactivityTimer = setTimeout(() => {
+      this.sseInactivityTimer = null;
+      if (!this.disposed && this.sseResponse === res) {
+        res.destroy();
+      }
+    }, timeoutMs);
+    this.sseInactivityTimer.unref();
+  }
+
+  private clearSseInactivityTimer(): void {
+    if (this.sseInactivityTimer) {
+      clearTimeout(this.sseInactivityTimer);
+      this.sseInactivityTimer = null;
+    }
+  }
+
+  private clearSseTimers(): void {
+    this.clearSseInactivityTimer();
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+  }
+
+  private scheduleSseReconnect(): void {
+    if (this.disposed || this.sseReconnectTimer) {
+      return;
+    }
+    const idx = Math.min(
+      this.sseReconnectAttempt,
+      SSE_RECONNECT_DELAYS_MS.length - 1,
+    );
+    const delayMs = SSE_RECONNECT_DELAYS_MS[idx]!;
+    this.sseReconnectAttempt += 1;
+
+    this.sseReconnectTimer = setTimeout(() => {
+      this.sseReconnectTimer = null;
+      if (this.disposed) return;
+      void this.ensureRegisteredOnDaemon()
+        .then((snapshot) => {
+          if (this.disposed) return;
+          this.reconcileSnapshotJobState(snapshot);
+          this.updateCachedStatus(snapshot.status);
+          this.callbacks.onStatusChange?.(this.lastStatus);
+        })
+        .catch(() => {
+          // Daemon still unavailable; connectSse will retry with backoff.
+        })
+        .finally(() => {
+          if (!this.disposed) {
+            this.connectSse();
+          }
+        });
+    }, delayMs);
+    this.sseReconnectTimer.unref();
+  }
+
+  private handleSseFrame(rawFrame: string): void {
+    const lines = rawFrame.split("\n");
+    let eventName = "";
+    const dataLines: string[] = [];
+
+    for (const line of lines) {
+      if (line.startsWith(":") || line.length === 0) {
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+
+    if (dataLines.length === 0) {
+      return;
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+
+    if (eventName === "daemon.snapshot") {
+      const data = payload as DaemonStatusPayload;
+      const match = data.printers?.find((p) => p.printerId === this.printerId);
+      if (match) {
+        this.registered = true;
+        const parsed = PrinterStatusSchema.safeParse(match.status);
+        if (parsed.success) {
+          this.updateCachedStatus(parsed.data);
+          this.callbacks.onStatusChange?.(this.lastStatus);
+        }
+        this.reconcileSnapshotJobState({
+          printerId: match.printerId,
+          activeJobId:
+            typeof match.activeJobId === "string" ? match.activeJobId : null,
+          lastTerminalJob: parseTerminalJob(
+            (match as unknown as Record<string, unknown>)["lastTerminalJob"],
+          ),
+          status: parsed.success ? parsed.data : this.lastStatus,
+        });
+      } else {
+        // Daemon restarted without this printer registered yet -> re-register and reconcile lost job!
+        this.registered = false;
+        void this.ensureRegisteredOnDaemon()
+          .then((snapshot) => {
+            if (this.disposed) return;
+            this.reconcileSnapshotJobState(snapshot);
+            this.updateCachedStatus(snapshot.status);
+            this.callbacks.onStatusChange?.(this.lastStatus);
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+
+    const record = payload as Record<string, unknown>;
+    if (eventName === "printer.status") {
+      const snapshot = record["snapshot"] as Record<string, unknown> | undefined;
+      if (!snapshot || snapshot["printerId"] !== this.printerId) {
+        return;
+      }
+      const parsed = PrinterStatusSchema.safeParse(snapshot["status"]);
+      if (parsed.success) {
+        this.updateCachedStatus(parsed.data);
+        this.callbacks.onStatusChange?.(this.lastStatus);
+      }
+      return;
+    }
+
+    if (eventName === "job.completed") {
+      if (
+        record["printerId"] === this.printerId &&
+        typeof record["jobId"] === "string"
+      ) {
+        if (this.knownActiveJobId === record["jobId"]) {
+          this.knownActiveJobId = null;
+        }
+        if (this.markTerminalJobOnce(record["jobId"])) {
+          this.callbacks.onJobCompleted?.(this.printerId, record["jobId"]);
+        }
+      }
+      return;
+    }
+
+    if (eventName === "job.failed") {
+      if (
+        record["printerId"] === this.printerId &&
+        typeof record["jobId"] === "string"
+      ) {
+        if (this.knownActiveJobId === record["jobId"]) {
+          this.knownActiveJobId = null;
+        }
+        if (this.markTerminalJobOnce(record["jobId"])) {
+          const reason =
+            typeof record["reason"] === "string"
+              ? record["reason"].slice(0, 160)
+              : "serial_print_failed";
+          this.callbacks.onJobFailed?.(this.printerId, record["jobId"], reason);
+        }
+      }
+      return;
+    }
+
+    if (eventName === "job.canceled") {
+      if (
+        record["printerId"] === this.printerId &&
+        typeof record["jobId"] === "string"
+      ) {
+        if (this.knownActiveJobId === record["jobId"]) {
+          this.knownActiveJobId = null;
+        }
+        this.markTerminalJobOnce(record["jobId"]);
+      }
+    }
+  }
+
+  private reconcileSnapshotJobState(snapshot: DaemonSnapshotPayload): void {
+    if (this.disposed) {
+      return;
+    }
+    if (snapshot.activeJobId !== null) {
+      this.knownActiveJobId = snapshot.activeJobId;
+      return;
+    }
+    if (this.knownActiveJobId === null) {
+      return;
+    }
+
+    const trackedJobId = this.knownActiveJobId;
+    this.knownActiveJobId = null;
+
+    const terminal = snapshot.lastTerminalJob;
+    if (terminal && terminal.jobId === trackedJobId) {
+      if (this.markTerminalJobOnce(terminal.jobId)) {
+        if (terminal.outcome === "completed") {
+          this.callbacks.onJobCompleted?.(this.printerId, terminal.jobId);
+        } else if (terminal.outcome === "failed") {
+          this.callbacks.onJobFailed?.(
+            this.printerId,
+            terminal.jobId,
+            terminal.reason ?? "serial_print_failed",
+          );
+        }
+      }
+      return;
+    }
+
+    // Daemon restarted/crashed mid-print and no longer has this active job or terminal outcome.
+    if (this.markTerminalJobOnce(trackedJobId)) {
+      this.callbacks.onJobFailed?.(
+        this.printerId,
+        trackedJobId,
+        "serial_daemon_job_lost",
+      );
+    }
+  }
+
+  private markTerminalJobOnce(jobId: string): boolean {
+    if (this.emittedTerminalJobs.has(jobId)) {
+      return false;
+    }
+    this.emittedTerminalJobs.add(jobId);
+    this.emittedTerminalOrder.push(jobId);
+    while (this.emittedTerminalOrder.length > MAX_TRACKED_TERMINAL_JOBS) {
+      const oldest = this.emittedTerminalOrder.shift();
+      if (oldest) {
+        this.emittedTerminalJobs.delete(oldest);
+      }
+    }
+    return true;
+  }
+
+  private updateCachedStatus(status: PrinterStatus): void {
+    this.lastStatus = {
+      ...status,
+      temperatures: { ...status.temperatures },
+    };
+  }
+}
+
+function parseSnapshotEnvelope(body: unknown): DaemonSnapshotPayload {
+  if (!body || typeof body !== "object") {
+    throw new AppError("ADAPTER_ERROR", 502, {
+      reason: "invalid_daemon_response",
+    });
+  }
+  const snapshot = (body as Record<string, unknown>)["snapshot"];
+  if (!snapshot || typeof snapshot !== "object") {
+    throw new AppError("ADAPTER_ERROR", 502, {
+      reason: "missing_daemon_snapshot",
+    });
+  }
+  const snapRecord = snapshot as Record<string, unknown>;
+  const parsedStatus = PrinterStatusSchema.safeParse(snapRecord["status"]);
+  if (typeof snapRecord["printerId"] !== "string" || !parsedStatus.success) {
+    throw new AppError("ADAPTER_ERROR", 502, {
+      reason: "invalid_daemon_status",
+    });
+  }
+  return {
+    printerId: snapRecord["printerId"],
+    activeJobId:
+      typeof snapRecord["activeJobId"] === "string"
+        ? snapRecord["activeJobId"]
+        : null,
+    lastTerminalJob: parseTerminalJob(snapRecord["lastTerminalJob"]),
+    status: parsedStatus.data,
+  };
+}
+
+function parseTerminalJob(raw: unknown): TerminalJobPayload | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const outcome = rec["outcome"];
+  if (
+    typeof rec["jobId"] !== "string" ||
+    (outcome !== "completed" &&
+      outcome !== "failed" &&
+      outcome !== "canceled") ||
+    typeof rec["finishedAt"] !== "string"
+  ) {
+    return null;
+  }
+  return {
+    jobId: rec["jobId"],
+    outcome,
+    reason:
+      typeof rec["reason"] === "string" ? rec["reason"].slice(0, 160) : null,
+    finishedAt: rec["finishedAt"],
+  };
+}
+
+function mapIpcHttpError(statusCode: number, body: unknown): AppError {
+  const errCode =
+    body &&
+    typeof body === "object" &&
+    typeof (body as Record<string, unknown>)["error"] === "string"
+      ? ((body as Record<string, unknown>)["error"] as string)
+      : "";
+
+  if (statusCode === 401 || statusCode === 403) {
+    return new AppError("SERIAL_DAEMON_UNAVAILABLE", 503, {
+      reason: "ipc_auth_failed",
+    });
+  }
+  if (statusCode === 404) {
+    return new AppError("PRINTER_NOT_FOUND", 404, {
+      reason: errCode || "printer_not_registered",
+    });
+  }
+  if (statusCode === 409) {
+    return new AppError("PRINTER_BUSY", 409, {
+      reason: errCode || "printer_busy",
+    });
+  }
+  if (statusCode === 503 && errCode === "PRINTER_OFFLINE") {
+    return new AppError("PRINTER_OFFLINE", 503);
+  }
+  if (statusCode === 503 && errCode === "DAEMON_SHUTTING_DOWN") {
+    return new AppError("SERIAL_DAEMON_UNAVAILABLE", 503, {
+      reason: "daemon_shutting_down",
+    });
+  }
+  if (statusCode === 400) {
+    return new AppError("VALIDATION_ERROR", 400, {
+      reason: errCode || "invalid_serial_request",
+    });
+  }
+  return new AppError("ADAPTER_ERROR", 502, {
+    reason: errCode || "serial_daemon_error",
+  });
+}

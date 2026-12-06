@@ -25,6 +25,9 @@ export const HubConfigSchema = z.object({
   bootstrapAdminPassword: z.string().min(8).max(128).optional(),
   bootstrapAdminDisplayName: z.string().trim().min(1).max(80).default("Administrador LAPIN"),
   webDistDir: z.string().min(1).optional(),
+  serialDaemonIpcPath: z.string().trim().min(1).optional(),
+  serialDaemonUrl: z.string().trim().min(1).optional(),
+  serialDaemonToken: z.string().min(1).optional(),
 });
 
 export type HubConfig = z.infer<typeof HubConfigSchema>;
@@ -50,5 +53,8 @@ export function loadHubConfig(
     bootstrapAdminPassword: env["LAPIN_ADMIN_PASSWORD"] || undefined,
     bootstrapAdminDisplayName: env["LAPIN_ADMIN_DISPLAY_NAME"] || undefined,
     webDistDir: env["LAPIN_WEB_DIST_DIR"] || undefined,
+    serialDaemonIpcPath: env["LAPIN_SERIAL_IPC_PATH"] || undefined,
+    serialDaemonUrl: env["LAPIN_SERIAL_DAEMON_URL"] || undefined,
+    serialDaemonToken: env["LAPIN_SERIAL_IPC_TOKEN"] || undefined,
   });
 }
