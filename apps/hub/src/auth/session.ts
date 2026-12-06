@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { AppError, type SessionUser } from "@lapam/shared";
+import type { HubConfig } from "../config.js";
 import type { SessionsRepository } from "../db/sessions.repo.js";
 
 export const SESSION_COOKIE_NAME = "lapam_session";
@@ -9,6 +10,7 @@ declare module "fastify" {
   interface FastifyRequest {
     sessionUser?: SessionUser;
     sessionTokenHash?: string;
+    sessionExpiresAt?: string;
   }
 }
 
@@ -18,6 +20,13 @@ export function generateSessionToken(): string {
 
 export function hashSessionToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+export function isSecureCookieContext(
+  request: FastifyRequest,
+  config: HubConfig,
+): boolean {
+  return config.cookieSecure || request.protocol === "https";
 }
 
 export function setSessionCookie(
@@ -46,31 +55,48 @@ export function clearSessionCookie(reply: FastifyReply, secure: boolean): void {
 export function resolveSessionFromRequest(
   request: FastifyRequest,
   sessionsRepo: SessionsRepository,
-): { user: SessionUser; tokenHash: string } | null {
+): { user: SessionUser; tokenHash: string; expiresAt: string } | null {
   const token = request.cookies[SESSION_COOKIE_NAME];
   if (!token || token.length < 32) {
     return null;
   }
   const tokenHash = hashSessionToken(token);
-  const user = sessionsRepo.findValidUser(tokenHash, new Date().toISOString());
-  if (!user) {
+  const found = sessionsRepo.findValidSession(
+    tokenHash,
+    new Date().toISOString(),
+  );
+  if (!found) {
     return null;
   }
-  return { user, tokenHash };
+  return { user: found.user, tokenHash, expiresAt: found.expiresAt };
 }
 
-export function createAuthHooks(sessionsRepo: SessionsRepository) {
-  async function requireAuth(request: FastifyRequest): Promise<void> {
+export function createAuthHooks(
+  sessionsRepo: SessionsRepository,
+  config: HubConfig,
+) {
+  async function requireAuth(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<void> {
     const resolved = resolveSessionFromRequest(request, sessionsRepo);
     if (!resolved) {
+      // Clear stale/revoked session cookie if the browser sent one
+      if (request.cookies[SESSION_COOKIE_NAME]) {
+        clearSessionCookie(reply, isSecureCookieContext(request, config));
+      }
       throw new AppError("UNAUTHORIZED", 401);
     }
     request.sessionUser = resolved.user;
     request.sessionTokenHash = resolved.tokenHash;
+    request.sessionExpiresAt = resolved.expiresAt;
   }
 
-  async function requireAdmin(request: FastifyRequest): Promise<void> {
-    await requireAuth(request);
+  async function requireAdmin(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<void> {
+    await requireAuth(request, reply);
     if (request.sessionUser?.role !== "admin") {
       throw new AppError("FORBIDDEN", 403);
     }

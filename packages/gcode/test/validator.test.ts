@@ -294,4 +294,182 @@ describe("@lapam/gcode validator", () => {
     assert.equal(a3.metadata.bounds.maxX, 230);
     assert.equal(validateGcodeForPrinter(a3, ENDER3_V2_PROFILE).ok, false);
   });
+
+  it("does not corrupt X/Y/Z offsets on real slicer G92 E0 extruder resets", async () => {
+    const withG92E0 = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G90",
+      "G1 X150 Y150 Z0.2 E1.0",
+      "G92 E0",
+      "G1 X150 Y150 Z0.4 E1.0",
+      "G92 E0",
+      "G1 X150 Y150 Z0.6 E1.0",
+      "M104 S0",
+      "M140 S0",
+      "M84",
+      "",
+    ].join("\n");
+
+    const analysis = await analyzeGcodeStream(Readable.from([withG92E0]));
+    assert.equal(analysis.metadata.bounds.maxX, 150);
+    assert.equal(analysis.metadata.bounds.maxY, 150);
+    assert.equal(analysis.metadata.bounds.maxZ, 0.6);
+    const result = validateGcodeForPrinter(analysis, ENDER3_V2_PROFILE);
+    assert.equal(result.ok, true);
+  });
+
+  it("blocks M109 S0 R450, parenthesized comment bypasses, CX_PRINT_START overheat, dangerous commands, and split-chunk binary magic", async () => {
+    const tempBypass = [
+      "; printer_model = Creality Ender-3 V2",
+      "M109 S0 R450",
+      "M190 S0 R180",
+      "G90",
+      "G1 X50 Y50 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aTemp = await analyzeGcodeStream(Readable.from([tempBypass]));
+    const rTemp = validateGcodeForPrinter(aTemp, ENDER3_V2_PROFILE);
+    assert.equal(rTemp.ok, false);
+    assert.equal(aTemp.metadata.maxNozzleTemp, 450);
+    assert.equal(aTemp.metadata.maxBedTemp, 180);
+    assert.equal(
+      rTemp.errors.filter((e) => e.code === "GCODE_TEMP_EXCEEDED").length,
+      2,
+    );
+
+    const parenBypass = [
+      "; printer_model = Creality Ender-3 V2",
+      "(init) M104 S450",
+      "(move) G1 X999 Y999 Z0.2",
+      "M140 (S0) S150",
+      "M84",
+      "",
+    ].join("\n");
+    const aParen = await analyzeGcodeStream(Readable.from([parenBypass]));
+    const rParen = validateGcodeForPrinter(aParen, ENDER3_V2_PROFILE);
+    assert.equal(rParen.ok, false);
+    assert.ok(rParen.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+    assert.ok(rParen.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    const cxStartOverheat = [
+      "; printer_model = Creality K1 Max",
+      "CX_PRINT_START EXTRUDER=360 BED=130",
+      "G1 X50 Y50 Z0.2",
+      "CX_PRINT_END",
+      "",
+    ].join("\n");
+    const aCx = await analyzeGcodeStream(Readable.from([cxStartOverheat]));
+    const rCx = validateGcodeForPrinter(aCx, K1_MAX_PROFILE);
+    assert.equal(rCx.ok, false);
+    assert.equal(
+      rCx.errors.filter((e) => e.code === "GCODE_TEMP_EXCEEDED").length,
+      2,
+    );
+
+    const dangerousGcode = [
+      "; printer_model = Creality Ender-3 V2",
+      "G20",
+      "M211 S0",
+      "M500",
+      "SDCARD_PRINT_FILE FILENAME=evil.gcode",
+      "SET_GCODE_OFFSET X=500",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aDanger = await analyzeGcodeStream(Readable.from([dangerousGcode]));
+    const rDanger = validateGcodeForPrinter(aDanger, ENDER3_V2_PROFILE);
+    assert.equal(rDanger.ok, false);
+    const dangerCodes = rDanger.errors
+      .filter((e) => e.code === "GCODE_DANGEROUS_COMMAND")
+      .map((e) => e.params?.["command"]);
+    assert.ok(dangerCodes.includes("G20"));
+    assert.ok(dangerCodes.includes("M211"));
+    assert.ok(dangerCodes.includes("M500"));
+    assert.ok(dangerCodes.includes("SDCARD_PRINT_FILE"));
+    assert.ok(dangerCodes.includes("SET_GCODE_OFFSET"));
+
+    // Split 1-byte chunks for ZIP/3MF magic header must still be flagged as binary
+    const splitZipStream = Readable.from([
+      Buffer.from([0x50]),
+      Buffer.from([0x4b]),
+      Buffer.from([0x03]),
+      Buffer.from([0x04]),
+      Buffer.from("rest-of-zip"),
+    ]);
+    const aSplitBin = await analyzeGcodeStream(splitZipStream);
+    assert.equal(aSplitBin.isBinary, true);
+    assert.equal(validateGcodeForPrinter(aSplitBin, K1_MAX_PROFILE).ok, false);
+  });
+
+  it("blocks spaced command digits, unbalanced/Klipper-dual paren smuggling, and M112/M303/PID_CALIBRATE/EMERGENCY_STOP", async () => {
+    const spacedCmd = [
+      "; printer_model = Creality Ender-3 V2",
+      "M 104 S450",
+      "G 1 X500 Y500 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aSpaced = await analyzeGcodeStream(Readable.from([spacedCmd]));
+    const rSpaced = validateGcodeForPrinter(aSpaced, ENDER3_V2_PROFILE);
+    assert.equal(rSpaced.ok, false);
+    assert.ok(rSpaced.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+    assert.ok(rSpaced.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    const unbalancedParen = [
+      "; printer_model = Creality Ender-3 V2",
+      "M104 S200 ( S450",
+      "G1 X10 (X500",
+      "M84",
+      "",
+    ].join("\n");
+    const aUnbal = await analyzeGcodeStream(Readable.from([unbalancedParen]));
+    const rUnbal = validateGcodeForPrinter(aUnbal, ENDER3_V2_PROFILE);
+    assert.equal(rUnbal.ok, false);
+    assert.ok(
+      rUnbal.errors.some(
+        (e) =>
+          e.code === "GCODE_DANGEROUS_COMMAND" &&
+          e.params?.["command"] === "UNBALANCED_PAREN",
+      ),
+    );
+    assert.ok(rUnbal.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+    assert.ok(rUnbal.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    const klipperDualParen = [
+      "; printer_model = Creality K1 Max",
+      "M104 S200 (S450)",
+      "G1 X10 Y10 (X500) Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aDual = await analyzeGcodeStream(Readable.from([klipperDualParen]));
+    const rDual = validateGcodeForPrinter(aDual, K1_MAX_PROFILE);
+    assert.equal(rDual.ok, false);
+    assert.ok(rDual.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+    assert.ok(rDual.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    const extraDanger = [
+      "; printer_model = Creality K1 Max",
+      "M112",
+      "M303 E0 S450",
+      "PID_CALIBRATE HEATER=extruder TARGET=450",
+      "EMERGENCY_STOP",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aExtra = await analyzeGcodeStream(Readable.from([extraDanger]));
+    const rExtra = validateGcodeForPrinter(aExtra, K1_MAX_PROFILE);
+    assert.equal(rExtra.ok, false);
+    const cmds = rExtra.errors
+      .filter((e) => e.code === "GCODE_DANGEROUS_COMMAND")
+      .map((e) => e.params?.["command"]);
+    assert.ok(cmds.includes("M112"));
+    assert.ok(cmds.includes("M303"));
+    assert.ok(cmds.includes("PID_CALIBRATE"));
+    assert.ok(cmds.includes("EMERGENCY_STOP"));
+  });
 });

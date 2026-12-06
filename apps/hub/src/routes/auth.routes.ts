@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   CreateUserInputSchema,
   LoginInputSchema,
@@ -6,6 +6,7 @@ import {
 } from "@lapam/shared";
 import {
   clearSessionCookie,
+  isSecureCookieContext,
   setSessionCookie,
 } from "../auth/session.js";
 import type { HubConfig } from "../config.js";
@@ -14,8 +15,8 @@ import type { AuthService } from "../services/auth.service.js";
 export interface AuthRoutesDeps {
   authService: AuthService;
   config: HubConfig;
-  requireAuth: (request: FastifyRequest) => Promise<void>;
-  requireAdmin: (request: FastifyRequest) => Promise<void>;
+  requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  requireAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
 export async function registerAuthRoutes(
@@ -37,7 +38,7 @@ export async function registerAuthRoutes(
       const { user, token, maxAgeSec } = await deps.authService.login(input);
       setSessionCookie(reply, token, {
         maxAgeSec,
-        secure: deps.config.cookieSecure,
+        secure: isSecureCookieContext(request, deps.config),
       });
       return { user };
     },
@@ -51,7 +52,7 @@ export async function registerAuthRoutes(
         request.sessionTokenHash,
         request.sessionUser?.id,
       );
-      clearSessionCookie(reply, deps.config.cookieSecure);
+      clearSessionCookie(reply, isSecureCookieContext(request, deps.config));
       return { ok: true };
     },
   );

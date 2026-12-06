@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   ConfirmBedInputSchema,
   CreatePrinterInputSchema,
@@ -10,8 +10,8 @@ import type { PrinterService } from "../services/printer.service.js";
 export interface PrinterRoutesDeps {
   printerService: PrinterService;
   printService: PrintService;
-  requireAuth: (request: FastifyRequest) => Promise<void>;
-  requireAdmin: (request: FastifyRequest) => Promise<void>;
+  requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  requireAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
 export async function registerPrinterRoutes(
@@ -21,8 +21,10 @@ export async function registerPrinterRoutes(
   app.get(
     "/api/printers",
     { preHandler: deps.requireAuth },
-    async () => ({
-      printers: await deps.printerService.listPrintersWithStatus(),
+    async (request) => ({
+      printers: await deps.printerService.listPrintersWithStatus(
+        request.sessionUser?.role ?? "member",
+      ),
     }),
   );
 
@@ -30,7 +32,10 @@ export async function registerPrinterRoutes(
     "/api/printers/:id",
     { preHandler: deps.requireAuth },
     async (request) => ({
-      printer: await deps.printerService.getPrinterWithStatus(request.params.id),
+      printer: await deps.printerService.getPrinterWithStatus(
+        request.params.id,
+        request.sessionUser?.role ?? "member",
+      ),
     }),
   );
 
@@ -127,9 +132,17 @@ export async function registerPrinterRoutes(
     "/api/printers/:id/audit",
     { preHandler: deps.requireAuth },
     async (request) => {
-      const limit = Math.min(200, Math.max(1, Number(request.query.limit) || 50));
+      const parsed = Number(request.query.limit);
+      const limit =
+        Number.isFinite(parsed) && parsed >= 1
+          ? Math.min(200, Math.trunc(parsed))
+          : 50;
       return {
-        entries: deps.printerService.getAuditLog(request.params.id, limit),
+        entries: deps.printerService.getAuditLog(
+          request.params.id,
+          limit,
+          request.sessionUser?.role ?? "member",
+        ),
       };
     },
   );

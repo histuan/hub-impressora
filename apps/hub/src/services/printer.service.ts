@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import {
   AppError,
   type ConfirmBedInput,
@@ -6,6 +7,7 @@ import {
   type PrinterStatus,
   type SessionUser,
   type UpdatePrinterInput,
+  type UserRole,
 } from "@lapam/shared";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
@@ -13,6 +15,7 @@ import {
   transitionToOccupied,
 } from "../core/bed-state.js";
 import type { AuditEntry, AuditRepository } from "../db/audit.repo.js";
+import { withImmediateTransaction } from "../db/database.js";
 import type { JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
@@ -22,25 +25,45 @@ export interface PrinterWithStatus {
   status: PrinterStatus;
 }
 
-export function sanitizePrinterProfile(profile: PrinterProfile): PrinterProfile {
-  if (profile.connectionConfig.type !== "moonraker") {
-    return profile;
+export function sanitizePrinterProfile(
+  profile: PrinterProfile,
+  viewerRole: UserRole = "member",
+): PrinterProfile {
+  let safeConnection = profile.connectionConfig;
+  if (safeConnection.type === "moonraker") {
+    const { apiKey: _redacted, ...safeMoonraker } = safeConnection;
+    safeConnection = safeMoonraker;
   }
 
-  const { apiKey: _redacted, ...safeMoonraker } = profile.connectionConfig;
+  let safeCameraUrl = profile.cameraUrl;
+  if (safeCameraUrl && viewerRole !== "admin") {
+    // Strip any query string tokens from camera URLs when returning to non-admin users.
+    try {
+      const parsed = new URL(safeCameraUrl);
+      parsed.search = "";
+      parsed.hash = "";
+      safeCameraUrl = parsed.toString();
+    } catch {
+      safeCameraUrl = null;
+    }
+  }
+
   return {
     ...profile,
-    connectionConfig: safeMoonraker,
+    connectionConfig: safeConnection,
+    cameraUrl: safeCameraUrl,
   };
 }
 
 export class PrinterService {
   constructor(
+    private readonly db: DatabaseSync,
     private readonly printersRepo: PrintersRepository,
     private readonly jobsRepo: JobsRepository,
     private readonly auditRepo: AuditRepository,
     private readonly registry: AdapterRegistry,
     private readonly eventBus: HubEventBus,
+    private readonly printerLocks: Set<string>,
   ) {}
 
   seedDefaultMockPrintersIfEmpty(): void {
@@ -89,20 +112,25 @@ export class PrinterService {
     );
   }
 
-  async listPrintersWithStatus(): Promise<PrinterWithStatus[]> {
+  async listPrintersWithStatus(
+    viewerRole: UserRole = "member",
+  ): Promise<PrinterWithStatus[]> {
     const profiles = this.printersRepo.listAll();
     return Promise.all(
       profiles.map(async (profile) => ({
-        profile: sanitizePrinterProfile(profile),
+        profile: sanitizePrinterProfile(profile, viewerRole),
         status: await this.safeGetStatus(profile),
       })),
     );
   }
 
-  async getPrinterWithStatus(printerId: string): Promise<PrinterWithStatus> {
+  async getPrinterWithStatus(
+    printerId: string,
+    viewerRole: UserRole = "member",
+  ): Promise<PrinterWithStatus> {
     const profile = this.requirePrinter(printerId);
     const status = await this.safeGetStatus(profile);
-    return { profile: sanitizePrinterProfile(profile), status };
+    return { profile: sanitizePrinterProfile(profile, viewerRole), status };
   }
 
   requirePrinter(printerId: string): PrinterProfile {
@@ -117,14 +145,28 @@ export class PrinterService {
     actor: SessionUser,
     input: CreatePrinterInput,
   ): Promise<PrinterProfile> {
-    const created = this.printersRepo.create(input);
+    let created: PrinterProfile;
+    try {
+      created = this.printersRepo.create(input);
+    } catch (err) {
+      if (isSqliteUniqueConstraintError(err)) {
+        throw new AppError("PRINTER_EXISTS", 409, { name: input.name });
+      }
+      throw err;
+    }
+
     this.auditRepo.record({
       userId: actor.id,
       printerId: created.id,
       action: "printer.created",
       details: { name: created.name, adapterType: created.adapterType },
     });
-    return sanitizePrinterProfile(created);
+    this.eventBus.emit({
+      type: "printer.changed",
+      printerId: created.id,
+      action: "created",
+    });
+    return sanitizePrinterProfile(created, actor.role);
   }
 
   async updatePrinter(
@@ -132,7 +174,7 @@ export class PrinterService {
     printerId: string,
     patch: UpdatePrinterInput,
   ): Promise<PrinterProfile> {
-    const existing = this.requirePrinter(printerId);
+    const existingPre = this.requirePrinter(printerId);
 
     // Allow harmless live toggles (maintenanceMode, cameraUrl) while printing,
     // but block changes to identity, connectionConfig, or physical limits during active jobs.
@@ -145,56 +187,121 @@ export class PrinterService {
       patch.bedZ !== undefined ||
       patch.maxNozzleTemp !== undefined ||
       patch.maxBedTemp !== undefined;
+
     if (touchesLiveHardwareConfig) {
-      await this.assertNotPrintingOrBusy(existing);
+      if (this.printerLocks.has(printerId)) {
+        throw new AppError("PRINTER_BUSY", 409, { printerId });
+      }
+      this.printerLocks.add(printerId);
     }
 
-    // Preserve stored Moonraker apiKey if the admin submits an update without re-entering it.
-    let mergedPatch = patch;
-    if (
-      patch.connectionConfig?.type === "moonraker" &&
-      patch.connectionConfig.apiKey === undefined &&
-      existing.connectionConfig.type === "moonraker" &&
-      existing.connectionConfig.apiKey !== undefined
-    ) {
-      mergedPatch = {
-        ...patch,
-        connectionConfig: {
-          ...patch.connectionConfig,
-          apiKey: existing.connectionConfig.apiKey,
-        },
-      };
+    try {
+      if (touchesLiveHardwareConfig) {
+        await this.assertNotPrintingOrBusy(existingPre);
+      }
+
+      const updated = withImmediateTransaction(this.db, () => {
+        const existing = this.requirePrinter(printerId);
+        if (
+          touchesLiveHardwareConfig &&
+          (existing.bedState === "printing" ||
+            this.jobsRepo.findActiveForPrinter(printerId) !== null)
+        ) {
+          throw new AppError("PRINTER_BUSY", 409, { printerId });
+        }
+
+        // Preserve stored Moonraker apiKey using the fresh row inside the transaction.
+        let mergedPatch = patch;
+        if (
+          patch.connectionConfig?.type === "moonraker" &&
+          patch.connectionConfig.apiKey === undefined &&
+          existing.connectionConfig.type === "moonraker" &&
+          existing.connectionConfig.apiKey !== undefined
+        ) {
+          mergedPatch = {
+            ...patch,
+            connectionConfig: {
+              ...patch.connectionConfig,
+              apiKey: existing.connectionConfig.apiKey,
+            },
+          };
+        }
+
+        let next: PrinterProfile | null;
+        try {
+          next = this.printersRepo.update(printerId, mergedPatch);
+        } catch (err) {
+          if (isSqliteUniqueConstraintError(err)) {
+            throw new AppError("PRINTER_EXISTS", 409, { name: patch.name });
+          }
+          throw err;
+        }
+        if (!next) {
+          throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
+        }
+
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "printer.updated",
+          details: { maintenanceMode: next.maintenanceMode },
+        });
+        return next;
+      });
+
+      if (patch.connectionConfig !== undefined || patch.name !== undefined) {
+        await this.registry.remove(printerId);
+      }
+
+      this.eventBus.emit({
+        type: "printer.changed",
+        printerId,
+        action: "updated",
+      });
+
+      return sanitizePrinterProfile(updated, actor.role);
+    } finally {
+      if (touchesLiveHardwareConfig) {
+        this.printerLocks.delete(printerId);
+      }
     }
-
-    const updated = this.printersRepo.update(printerId, mergedPatch);
-    if (!updated) {
-      throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
-    }
-
-    if (patch.connectionConfig !== undefined || patch.name !== undefined) {
-      await this.registry.remove(printerId);
-    }
-
-    this.auditRepo.record({
-      userId: actor.id,
-      printerId,
-      action: "printer.updated",
-      details: { maintenanceMode: updated.maintenanceMode },
-    });
-
-    return sanitizePrinterProfile(updated);
   }
 
   async deletePrinter(actor: SessionUser, printerId: string): Promise<void> {
     const existing = this.requirePrinter(printerId);
-    await this.assertNotPrintingOrBusy(existing);
-    await this.registry.remove(printerId);
-    this.printersRepo.delete(printerId);
-    this.auditRepo.record({
-      userId: actor.id,
-      printerId,
-      action: "printer.deleted",
-    });
+    if (this.printerLocks.has(printerId)) {
+      throw new AppError("PRINTER_BUSY", 409, { printerId });
+    }
+    this.printerLocks.add(printerId);
+    try {
+      await this.assertNotPrintingOrBusy(existing);
+
+      withImmediateTransaction(this.db, () => {
+        const fresh = this.requirePrinter(printerId);
+        if (
+          fresh.bedState === "printing" ||
+          this.jobsRepo.findActiveForPrinter(printerId) !== null
+        ) {
+          throw new AppError("PRINTER_BUSY", 409, { printerId });
+        }
+        this.printersRepo.delete(printerId);
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "printer.deleted",
+          details: { name: fresh.name },
+        });
+      });
+
+      await this.registry.remove(printerId);
+      this.eventBus.emit({
+        type: "printer.changed",
+        printerId,
+        action: "deleted",
+      });
+    } finally {
+      this.printerLocks.delete(printerId);
+    }
   }
 
   async confirmBedClear(
@@ -203,36 +310,55 @@ export class PrinterService {
     input: ConfirmBedInput,
   ): Promise<PrinterProfile> {
     const profile = this.requirePrinter(printerId);
-    await this.assertNotPrintingOrBusy(profile);
-
-    const nowIso = new Date().toISOString();
-    const next = transitionToClearConfirmed(actor.displayName, nowIso);
-    const updated = this.printersRepo.updateBedState(
-      printerId,
-      next.bedState,
-      next.bedConfirmedBy,
-      next.bedConfirmedAt,
-    );
-    if (!updated) {
-      throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
+    if (this.printerLocks.has(printerId)) {
+      throw new AppError("PRINTER_BUSY", 409, { printerId });
     }
+    this.printerLocks.add(printerId);
+    try {
+      await this.assertNotPrintingOrBusy(profile);
 
-    this.auditRepo.record({
-      userId: actor.id,
-      printerId,
-      action: "bed.confirmed_clear",
-      details: { mode: input.mode, confirmedBy: actor.displayName },
-    });
+      const updated = withImmediateTransaction(this.db, () => {
+        const fresh = this.requirePrinter(printerId);
+        if (
+          fresh.bedState === "printing" ||
+          this.jobsRepo.findActiveForPrinter(printerId) !== null
+        ) {
+          throw new AppError("PRINTER_BUSY", 409, { printerId });
+        }
 
-    this.eventBus.emit({
-      type: "printer.bed_state",
-      printerId,
-      bedState: updated.bedState,
-      bedConfirmedBy: updated.bedConfirmedBy,
-      bedConfirmedAt: updated.bedConfirmedAt,
-    });
+        const nowIso = new Date().toISOString();
+        const next = transitionToClearConfirmed(actor.displayName, nowIso);
+        const saved = this.printersRepo.updateBedState(
+          printerId,
+          next.bedState,
+          next.bedConfirmedBy,
+          next.bedConfirmedAt,
+        );
+        if (!saved) {
+          throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
+        }
 
-    return sanitizePrinterProfile(updated);
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "bed.confirmed_clear",
+          details: { mode: input.mode, confirmedBy: actor.displayName },
+        });
+        return saved;
+      });
+
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: updated.bedState,
+        bedConfirmedBy: updated.bedConfirmedBy,
+        bedConfirmedAt: updated.bedConfirmedAt,
+      });
+
+      return sanitizePrinterProfile(updated, actor.role);
+    } finally {
+      this.printerLocks.delete(printerId);
+    }
   }
 
   handleExternalPrintDetected(printerId: string, filename: string): void {
@@ -261,8 +387,14 @@ export class PrinterService {
     });
   }
 
-  getAuditLog(printerId: string, limit = 50): AuditEntry[] {
-    this.requirePrinter(printerId);
+  getAuditLog(
+    printerId: string,
+    limit = 50,
+    viewerRole: UserRole = "member",
+  ): AuditEntry[] {
+    if (viewerRole !== "admin") {
+      this.requirePrinter(printerId);
+    }
     return this.auditRepo.listRecent(limit, printerId);
   }
 
@@ -284,7 +416,7 @@ export class PrinterService {
     try {
       const adapter = this.registry.getOrCreate(profile);
       return await adapter.getStatus();
-    } catch (err) {
+    } catch {
       return {
         printerId: profile.id,
         state: "offline",
@@ -298,9 +430,19 @@ export class PrinterService {
         currentFilename: null,
         printDurationSec: 0,
         estimatedTotalSec: null,
-        message: err instanceof Error ? err.message : "Adapter unavailable",
+        message: null,
         updatedAt: new Date().toISOString(),
       };
     }
   }
+}
+
+function isSqliteUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const record = err as { errcode?: unknown; message?: unknown };
+  if (record.errcode === 2067) return true;
+  return (
+    typeof record.message === "string" &&
+    /UNIQUE constraint failed/i.test(record.message)
+  );
 }

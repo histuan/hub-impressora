@@ -1,9 +1,9 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { CameraProxyService } from "../services/camera-proxy.service.js";
 
 export interface CameraRoutesDeps {
   cameraService: CameraProxyService;
-  requireAuth: (request: FastifyRequest) => Promise<void>;
+  requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
 export async function registerCameraRoutes(
@@ -17,6 +17,8 @@ export async function registerCameraRoutes(
       const snapshot = await deps.cameraService.getSnapshot(request.params.id);
       return reply
         .header("content-type", snapshot.contentType)
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
         .header("cache-control", "no-store")
         .send(snapshot.body);
     },

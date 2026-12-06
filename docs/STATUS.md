@@ -1,12 +1,12 @@
 # Status — LAPIN Print Hub
 
-**Current state:** **v0.3.0 (Phase 2 backend complete & hardened)** + **Visual Identity v2.86 Finalized for Phase 3**.
+**Current state:** **v0.4.0 (Phase 3 LAPIN Web Interface complete & verified)** — End-to-end working Hub + Mobile-First SPA against simulated K1 Max and Ender-3 V2.
 - Lab branding updated from `LAPAM` to **`LAPIN` (Laboratório de Pesquisa e Inovação — TEC Unifor)** across project documentation, with official mark saved at [`docs/design/lapin-logo.png`](./design/lapin-logo.png). *(Workspace package scopes `@lapam/*` and service unit names remain untouched until a dedicated code-rename pass is requested, keeping docs 100% aligned with `package.json`.)*
-- Backend (`@lapam/shared`, `@lapam/gcode`, `@lapam/hub`) is implemented, audited via cross-model review (`claude-opus-5-5-high`), and hardened across 15 findings (39/39 tests passing on commit `29db980`).
+- Backend (`@lapam/shared`, `@lapam/gcode`, `@lapam/hub`) and mobile-first SPA (`@lapam/web`: React 19 + Vite 6 + offline Inter/JetBrains Mono + `v2.86` design system in pt-BR, served statically by `@lapam/hub` via `@fastify/static` v11) are implemented, security-hardened (CSRF/CSWSH Fetch Metadata + strict `Origin`/`Host`, strict CSP with zero inline font violations, camera proxy SSRF/DNS-pinning/SVG-XSS/size guards, WS session revocation, G-code command/comment smuggling blocks, transactional DB/history preservation), audited in two `gemini-4-neon-high` swarm rounds plus live browser verification across desktop (`1440×900`, `1024×768`), tablet (`768×1024`), and mobile (`390×844`, `320×568`), with **57/57 tests passing** and `npm run check` (`typecheck` + `build` + `test` + `npm audit`) reporting **0 vulnerabilities**.
 - Visual identity (`v2.86` benchtop hardware-dashboard direction inspired by Bambu Handy/Studio/Farm Manager, Prusa Connect, and Creality Print, with honey yellow `#FDCE4C` accent + `#E5B32E` hairlines + official LAPIN logo and semantic tokens ready for future automatic system dark mode) is finalized in [`docs/design/prototype-v2.html`](./design/prototype-v2.html) and documented in [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
 
 **Next step:**
-1. Implement **Phase 3** in [`PHASES.md`](./PHASES.md) (`apps/web` React + Vite mobile-first SPA in pt-BR, served statically by `apps/hub`) faithfully following [`docs/design/prototype-v2.html`](./design/prototype-v2.html) and [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md).
+1. Implement **Phase 4** in [`PHASES.md`](./PHASES.md) (`apps/serial-daemon` isolated Marlin serial protocol engine, state machine, safe pause/cancel macros, local IPC server, and `MarlinIpcAdapter` in `apps/hub`, verified against simulated serial streams with injected faults).
 
 ---
 
@@ -15,13 +15,15 @@
 Run from the repository root (`c:\codiguinhos\Github\hub-impressora` or Linux/macOS equivalent):
 
 ```bash
-npm run typecheck
-npm run build
-npm test
+npm run check
 ```
 
-- Expected result (verified on commit `29db980`): **39/39 tests passing** (`@lapam/shared`: 7, `@lapam/gcode`: 19, `@lapam/hub`: 13). All tests run against in-memory SQLite (`:memory:`) and mock adapters (zero real printers or serial ports).
-- **Visual prototype:** Open [`docs/design/prototype-v2.html`](./design/prototype-v2.html) directly in any modern browser (standalone HTML/CSS/JS, zero CDN dependencies).
+- Expected result (verified on v0.4.0): **57/57 tests passing** (`@lapam/shared`: 8, `@lapam/gcode`: 22, `@lapam/hub`: 22, `@lapam/web`: 5) and `npm audit --audit-level=moderate` = **0 vulnerabilities**. All tests run against in-memory SQLite (`:memory:`) and mock adapters (zero real printers or serial ports).
+- **Run full Hub + Web UI locally (simulated printers):**
+  1. Copy `.env.example` to `.env` and set a strong `LAPAM_ADMIN_PASSWORD=<strong-password>` (at least 8 characters; leave `LAPAM_COOKIE_SECURE=false` for local HTTP).
+  2. Run `npm run dev` (compiles everything and starts the Hub automatically loading `.env`) — or `npm start` if already built.
+  3. Open `http://localhost:3000` on desktop or mobile (or run `npm --workspace @lapam/web run dev` on `:5173` in a second terminal while `:3000` is running for instant Vite hot reload).
+- **Visual prototype reference:** [`docs/design/prototype-v2.html`](./design/prototype-v2.html) (standalone HTML/CSS/JS spec).
 
 ---
 

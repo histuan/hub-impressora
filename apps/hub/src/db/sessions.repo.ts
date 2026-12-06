@@ -24,7 +24,10 @@ export class SessionsRepository {
       .run(tokenHash, userId, expiresAt, new Date().toISOString());
   }
 
-  findValidUser(tokenHash: string, nowIso: string): SessionUser | null {
+  findValidSession(
+    tokenHash: string,
+    nowIso: string,
+  ): { user: SessionUser; expiresAt: string } | null {
     const row = this.db
       .prepare(
         `SELECT s.token_hash, s.expires_at,
@@ -40,13 +43,20 @@ export class SessionsRepository {
     }
 
     return {
-      id: row.id,
-      username: row.username,
-      displayName: row.display_name,
-      role: row.role,
-      active: row.active === 1,
-      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      user: {
+        id: row.id,
+        username: row.username,
+        displayName: row.display_name,
+        role: row.role,
+        active: row.active === 1,
+        createdAt: row.created_at,
+      },
     };
+  }
+
+  findValidUser(tokenHash: string, nowIso: string): SessionUser | null {
+    return this.findValidSession(tokenHash, nowIso)?.user ?? null;
   }
 
   deleteByTokenHash(tokenHash: string): void {

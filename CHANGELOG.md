@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- `@lapam/web`: mobile-first React 19 + Vite 6 + TypeScript (`strict`) SPA in Brazilian Portuguese (`apps/web/src/strings/pt-br.ts`) implementing the `v2.86` LAPIN visual identity with offline `@fontsource-variable/inter` and `@fontsource-variable/jetbrains-mono` fonts and official LAPIN mark.
+- Views and workflows: session-persistent Login screen, live WebSocket Dashboard with printer state filters, camera previews + expanded camera modal, native `<dialog>` 2-step "Confirmar mesa livre" workflow (`remote_camera` / `local`), Printer Detail page (`/printers/:id`) with armed cancel + audit trail, streaming `.gcode` Upload & Validation (`/upload`) with extracted PNG thumbnail, SVG bed occupancy footprint, hard error vs. warning confirmation and duplicate override support, responsive `@container` Job History (`/history`), and admin-only Printer + User CRUD (`/admin`).
+- `@lapam/hub`: static production SPA serving via `@fastify/static` v11 (`apps/hub/src/routes/static.routes.ts`, configurable with `LAPAM_WEB_DIST_DIR`), HTML fallback strictly outside `/api/*` and missing static assets, lazy authenticated job thumbnail endpoint (`GET /api/jobs/:id/thumbnail`), and `002_preserve_job_history` migration preserving print history and `printer_name` snapshots when printers are deleted.
+- `@lapam/web`: unit test suite (`5` tests) covering routing, duration/size/footprint formatters, printer card view-model derivation, and Brazilian Portuguese coverage of every `ErrorCode`.
+- Automation and phase gate: root `npm start`, `npm run dev`, and `npm run check` (`typecheck` + `build` + `test` + `npm audit --audit-level=moderate`) scripts, GitHub Actions CI workflow (`.github/workflows/ci.yml`), and `apps/hub/test/api/security-hardening.test.ts` regression suite (`57` total tests passing, `0` audit vulnerabilities).
+
+### Security
+- `@lapam/hub`: added W3C Fetch Metadata + strict `Origin`/`Host` CSRF/CSWSH protection, global security headers (`Content-Security-Policy`, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Cache-Control: no-store` on private API routes), DNS-pinned SSRF/redirect/SVG-XSS/size-capped camera proxy, immediate WebSocket session revocation (`4401`) on logout/role/password changes, per-username login rate limiting, placeholder bootstrap password rejection, transactional last-admin protection, and `413` enforcement on truncated oversized multipart uploads.
+- `@lapam/gcode`: blocked dangerous firmware/EEPROM/SD/PID commands (`G20`, `M112`, `M206`, `M211`, `M303`, `M428`, `M500`, `M502`, `M851`, `M23`/`M24`/`M32`, `M997`, `SET_GCODE_OFFSET`, `SAVE_CONFIG`, `SDCARD_PRINT_FILE`, `FORCE_MOVE`, `SET_KINEMATIC_POSITION`, `PID_CALIBRATE`, `EMERGENCY_STOP`, `RESTART`), closed `M109/M190 S0 R...`, spaced-digit (`M 104`), `CX_PRINT_START`, unbalanced/dual-interpretation `(...)` comment smuggling, and split-chunk binary magic bypasses, and fixed `G92 E0` offset handling.
+- `@lapam/web`: disabled Vite asset inlining (`assetsInlineLimit: 0`) to uphold strict `font-src 'self'` CSP with zero console violations, added React `ErrorBoundary` and bootstrap retry screen, prevented silent fake logout on network/`5xx` errors and logout/WS `4401` race banners, blocked blind camera bed confirmation while frame is still loading, and hardened mobile layouts across `320px` to `1440px`.
+
 ### Changed
 - Documentation & branding: updated lab branding to **LAPIN (TEC Unifor)** with official logo (`docs/design/lapin-logo.png`) and finalized the standalone v1.0 visual specification in `docs/design/prototype-v2.html` (`v2.86`, cool-light `#EEF1F5`/`#FFFFFF`/`#12151A` palette with honey yellow `#FDCE4C` accent, `#E5B32E` hairlines, semantic tokens ready for future automatic OS dark mode, and audited responsive layouts across `320px`–`1440px`).
+- Root build script now runs `tsc -b && npm run build --workspace @lapam/web`, producing `apps/web/dist` alongside compiled workspace packages (`WORKSPACE_VERSION` bumped to `0.4.0`).
 
 ### Fixed
 - `@lapam/gcode`: hardened parser against mid-print truncation masked by start-gcode cooldowns (`M104/M140 S0`), spaceless/leading-zero/line-numbered commands (`G01X999`, `M0104S400`, `N10 ...*cs`), spaced/leading-dot parameters (`X 999`, `X.5`), Klipper thermal macros (`SET_HEATER_TEMPERATURE`, `TEMPERATURE_WAIT`), physical `G92` offsets (including bare `G92`), and `G2`/`G3` arc bounding boxes (`I`/`J` and `R` formats).

@@ -53,6 +53,17 @@ export function validateGcodeForPrinter(
     }
   }
 
+  // Dangerous firmware / safety-bypass commands (hard blocks)
+  if (analysis.dangerousCommands && analysis.dangerousCommands.length > 0) {
+    for (const command of analysis.dangerousCommands) {
+      errors.push({
+        code: "GCODE_DANGEROUS_COMMAND",
+        severity: "error",
+        params: { command },
+      });
+    }
+  }
+
   // Thermal safety checks (hard blocks)
   if (
     metadata.maxNozzleTemp !== null &&

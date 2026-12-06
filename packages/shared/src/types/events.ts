@@ -22,5 +22,10 @@ export const HubEventSchema = z.discriminatedUnion("type", [
     type: z.literal("job.updated"),
     job: PrintJobSchema,
   }),
+  z.object({
+    type: z.literal("printer.changed"),
+    printerId: z.string().min(1),
+    action: z.enum(["created", "updated", "deleted"]),
+  }),
 ]);
 export type HubEvent = z.infer<typeof HubEventSchema>;

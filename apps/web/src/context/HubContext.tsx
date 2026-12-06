@@ -1,0 +1,470 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import type {
+  ConfirmBedInput,
+  HubEvent,
+  LoginInput,
+  PrintJob,
+  SessionUser,
+} from "@lapam/shared";
+import { hubApi, setUnauthorizedHandler } from "../api/client.js";
+import {
+  HubApiError,
+  type HealthResponse,
+  type PrinterWithStatus,
+  type WsConnectionState,
+} from "../api/types.js";
+import { HubSocketClient } from "../api/ws.js";
+import { useRouter } from "../lib/router.js";
+import { STRINGS } from "../strings/pt-br.js";
+
+export interface ToastState {
+  message: string;
+  tone: "ok" | "err";
+  id: number;
+}
+
+interface HubContextValue {
+  authChecked: boolean;
+  bootstrapError: string | null;
+  retryBootstrap: () => void;
+  user: SessionUser | null;
+  sessionExpiredNotice: boolean;
+  health: HealthResponse | null;
+  printers: PrinterWithStatus[];
+  jobs: PrintJob[];
+  loadingData: boolean;
+  initialDataLoaded: boolean;
+  dataError: string | null;
+  loggingOut: boolean;
+  wsState: WsConnectionState;
+  toast: ToastState | null;
+  showToast: (message: string, tone?: "ok" | "err", durationMs?: number) => void;
+  hideToast: () => void;
+  login: (input: LoginInput) => Promise<void>;
+  logout: () => Promise<void>;
+  updateCurrentUser: (user: SessionUser) => void;
+  refreshAll: () => Promise<void>;
+  confirmBedClear: (printerId: string, input: ConfirmBedInput) => Promise<void>;
+  pausePrinter: (printerId: string) => Promise<void>;
+  resumePrinter: (printerId: string) => Promise<void>;
+  cancelPrinter: (printerId: string) => Promise<void>;
+  upsertJob: (job: PrintJob) => void;
+}
+
+const HubContext = createContext<HubContextValue | null>(null);
+
+export function HubProvider({ children }: { children: ReactNode }) {
+  const { navigate } = useRouter();
+  const [authChecked, setAuthChecked] = useState(false);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [printers, setPrinters] = useState<PrinterWithStatus[]>([]);
+  const [jobs, setJobs] = useState<PrintJob[]>([]);
+  const [loadingData, setLoadingData] = useState(false);
+  const [initialDataLoaded, setInitialDataLoaded] = useState(false);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [wsState, setWsState] = useState<WsConnectionState>("disconnected");
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const toastSeqRef = useRef(0);
+  const authEpochRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const loggingOutRef = useRef(false);
+
+  const hideToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      refreshAbortRef.current?.abort();
+    };
+  }, []);
+
+  const showToast = useCallback(
+    (message: string, tone: "ok" | "err" = "ok", durationMs = 3600) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastSeqRef.current += 1;
+      setToast({ message, tone, id: toastSeqRef.current });
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
+        setToast(null);
+      }, durationMs);
+    },
+    [],
+  );
+
+  const clearAuthenticatedState = useCallback(
+    (expired: boolean) => {
+      authEpochRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      hideToast();
+      setUser(null);
+      setPrinters([]);
+      setJobs([]);
+      setDataError(null);
+      setInitialDataLoaded(false);
+      setLoadingData(false);
+      setSessionExpiredNotice(expired);
+      navigate({ name: "dashboard" }, { replace: true });
+    },
+    [hideToast, navigate],
+  );
+
+  const refreshAll = useCallback(async () => {
+    const epoch = authEpochRef.current;
+    refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+
+    setLoadingData(true);
+    try {
+      const [printerList, jobList, healthRes] = await Promise.all([
+        hubApi.listPrinters(controller.signal),
+        hubApi.listJobs({ limit: 100 }, controller.signal),
+        hubApi.getHealth(controller.signal).catch(() => null),
+      ]);
+      if (epoch !== authEpochRef.current || controller.signal.aborted) {
+        return;
+      }
+      setPrinters(printerList);
+      setJobs(jobList);
+      if (healthRes) setHealth(healthRes);
+      setDataError(null);
+      setInitialDataLoaded(true);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (epoch !== authEpochRef.current) {
+        return;
+      }
+      setDataError(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+      );
+      throw err;
+    } finally {
+      if (epoch === authEpochRef.current && !controller.signal.aborted) {
+        setLoadingData(false);
+      }
+    }
+  }, []);
+
+  const upsertJob = useCallback((job: PrintJob) => {
+    setJobs((prev) => {
+      const idx = prev.findIndex((j) => j.id === job.id);
+      if (idx === -1) {
+        return [job, ...prev].slice(0, 100);
+      }
+      const next = prev.slice();
+      next[idx] = job;
+      return next;
+    });
+  }, []);
+
+  const applyEvent = useCallback(
+    (event: HubEvent) => {
+      if (event.type === "printer.status") {
+        setPrinters((prev) =>
+          prev.map((item) =>
+            item.profile.id === event.status.printerId
+              ? { ...item, status: event.status }
+              : item,
+          ),
+        );
+        return;
+      }
+      if (event.type === "printer.bed_state") {
+        setPrinters((prev) =>
+          prev.map((item) =>
+            item.profile.id === event.printerId
+              ? {
+                  ...item,
+                  profile: {
+                    ...item.profile,
+                    bedState: event.bedState,
+                    bedConfirmedBy: event.bedConfirmedBy,
+                    bedConfirmedAt: event.bedConfirmedAt,
+                  },
+                }
+              : item,
+          ),
+        );
+        return;
+      }
+      if (event.type === "job.updated") {
+        upsertJob(event.job);
+        return;
+      }
+      if (event.type === "printer.changed") {
+        void refreshAll().catch(() => undefined);
+      }
+    },
+    [upsertJob, refreshAll],
+  );
+
+  // Register global 401 handler
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (loggingOutRef.current) return;
+      clearAuthenticatedState(true);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearAuthenticatedState]);
+
+  const retryBootstrap = useCallback(() => {
+    setBootstrapError(null);
+    setAuthChecked(false);
+    setBootstrapAttempt((n) => n + 1);
+  }, []);
+
+  // Bootstrap session + health on mount (distinguishes 401 from network/5xx outage)
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    Promise.all([
+      hubApi.getHealth(controller.signal).catch(() => null),
+      hubApi.getMe(controller.signal),
+    ])
+      .then(([h, me]) => {
+        if (!active) return;
+        if (h) setHealth(h);
+        setUser(me);
+        setBootstrapError(null);
+        setAuthChecked(true);
+      })
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setBootstrapError(
+          err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+        );
+        setAuthChecked(true);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [bootstrapAttempt]);
+
+  // Load printers/jobs and open WebSocket whenever authenticated
+  const userId = user?.id ?? null;
+  useEffect(() => {
+    if (!userId) {
+      setWsState("disconnected");
+      return;
+    }
+
+    setInitialDataLoaded(false);
+    setDataError(null);
+    void refreshAll().catch((err) => {
+      if (err instanceof HubApiError && err.statusCode !== 401) {
+        showToast(err.userMessage, "err");
+      }
+    });
+
+    const socket = new HubSocketClient({
+      onEvent: applyEvent,
+      onStateChange: setWsState,
+      onReconnect: () => {
+        void refreshAll().catch(() => undefined);
+      },
+      onAuthProbe: async () => {
+        if (loggingOutRef.current) {
+          return false;
+        }
+        try {
+          const me = await hubApi.getMe();
+          if (loggingOutRef.current) {
+            return false;
+          }
+          if (!me) {
+            clearAuthenticatedState(true);
+            return false;
+          }
+          return true;
+        } catch {
+          // Network unreachable (e.g., Pi restarting) — keep retrying
+          return !loggingOutRef.current;
+        }
+      },
+    });
+    socket.connect();
+
+    return () => {
+      socket.dispose();
+    };
+  }, [userId, refreshAll, applyEvent, showToast, clearAuthenticatedState]);
+
+  const login = useCallback(async (input: LoginInput) => {
+    const loggedInUser = await hubApi.login(input);
+    authEpochRef.current += 1;
+    hideToast();
+    setBootstrapError(null);
+    setDataError(null);
+    setSessionExpiredNotice(false);
+    setInitialDataLoaded(false);
+    setUser(loggedInUser);
+  }, [hideToast]);
+
+  const logout = useCallback(async () => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    setLoggingOut(true);
+    try {
+      await hubApi.logout();
+      clearAuthenticatedState(false);
+    } catch (err) {
+      if (err instanceof HubApiError && err.statusCode === 401) {
+        clearAuthenticatedState(false);
+        return;
+      }
+      // Do NOT fake logout if server could not confirm cookie/session revocation
+      showToast(STRINGS.hubPopover.logoutFailed, "err", 7500);
+    } finally {
+      loggingOutRef.current = false;
+      setLoggingOut(false);
+    }
+  }, [clearAuthenticatedState, showToast]);
+
+  const updateCurrentUser = useCallback((updated: SessionUser) => {
+    setUser(updated);
+  }, []);
+
+  const confirmBedClear = useCallback(
+    async (printerId: string, input: ConfirmBedInput) => {
+      const updatedProfile = await hubApi.confirmBedClear(printerId, input);
+      setPrinters((prev) =>
+        prev.map((item) =>
+          item.profile.id === printerId
+            ? { ...item, profile: updatedProfile }
+            : item,
+        ),
+      );
+      showToast(STRINGS.bedModal.successToast(updatedProfile.name));
+    },
+    [showToast],
+  );
+
+  const pausePrinter = useCallback(
+    async (printerId: string) => {
+      const target = printers.find((p) => p.profile.id === printerId);
+      await hubApi.pausePrinter(printerId);
+      if (target) showToast(STRINGS.toasts.paused(target.profile.name));
+    },
+    [printers, showToast],
+  );
+
+  const resumePrinter = useCallback(
+    async (printerId: string) => {
+      const target = printers.find((p) => p.profile.id === printerId);
+      await hubApi.resumePrinter(printerId);
+      if (target) showToast(STRINGS.toasts.resumed(target.profile.name));
+    },
+    [printers, showToast],
+  );
+
+  const cancelPrinter = useCallback(
+    async (printerId: string) => {
+      const target = printers.find((p) => p.profile.id === printerId);
+      await hubApi.cancelPrinter(printerId);
+      if (target) showToast(STRINGS.toasts.canceled(target.profile.name));
+    },
+    [printers, showToast],
+  );
+
+  const value = useMemo<HubContextValue>(
+    () => ({
+      authChecked,
+      bootstrapError,
+      retryBootstrap,
+      user,
+      sessionExpiredNotice,
+      health,
+      printers,
+      jobs,
+      loadingData,
+      initialDataLoaded,
+      dataError,
+      loggingOut,
+      wsState,
+      toast,
+      showToast,
+      hideToast,
+      login,
+      logout,
+      updateCurrentUser,
+      refreshAll,
+      confirmBedClear,
+      pausePrinter,
+      resumePrinter,
+      cancelPrinter,
+      upsertJob,
+    }),
+    [
+      authChecked,
+      bootstrapError,
+      retryBootstrap,
+      user,
+      sessionExpiredNotice,
+      health,
+      printers,
+      jobs,
+      loadingData,
+      initialDataLoaded,
+      dataError,
+      loggingOut,
+      wsState,
+      toast,
+      showToast,
+      hideToast,
+      login,
+      logout,
+      updateCurrentUser,
+      refreshAll,
+      confirmBedClear,
+      pausePrinter,
+      resumePrinter,
+      cancelPrinter,
+      upsertJob,
+    ],
+  );
+
+  return <HubContext.Provider value={value}>{children}</HubContext.Provider>;
+}
+
+export function useHub(): HubContextValue {
+  const ctx = useContext(HubContext);
+  if (!ctx) {
+    throw new Error("useHub must be used inside HubProvider");
+  }
+  return ctx;
+}

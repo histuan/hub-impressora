@@ -1,12 +1,13 @@
 {
   "name": "@lapam/hub",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "dependencies": {
     "@fastify/cookie": "^11.0.0",
     "@fastify/multipart": "^9.0.0",
     "@fastify/rate-limit": "^10.2.0",
+    "@fastify/static": "^11.0.0",
     "@fastify/websocket": "^11.1.0",
     "@lapam/gcode": "*",
     "@lapam/shared": "*",

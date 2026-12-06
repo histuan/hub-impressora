@@ -9,9 +9,35 @@ const END_COMMAND_NAMES = new Set([
   "PRINT_END",
   "CX_PRINT_END",
 ]);
+const DANGEROUS_STANDARD_COMMANDS = new Set([
+  "G20", // Inch mode (scales all coordinates 25.4x)
+  "M112", // Emergency halt
+  "M211", // Software endstops disable
+  "M206", // Persistent home offset shift
+  "M303", // PID autotune (arbitrary thermal override)
+  "M428", // Set home offset to current position
+  "M851", // Z-probe offset mutation
+  "M500", // Save EEPROM settings
+  "M502", // Factory reset EEPROM settings
+  "M23", // Select unvalidated SD file
+  "M24", // Start/resume unvalidated SD print
+  "M32", // Select and start unvalidated SD print
+  "M997", // Firmware update trigger
+]);
+const DANGEROUS_MACRO_COMMANDS = new Set([
+  "SET_GCODE_OFFSET",
+  "SAVE_CONFIG",
+  "SDCARD_PRINT_FILE",
+  "FORCE_MOVE",
+  "SET_KINEMATIC_POSITION",
+  "PID_CALIBRATE",
+  "EMERGENCY_STOP",
+  "FIRMWARE_RESTART",
+  "RESTART",
+]);
 const LINE_NUMBER_PREFIX_RE = /^N\d+\s*/i;
 const CHECKSUM_SUFFIX_RE = /\*\d+\s*$/;
-const STANDARD_GCODE_RE = /^([GMT])(\d+(?:\.\d+)?)(.*)$/i;
+const STANDARD_GCODE_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
 const PARAM_RE = /([A-Z])\s*([+-]?(?:\d+\.?\d*|\.\d+))/gi;
 const MAX_PARK_MOVES_AFTER_COOLDOWN = 6;
 
@@ -52,6 +78,7 @@ export class MetadataAccumulator {
   private totalLines = 0;
   private hasEndCommand = false;
   private nonExtrudingMovesSinceEnd = 0;
+  private readonly dangerousCommands = new Set<string>();
 
   feedLine(rawLine: string): void {
     this.totalLines += 1;
@@ -66,16 +93,118 @@ export class MetadataAccumulator {
     }
 
     const commentIndex = trimmed.indexOf(";");
-    const commandPart = (commentIndex >= 0 ? trimmed.slice(0, commentIndex) : trimmed).trim();
+    const rawCommandPart = (
+      commentIndex >= 0 ? trimmed.slice(0, commentIndex) : trimmed
+    ).trim();
     if (commentIndex >= 0) {
       this.parseComment(trimmed.slice(commentIndex).trim());
     }
 
-    if (commandPart.length === 0) {
+    if (!rawCommandPart.includes("(") && !rawCommandPart.includes(")")) {
+      if (rawCommandPart.length > 0) {
+        this.parseCommand(rawCommandPart);
+      }
       return;
     }
 
-    this.parseCommand(commandPart);
+    // Reject unbalanced parentheses (Klipper & stock Marlin without PAREN_COMMENTS
+    // keep executing parameters after an unclosed `(`).
+    if (hasUnbalancedParens(rawCommandPart)) {
+      if (this.dangerousCommands.size < 20) {
+        this.dangerousCommands.add("UNBALANCED_PAREN");
+      }
+    }
+
+    // Evaluate both Marlin PAREN_COMMENTS interpretation (stripped) AND Klipper/stock
+    // interpretation (parentheses treated as whitespace) so neither firmware can be bypassed.
+    const stripped = stripParenComments(rawCommandPart).trim();
+    const flattened = rawCommandPart.replace(/[()]/g, " ").trim();
+
+    if (stripped.length > 0) {
+      this.parseCommand(stripped);
+    }
+    if (flattened.length > 0 && flattened !== stripped) {
+      this.inspectAlternateInterpretation(flattened);
+    }
+  }
+
+  private inspectAlternateInterpretation(commandLine: string): void {
+    const stripped = commandLine
+      .replace(CHECKSUM_SUFFIX_RE, "")
+      .replace(LINE_NUMBER_PREFIX_RE, "")
+      .trim();
+    if (stripped.length === 0) return;
+
+    const stdMatch = STANDARD_GCODE_RE.exec(stripped);
+    if (stdMatch !== null) {
+      const letter = (stdMatch[1] ?? "").toUpperCase();
+      const numPart = stdMatch[2] ?? "";
+      const normalizedNum = Number.isFinite(Number(numPart))
+        ? String(Number(numPart))
+        : numPart;
+      const cmd = `${letter}${normalizedNum}`;
+      const params = parseGcodeParams(stdMatch[3] ?? "");
+
+      if (DANGEROUS_STANDARD_COMMANDS.has(cmd)) {
+        if (this.dangerousCommands.size < 20) {
+          this.dangerousCommands.add(cmd);
+        }
+        return;
+      }
+      if (cmd === "M104" || cmd === "M109") {
+        this.handleTempParams(params, "nozzle");
+      } else if (cmd === "M140" || cmd === "M190") {
+        this.handleTempParams(params, "bed");
+      } else if (cmd === "G0" || cmd === "G1" || cmd === "G2" || cmd === "G3") {
+        for (const param of params) {
+          if (param.letter === "X") {
+            const nextLogical =
+              this.positioningMode === "absolute"
+                ? param.value
+                : (this.posX ?? 0) + param.value;
+            this.recordAxisBound("X", nextLogical + this.offsetX);
+          } else if (param.letter === "Y") {
+            const nextLogical =
+              this.positioningMode === "absolute"
+                ? param.value
+                : (this.posY ?? 0) + param.value;
+            this.recordAxisBound("Y", nextLogical + this.offsetY);
+          } else if (param.letter === "Z") {
+            const nextLogical =
+              this.positioningMode === "absolute"
+                ? param.value
+                : (this.posZ ?? 0) + param.value;
+            this.recordAxisBound("Z", nextLogical + this.offsetZ);
+          }
+        }
+      }
+      return;
+    }
+
+    const tokens = stripped.split(/\s+/);
+    const macroName = (tokens[0] ?? "").toUpperCase();
+    const macroArgs = tokens.slice(1);
+    if (DANGEROUS_MACRO_COMMANDS.has(macroName)) {
+      if (this.dangerousCommands.size < 20) {
+        this.dangerousCommands.add(macroName);
+      }
+      return;
+    }
+    if (
+      macroName === "START_PRINT" ||
+      macroName === "PRINT_START" ||
+      macroName === "CX_PRINT_START"
+    ) {
+      this.handleStartPrintMacro(macroArgs);
+    } else if (macroName === "SET_HEATER_TEMPERATURE") {
+      this.handleSetHeaterTemperature(macroArgs);
+    } else if (macroName === "TEMPERATURE_WAIT") {
+      this.handleTemperatureWait(macroArgs);
+    }
+  }
+
+  getDangerousCommands(): string[] {
+    return Array.from(this.dangerousCommands);
   }
 
   build(thumbnail: GcodeThumbnail | null): GcodeMetadata {
@@ -259,6 +388,13 @@ export class MetadataAccumulator {
       const cmd = `${letter}${normalizedNum}`;
       const params = parseGcodeParams(stdMatch[3] ?? "");
 
+      if (DANGEROUS_STANDARD_COMMANDS.has(cmd)) {
+        if (this.dangerousCommands.size < 20) {
+          this.dangerousCommands.add(cmd);
+        }
+        return;
+      }
+
       if (END_COMMAND_NAMES.has(cmd)) {
         this.markEndIfAfterMovement();
       }
@@ -304,6 +440,13 @@ export class MetadataAccumulator {
     const macroName = (tokens[0] ?? "").toUpperCase();
     const macroArgs = tokens.slice(1);
 
+    if (DANGEROUS_MACRO_COMMANDS.has(macroName)) {
+      if (this.dangerousCommands.size < 20) {
+        this.dangerousCommands.add(macroName);
+      }
+      return;
+    }
+
     if (END_COMMAND_NAMES.has(macroName)) {
       this.markEndIfAfterMovement();
     }
@@ -311,6 +454,7 @@ export class MetadataAccumulator {
     switch (macroName) {
       case "START_PRINT":
       case "PRINT_START":
+      case "CX_PRINT_START":
         this.handleStartPrintMacro(macroArgs);
         return;
       case "SET_HEATER_TEMPERATURE":
@@ -346,12 +490,9 @@ export class MetadataAccumulator {
   }
 
   private handleSetPosition(params: ParsedParam[]): void {
-    const hasAxisParam = params.some(
-      (p) => p.letter === "X" || p.letter === "Y" || p.letter === "Z",
-    );
-
-    // G92 with no axis parameters resets all axes to 0 logically while preserving physical offsets.
-    if (!hasAxisParam) {
+    // Only bare `G92` (zero parameters) resets X/Y/Z logically.
+    // `G92 E0` (emitted constantly by all real slicers) must NOT alter X/Y/Z offsets.
+    if (params.length === 0) {
       this.offsetX = (this.posX ?? 0) + this.offsetX;
       this.posX = 0;
       this.offsetY = (this.posY ?? 0) + this.offsetY;
@@ -526,6 +667,9 @@ export class MetadataAccumulator {
     params: ParsedParam[],
     target: "nozzle" | "bed",
   ): void {
+    let sawZero = false;
+    let sawPositive = false;
+
     for (const param of params) {
       if (param.letter !== "S" && param.letter !== "R") {
         continue;
@@ -534,10 +678,15 @@ export class MetadataAccumulator {
         continue;
       }
       if (param.value === 0) {
-        this.markEndIfAfterMovement();
-        return;
+        sawZero = true;
+        continue;
       }
+      sawPositive = true;
       this.recordTemp(target, param.value);
+    }
+
+    if (sawZero && !sawPositive) {
+      this.markEndIfAfterMovement();
     }
   }
 
@@ -549,12 +698,19 @@ export class MetadataAccumulator {
 
       if (
         key === "EXTRUDER_TEMP" ||
+        key === "EXTRUDER_TEMPERATURE" ||
         key === "HOTEND_TEMP" ||
+        key === "HOTEND" ||
         key === "NOZZLE_TEMP" ||
+        key === "NOZZLE" ||
         key === "EXTRUDER"
       ) {
         this.recordTemp("nozzle", temp);
-      } else if (key === "BED_TEMP" || key === "BED") {
+      } else if (
+        key === "BED_TEMP" ||
+        key === "BED_TEMPERATURE" ||
+        key === "BED"
+      ) {
         this.recordTemp("bed", temp);
       }
     }
@@ -610,6 +766,41 @@ export class MetadataAccumulator {
         this.maxBedTemp === null ? temp : Math.max(this.maxBedTemp, temp);
     }
   }
+}
+
+function hasUnbalancedParens(line: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return true;
+    }
+  }
+  return depth !== 0;
+}
+
+function stripParenComments(line: string): string {
+  if (!line.includes("(")) {
+    return line;
+  }
+  let result = "";
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "(") {
+      if (depth === 0) {
+        result += " ";
+      }
+      depth += 1;
+    } else if (ch === ")" && depth > 0) {
+      depth -= 1;
+    } else if (depth === 0) {
+      result += ch;
+    }
+  }
+  return result;
 }
 
 function parseGcodeParams(rest: string): ParsedParam[] {

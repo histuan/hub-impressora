@@ -1,0 +1,184 @@
+/* ==========================================================================
+   LAPIN Print Hub — Design System & Semantic Tokens (v2.86)
+   - Light mode default for v1.0 (`color-scheme: light`).
+   - All components consume semantic tokens so post-v1.0 automatic OS dark mode
+     (`color-scheme: light dark` + `light-dark()` + `prefers-color-scheme`) can
+     be enabled solely in :root.
+   ========================================================================== */
+:root {
+  color-scheme: light;
+
+  /* Raw palette: Light Theme (active) */
+  --bg-canvas-light: #eef1f5;
+  --bg-surface-light: #ffffff;
+  --bg-subtle-light: #f5f7fa;
+  --bg-well-light: #e5e9f0;
+  --border-subtle-light: #e8ecf2;
+  --border-default-light: #d8dfe8;
+  --border-strong-light: #b8c2cf;
+  --text-primary-light: #12151a;   /* 18.3:1 white · 16.1:1 canvas */
+  --text-secondary-light: #343b45; /* 11.3:1 white */
+  --text-muted-light: #505966;     /* 7.1:1 white · 6.3:1 canvas */
+  --accent-fill-light: #fdce4c;    /* Honey yellow <= 4% area · 12.3:1 w/ #12151A */
+  --accent-line-light: #e5b32e;    /* 2-3px hairlines & status dots over white */
+  --accent-hover-light: #eebd39;
+  --accent-active-light: #dda928;
+  --accent-text-light: #7a570a;    /* 6.6:1 AA white */
+  --status-ok-light: #1d663c;      /* 7.0:1 white */
+  --status-ok-bg-light: #eef7f2;
+  --status-ok-border-light: #b7d9c5;
+  --status-warn-light: #7a570a;    /* 6.6:1 white */
+  --status-warn-bg-light: #fcf8ec;
+  --status-warn-border-light: #e5ce96;
+  --status-err-light: #b42318;     /* 6.6:1 white */
+  --status-err-bg-light: #fdf2f2;
+  --status-err-border-light: #efc0bc;
+  --status-paused-light: #8a94a3;
+
+  /* Reserved Dark Theme tokens (post-v1.0):
+     --bg-canvas-dark: #111418; --bg-surface-dark: #181d23;
+     --bg-subtle-dark: #20262f; --bg-well-dark: #28303b;
+     --border-subtle-dark: #252c35; --border-default-dark: #303946; --border-strong-dark: #465263;
+     --text-primary-dark: #f1f4f8; --text-secondary-dark: #c6ced8; --text-muted-dark: #909ba8;
+     --accent-fill-dark: #fdce4c; --accent-text-dark: #f7d774;
+     --status-ok-dark: #4cc38a; --status-warn-dark: #f0b849; --status-err-dark: #f97066; */
+
+  /* Semantic tokens */
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-surface: var(--bg-surface-light);
+  --bg-subtle: var(--bg-subtle-light);
+  --bg-well: var(--bg-well-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-default: var(--border-default-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --text-on-ink: #ffffff;
+  --accent: var(--accent-fill-light);
+  --accent-line: var(--accent-line-light);
+  --accent-hover: var(--accent-hover-light);
+  --accent-active: var(--accent-active-light);
+  --accent-text: var(--accent-text-light);
+  --ok: var(--status-ok-light);
+  --ok-bg: var(--status-ok-bg-light);
+  --ok-border: var(--status-ok-border-light);
+  --warn: var(--status-warn-light);
+  --warn-bg: var(--status-warn-bg-light);
+  --warn-border: var(--status-warn-border-light);
+  --err: var(--status-err-light);
+  --err-bg: var(--status-err-bg-light);
+  --err-border: var(--status-err-border-light);
+  --paused-bar: var(--status-paused-light);
+
+  --ink-hover: #252b34;
+  --brand-logo-bg: #ff6501; /* Exclusive to official LAPIN mark */
+  --cam-bg: #12161b;        /* Fixed dark camera viewport */
+  --cam-overlay-bg: rgba(13, 17, 22, 0.84);
+  --cam-overlay-border: rgba(255, 255, 255, 0.16);
+  --cam-overlay-text: #f3f5f8;
+  --cam-rec-dot: #f04438;
+  --cam-paused-dot: #9aa4b2;
+
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --r-lg: 10px;
+  --r-md: 7px;
+  --r-sm: 5px;
+  --m-in: 150ms;
+  --m-out: 120ms;
+  --m-press: 90ms;
+  --m-panel: 200ms;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --shadow-card: 0 1px 2px rgba(18, 21, 26, 0.05), 0 4px 14px rgba(18, 21, 26, 0.03);
+  --shadow-pop: 0 16px 38px rgba(18, 21, 26, 0.16), 0 2px 6px rgba(18, 21, 26, 0.06);
+  accent-color: var(--text-primary);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+body {
+  font-family: var(--sans);
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  text-align: start;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+p {
+  text-wrap: pretty;
+  max-width: 65ch;
+}
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+.skip-link {
+  position: fixed;
+  inset-block-start: 8px;
+  inset-inline-start: 16px;
+  z-index: 100;
+  padding: 8px 14px;
+  background: var(--text-primary);
+  color: var(--text-on-ink);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 0.875rem;
+  border-radius: var(--r-sm);
+  translate: 0 -160%;
+  transition: translate var(--m-out) var(--ease);
+}
+
+.skip-link:focus {
+  translate: 0 0;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

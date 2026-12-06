@@ -1,0 +1,861 @@
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { createHubApp } from "../../dist/app.js";
+import { loadHubConfig } from "../../dist/config.js";
+import { sanitizeFilename } from "../../dist/routes/jobs.routes.js";
+import { validateCameraUpstreamUrl } from "../../dist/services/camera-proxy.service.js";
+
+const FIXTURES_DIR = path.resolve(
+  import.meta.dirname,
+  "..",
+  "..",
+  "..",
+  "..",
+  "packages",
+  "gcode",
+  "test",
+  "fixtures",
+);
+
+const PNG_1X1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
+function buildMultipartGcode(filename: string, content: Buffer | string): {
+  body: Buffer;
+  contentType: string;
+} {
+  const boundary = "----LapamSecurityBoundary9911";
+  const fileBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+  const header = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+      `Content-Type: application/octet-stream\r\n\r\n`,
+    "utf8",
+  );
+  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+  return {
+    body: Buffer.concat([header, fileBuf, footer]),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+function extractSessionCookie(setCookieHeader: string | string[] | undefined): string {
+  const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+  assert.ok(raw, "Expected Set-Cookie header");
+  const cookiePair = raw.split(";")[0];
+  assert.ok(cookiePair && cookiePair.startsWith("lapam_session="));
+  return cookiePair;
+}
+
+describe("@lapam/hub deep security & reliability hardening", () => {
+  it("sends security headers, CSP, nosniff, and no-store on private API routes and sandbox CSP on camera snapshots", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-headers-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-1",
+      }),
+    );
+
+    try {
+      const login = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-1" },
+      });
+      assert.equal(login.statusCode, 200);
+      assert.equal(login.headers["x-content-type-options"], "nosniff");
+      assert.equal(login.headers["x-frame-options"], "DENY");
+      assert.equal(login.headers["referrer-policy"], "no-referrer");
+      assert.equal(login.headers["cache-control"], "no-store");
+      assert.match(String(login.headers["content-security-policy"]), /frame-ancestors 'none'/);
+      const cookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      const printers = await ctx.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie },
+      });
+      assert.equal(printers.statusCode, 200);
+      assert.equal(printers.headers["cache-control"], "no-store");
+
+      const cam = await ctx.app.inject({
+        method: "GET",
+        url: "/api/printers/mock-k1-max/camera/snapshot",
+        headers: { cookie },
+      });
+      assert.equal(cam.statusCode, 200);
+      assert.equal(cam.headers["x-content-type-options"], "nosniff");
+      assert.equal(
+        cam.headers["content-security-policy"],
+        "default-src 'none'; sandbox",
+      );
+      assert.equal(cam.headers["cache-control"], "no-store");
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks cross-origin and same-site-different-port CSRF and CSWSH while allowing same-origin requests", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-csrf-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_HUB_HOST: "127.0.0.1",
+        LAPAM_HUB_PORT: "0",
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-2",
+      }),
+    );
+
+    try {
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const urlObj = new URL(address);
+      const wsBase = address.replace(/^http/, "ws");
+
+      const login = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: address,
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify({
+          username: "admin",
+          password: "strong-admin-password-2",
+        }),
+      });
+      assert.equal(login.status, 200);
+      const cookie = extractSessionCookie(login.headers.get("set-cookie") ?? undefined);
+
+      // Same-site different port (e.g. sibling service on Pi :8081) -> 403
+      const siblingPort = await fetch(
+        `${address}/api/printers/mock-k1-max/bed/confirm`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie,
+            origin: `http://${urlObj.hostname}:8081`,
+            "sec-fetch-site": "same-site",
+          },
+          body: JSON.stringify({ mode: "local", confirmedTwice: true }),
+        },
+      );
+      assert.equal(siblingPort.status, 403);
+
+      // Cross-site request -> 403
+      const crossSite = await fetch(`${address}/api/auth/logout`, {
+        method: "POST",
+        headers: {
+          cookie,
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      assert.equal(crossSite.status, 403);
+
+      // Cross-origin WebSocket CSWSH attempt -> rejected
+      const cswshBlocked = await new Promise<boolean>((resolve) => {
+        const ws = new WebSocket(`${wsBase}/api/ws`, {
+          headers: { cookie, origin: "https://evil.example" },
+        } as unknown as string[]);
+        ws.addEventListener("error", () => resolve(true));
+        ws.addEventListener("open", () => {
+          ws.close();
+          resolve(false);
+        });
+      });
+      assert.equal(cswshBlocked, true);
+
+      // Same-origin request succeeds
+      const sameOrigin = await fetch(
+        `${address}/api/printers/mock-k1-max/bed/confirm`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie,
+            origin: address,
+            "sec-fetch-site": "same-origin",
+          },
+          body: JSON.stringify({ mode: "local", confirmedTwice: true }),
+        },
+      );
+      assert.equal(sameOrigin.status, 200);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("revokes active WebSocket streams immediately on logout and rejects client WS messages", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-ws-revoke-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_HUB_HOST: "127.0.0.1",
+        LAPAM_HUB_PORT: "0",
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-3",
+      }),
+    );
+
+    try {
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const wsBase = address.replace(/^http/, "ws");
+
+      const login1 = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "admin",
+          password: "strong-admin-password-3",
+        }),
+      });
+      const cookie1 = extractSessionCookie(
+        login1.headers.get("set-cookie") ?? undefined,
+      );
+
+      // 1. Open WS, then logout -> socket must close with 4401
+      const closeCodeOnLogout = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/api/ws`, {
+          headers: { cookie: cookie1, origin: address },
+        } as unknown as string[]);
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("WS was not closed after logout"));
+        }, 3000);
+        ws.addEventListener("open", () => {
+          void fetch(`${address}/api/auth/logout`, {
+            method: "POST",
+            headers: { cookie: cookie1, origin: address },
+          });
+        });
+        ws.addEventListener("close", (ev) => {
+          clearTimeout(timer);
+          resolve(ev.code);
+        });
+      });
+      assert.equal(closeCodeOnLogout, 4401);
+
+      // 2. Sending a client frame closes socket with 4400
+      const login2 = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "admin",
+          password: "strong-admin-password-3",
+        }),
+      });
+      const cookie2 = extractSessionCookie(
+        login2.headers.get("set-cookie") ?? undefined,
+      );
+      const closeCodeOnMsg = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/api/ws`, {
+          headers: { cookie: cookie2, origin: address },
+        } as unknown as string[]);
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("WS did not close on unexpected client message"));
+        }, 3000);
+        ws.addEventListener("open", () => {
+          ws.send("unexpected-client-payload");
+        });
+        ws.addEventListener("close", (ev) => {
+          clearTimeout(timer);
+          resolve(ev.code);
+        });
+      });
+      assert.equal(closeCodeOnMsg, 4400);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects placeholder bootstrap password, auto-secures cookies over HTTPS proxy, clears invalid cookies, enforces per-user login throttle, and blocks last-admin demotion", async () => {
+    const badDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-badboot-"));
+    try {
+      await assert.rejects(
+        () =>
+          createHubApp(
+            loadHubConfig({
+              LAPAM_DB_PATH: ":memory:",
+              LAPAM_GCODE_DIR: badDir,
+              LAPAM_ADMIN_USERNAME: "admin",
+              LAPAM_ADMIN_PASSWORD: "change-me-strong-password",
+            }),
+          ),
+        /placeholder password/i,
+      );
+    } finally {
+      rmSync(badDir, { recursive: true, force: true });
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-auth-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_HUB_HOST: "127.0.0.1",
+        LAPAM_HUB_PORT: "0",
+        LAPAM_COOKIE_SECURE: "false",
+        LAPAM_LOGIN_RATE_LIMIT_MAX: "5",
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-4",
+      }),
+    );
+
+    try {
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+
+      // Auto-secure cookie behind loopback HTTPS reverse proxy
+      const httpsLogin = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({
+          username: "admin",
+          password: "strong-admin-password-4",
+        }),
+      });
+      assert.equal(httpsLogin.status, 200);
+      const setCookie = httpsLogin.headers.get("set-cookie") ?? "";
+      assert.match(setCookie, /;\s*Secure/i);
+
+      // Invalid cookie returns 401 AND clears cookie
+      const badCookieRes = await ctx.app.inject({
+        method: "GET",
+        url: "/api/auth/me",
+        headers: { cookie: "lapam_session=" + "a".repeat(64) },
+      });
+      assert.equal(badCookieRes.statusCode, 401);
+      assert.match(String(badCookieRes.headers["set-cookie"]), /lapam_session=;/);
+
+      // Distributed IP brute-force against same username hits per-username limit (max = 10)
+      let hitUserRateLimit = false;
+      for (let i = 1; i <= 12; i++) {
+        const res = await fetch(`${address}/api/auth/login`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": `198.51.100.${i}`,
+          },
+          body: JSON.stringify({ username: "admin", password: "wrong-password" }),
+        });
+        if (res.status === 429) {
+          hitUserRateLimit = true;
+          break;
+        }
+      }
+      assert.equal(hitUserRateLimit, true);
+
+      // Last-admin protection: two admins cannot both be demoted/deactivated
+      const admin1Cookie = extractSessionCookie(setCookie);
+      const createdAdmin2 = await ctx.app.inject({
+        method: "POST",
+        url: "/api/users",
+        headers: { cookie: admin1Cookie },
+        payload: {
+          username: "admin2",
+          displayName: "Admin Two",
+          password: "second-admin-password",
+          role: "admin",
+        },
+      });
+      assert.equal(createdAdmin2.statusCode, 201);
+      const admin2Id = createdAdmin2.json().user.id as string;
+
+      const demoteAdmin2 = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/users/${admin2Id}`,
+        headers: { cookie: admin1Cookie },
+        payload: { role: "member" },
+      });
+      assert.equal(demoteAdmin2.statusCode, 200);
+
+      const meRes = await ctx.app.inject({
+        method: "GET",
+        url: "/api/auth/me",
+        headers: { cookie: admin1Cookie },
+      });
+      const admin1Id = meRes.json().user.id as string;
+      const demoteSelf = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/users/${admin1Id}`,
+        headers: { cookie: admin1Cookie },
+        payload: { active: false },
+      });
+      assert.equal(demoteSelf.statusCode, 403);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks SSRF metadata/protocol/redirect/SVG-XSS/oversized payloads in camera proxy while allowing raster PNG", async () => {
+    for (const blocked of [
+      "data:image/svg+xml,<svg/>",
+      "file:///etc/passwd",
+      "http://user:pass@127.0.0.1:8080/snap",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "http://[::ffff:0.0.0.0]/snap",
+      "http://[::ffff:100.100.100.200]/latest/",
+      "http://0.0.0.0/snap",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://metadata.google.internal./computeMetadata/v1/",
+    ]) {
+      await assert.rejects(() => validateCameraUpstreamUrl(blocked));
+    }
+
+    // Spin up a local test camera server serving SVG, redirect, oversized, and valid PNG
+    const server = http.createServer((req, res) => {
+      if (req.url === "/svg") {
+        res.writeHead(200, { "content-type": "image/svg+xml" });
+        res.end("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>");
+      } else if (req.url === "/redirect") {
+        res.writeHead(302, { location: "/png" });
+        res.end();
+      } else if (req.url === "/huge") {
+        res.writeHead(200, { "content-type": "image/jpeg" });
+        res.end(Buffer.alloc(6 * 1024 * 1024, 0xff));
+      } else {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(PNG_1X1);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const camBase = `http://127.0.0.1:${addr.port}`;
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-cam-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-5",
+      }),
+    );
+
+    try {
+      const login = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-5" },
+      });
+      const adminCookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      // Create Moonraker printer pointing to our test upstream
+      const created = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+        payload: {
+          name: "Cam Test Printer",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: {
+            type: "moonraker",
+            baseUrl: `${camBase}`,
+          },
+          cameraUrl: `${camBase}/svg`,
+        },
+      });
+      assert.equal(created.statusCode, 201);
+      const printerId = created.json().printer.id as string;
+
+      // SVG from upstream must be rejected (502)
+      const svgRes = await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}/camera/snapshot`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(svgRes.statusCode, 502);
+
+      // Redirect from upstream must be rejected (502) without leaking upstreamStatus
+      await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie: adminCookie },
+        payload: { cameraUrl: `${camBase}/redirect` },
+      });
+      const redirRes = await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}/camera/snapshot`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(redirRes.statusCode, 502);
+      assert.equal(redirRes.json().error.details?.upstreamStatus, undefined);
+
+      // Oversized > 5 MiB upstream must be rejected (502)
+      await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie: adminCookie },
+        payload: { cameraUrl: `${camBase}/huge` },
+      });
+      const hugeRes = await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}/camera/snapshot`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(hugeRes.statusCode, 502);
+
+      // Valid PNG succeeds with nosniff + sandbox CSP
+      await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie: adminCookie },
+        payload: { cameraUrl: `${camBase}/png` },
+      });
+      const pngRes = await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}/camera/snapshot`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(pngRes.statusCode, 200);
+      assert.equal(pngRes.headers["content-type"], "image/png");
+      assert.equal(pngRes.headers["x-content-type-options"], "nosniff");
+      assert.equal(
+        pngRes.headers["content-security-policy"],
+        "default-src 'none'; sandbox",
+      );
+    } finally {
+      await ctx.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves job history on printer delete, serves lazy thumbnails without base64 bloat, reconciles interrupted jobs on restart, and handles 4xx/edge cases cleanly", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-persist-"));
+    const dbPath = path.join(tempDir, "hub.db");
+    const gcodeDir = path.join(tempDir, "gcodes");
+    const staleTmp = path.join(gcodeDir, ".tmp-crash-leftover.gcode");
+
+    const cfg = loadHubConfig({
+      LAPAM_DB_PATH: dbPath,
+      LAPAM_GCODE_DIR: gcodeDir,
+      LAPAM_ADMIN_USERNAME: "admin",
+      LAPAM_ADMIN_PASSWORD: "strong-admin-password-6",
+    });
+
+    const ctx1 = await createHubApp(cfg);
+    let startedJobId = "";
+    let customPrinterId = "";
+
+    try {
+      const login = await ctx1.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-6" },
+      });
+      const adminCookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      // Create disposable mock printer
+      const created = await ctx1.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+        payload: {
+          name: "Temp K1 Max",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 60 },
+        },
+      });
+      assert.equal(created.statusCode, 201);
+      customPrinterId = created.json().printer.id as string;
+
+      // Duplicate printer name -> 409 PRINTER_EXISTS (never 500)
+      const dupName = await ctx1.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+        payload: {
+          name: "Temp K1 Max",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 60 },
+        },
+      });
+      assert.equal(dupName.statusCode, 409);
+      assert.equal(dupName.json().error.code, "PRINTER_EXISTS");
+
+      // Decimal limit query param -> 200 (never 500)
+      const decLimit = await ctx1.app.inject({
+        method: "GET",
+        url: "/api/jobs?limit=2.9",
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(decLimit.statusCode, 200);
+
+      // Malformed JSON body -> 400 VALIDATION_ERROR (never 500)
+      const badJson = await ctx1.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        headers: { "content-type": "application/json" },
+        payload: "{not-valid-json",
+      });
+      assert.equal(badJson.statusCode, 400);
+      assert.equal(badJson.json().error.code, "VALIDATION_ERROR");
+
+      // sanitizeFilename rejects dot/dotdot
+      assert.equal(sanitizeFilename(".."), "upload.gcode");
+      assert.equal(sanitizeFilename("."), "upload.gcode");
+      assert.equal(sanitizeFilename(".hidden.gcode"), "upload.gcode");
+
+      // Confirm bed & start K1 Max print with embedded PNG thumbnail
+      await ctx1.app.inject({
+        method: "POST",
+        url: `/api/printers/${customPrinterId}/bed/confirm`,
+        headers: { cookie: adminCookie },
+        payload: { mode: "local", confirmedTwice: true },
+      });
+      const k1Gcode = readFileSync(path.join(FIXTURES_DIR, "k1-max-orca.gcode"));
+      const form = buildMultipartGcode("benchy.gcode", k1Gcode);
+      const started = await ctx1.app.inject({
+        method: "POST",
+        url: `/api/printers/${customPrinterId}/print`,
+        headers: { cookie: adminCookie, "content-type": form.contentType },
+        payload: form.body,
+      });
+      assert.equal(started.statusCode, 201);
+      startedJobId = started.json().job.id as string;
+      assert.equal(started.json().job.hasThumbnail, true);
+      assert.equal(started.json().job.metadata.thumbnail, null);
+
+      // Lazy thumbnail endpoint requires auth & returns valid PNG
+      const unauthThumb = await ctx1.app.inject({
+        method: "GET",
+        url: `/api/jobs/${startedJobId}/thumbnail`,
+      });
+      assert.equal(unauthThumb.statusCode, 401);
+
+      const authThumb = await ctx1.app.inject({
+        method: "GET",
+        url: `/api/jobs/${startedJobId}/thumbnail`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(authThumb.statusCode, 200);
+      assert.equal(authThumb.headers["content-type"], "image/png");
+      assert.deepEqual(
+        authThumb.rawPayload.subarray(0, 4),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      );
+
+      // Simulate abrupt crash while print is still active + stale temp file on disk
+      writeFileSync(staleTmp, "; leftover", "utf8");
+    } finally {
+      await ctx1.close();
+    }
+
+    // Reopen Hub on the same persistent DB -> must reconcile active job & delete stale .tmp
+    const ctx2 = await createHubApp(cfg);
+    try {
+      assert.equal(existsSync(staleTmp), false);
+
+      const login = await ctx2.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-6" },
+      });
+      const adminCookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      const afterRestart = await ctx2.app.inject({
+        method: "GET",
+        url: `/api/printers/${customPrinterId}`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(afterRestart.statusCode, 200);
+      assert.equal(afterRestart.json().printer.profile.bedState, "unknown");
+
+      // Printer is NOT permanently locked — admin can delete it now
+      const delRes = await ctx2.app.inject({
+        method: "DELETE",
+        url: `/api/printers/${customPrinterId}`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(delRes.statusCode, 204);
+
+      // Job history and printerName snapshot MUST survive printer deletion!
+      const jobsAfterDelete = await ctx2.app.inject({
+        method: "GET",
+        url: "/api/jobs",
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(jobsAfterDelete.statusCode, 200);
+      const preserved = (
+        jobsAfterDelete.json().jobs as Array<{
+          id: string;
+          state: string;
+          printerName?: string;
+        }>
+      ).find((j) => j.id === startedJobId);
+      assert.ok(preserved, "Historical job must be preserved after printer delete");
+      assert.equal(preserved.state, "failed");
+      assert.equal(preserved.printerName, "Temp K1 Max");
+
+      // Admin can still access audit log of deleted printer
+      const deletedAudit = await ctx2.app.inject({
+        method: "GET",
+        url: `/api/printers/${customPrinterId}/audit`,
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(deletedAudit.statusCode, 200);
+      assert.ok(deletedAudit.json().entries.length > 0);
+    } finally {
+      await ctx2.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects oversized multipart uploads exceeding LAPAM_MAX_UPLOAD_BYTES with 413 on both validate and print without leaving files", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-size-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_MAX_UPLOAD_BYTES: "120",
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-7",
+      }),
+    );
+
+    try {
+      const login = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "strong-admin-password-7" },
+      });
+      const cookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/bed/confirm",
+        headers: { cookie },
+        payload: { mode: "local", confirmedTwice: true },
+      });
+
+      const bigGcode = [
+        "; printer_model = Creality K1 Max",
+        "G90",
+        "G1 X50 Y50 Z0.2 E1.0",
+        "; " + "A".repeat(300),
+        "M104 S0",
+        "M140 S0",
+        "M84",
+        "",
+      ].join("\n");
+
+      const valForm = buildMultipartGcode("oversize-validate.gcode", bigGcode);
+      const valRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/validate",
+        headers: { cookie, "content-type": valForm.contentType },
+        payload: valForm.body,
+      });
+      assert.equal(valRes.statusCode, 413);
+      assert.equal(valRes.json().error.code, "GCODE_UPLOAD_TOO_LARGE");
+
+      const printForm = buildMultipartGcode("oversize-print.gcode", bigGcode);
+      const printRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/print",
+        headers: { cookie, "content-type": printForm.contentType },
+        payload: printForm.body,
+      });
+      assert.equal(printRes.statusCode, 413);
+      assert.equal(printRes.json().error.code, "GCODE_UPLOAD_TOO_LARGE");
+
+      // No orphan .gcode or .tmp files may remain on disk
+      assert.deepEqual(readdirSync(tempDir), []);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces built SPA CSP invariants (zero inlined data:font URIs in CSS and strict security headers on GET /)", async () => {
+    const webAssetsDir = path.resolve(
+      import.meta.dirname,
+      "..",
+      "..",
+      "..",
+      "web",
+      "dist",
+      "assets",
+    );
+    const cssFiles = readdirSync(webAssetsDir).filter((f) => f.endsWith(".css"));
+    assert.ok(cssFiles.length > 0, "Expected built CSS bundle in apps/web/dist/assets");
+    for (const file of cssFiles) {
+      const css = readFileSync(path.join(webAssetsDir, file), "utf8");
+      assert.equal(
+        /data:font\//i.test(css),
+        false,
+        `Built CSS ${file} must not inline data:font URIs (violates strict CSP font-src 'self')`,
+      );
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapam-sec-spa-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPAM_DB_PATH: ":memory:",
+        LAPAM_GCODE_DIR: tempDir,
+        LAPAM_ADMIN_USERNAME: "admin",
+        LAPAM_ADMIN_PASSWORD: "strong-admin-password-8",
+      }),
+    );
+
+    try {
+      const res = await ctx.app.inject({ method: "GET", url: "/" });
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers["x-content-type-options"], "nosniff");
+      assert.equal(res.headers["x-frame-options"], "DENY");
+      assert.equal(res.headers["referrer-policy"], "no-referrer");
+      const csp = String(res.headers["content-security-policy"] ?? "");
+      assert.match(csp, /font-src 'self'(?:;|$)/);
+      assert.match(csp, /script-src 'self'(?:;|$)/);
+      assert.match(csp, /frame-ancestors 'none'(?:;|$)/);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});

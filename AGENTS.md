@@ -29,8 +29,11 @@ Do not read `node_modules/`, `dist/`, `out/`, or `data/`.
 
 - `npm install` — install workspace dependencies
 - `npm run typecheck` — typecheck all workspaces (`tsc -b --emitDeclarationOnly`)
-- `npm run build` — compile all workspaces (`tsc -b`)
-- `npm test` — run unit and integration tests via `node:test`
+- `npm run build` — compile all workspaces (`tsc -b` + Vite web build)
+- `npm start` — start the compiled Hub (`node --env-file-if-exists=.env apps/hub/dist/index.js`)
+- `npm run dev` — rebuild all workspaces and start the Hub in one command
+- `npm test` — build and run all unit, integration, and security-hardening tests via `node:test`
+- `npm run check` — **mandatory phase gate**: runs `typecheck` + `build` + `test` + `npm audit --audit-level=moderate`
 
 ## Architecture Summary
 
@@ -64,6 +67,18 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
 6. **Never load whole `.gcode` files into memory:** uploads, SHA-256 hashing, and validation must stream line-by-line/chunk-by-chunk (G-code files can exceed 150 MB on a Pi 4).
 7. **Stable USB addressing:** never hardcode `/dev/ttyUSB0`; always address USB printers via `/dev/serial/by-path/...` or `udev` symlinks based on `ID_PATH` (CH340 boards lack unique hardware serials).
 8. **No hardcoded user paths or secrets:** read all paths, ports, and secrets from environment variables / config. Never log passwords, session tokens, or API keys.
+
+## Defensive Design, Adversarial Testing & Phase Gate
+
+To prevent security, data-loss, and UI regressions from reaching late-stage reviews, every phase must follow this loop from line 1:
+
+1. **Pre-implementation Failure & Abuse Mode list:** before writing code for a new phase or feature, explicitly review (or add) the phase's security, concurrency, and failure-mode invariants in `docs/PHASES.md` (hostile input, unauthorized/cross-origin callers, mid-operation crashes/disconnects, physical/thermal hazards, resource limits).
+2. **1-to-1 adversarial test rule:** every new feature or endpoint must ship with automated negative/adversarial tests alongside happy-path tests:
+   - **Backend / IPC / Protocol:** invalid/oversized/truncated payloads, missing/wrong role or cross-origin headers, concurrent race conditions, crash/restart reconciliation, and data-preservation checks.
+   - **Frontend / UI:** network/`5xx` error handling (no silent fake state), synchronous double-submit protection, loading/error guard states, clean logout/401 teardown without leaking previous state.
+3. **Mandatory automated gate (`npm run check`):** never mark a phase done unless `npm run check` passes cleanly (`0` TypeScript errors, `100%` tests passing, `0` moderate+ vulnerabilities in `npm audit`).
+4. **Mandatory phase security audit:** run the `security` skill over the phase's new/modified attack surface before closing the phase (never wait until the end of the project).
+5. **Mandatory live-browser UI gate (phases touching `apps/web` or static serving):** verify in a real browser across `1440×900`, `1024×768`, `390×844`, and `320×568` with **0 console errors**, **0 CSP violations**, **0 horizontal overflow**, and **0 overlapping interactive controls**.
 
 ## Git & Documentation Conventions
 

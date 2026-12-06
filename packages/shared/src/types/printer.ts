@@ -1,5 +1,33 @@
 import { z } from "zod";
 
+const MARLIN_DEVICE_PATH_RE =
+  /^\/dev\/(?:serial\/by-path\/[A-Za-z0-9._:+-]+|lapam-[A-Za-z0-9._-]+)$/;
+
+export const HttpUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2048)
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value);
+        return (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          parsed.hostname.length > 0 &&
+          parsed.username === "" &&
+          parsed.password === ""
+        );
+      } catch {
+        return false;
+      }
+    },
+    {
+      message:
+        "URL must use http:// or https:// without embedded credentials",
+    },
+  );
+
 export const AdapterTypeSchema = z.enum(["mock", "moonraker", "marlin-serial"]);
 export type AdapterType = z.infer<typeof AdapterTypeSchema>;
 
@@ -32,7 +60,7 @@ export type MockConnectionConfig = z.infer<typeof MockConnectionConfigSchema>;
 
 export const MoonrakerConnectionConfigSchema = z.object({
   type: z.literal("moonraker"),
-  baseUrl: z.url(),
+  baseUrl: HttpUrlSchema,
   apiKey: z.string().min(1).optional(),
   minFreeStorageMb: z.number().int().min(100).default(500),
 });
@@ -45,17 +73,18 @@ export const MarlinSerialConnectionConfigSchema = z.object({
   devicePath: z
     .string()
     .min(1)
+    .max(256)
     .refine(
       (value) =>
-        value.startsWith("/dev/serial/by-path/") ||
-        value.startsWith("/dev/lapam-"),
+        MARLIN_DEVICE_PATH_RE.test(value) &&
+        !value.includes(".."),
       {
         message:
-          "USB serial path must use /dev/serial/by-path/ or a /dev/lapam- udev symlink",
+          "USB serial path must use /dev/serial/by-path/<id> or a /dev/lapam-<id> udev symlink without path traversal",
       },
     ),
   baudRate: z.number().int().positive().default(115200),
-  daemonUrl: z.url().optional(),
+  daemonUrl: HttpUrlSchema.optional(),
 });
 export type MarlinSerialConnectionConfig = z.infer<
   typeof MarlinSerialConnectionConfigSchema
@@ -85,7 +114,7 @@ export const PrinterProfileSchema = PrinterPhysicalLimitsSchema.extend({
   model: z.string().trim().min(1).max(80),
   adapterType: AdapterTypeSchema,
   connectionConfig: PrinterConnectionConfigSchema,
-  cameraUrl: z.url().nullable(),
+  cameraUrl: HttpUrlSchema.nullable(),
   bedState: BedStateSchema,
   bedConfirmedBy: z.string().nullable(),
   bedConfirmedAt: z.string().datetime().nullable(),
@@ -98,7 +127,7 @@ export const CreatePrinterInputSchema = PrinterPhysicalLimitsSchema.extend({
   name: z.string().trim().min(1).max(80),
   model: z.string().trim().min(1).max(80),
   connectionConfig: PrinterConnectionConfigSchema,
-  cameraUrl: z.url().nullable().default(null),
+  cameraUrl: HttpUrlSchema.nullable().default(null),
   maintenanceMode: z.boolean().default(false),
 });
 export type CreatePrinterInput = z.infer<typeof CreatePrinterInputSchema>;
@@ -107,7 +136,7 @@ export const UpdatePrinterInputSchema = PrinterPhysicalLimitsSchema.partial().ex
   name: z.string().trim().min(1).max(80).optional(),
   model: z.string().trim().min(1).max(80).optional(),
   connectionConfig: PrinterConnectionConfigSchema.optional(),
-  cameraUrl: z.url().nullable().optional(),
+  cameraUrl: HttpUrlSchema.nullable().optional(),
   maintenanceMode: z.boolean().optional(),
 });
 export type UpdatePrinterInput = z.infer<typeof UpdatePrinterInputSchema>;

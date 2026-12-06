@@ -15,6 +15,7 @@ export interface GcodeAnalysis {
   sha256: string;
   sizeBytes: number;
   metadata: GcodeMetadata;
+  dangerousCommands?: string[];
 }
 
 export async function analyzeGcodeFile(filePath: string): Promise<GcodeAnalysis> {
@@ -32,6 +33,7 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
   let isBinary = false;
   let carry = "";
   let firstChunkChecked = false;
+  let headerBytes = Buffer.alloc(0);
 
   for await (const rawChunk of stream) {
     const chunk = Buffer.isBuffer(rawChunk)
@@ -46,11 +48,17 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
     }
 
     if (!firstChunkChecked && chunk.length > 0) {
-      firstChunkChecked = true;
-      if (hasBinarySignature(chunk)) {
-        isBinary = true;
-        carry = "";
-        continue;
+      headerBytes = Buffer.concat([
+        headerBytes,
+        chunk.subarray(0, Math.max(0, 4 - headerBytes.length)),
+      ]);
+      if (headerBytes.length >= 4) {
+        firstChunkChecked = true;
+        if (hasBinarySignature(headerBytes)) {
+          isBinary = true;
+          carry = "";
+          continue;
+        }
       }
     }
 
@@ -85,11 +93,14 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
     }
   }
 
+  const dangerousCommands = metadataAcc.getDangerousCommands();
+
   return {
     isBinary,
     sha256: hash.digest("hex"),
     sizeBytes,
     metadata: metadataAcc.build(thumbnailAcc.getBestThumbnail()),
+    ...(dangerousCommands.length > 0 ? { dangerousCommands } : {}),
   };
 }
 

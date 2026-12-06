@@ -26,6 +26,15 @@ export class UsersRepository {
     return row.count;
   }
 
+  countActiveAdmins(): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND active = 1",
+      )
+      .get() as { count: number };
+    return row.count;
+  }
+
   findById(id: string): StoredUser | null {
     const row = this.db
       .prepare("SELECT * FROM users WHERE id = ?")

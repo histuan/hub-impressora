@@ -690,4 +690,45 @@ describe("@lapam/hub API integration", () => {
       rmSync(netDir, { recursive: true, force: true });
     }
   });
+
+  it("serves built SPA statically with HTML fallback while keeping /api/* strictly isolated", async () => {
+    const rootRes = await ctx.app.inject({ method: "GET", url: "/" });
+    assert.equal(rootRes.statusCode, 200);
+    assert.match(String(rootRes.headers["content-type"]), /^text\/html/);
+    assert.match(rootRes.body, /<div id="root">/);
+
+    const deepLink = await ctx.app.inject({
+      method: "GET",
+      url: "/printers/mock-k1-max",
+    });
+    assert.equal(deepLink.statusCode, 200);
+    assert.match(String(deepLink.headers["content-type"]), /^text\/html/);
+    assert.match(deepLink.body, /<div id="root">/);
+
+    const dottedPrinterRoute = await ctx.app.inject({
+      method: "GET",
+      url: "/printers/ender-3.v2",
+    });
+    assert.equal(dottedPrinterRoute.statusCode, 200);
+    assert.match(String(dottedPrinterRoute.headers["content-type"]), /^text\/html/);
+
+    const missingApi = await ctx.app.inject({
+      method: "GET",
+      url: "/api/does-not-exist",
+    });
+    assert.equal(missingApi.statusCode, 404);
+    assert.match(String(missingApi.headers["content-type"]), /^application\/json/);
+
+    const missingAsset = await ctx.app.inject({
+      method: "GET",
+      url: "/assets/nonexistent-chunk.js",
+    });
+    assert.equal(missingAsset.statusCode, 404);
+
+    const protectedApi = await ctx.app.inject({
+      method: "GET",
+      url: "/api/printers",
+    });
+    assert.equal(protectedApi.statusCode, 401);
+  });
 });

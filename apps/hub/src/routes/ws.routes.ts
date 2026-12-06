@@ -1,22 +1,166 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { assertSameOriginRequest } from "../auth/security-guards.js";
 import type { HubEventBus } from "../events/event-bus.js";
+import type { SessionRevocationScope } from "../services/auth.service.js";
+
+const MAX_CONNECTIONS_PER_USER = 10;
+const MAX_TOTAL_CONNECTIONS = 64;
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
+interface ManagedWebSocket {
+  readyState: number;
+  bufferedAmount: number;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+  ping(): void;
+  send(data: string): void;
+}
+
+interface TrackedSocket {
+  socket: ManagedWebSocket;
+  tokenHash: string;
+  userId: string;
+  expiresAtMs: number;
+  isAlive: boolean;
+}
+
+export class WsSessionRegistry {
+  private readonly connections = new Set<TrackedSocket>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+
+  startHeartbeat(): void {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const entry of this.connections) {
+        if (entry.expiresAtMs <= now) {
+          this.closeEntry(entry, 4401, "Session expired");
+          continue;
+        }
+        if (!entry.isAlive) {
+          entry.socket.terminate();
+          this.connections.delete(entry);
+          continue;
+        }
+        entry.isAlive = false;
+        try {
+          entry.socket.ping();
+        } catch {
+          entry.socket.terminate();
+          this.connections.delete(entry);
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref();
+  }
+
+  canAccept(userId: string): boolean {
+    if (this.connections.size >= MAX_TOTAL_CONNECTIONS) {
+      return false;
+    }
+    let userCount = 0;
+    for (const entry of this.connections) {
+      if (entry.userId === userId) {
+        userCount += 1;
+      }
+    }
+    return userCount < MAX_CONNECTIONS_PER_USER;
+  }
+
+  add(entry: TrackedSocket): void {
+    this.connections.add(entry);
+  }
+
+  remove(entry: TrackedSocket): void {
+    this.connections.delete(entry);
+  }
+
+  revoke(scope: SessionRevocationScope): void {
+    for (const entry of this.connections) {
+      if (
+        (scope.tokenHash && entry.tokenHash === scope.tokenHash) ||
+        (scope.userId && entry.userId === scope.userId)
+      ) {
+        this.closeEntry(entry, 4401, "Session revoked");
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    for (const entry of this.connections) {
+      this.closeEntry(entry, 1001, "Server shutting down");
+    }
+    this.connections.clear();
+  }
+
+  private closeEntry(entry: TrackedSocket, code: number, reason: string): void {
+    this.connections.delete(entry);
+    try {
+      if (entry.socket.readyState === 1 || entry.socket.readyState === 0) {
+        entry.socket.close(code, reason);
+      }
+    } catch {
+      entry.socket.terminate();
+    }
+  }
+}
 
 export interface WsRoutesDeps {
   eventBus: HubEventBus;
-  requireAuth: (request: FastifyRequest) => Promise<void>;
+  wsRegistry: WsSessionRegistry;
+  requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
 export async function registerWsRoutes(
   app: FastifyInstance,
   deps: WsRoutesDeps,
 ): Promise<void> {
+  deps.wsRegistry.startHeartbeat();
+
   app.get(
     "/api/ws",
     {
       websocket: true,
-      preHandler: deps.requireAuth,
+      preHandler: async (request, reply) => {
+        assertSameOriginRequest(request, { isWebSocket: true });
+        await deps.requireAuth(request, reply);
+      },
     },
-    (socket) => {
+    (socket, request) => {
+      const userId = request.sessionUser?.id ?? "";
+      const tokenHash = request.sessionTokenHash ?? "";
+      const expiresAtMs = request.sessionExpiresAt
+        ? Date.parse(request.sessionExpiresAt)
+        : Date.now();
+
+      if (!userId || !tokenHash || !deps.wsRegistry.canAccept(userId)) {
+        socket.close(4429, "Too many WebSocket connections");
+        return;
+      }
+
+      const tracked: TrackedSocket = {
+        socket,
+        tokenHash,
+        userId,
+        expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now(),
+        isAlive: true,
+      };
+      deps.wsRegistry.add(tracked);
+
+      socket.on("pong", () => {
+        tracked.isAlive = true;
+      });
+
+      // Stream is strictly server-to-client; close clients that attempt to flood messages.
+      socket.on("message", () => {
+        socket.close(4400, "Read-only telemetry stream");
+      });
+
       socket.send(
         JSON.stringify({
           type: "hub.hello",
@@ -25,17 +169,25 @@ export async function registerWsRoutes(
       );
 
       const unsubscribe = deps.eventBus.subscribe((event) => {
-        if (socket.readyState === 1) {
-          socket.send(JSON.stringify(event));
+        if (socket.readyState !== 1) return;
+        if (tracked.expiresAtMs <= Date.now()) {
+          socket.close(4401, "Session expired");
+          return;
         }
+        if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+          socket.terminate();
+          return;
+        }
+        socket.send(JSON.stringify(event));
       });
 
-      socket.on("close", () => {
+      const cleanup = () => {
         unsubscribe();
-      });
-      socket.on("error", () => {
-        unsubscribe();
-      });
+        deps.wsRegistry.remove(tracked);
+      };
+
+      socket.on("close", cleanup);
+      socket.on("error", cleanup);
     },
   );
 }

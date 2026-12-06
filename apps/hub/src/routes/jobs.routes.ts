@@ -1,10 +1,10 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AppError } from "@lapam/shared";
 import type { PrintService } from "../services/print.service.js";
 
 export interface JobRoutesDeps {
   printService: PrintService;
-  requireAuth: (request: FastifyRequest) => Promise<void>;
+  requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
 interface PrintQuerystring {
@@ -20,16 +20,43 @@ export async function registerJobRoutes(
     "/api/jobs",
     { preHandler: deps.requireAuth },
     async (request) => {
-      const limit = Math.min(200, Math.max(1, Number(request.query.limit) || 50));
+      const limit = parseIntegerLimit(request.query.limit, 50, 200);
       return {
         jobs: deps.printService.listJobs(limit, request.query.printerId),
       };
     },
   );
 
+  app.get<{ Params: { id: string } }>(
+    "/api/jobs/:id/thumbnail",
+    { preHandler: deps.requireAuth },
+    async (request, reply) => {
+      const png = await deps.printService.getJobThumbnail(request.params.id);
+      if (!png) {
+        return reply.code(404).send({
+          error: { code: "VALIDATION_ERROR", details: { reason: "Thumbnail not found" } },
+        });
+      }
+      return reply
+        .header("content-type", "image/png")
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header("cache-control", "private, max-age=3600")
+        .send(png);
+    },
+  );
+
   app.post<{ Params: { id: string } }>(
     "/api/printers/:id/validate",
-    { preHandler: deps.requireAuth },
+    {
+      preHandler: deps.requireAuth,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: "1 minute",
+        },
+      },
+    },
     async (request) => {
       const filePart = await request.file();
       if (!filePart) {
@@ -49,7 +76,15 @@ export async function registerJobRoutes(
 
   app.post<{ Params: { id: string }; Querystring: PrintQuerystring }>(
     "/api/printers/:id/print",
-    { preHandler: deps.requireAuth },
+    {
+      preHandler: deps.requireAuth,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: "1 minute",
+        },
+      },
+    },
     async (request, reply) => {
       const filePart = await request.file();
       if (!filePart) {
@@ -78,10 +113,30 @@ export async function registerJobRoutes(
   );
 }
 
-function sanitizeFilename(raw: string | undefined): string {
+export function sanitizeFilename(raw: string | undefined): string {
   const base = (raw ?? "upload.gcode").split(/[\\/]/).pop() ?? "upload.gcode";
   const cleaned = base.replace(/[^\w.\-() ]+/g, "_").trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 120) : "upload.gcode";
+  if (
+    cleaned.length === 0 ||
+    cleaned === "." ||
+    cleaned === ".." ||
+    cleaned.startsWith(".")
+  ) {
+    return "upload.gcode";
+  }
+  return cleaned.slice(0, 120);
+}
+
+function parseIntegerLimit(
+  raw: string | undefined,
+  fallback: number,
+  max: number,
+): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(1, Math.trunc(parsed)));
 }
 
 function isTruthyFlag(value: string | undefined): boolean {

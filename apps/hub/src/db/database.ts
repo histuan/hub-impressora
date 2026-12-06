@@ -2,8 +2,12 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { MIGRATION_001_INIT, type SqlMigration } from "./migrations/001_init.js";
+import { MIGRATION_002_PRESERVE_JOB_HISTORY } from "./migrations/002_preserve_job_history.js";
 
-const MIGRATIONS: readonly SqlMigration[] = [MIGRATION_001_INIT];
+const MIGRATIONS: readonly SqlMigration[] = [
+  MIGRATION_001_INIT,
+  MIGRATION_002_PRESERVE_JOB_HISTORY,
+];
 
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:") {
@@ -33,7 +37,11 @@ export function withImmediateTransaction<T>(
     db.exec("COMMIT;");
     return result;
   } catch (err) {
-    db.exec("ROLLBACK;");
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // SQLite may have already rolled back automatically on constraint/IO error.
+    }
     throw err;
   }
 }

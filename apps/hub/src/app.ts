@@ -7,6 +7,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { ZodError } from "zod";
 import { AppError } from "@lapam/shared";
 import { AdapterRegistry } from "./adapters/registry.js";
+import {
+  applySecurityHeaders,
+  assertSameOriginRequest,
+  shouldCheckCsrf,
+} from "./auth/security-guards.js";
 import { createAuthHooks } from "./auth/session.js";
 import type { HubConfig } from "./config.js";
 import { AuditRepository } from "./db/audit.repo.js";
@@ -21,7 +26,8 @@ import { registerCameraRoutes } from "./routes/cameras.routes.js";
 import { registerHealthRoutes } from "./routes/health.routes.js";
 import { registerJobRoutes } from "./routes/jobs.routes.js";
 import { registerPrinterRoutes } from "./routes/printers.routes.js";
-import { registerWsRoutes } from "./routes/ws.routes.js";
+import { registerStaticRoutes } from "./routes/static.routes.js";
+import { registerWsRoutes, WsSessionRegistry } from "./routes/ws.routes.js";
 import { AuthService } from "./services/auth.service.js";
 import { CameraProxyService } from "./services/camera-proxy.service.js";
 import { PrintService } from "./services/print.service.js";
@@ -56,6 +62,8 @@ export async function createHubApp(
   const auditRepo = new AuditRepository(db);
 
   const eventBus = new HubEventBus();
+  const wsRegistry = new WsSessionRegistry();
+  const printerLocks = new Set<string>();
   const gcodeStore = new GcodeStore(
     config.gcodeStorageDir,
     config.maxUploadBytes,
@@ -79,13 +87,22 @@ export async function createHubApp(
     },
   });
 
-  const authService = new AuthService(usersRepo, sessionsRepo, auditRepo, config);
+  const authService = new AuthService(
+    db,
+    usersRepo,
+    sessionsRepo,
+    auditRepo,
+    config,
+    (scope) => wsRegistry.revoke(scope),
+  );
   printerService = new PrinterService(
+    db,
     printersRepo,
     jobsRepo,
     auditRepo,
     registry,
     eventBus,
+    printerLocks,
   );
   printService = new PrintService(
     db,
@@ -97,18 +114,22 @@ export async function createHubApp(
     gcodeStore,
     eventBus,
     config,
+    printerLocks,
   );
   const cameraService = new CameraProxyService(printerService, registry, config);
 
+  await gcodeStore.cleanupStaleTempFiles();
   await authService.bootstrapInitialAdminIfNeeded();
   if (config.seedMockPrinters) {
     printerService.seedDefaultMockPrintersIfEmpty();
   }
+  await printService.reconcileInterruptedJobsOnStartup();
 
   const app = Fastify({
     logger: options?.logger ?? false,
     bodyLimit: 1024 * 1024,
-    // Trust X-Forwarded-For only from local loopback (Tailscale Serve/Funnel or local reverse proxy).
+    // Trust X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host only from local loopback
+    // (Tailscale Serve/Funnel or local reverse proxy).
     trustProxy: ["127.0.0.1", "::1"],
   });
 
@@ -120,10 +141,30 @@ export async function createHubApp(
   await app.register(fastifyMultipart, {
     limits: {
       files: 1,
+      fields: 10,
+      fieldSize: 4096,
+      parts: 12,
       fileSize: config.maxUploadBytes,
     },
   });
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, {
+    options: {
+      maxPayload: 4096,
+    },
+  });
+
+  // Global CSRF / Fetch-Metadata / Origin check on all mutating /api/* routes
+  app.addHook("onRequest", async (request) => {
+    if (shouldCheckCsrf(request)) {
+      assertSameOriginRequest(request);
+    }
+  });
+
+  // Global HTTP security headers and private API no-store policy
+  app.addHook("onSend", async (request, reply, payload) => {
+    applySecurityHeaders(request, reply);
+    return payload;
+  });
 
   app.setErrorHandler((err, _request, reply) => {
     if (err instanceof AppError) {
@@ -138,7 +179,10 @@ export async function createHubApp(
       });
     }
     const fastifyErr = err as { statusCode?: number; code?: string };
-    if (fastifyErr.code === "FST_REQ_FILE_TOO_LARGE") {
+    if (
+      fastifyErr.code === "FST_REQ_FILE_TOO_LARGE" ||
+      fastifyErr.code === "FST_ERR_CTP_BODY_TOO_LARGE"
+    ) {
       return reply.code(413).send({
         error: { code: "GCODE_UPLOAD_TOO_LARGE" },
       });
@@ -148,13 +192,29 @@ export async function createHubApp(
         error: { code: "RATE_LIMITED" },
       });
     }
+    if (
+      typeof fastifyErr.statusCode === "number" &&
+      fastifyErr.statusCode >= 400 &&
+      fastifyErr.statusCode < 500
+    ) {
+      return reply.code(fastifyErr.statusCode).send({
+        error: {
+          code:
+            fastifyErr.statusCode === 401
+              ? "UNAUTHORIZED"
+              : fastifyErr.statusCode === 403
+                ? "FORBIDDEN"
+                : "VALIDATION_ERROR",
+        },
+      });
+    }
     app.log.error(err);
     return reply.code(500).send({
       error: { code: "INTERNAL_ERROR" },
     });
   });
 
-  const { requireAuth, requireAdmin } = createAuthHooks(sessionsRepo);
+  const { requireAuth, requireAdmin } = createAuthHooks(sessionsRepo, config);
 
   await registerHealthRoutes(app);
   await registerAuthRoutes(app, {
@@ -171,12 +231,14 @@ export async function createHubApp(
   });
   await registerJobRoutes(app, { printService, requireAuth });
   await registerCameraRoutes(app, { cameraService, requireAuth });
-  await registerWsRoutes(app, { eventBus, requireAuth });
+  await registerWsRoutes(app, { eventBus, wsRegistry, requireAuth });
+  await registerStaticRoutes(app, config);
 
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    wsRegistry.dispose();
     await app.close();
     await registry.disposeAll();
     db.close();

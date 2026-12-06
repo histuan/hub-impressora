@@ -24,6 +24,7 @@ export const HubConfigSchema = z.object({
   bootstrapAdminUsername: z.string().trim().min(3).max(32).optional(),
   bootstrapAdminPassword: z.string().min(8).max(128).optional(),
   bootstrapAdminDisplayName: z.string().trim().min(1).max(80).default("Administrador LAPAM"),
+  webDistDir: z.string().min(1).optional(),
 });
 
 export type HubConfig = z.infer<typeof HubConfigSchema>;
@@ -48,5 +49,6 @@ export function loadHubConfig(
     bootstrapAdminUsername: env["LAPAM_ADMIN_USERNAME"] || undefined,
     bootstrapAdminPassword: env["LAPAM_ADMIN_PASSWORD"] || undefined,
     bootstrapAdminDisplayName: env["LAPAM_ADMIN_DISPLAY_NAME"] || undefined,
+    webDistDir: env["LAPAM_WEB_DIST_DIR"] || undefined,
   });
 }

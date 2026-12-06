@@ -1,6 +1,6 @@
 # Phased Roadmap — LAPIN Print Hub
 
-Each phase has a closed scope, automated verification (`npm run typecheck`, `npm run build`, `npm test`), and a clear "Done when" gate.
+Each phase has a closed scope, pre-implementation **Security & Failure-Mode Invariants**, automated verification (`npm run check` = `typecheck` + `build` + `test` + `npm audit --audit-level=moderate`), a `security` skill audit over phase changes, and a clear "Done when" gate.
 Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) without needing the Raspberry Pi or physical printers.
 
 ---
@@ -49,7 +49,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
-## Phase 3 — LAPIN Web Interface (`v0.4.0`)
+## Phase 3 — LAPIN Web Interface (`v0.4.0`) ✅
 
 **Goal:** Build the responsive mobile-first web dashboard (`apps/web`) in Brazilian Portuguese (`apps/web/src/strings/pt-br.ts`).
 
@@ -74,8 +74,13 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 - Safety macros (`safety-macros.ts`): deterministic safe cancel and safe pause sequences.
 - Local IPC server (`ipc-server.ts`) listening only on loopback/UNIX socket, refusing graceful restart during active USB jobs.
 - `MarlinIpcAdapter` inside `apps/hub`.
+- **Security & Failure-Mode Invariants (define and test from line 1):**
+  - Restrict IPC strictly to `chmod 0600` UNIX socket or authenticated loopback (`127.0.0.1` + shared secret/peer check) so other local processes cannot inject raw G-code bypassing bed-lock and validator.
+  - Enforce `devicePath` allowlist (`/dev/serial/by-path/*` or `/dev/lapam-*`, zero traversal) inside the daemon itself (defense-in-depth).
+  - Cap `Resend` retries per line, enforce `busy`-aware watchdog timeout, handle mid-print USB unplug/EIO cleanly, and always attempt the safe cooldown/park macro (`M104 S0`, `M140 S0`, `M106 S0`, lift Z, retract bed, `M84`) on cancel or fatal fault.
+  - Reject graceful shutdown (`SIGTERM`/IPC restart) while any USB job is active, and reconcile state cleanly if `lapam-hub` disconnects and reconnects mid-print.
 
-**Done when:** Automated tests with injected serial faults (corrupted checksums + `Resend`, long `busy: processing`, mid-print USB disconnect, safe cancel sequence) all pass.
+**Done when:** `npm run check` passes, `security` audit of Phase 4 diff is clean, and automated tests with injected serial faults (corrupted checksums + `Resend` loops, long `busy: processing`, mid-print USB disconnect, unauthorized/malformed IPC payloads, safe cancel sequence, Hub reconnect mid-print) all pass.
 
 ---
 
@@ -87,8 +92,13 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 - Install Node.js 24 LTS on the Pi 4 (ARM64) and configure `lapam-hub.service` + `lapam-serial-daemon.service`.
 - Configure `nmcli` Wi-Fi Hotspot (`wlan0`, `192.168.50.1/24`, `ipv4.method shared`) while connected via wall Ethernet (`eth0`).
 - Install and validate Tailscale access from outside UNIFOR on the LAPIN Ethernet jack.
+- **Security & Failure-Mode Invariants:**
+  - Harden SSH (key-only auth where appropriate, verify authorized keys) and store `.env` with `chmod 600` owned strictly by the service user (never world-readable, never committed).
+  - Run `lapam-hub` and `lapam-serial-daemon` as least-privilege systemd units (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `PrivateTmp=yes`, explicit `ReadWritePaths` for data/logs only).
+  - Isolate `wlan0` hotspot so campus LAN clients on `eth0` cannot route directly into internal Pi ports or the K1 Max Moonraker port.
+  - Verify SQLite WAL persistence and recovery after unclean power-loss simulation / service restart.
 
-**Done when:** The LAPIN Print Hub runs 24h on the Pi 4 and is reachable remotely via Tailscale from a phone outside campus.
+**Done when:** The LAPIN Print Hub runs 24h on the Pi 4, passes the OS/network isolation checklist, and is reachable remotely via Tailscale from a phone outside campus.
 
 ---
 
@@ -99,8 +109,13 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 - Enable root on the K1 Max, run recommended factory reset, install Moonraker via Guilouz Helper Script.
 - Connect the K1 Max to the Pi's dedicated Wi-Fi Hotspot with static DHCP lease.
 - Implement `MoonrakerAdapter`: `POST /server/files/upload` with streaming SHA-256 (`422` handling) and `print=true`, WebSocket `printer.objects.subscribe` with exponential backoff reconnect, 8 GB storage free-space pre-check, external print detection (`occupied` bed lock), and authenticated proxy for the K1 Max camera.
+- **Security & Failure-Mode Invariants:**
+  - Change the K1 Max default factory root password immediately after rooting and restrict Moonraker `trusted_clients` strictly to the Pi hotspot IP (`192.168.50.1`).
+  - Enforce timeouts, bounded retries, and size limits on Moonraker HTTP/WS calls so an offline or wedged K1 Max never hangs `lapam-hub`.
+  - Guarantee external-print detection transitions bed state to `occupied` immediately, and verify 8 GB free-space check blocks upload before truncating mid-print.
+  - Never leak Moonraker `apiKey` or raw upstream errors in logs or API responses.
 
-**Done when:** A small test print is uploaded, validated, bed-confirmed, started, monitored with live camera, and completed on the physical K1 Max via the Hub.
+**Done when:** `npm run check` and Phase 6 `security` audit pass, and a small test print is uploaded, validated, bed-confirmed, started, monitored with live camera, and completed on the physical K1 Max via the Hub.
 
 ---
 
@@ -112,8 +127,12 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 - Bind the physical USB port via `/dev/serial/by-path/*` + `udev` rule (`99-lapam-printers.rules`).
 - Cold test (`M155`, `M115`, safe cancel macro with no filament/cold end), followed by a real test print.
 - **Zero-downtime verification:** restart `lapam-hub.service` mid-print and confirm the Ender-3 V2 continues printing uninterrupted via `lapam-serial-daemon.service`.
+- **Security & Failure-Mode Invariants:**
+  - Physically verify `+5 V` isolation before powering the Pi with the printer PSU off (LCD/board must stay unpowered).
+  - Verify `udev` symlink binds strictly to physical USB port (`ID_PATH`), never `/dev/ttyUSB0`, and cold-test safe cancel/cooldown macro before any heated run.
+  - Confirm bed transitions to `occupied` after cancel/completion/fault and never auto-resets to `clear_confirmed`.
 
-**Done when:** Real test print completes on the Ender-3 V2 and survives a live `lapam-hub` restart.
+**Done when:** Real test print completes on the Ender-3 V2 and survives a live `lapam-hub` restart with all physical safety checks verified.
 
 ---
 
@@ -125,14 +144,18 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 - Finalize `scripts/deploy-pi.sh` (blocks `serial-daemon` restart while USB jobs are active).
 - Security verification: verify unauthenticated requests fail across all REST, WS, and camera endpoints; verify login rate-limiting and upload size limits.
 - Optional activation of **Tailscale Funnel** (`https://<node>.<tailnet>.ts.net`) if open browser access without Tailscale client is desired.
+- **Security & Failure-Mode Invariants:**
+  - Verify with `ss -tlnp` that `uStreamer` and internal IPC services listen **only** on `127.0.0.1` / UNIX socket (zero `0.0.0.0` camera exposure).
+  - Verify `scripts/deploy-pi.sh` aborts `serial-daemon` restart when any USB print is active and fails closed if daemon status cannot be read.
+  - Before enabling Tailscale Funnel (public internet), run a full `security` skill audit + live check confirming `LAPAM_COOKIE_SECURE=true`, CSRF/CSWSH rejection, 100% route authentication, per-IP + per-user rate limits, and zero console/CSP errors.
 
-**Done when:** Full security and 24h stability checklist passes on the LAPIN Pi 4.
+**Done when:** `npm run check`, full `security` audit, and 24h stability checklist pass on the LAPIN Pi 4.
 
 ---
 
 ## Phase 9 — Post-v1.0 Enhancements (`v1.x`, On Demand)
 
-Each item lands independently without modifying core safety guarantees:
+Each item lands independently without modifying core safety guarantees (any feature introducing external tokens/webhooks or power control—such as Telegram bot or Smart Plug—requires its own pre-implementation threat model and `security` skill audit):
 - Scheduled print queue (start at configured time once bed is confirmed clear).
 - Per-printer filament spool tracking (material type + remaining grams check against G-code).
 - Assisted cleanup of old `.gcode` files on the K1 Max's 8 GB storage.

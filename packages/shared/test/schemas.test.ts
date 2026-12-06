@@ -128,5 +128,62 @@ describe("@lapam/shared schemas", () => {
       bedConfirmedAt: "2026-12-03T18:00:00.000Z",
     });
     assert.equal(event.type, "printer.bed_state");
+
+    const changed = HubEventSchema.parse({
+      type: "printer.changed",
+      printerId: "k1-max",
+      action: "updated",
+    });
+    assert.equal(changed.type, "printer.changed");
+  });
+
+  it("rejects non-HTTP URLs, embedded credentials, and path traversal in Marlin devicePath", () => {
+    const base = {
+      name: "Test Printer",
+      model: "Creality K1 Max",
+      bedX: 300,
+      bedY: 300,
+      bedZ: 300,
+      maxNozzleTemp: 300,
+      maxBedTemp: 100,
+      connectionConfig: { type: "mock" as const, preset: "k1-max" as const },
+    };
+
+    for (const badUrl of [
+      "data:image/svg+xml,<svg/>",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "http://user:pass@192.168.50.10:8080/snap",
+    ]) {
+      assert.equal(
+        CreatePrinterInputSchema.safeParse({ ...base, cameraUrl: badUrl }).success,
+        false,
+        `Expected cameraUrl to reject ${badUrl}`,
+      );
+      assert.equal(
+        CreatePrinterInputSchema.safeParse({
+          ...base,
+          connectionConfig: { type: "moonraker", baseUrl: badUrl },
+        }).success,
+        false,
+        `Expected moonraker.baseUrl to reject ${badUrl}`,
+      );
+    }
+
+    for (const badPath of [
+      "/dev/serial/by-path/../../../etc/passwd",
+      "/dev/lapam-../sda",
+      "/dev/serial/by-path/sub/dir",
+      "/dev/ttyUSB0",
+    ]) {
+      assert.equal(
+        CreatePrinterInputSchema.safeParse({
+          ...base,
+          connectionConfig: { type: "marlin-serial", devicePath: badPath },
+        }).success,
+        false,
+        `Expected devicePath to reject ${badPath}`,
+      );
+    }
   });
 });

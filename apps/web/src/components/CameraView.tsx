@@ -1,0 +1,182 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
+import type { PrinterWithStatus } from "../api/types.js";
+import { hubApi } from "../api/client.js";
+import { formatClock } from "../core/formatters.js";
+import { STRINGS } from "../strings/pt-br.js";
+import { Icon } from "./Icon.js";
+
+export type CameraLoadState = "loading" | "loaded" | "error";
+
+export interface CameraViewProps {
+  printer: PrinterWithStatus;
+  autoRefreshMs?: number;
+  onExpand?: () => void;
+  showRefreshButton?: boolean;
+  onRefreshed?: () => void;
+  externalTick?: number;
+  onLoadStateChange?: (state: CameraLoadState) => void;
+}
+
+export function CameraView({
+  printer,
+  autoRefreshMs = 0,
+  onExpand,
+  showRefreshButton = false,
+  onRefreshed,
+  externalTick = 0,
+  onLoadStateChange,
+}: CameraViewProps) {
+  const [tick, setTick] = useState(() => Date.now());
+  const [failed, setFailed] = useState(false);
+  const [spinning, setSpinning] = useState(false);
+  const spinTimerRef = useRef<number | null>(null);
+  const prevExternalTickRef = useRef(externalTick);
+
+  const effectiveTick = tick + externalTick;
+  const isActive =
+    printer.status.state === "printing" || printer.status.state === "heating";
+  const isPaused = printer.status.state === "paused";
+  const isVerified =
+    printer.status.state === "idle" &&
+    printer.profile.bedState === "clear_confirmed";
+
+  useEffect(() => {
+    return () => {
+      if (spinTimerRef.current !== null) {
+        window.clearTimeout(spinTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevExternalTickRef.current !== externalTick) {
+      prevExternalTickRef.current = externalTick;
+      setTick(Date.now());
+    }
+  }, [externalTick]);
+
+  useEffect(() => {
+    setFailed(false);
+    onLoadStateChange?.("loading");
+  }, [printer.profile.id, effectiveTick, onLoadStateChange]);
+
+  useEffect(() => {
+    if (autoRefreshMs <= 0 || printer.status.state === "offline") return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setTick(Date.now());
+      }
+    }, autoRefreshMs);
+    return () => window.clearInterval(id);
+  }, [autoRefreshMs, printer.status.state]);
+
+  const handleManualRefresh = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      setTick(Date.now());
+      setSpinning(true);
+      if (spinTimerRef.current !== null) {
+        window.clearTimeout(spinTimerRef.current);
+      }
+      spinTimerRef.current = window.setTimeout(() => {
+        spinTimerRef.current = null;
+        setSpinning(false);
+      }, 350);
+      onRefreshed?.();
+    },
+    [onRefreshed],
+  );
+
+  const handleExpandClick = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      onExpand?.();
+    },
+    [onExpand],
+  );
+
+  const snapshotUrl = hubApi.cameraSnapshotUrl(printer.profile.id, effectiveTick);
+  const updatedClock = formatClock(new Date(tick));
+
+  return (
+    <div
+      className={onExpand ? "cam cam-clickable" : "cam"}
+      onClick={onExpand}
+    >
+      {failed ? (
+        <div className="cam-fallback" role="img" aria-label={STRINGS.camera.unavailable}>
+          <Icon name="camera" />
+          <span>{STRINGS.camera.unavailable}</span>
+        </div>
+      ) : (
+        <img
+          className="cam-img"
+          src={snapshotUrl}
+          alt={`Câmera de ${printer.profile.name}`}
+          onLoad={() => onLoadStateChange?.("loaded")}
+          onError={() => {
+            setFailed(true);
+            onLoadStateChange?.("error");
+          }}
+        />
+      )}
+
+      <span className="cam-tag">
+        {isActive ? (
+          <>
+            <span className="rec" aria-hidden="true" />
+            {STRINGS.camera.live}
+          </>
+        ) : isPaused ? (
+          <>
+            <span className="rec paused" aria-hidden="true" />
+            {STRINGS.camera.paused}
+          </>
+        ) : (
+          <>
+            <Icon name="camera" size="sm" />
+            {isVerified ? STRINGS.camera.verified : STRINGS.camera.snapshot} ·{" "}
+            {updatedClock}
+          </>
+        )}
+      </span>
+
+      {(showRefreshButton || onExpand) && (
+        <div className="cam-tools">
+          {showRefreshButton && (
+            <button
+              type="button"
+              className="cam-btn icon-only"
+              onClick={handleManualRefresh}
+              title={STRINGS.camera.refresh}
+              aria-label={STRINGS.camera.refreshAria(printer.profile.name)}
+            >
+              <Icon
+                name="refresh"
+                size="sm"
+                className={spinning ? "spin-once" : ""}
+              />
+            </button>
+          )}
+          {onExpand && (
+            <button
+              type="button"
+              className="cam-btn"
+              onClick={handleExpandClick}
+              aria-label={STRINGS.camera.expandAria(printer.profile.name)}
+            >
+              <Icon name="expand" size="sm" />
+              <span className="cam-btn-lbl">{STRINGS.camera.expand}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

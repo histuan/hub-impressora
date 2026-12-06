@@ -1,4 +1,4 @@
-export const WORKSPACE_VERSION = "0.2.0" as const;
+export const WORKSPACE_VERSION = "0.4.0" as const;
 
 export * from "./errors.js";
 export * from "./adapter.js";
