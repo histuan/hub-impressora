@@ -432,18 +432,18 @@
 /* Native <progress> (never group -webkit- and -moz- pseudo-elements) */
 progress.lab-progress {
   appearance: none;
-  border: 1px solid var(--gauge-track);
+  border: 1px solid var(--border-default);
   overflow: clip;
   display: block;
   inline-size: 100%;
   block-size: 9px;
   border-radius: 5px;
   background: var(--gauge-track);
-  --progress-bar-fill: var(--accent);
+  --progress-bar-fill: var(--text-primary);
 }
 .printer-card[data-state="paused"] progress.lab-progress,
 progress.lab-progress[data-paused="true"] {
-  --progress-bar-fill: var(--cam-overlay-muted);
+  --progress-bar-fill: var(--text-muted);
 }
 progress.lab-progress::-webkit-progress-bar {
   background: transparent;
@@ -566,11 +566,11 @@ progress.lab-progress::-moz-progress-bar {
   display: block;
   height: 100%;
   border-radius: 2px;
-  background: var(--cam-overlay-muted);
+  background: var(--text-primary);
   transition: width 240ms var(--ease), background-color 180ms var(--ease);
 }
 .temp-bar.hot > i {
-  background: var(--accent);
+  background: var(--accent-text);
 }
 
 /* Action button row */

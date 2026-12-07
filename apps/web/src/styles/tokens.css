@@ -25,7 +25,7 @@
   --border-default-light: color-mix(in oklab, var(--lapin-canvas) 87%, var(--lapin-ink));
   --border-strong-light: color-mix(in oklab, var(--lapin-canvas) 75%, var(--lapin-ink));
   --border-control-light: #767f8c;  /* WCAG 1.4.11 non-text contrast: 4.05:1 white · 3.84:1 subtle */
-  --gauge-track-light: #263040;     /* High-contrast instrument track: 8.84:1 with #FFCC3D */
+  --gauge-track-light: color-mix(in oklab, var(--lapin-canvas) 88%, var(--lapin-ink)); /* Light slate gauge track (~#d1d8e2); dark fills keep >= 4.5:1 contrast */
   --text-primary-light: var(--lapin-ink);
   --text-secondary-light: color-mix(in oklab, var(--lapin-ink) 84%, var(--lapin-surface));
   --text-muted-light: color-mix(in oklab, var(--lapin-ink) 70%, var(--lapin-surface));

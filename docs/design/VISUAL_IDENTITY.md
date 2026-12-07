@@ -17,7 +17,7 @@ All component stylesheets consume semantic CSS custom properties only. Raw hex o
 
 | Base Token | Value | Role & Verified Contrast |
 | :--- | :--- | :--- |
-| `--lapin-yellow` | `#ffcc3d` | Master brand graphic accent (`<= 4%` area; `12.2:1` with `#141922`, `8.84:1` on `--gauge-track`). |
+| `--lapin-yellow` | `#ffcc3d` | Master brand graphic accent (`<= 4%` area; `12.2:1` with `#141922`). |
 | `--lapin-ink` | `#141922` | Primary graphite ink (`17.6:1` on white, `15.6:1` on canvas). |
 | `--lapin-surface` | `#ffffff` | Card, topbar, popover, and dialog surface. |
 | `--lapin-canvas` | `#eef2f7` | Flat cool-slate academic workspace canvas (no grid background). |
@@ -28,7 +28,7 @@ All component stylesheets consume semantic CSS custom properties only. Raw hex o
 Additional locked tokens:
 - `--accent-text`: `color-mix(in srgb, var(--lapin-yellow) 44%, #000000)` (`~6.5:1` AA on white for warning/accent text).
 - `--border-control`: `#767f8c` (WCAG 1.4.11 non-text contrast `>= 3:1` on white and subtle surfaces for interactive inputs, KPI chips, and topbar buttons).
-- `--gauge-track`: `#263040` (dark instrument track behind `#ffcc3d` progress/thermal fills).
+- `--gauge-track`: `color-mix(in oklab, var(--lapin-canvas) 88%, var(--lapin-ink))` (light slate empty gauge track behind dark fills: `--text-primary` for active print progress and idle thermal readings, `--text-muted` for paused progress, and `--accent-text` for active heating).
 - `--cam-bg` / `--cam-surface`: `#12171e` / `#181f29` (fixed dark camera chamber regardless of page theme).
 - Layered physical elevation shadows (`--shadow-xs`, `--shadow-topbar`, `--shadow-card`, `--shadow-card-hover`, `--shadow-btn`, `--shadow-pop`, `--shadow-dialog`).
 
