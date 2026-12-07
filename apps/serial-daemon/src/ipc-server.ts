@@ -406,6 +406,9 @@ export async function startSerialIpcServer(
       }
 
       if (segments.length === 4 && method === "POST" && action === "resume") {
+        // Post-pause M109 reheat after HOTEND_IDLE_TIMEOUT can take up to ~3 minutes.
+        req.setTimeout(240_000);
+        res.setTimeout(240_000);
         const snapshot = await manager.resumePrint(printerId);
         sendJson(res, 200, { ok: true, snapshot });
         return;
@@ -413,6 +416,12 @@ export async function startSerialIpcServer(
 
       if (segments.length === 4 && method === "POST" && action === "cancel") {
         const snapshot = await manager.cancelPrint(printerId);
+        sendJson(res, 200, { ok: true, snapshot });
+        return;
+      }
+
+      if (segments.length === 4 && method === "POST" && action === "reset") {
+        const snapshot = await manager.resetPrinterError(printerId);
         sendJson(res, 200, { ok: true, snapshot });
         return;
       }

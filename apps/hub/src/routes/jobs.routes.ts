@@ -49,13 +49,15 @@ export async function registerJobRoutes(
   app.post<{ Params: { id: string } }>(
     "/api/printers/:id/validate",
     {
-      preHandler: deps.requireAuth,
-      config: {
-        rateLimit: {
+      preHandler: [
+        deps.requireAuth,
+        app.rateLimit({
           max: 30,
           timeWindow: "1 minute",
-        },
-      },
+          keyGenerator: (req) =>
+            req.sessionUser ? `user:${req.sessionUser.id}` : req.ip,
+        }),
+      ],
     },
     async (request) => {
       const filePart = await request.file();
@@ -77,13 +79,15 @@ export async function registerJobRoutes(
   app.post<{ Params: { id: string }; Querystring: PrintQuerystring }>(
     "/api/printers/:id/print",
     {
-      preHandler: deps.requireAuth,
-      config: {
-        rateLimit: {
+      preHandler: [
+        deps.requireAuth,
+        app.rateLimit({
           max: 30,
           timeWindow: "1 minute",
-        },
-      },
+          keyGenerator: (req) =>
+            req.sessionUser ? `user:${req.sessionUser.id}` : req.ip,
+        }),
+      ],
     },
     async (request, reply) => {
       const filePart = await request.file();

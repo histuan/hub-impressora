@@ -84,13 +84,15 @@ export async function registerAuthRoutes(
   app.post(
     "/api/auth/me/password",
     {
-      preHandler: deps.requireAuth,
-      config: {
-        rateLimit: {
+      preHandler: [
+        deps.requireAuth,
+        app.rateLimit({
           max: deps.config.loginRateLimitMax,
           timeWindow: "1 minute",
-        },
-      },
+          keyGenerator: (req) =>
+            req.sessionUser ? `user:${req.sessionUser.id}` : req.ip,
+        }),
+      ],
     },
     async (request, reply) => {
       const input = ChangeMyPasswordInputSchema.parse(request.body);
@@ -113,13 +115,15 @@ export async function registerAuthRoutes(
   app.put(
     "/api/auth/me/avatar",
     {
-      preHandler: deps.requireAuth,
-      config: {
-        rateLimit: {
+      preHandler: [
+        deps.requireAuth,
+        app.rateLimit({
           max: 20,
           timeWindow: "1 minute",
-        },
-      },
+          keyGenerator: (req) =>
+            req.sessionUser ? `user:${req.sessionUser.id}` : req.ip,
+        }),
+      ],
     },
     async (request) => {
       if (!request.isMultipart()) {

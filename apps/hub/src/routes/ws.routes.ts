@@ -190,13 +190,6 @@ export async function registerWsRoutes(
         socket.close(4400, "Read-only telemetry stream");
       });
 
-      socket.send(
-        JSON.stringify({
-          type: "hub.hello",
-          serverTime: new Date().toISOString(),
-        }),
-      );
-
       const unsubscribe = deps.eventBus.subscribe((event) => {
         if (socket.readyState !== 1) return;
         if (tracked.expiresAtMs <= Date.now()) {
@@ -215,8 +208,20 @@ export async function registerWsRoutes(
         deps.wsRegistry.remove(tracked);
       };
 
+      // Register close/error handlers BEFORE sending hub.hello so a mid-upgrade disconnect never leaks tracked entries.
       socket.on("close", cleanup);
       socket.on("error", cleanup);
+
+      try {
+        socket.send(
+          JSON.stringify({
+            type: "hub.hello",
+            serverTime: new Date().toISOString(),
+          }),
+        );
+      } catch {
+        cleanup();
+      }
     },
   );
 }

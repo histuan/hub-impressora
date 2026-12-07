@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,11 @@ import {
 } from "../dist/index.js";
 
 const VALID_DEVICE = "/dev/lapin-ender-1";
-const TEST_SHA256 = "f".repeat(64);
+
+async function sha256File(filePath: string): Promise<string> {
+  const data = await fsp.readFile(filePath);
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
 
 interface ParsedTx {
   raw: string;
@@ -283,7 +288,7 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
         jobId: "job-150",
         filename: "stress150.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => completedJobId === "job-150", 6000);
@@ -354,7 +359,7 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
         jobId: "job-cycles",
         filename: "cycles.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => gate !== null);
@@ -415,7 +420,7 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
         jobId: "job-pc",
         filename: "cycles.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
       await waitFor(() => gate2 !== null);
 
@@ -467,7 +472,7 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
         jobId: "job-unplug-paused",
         filename: "cycles.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
       await waitFor(() => gate3 !== null);
       const p3 = session3.pause();
@@ -572,7 +577,7 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
         jobId: "job-p0-spam",
         filename: "heat.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
       await waitFor(() => reachedM109);
 
@@ -586,6 +591,11 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
       assert.ok(raws.includes("M140 S0"));
       assert.ok(raws.includes("M106 S0"));
       assert.equal(session.hasActiveJob(), false);
+      // Firmware never acknowledged heater-off commands: MUST report error and NOT zero nozzleTarget
+      const postSnap = session.getSnapshot();
+      assert.equal(postSnap.status.state, "error");
+      assert.match(postSnap.status.message ?? "", /MARLIN_CANCEL_UNCONFIRMED/);
+      assert.ok(postSnap.status.temperatures.nozzleTarget > 0);
     } finally {
       if (spamTimer) clearInterval(spamTimer);
       await session.dispose();
@@ -627,7 +637,7 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
         jobId: "job-eof",
         filename: "single.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
       await waitFor(() => releaseLast !== null);
 

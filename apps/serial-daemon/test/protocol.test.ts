@@ -33,6 +33,9 @@ describe("Marlin protocol engine", () => {
     assert.throws(() => stripAndCleanGcodeLine("M110N0"), /blocked/);
     assert.throws(() => stripAndCleanGcodeLine("M0155.1 S0"), /blocked/);
     assert.throws(() => stripAndCleanGcodeLine("M155S0"), /blocked/);
+    assert.throws(() => stripAndCleanGcodeLine("N 1 M118 ok"), /malformed line-number/);
+    assert.throws(() => stripAndCleanGcodeLine("N-1 M104 S500"), /malformed line-number/);
+    assert.throws(() => stripAndCleanGcodeLine("N1 N2 M118 ok"), /malformed line-number/);
     assert.equal(stripAndCleanGcodeLine("M117 *Layer 1*"), "M117 Layer 1");
   });
 
@@ -158,6 +161,24 @@ describe("Marlin safety macros", () => {
     assert.equal(smallBedMacro[4], "G1 Z8 F600");
     assert.equal(smallBedMacro[6], "G1 X0 Y140 F3000");
     assert.equal(smallBedMacro[7], "M84");
+
+    // Unhomed cancel (e.g. during initial preheat before G28): MUST skip X/Y parking!
+    const unhomedCancel = buildSafeCancelMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { homedX: false, homedY: false, homedZ: false, lastZ: null, zLiftApplied: 0 },
+    );
+    assert.equal(unhomedCancel[0], "M104 S0");
+    assert.equal(unhomedCancel[1], "M140 S0");
+    assert.equal(unhomedCancel[2], "M106 S0");
+    assert.equal(unhomedCancel.some((c) => c.includes("X0 Y")), false);
+
+    // Tall part already lifted during pause (lastZ=242 + zLiftApplied=6 -> only 2mm left to bedZ=250)
+    const pausedHighCancel = buildSafeCancelMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { homedX: true, homedY: true, homedZ: true, lastZ: 242, zLiftApplied: 6 },
+    );
+    assert.ok(pausedHighCancel.includes("G1 Z2 F600"));
+    assert.ok(pausedHighCancel.includes("G1 X0 Y200 F3000"));
   });
 
   it("builds safe pause and resume macros guarding Z top-stop, cold extrusion, and unhomed axes", () => {
@@ -221,6 +242,48 @@ describe("Marlin safety macros", () => {
     assert.ok(resume.includes("G1 E2 F1800"));
     assert.ok(resume.includes("G90"));
     assert.ok(resume.includes("G1 F2400"));
+
+    // Long pause where HOTEND_IDLE_TIMEOUT cooled nozzle to 60 C: resume MUST reheat before priming
+    const reheatResume = buildSafeResumeMacro(
+      {
+        absolutePositioning: true,
+        relativeExtrusion: false,
+        homedX: true,
+        homedY: true,
+        homedZ: true,
+        lastX: 50,
+        lastY: 50,
+        lastZ: 10,
+        lastFeedrate: 1800,
+        zLiftApplied: 10,
+        retractedE: 2,
+        parkedXY: true,
+      },
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { currentNozzleTemp: 60, currentNozzleTarget: 0, targetNozzleTemp: 210 },
+    );
+    assert.equal(reheatResume[0], "M109 S210");
+
+    // HOTEND_IDLE_TIMEOUT dropped target to 0 while nozzle is still cooling at 185 C -> MUST still reheat!
+    const targetDroppedResume = buildSafeResumeMacro(
+      {
+        absolutePositioning: true,
+        relativeExtrusion: false,
+        homedX: true,
+        homedY: true,
+        homedZ: true,
+        lastX: 50,
+        lastY: 50,
+        lastZ: 10,
+        lastFeedrate: 1800,
+        zLiftApplied: 10,
+        retractedE: 2,
+        parkedXY: true,
+      },
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { currentNozzleTemp: 185, currentNozzleTarget: 0, targetNozzleTemp: 210 },
+    );
+    assert.equal(targetDroppedResume[0], "M109 S210");
   });
 });
 

@@ -84,6 +84,7 @@ interface DeferredWaiter {
 
 const HEAT_WAIT_CMD_RE = /^(?:M109|M190)\b/i;
 const INTERRUPTIBLE_WAIT_CMD_RE = /^(?:M109|M190|M0|M1|G4)\b/i;
+const LONG_MOTION_CMD_RE = /^(?:G28|G29|G34|M48)\b/i;
 const HEAT_SET_NOZZLE_RE = /^M10[49]\b.*\b[SR](\d+(?:\.\d+)?)/i;
 const HEAT_SET_BED_RE = /^M1[49]0\b.*\b[SR](\d+(?:\.\d+)?)/i;
 const MOVE_CMD_RE = /^G0?([0123])\b/i;
@@ -140,9 +141,13 @@ export class MarlinPrinterSession {
   private resumeDoneWaiters: DeferredWaiter[] = [];
   private cancelRequested = false;
   private cancelPromise: Promise<void> | null = null;
-  private cancelMacroPromise: Promise<void> | null = null;
+  private cancelMacroPromise: Promise<{ heaterOffConfirmed: boolean }> | null = null;
   private fatalErrorReason: string | null = null;
   private disposed = false;
+  private lastTempReportMs = 0;
+  private lastTempPollAttemptMs = 0;
+  private idleTempPollTimer: ReturnType<typeof setInterval> | null = null;
+  private idleTempPollPromise: Promise<void> | null = null;
 
   private motionState: SavedMotionState = createInitialMotionState();
 
@@ -265,14 +270,18 @@ export class MarlinPrinterSession {
     // startPrint calls immediately see hasActiveJob() === true (AGENTS.md Rule 3).
     this.startingPrint = true;
     try {
-      // Open and validate an immutable FileHandle BEFORE async connect/handshake (eliminates TOCTOU).
+      // Open, verify SHA-256, and hold an immutable FileHandle BEFORE async connect/handshake (eliminates TOCTOU).
       const opened = await openAndValidateGcodeFile(
         params.filePath,
         this.config.gcodeBaseDir,
+        params.sha256,
       );
 
       try {
         await this.ensureConnected();
+        if (this.idleTempPollPromise) {
+          await this.idleTempPollPromise.catch(() => {});
+        }
         if (this.disposed) {
           throw new Error("SESSION_DISPOSED");
         }
@@ -455,18 +464,44 @@ export class MarlinPrinterSession {
         await this.printLoopPromise.catch(() => {});
       }
 
+      let heaterOffConfirmed = true;
       if (!this.disposed && this.activeJobId === cancelingJobId) {
-        await this.executeSafeCancelMacro();
+        const res = await this.executeSafeCancelMacro();
+        heaterOffConfirmed = res.heaterOffConfirmed;
       }
 
       if (!this.disposed && this.activeJobId === cancelingJobId) {
-        this.finalizeTerminalJob(cancelingJobId, "canceled", null);
+        if (heaterOffConfirmed) {
+          this.finalizeTerminalJob(cancelingJobId, "canceled", null);
+        } else {
+          // Firmware never acknowledged M104/M140 S0 (e.g. wedged in M109/M190 without EMERGENCY_PARSER).
+          // Never lie with "idle" / 0 C targets; surface explicit error requiring physical verification.
+          this.finalizeTerminalJob(
+            cancelingJobId,
+            "failed",
+            "MARLIN_CANCEL_UNCONFIRMED: heaters may still be energized; verify printer physically",
+          );
+        }
       }
     })().finally(() => {
       this.cancelPromise = null;
     });
 
     return this.cancelPromise;
+  }
+
+  async resetError(): Promise<void> {
+    if (this.disposed) {
+      throw new Error("SESSION_DISPOSED");
+    }
+    if (this.hasActiveJob()) {
+      throw new Error("PRINTER_BUSY");
+    }
+    this.fatalErrorReason = null;
+    this.message = null;
+    await this.closeTransportQuietly();
+    this.state = "offline";
+    await this.ensureConnected();
   }
 
   async dispose(): Promise<void> {
@@ -516,12 +551,21 @@ export class MarlinPrinterSession {
         timeoutMs: this.config.commandTimeoutMs,
         allowResend: false,
       });
-      await this.sendSingleCommand(this.allocateLineNumber(), "M155 S2", {
-        timeoutMs: this.config.commandTimeoutMs,
-        allowResend: false,
-      });
+      // M155 S2 enables auto-temperature reporting on Marlin 2.x; tolerate stock builds without it
+      // and fall back to periodic M105 polling if no temperature report arrives.
+      try {
+        await this.sendSingleCommand(this.allocateLineNumber(), "M155 S2", {
+          timeoutMs: this.config.commandTimeoutMs,
+          allowResend: false,
+        });
+      } catch {
+        // Non-fatal: fallback M105 polling handles stock firmware without AUTO_REPORT_TEMPERATURES.
+      }
 
       if (!this.disposed && this.transport === transport && transport.isOpen()) {
+        this.lastTempReportMs = Date.now();
+        this.lastTempPollAttemptMs = Date.now();
+        this.startIdleTempPollTimer();
         this.state = "idle";
         this.message = null;
         this.emitStatus(true);
@@ -680,7 +724,7 @@ export class MarlinPrinterSession {
 
         await this.sendReliableCommand(
           next.command,
-          this.config.commandTimeoutMs,
+          this.getCommandTimeoutMs(next.command),
         );
 
         if (
@@ -697,6 +741,13 @@ export class MarlinPrinterSession {
           this.emitStatus(true);
         } else {
           this.emitStatus(false);
+        }
+
+        // Stock Marlin fallback: if firmware has no M155 auto-report, inject periodic M105 cleanly
+        // between G-code commands so live nozzle/bed temperatures never stay stuck at 0 C.
+        if (this.shouldPollFallbackTemp()) {
+          this.lastTempPollAttemptMs = Date.now();
+          await this.sendReliableCommand("M105", this.config.commandTimeoutMs);
         }
       }
 
@@ -746,6 +797,7 @@ export class MarlinPrinterSession {
   }
 
   private async handlePauseBoundary(jobId: string): Promise<void> {
+    const savedNozzleTarget = this.temperatures.nozzleTarget;
     const pausePlan = buildSafePauseMacro(
       this.limits,
       this.motionState,
@@ -779,6 +831,8 @@ export class MarlinPrinterSession {
       ) {
         return;
       }
+      // Record active Z-lift while paused so a subsequent cancel() clamps remaining Z travel cleanly.
+      this.motionState.zLiftApplied = pausePlan.zLiftApplied;
       this.state = "paused";
       this.message = "paused";
       this.emitStatus(true);
@@ -823,7 +877,29 @@ export class MarlinPrinterSession {
     }
 
     try {
-      const resumeCommands = buildSafeResumeMacro(savedBeforePause, this.limits);
+      // Refresh nozzle temp/target before building resume macro on firmware without M155 auto-report.
+      if (this.shouldPollFallbackTemp()) {
+        this.lastTempPollAttemptMs = Date.now();
+        await this.sendReliableCommand("M105", this.config.commandTimeoutMs).catch(
+          () => {},
+        );
+      }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
+      if (
+        this.cancelRequested ||
+        this.disposed ||
+        this.activeJobId !== jobId
+      ) {
+        this.resuming = false;
+        return;
+      }
+      const resumeCommands = buildSafeResumeMacro(savedBeforePause, this.limits, {
+        currentNozzleTemp: this.temperatures.nozzleCurrent,
+        currentNozzleTarget: this.temperatures.nozzleTarget,
+        targetNozzleTemp: savedNozzleTarget,
+      });
       for (const cmd of resumeCommands) {
         if (this.fatalErrorReason !== null) {
           throw new Error(this.fatalErrorReason);
@@ -836,7 +912,11 @@ export class MarlinPrinterSession {
           this.resuming = false;
           return;
         }
-        await this.sendReliableCommand(cmd, this.config.commandTimeoutMs);
+        if (HEAT_WAIT_CMD_RE.test(cmd)) {
+          this.state = "heating";
+          this.emitStatus(true);
+        }
+        await this.sendReliableCommand(cmd, this.getCommandTimeoutMs(cmd));
       }
       if (this.fatalErrorReason !== null) {
         throw new Error(this.fatalErrorReason);
@@ -871,7 +951,9 @@ export class MarlinPrinterSession {
     }
   }
 
-  private async executeSafeCancelMacro(): Promise<void> {
+  private async executeSafeCancelMacro(): Promise<{
+    heaterOffConfirmed: boolean;
+  }> {
     if (this.cancelMacroPromise) {
       return this.cancelMacroPromise;
     }
@@ -882,13 +964,15 @@ export class MarlinPrinterSession {
     return this.cancelMacroPromise;
   }
 
-  private async runSafeCancelMacroOnce(): Promise<void> {
+  private async runSafeCancelMacroOnce(): Promise<{
+    heaterOffConfirmed: boolean;
+  }> {
     const transport = this.transport;
     if (!transport?.isOpen()) {
-      return;
+      return { heaterOffConfirmed: false };
     }
 
-    const macro = buildSafeCancelMacro(this.limits);
+    const macro = buildSafeCancelMacro(this.limits, this.motionState);
     const perCommandTimeoutMs = Math.max(
       100,
       Math.floor(this.config.cancelMacroTimeoutMs / (macro.length + 3)),
@@ -901,7 +985,7 @@ export class MarlinPrinterSession {
     // extendWatchdogOnBusy MUST be false so M109/M155 temp or busy spam can never starve heater-off failsafe!
     let synced = false;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
-      if (!transport.isOpen()) return;
+      if (!transport.isOpen()) return { heaterOffConfirmed: false };
       try {
         await this.sendSingleCommand(0, "M110 N0", {
           timeoutMs: perCommandTimeoutMs,
@@ -921,6 +1005,7 @@ export class MarlinPrinterSession {
       for (let i = 0; i < macro.length; i += 1) {
         const cmd = macro[i]!;
         if (!transport.isOpen()) {
+          if (i < 3) heaterOffFailure = true;
           break;
         }
         const isHeaterOff = i < 3; // M104 S0, M140 S0, M106 S0
@@ -972,8 +1057,13 @@ export class MarlinPrinterSession {
       }
     }
 
-    this.temperatures.nozzleTarget = 0;
-    this.temperatures.bedTarget = 0;
+    // Only zero reported heater targets when firmware actually acknowledged heater-off commands!
+    if (!heaterOffFailure) {
+      this.temperatures.nozzleTarget = 0;
+      this.temperatures.bedTarget = 0;
+    }
+
+    return { heaterOffConfirmed: !heaterOffFailure };
   }
 
   private finalizeTerminalJob(
@@ -1035,8 +1125,29 @@ export class MarlinPrinterSession {
     }
     const parsed = parseMarlinResponse(rawLine);
 
-    if (parsed.kind === "boot" && this.bootWaitResolve) {
-      this.bootWaitResolve();
+    if (parsed.kind === "boot") {
+      if (this.bootWaitResolve) {
+        this.bootWaitResolve();
+        return;
+      }
+      // MCU reboot / brownout immediately invalidates physical axis homing.
+      this.motionState.homedX = false;
+      this.motionState.homedY = false;
+      this.motionState.homedZ = false;
+      // Unexpected MCU reboot / brownout mid-print MUST abort immediately instead of letting
+      // Marlin's `Resend: 1` rewind history and re-execute G28 over the in-progress part!
+      if (
+        (this.activeJobId || this.printLoopPromise) &&
+        !this.cancelRequested &&
+        !this.cancelMacroPromise &&
+        this.fatalErrorReason === null
+      ) {
+        this.handleFatalFirmwareError({
+          kind: "fatal_error",
+          reason: "MARLIN_UNEXPECTED_REBOOT: printer restarted mid-print",
+          raw: rawLine,
+        });
+      }
       return;
     }
 
@@ -1225,7 +1336,14 @@ export class MarlinPrinterSession {
     parsed: Extract<MarlinParsedLine, { kind: "fatal_error" }>,
   ): void {
     const err = new Error(`MARLIN_FATAL_ERROR: ${parsed.reason}`);
-    this.fatalErrorReason = err.message;
+    if (this.fatalErrorReason === null) {
+      this.fatalErrorReason = err.message;
+    }
+
+    // Never abort the active safe-cancel heater-off macro on trailing firmware kill/boot lines.
+    if (this.cancelMacroPromise !== null) {
+      return;
+    }
 
     if (this.inFlight) {
       this.abortInFlight(err);
@@ -1481,12 +1599,15 @@ export class MarlinPrinterSession {
 
   private updateMotionStateFromCommand(command: string): void {
     const upper = command.toUpperCase();
+    // In Marlin, G90 sets all axes (including E) to absolute and G91 sets all axes (including E) to relative.
     if (/^G90\b/.test(upper)) {
       this.motionState.absolutePositioning = true;
+      this.motionState.relativeExtrusion = false;
       return;
     }
     if (/^G91\b/.test(upper)) {
       this.motionState.absolutePositioning = false;
+      this.motionState.relativeExtrusion = true;
       return;
     }
     if (/^M82\b/.test(upper)) {
@@ -1572,6 +1693,7 @@ export class MarlinPrinterSession {
   }
 
   private applyTemperatures(partial: Partial<PrinterTemperatures>): void {
+    this.lastTempReportMs = Date.now();
     if (partial.nozzleCurrent !== undefined) {
       this.temperatures.nozzleCurrent = partial.nozzleCurrent;
     }
@@ -1584,6 +1706,75 @@ export class MarlinPrinterSession {
     if (partial.bedTarget !== undefined) {
       this.temperatures.bedTarget = partial.bedTarget;
     }
+  }
+
+  private getCommandTimeoutMs(command: string): number {
+    if (LONG_MOTION_CMD_RE.test(command)) {
+      const longDefault =
+        this.config.longCommandTimeoutMs ??
+        (this.config.commandTimeoutMs >= 5000
+          ? 180_000
+          : this.config.commandTimeoutMs);
+      return Math.max(this.config.commandTimeoutMs, longDefault);
+    }
+    return this.config.commandTimeoutMs;
+  }
+
+  private shouldPollFallbackTemp(): boolean {
+    const intervalMs = this.config.tempPollIntervalMs;
+    if (intervalMs <= 0) return false;
+    const now = Date.now();
+    const staleWindowMs = Math.max(intervalMs * 2, 100);
+    return (
+      now - this.lastTempReportMs >= staleWindowMs &&
+      now - this.lastTempPollAttemptMs >= intervalMs
+    );
+  }
+
+  private startIdleTempPollTimer(): void {
+    this.stopIdleTempPollTimer();
+    const intervalMs = this.config.tempPollIntervalMs;
+    if (intervalMs <= 0) return;
+
+    this.idleTempPollTimer = setInterval(() => {
+      if (
+        this.disposed ||
+        this.idleTempPollPromise !== null ||
+        this.hasActiveJob() ||
+        this.state !== "idle" ||
+        !this.transport?.isOpen() ||
+        this.inFlight !== null ||
+        !this.shouldPollFallbackTemp()
+      ) {
+        return;
+      }
+      this.lastTempPollAttemptMs = Date.now();
+      const lineNo = this.allocateLineNumber();
+      const p = this.sendSingleCommand(lineNo, "M105", {
+        timeoutMs: Math.min(this.config.commandTimeoutMs, 5000),
+        allowResend: false,
+        extendWatchdogOnBusy: false,
+      })
+        .then(() => undefined)
+        .catch(() => {
+          // Best-effort idle telemetry poll; errors surface via transport close/error handlers.
+        })
+        .finally(() => {
+          if (this.idleTempPollPromise === p) {
+            this.idleTempPollPromise = null;
+          }
+        });
+      this.idleTempPollPromise = p;
+    }, intervalMs);
+    this.idleTempPollTimer.unref();
+  }
+
+  private stopIdleTempPollTimer(): void {
+    if (this.idleTempPollTimer) {
+      clearInterval(this.idleTempPollTimer);
+      this.idleTempPollTimer = null;
+    }
+    this.idleTempPollPromise = null;
   }
 
   private resolveWaiters(waiters: DeferredWaiter[]): void {
@@ -1607,6 +1798,7 @@ export class MarlinPrinterSession {
   }
 
   private async closeTransportQuietly(): Promise<void> {
+    this.stopIdleTempPollTimer();
     if (this.bootWaitResolve) {
       this.bootWaitResolve();
     }

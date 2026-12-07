@@ -12,14 +12,21 @@ const END_COMMAND_NAMES = new Set([
   "CX_PRINT_END",
 ]);
 const DANGEROUS_STANDARD_COMMANDS = new Set([
+  "G18", // ZX arc plane (bypasses XY arc bounds validation)
+  "G19", // YZ arc plane (bypasses XY arc bounds validation)
   "G20", // Inch mode (scales all coordinates 25.4x)
+  "M28", // Write arbitrary file to printer SD card
+  "M92", // Mutate axis steps/mm (scales physical travel arbitrarily)
   "M110", // Line-number reset (can desync Marlin serial protocol)
   "M112", // Emergency halt
   "M118", // Raw serial echo (can spoof ok/temps/errors on Marlin serial link)
   "M155", // Temperature auto-report override (can blind telemetry)
   "M211", // Software endstops disable
   "M206", // Persistent home offset shift
+  "M290", // Babystepping (shifts physical Z without logical coordinates)
+  "M302", // Cold extrusion safety override
   "M303", // PID autotune (arbitrary thermal override)
+  "M306", // MPC thermal model tuning/mutation
   "M428", // Set home offset to current position
   "M851", // Z-probe offset mutation
   "M500", // Save EEPROM settings
@@ -39,8 +46,17 @@ const DANGEROUS_MACRO_COMMANDS = new Set([
   "EMERGENCY_STOP",
   "FIRMWARE_RESTART",
   "RESTART",
+  "TUNING_TOWER",
+  "SAVE_GCODE_STATE",
+  "RESTORE_GCODE_STATE",
+  "SET_TMC_CURRENT",
+  "SET_GCODE_VARIABLE",
+  "MANUAL_STEPPER",
+  "STEPPER_BUZZ",
 ]);
-const LINE_NUMBER_PREFIX_RE = /^N\d+\s*/i;
+const VALID_LINE_NUMBER_PREFIX_RE = /^N\d+(?:$|\s+|[A-Z_])/i;
+const KLIPPER_ANY_N_PREFIX_RE = /^N(?![A-Z_])/i;
+const KLIPPER_STRIP_N_PREFIX_RE = /^N[^A-Z_*]*\s*/i;
 const CHECKSUM_SUFFIX_RE = /\*\d+\s*$/;
 const STANDARD_GCODE_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
 const PARAM_RE = /([A-Z])\s*([+-]?(?:\d+\.?\d*|\.\d+))/gi;
@@ -127,6 +143,12 @@ export class MetadataAccumulator {
   private hasEndCommand = false;
   private nonExtrudingMovesSinceEnd = 0;
   private readonly dangerousCommands = new Set<string>();
+  private readonly isAlternate: boolean;
+  private altAccumulator: MetadataAccumulator | null = null;
+
+  constructor(isAlternate = false) {
+    this.isAlternate = isAlternate;
+  }
 
   feedLine(rawLine: string): void {
     this.totalLines += 1;
@@ -151,6 +173,9 @@ export class MetadataAccumulator {
     if (!rawCommandPart.includes("(") && !rawCommandPart.includes(")")) {
       if (rawCommandPart.length > 0) {
         this.parseCommand(rawCommandPart);
+        if (this.altAccumulator) {
+          this.altAccumulator.parseCommand(rawCommandPart);
+        }
       }
       return;
     }
@@ -158,118 +183,87 @@ export class MetadataAccumulator {
     // Reject unbalanced parentheses (Klipper & stock Marlin without PAREN_COMMENTS
     // keep executing parameters after an unclosed `(`).
     if (hasUnbalancedParens(rawCommandPart)) {
-      if (this.dangerousCommands.size < 20) {
-        this.dangerousCommands.add("UNBALANCED_PAREN");
-      }
+      this.addDangerousCommand("UNBALANCED_PAREN");
     }
 
-    // Evaluate both Marlin PAREN_COMMENTS interpretation (stripped) AND Klipper/stock
-    // interpretation (parentheses treated as whitespace) so neither firmware can be bypassed.
+    // Lazily fork full kinematic state before evaluating the first parenthesized command so
+    // BOTH Marlin PAREN_COMMENTS (stripped) AND Klipper/stock-Marlin (flattened) paths track
+    // G90/G91/G92/G28/arcs/temps/macros with complete parity.
+    if (!this.isAlternate && this.altAccumulator === null) {
+      this.altAccumulator = this.cloneKinematicState();
+    }
+
     const stripped = stripParenComments(rawCommandPart).trim();
     const flattened = rawCommandPart.replace(/[()]/g, " ").trim();
 
     if (stripped.length > 0) {
       this.parseCommand(stripped);
     }
-    if (flattened.length > 0 && flattened !== stripped) {
-      this.inspectAlternateInterpretation(flattened);
+    if (this.altAccumulator && flattened.length > 0) {
+      this.altAccumulator.parseCommand(flattened);
     }
   }
 
-  private inspectAlternateInterpretation(commandLine: string): void {
-    const stripped = commandLine
-      .replace(CHECKSUM_SUFFIX_RE, "")
-      .replace(LINE_NUMBER_PREFIX_RE, "")
-      .trim();
-    if (stripped.length === 0) return;
-
-    const stdMatch = STANDARD_GCODE_RE.exec(stripped);
-    if (stdMatch !== null) {
-      const letter = (stdMatch[1] ?? "").toUpperCase();
-      const numPart = stdMatch[2] ?? "";
-      const parsedNum = Number(numPart);
-      const normalizedNum = Number.isFinite(parsedNum)
-        ? String(parsedNum)
-        : numPart;
-      const cmd = `${letter}${normalizedNum}`;
-      const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
-      const baseCmd = `${letter}${intPart}`;
-      const params = parseGcodeParams(stdMatch[3] ?? "");
-
-      if (
-        DANGEROUS_STANDARD_COMMANDS.has(cmd) ||
-        DANGEROUS_STANDARD_COMMANDS.has(baseCmd)
-      ) {
-        if (this.dangerousCommands.size < 20) {
-          this.dangerousCommands.add(baseCmd);
-        }
-        return;
-      }
-      if (baseCmd === "M104" || baseCmd === "M109") {
-        this.handleTempParams(params, "nozzle");
-      } else if (baseCmd === "M140" || baseCmd === "M190") {
-        this.handleTempParams(params, "bed");
-      } else if (
-        baseCmd === "G0" ||
-        baseCmd === "G1" ||
-        baseCmd === "G2" ||
-        baseCmd === "G3"
-      ) {
-        for (const param of params) {
-          if (param.letter === "X") {
-            const nextLogical =
-              this.positioningMode === "absolute"
-                ? param.value
-                : (this.posX ?? 0) + param.value;
-            this.recordAxisBound("X", nextLogical + this.offsetX);
-          } else if (param.letter === "Y") {
-            const nextLogical =
-              this.positioningMode === "absolute"
-                ? param.value
-                : (this.posY ?? 0) + param.value;
-            this.recordAxisBound("Y", nextLogical + this.offsetY);
-          } else if (param.letter === "Z") {
-            const nextLogical =
-              this.positioningMode === "absolute"
-                ? param.value
-                : (this.posZ ?? 0) + param.value;
-            this.recordAxisBound("Z", nextLogical + this.offsetZ);
-          }
-        }
-      }
-      return;
+  private addDangerousCommand(command: string): void {
+    if (this.dangerousCommands.size < 20) {
+      this.dangerousCommands.add(command);
     }
+  }
 
-    const tokens = stripped.split(/\s+/);
-    const macroName = (tokens[0] ?? "").toUpperCase();
-    const macroArgs = tokens.slice(1);
-    if (DANGEROUS_MACRO_COMMANDS.has(macroName)) {
-      if (this.dangerousCommands.size < 20) {
-        this.dangerousCommands.add(macroName);
-      }
-      return;
-    }
-    if (
-      macroName === "START_PRINT" ||
-      macroName === "PRINT_START" ||
-      macroName === "CX_PRINT_START"
-    ) {
-      this.handleStartPrintMacro(macroArgs);
-    } else if (macroName === "SET_HEATER_TEMPERATURE") {
-      this.handleSetHeaterTemperature(macroArgs);
-    } else if (macroName === "TEMPERATURE_WAIT") {
-      this.handleTemperatureWait(macroArgs);
-    }
+  private cloneKinematicState(): MetadataAccumulator {
+    const clone = new MetadataAccumulator(true);
+    clone.positioningMode = this.positioningMode;
+    clone.extrusionMode = this.extrusionMode;
+    clone.explicitExtrusionMode = this.explicitExtrusionMode;
+    clone.posX = this.posX;
+    clone.posY = this.posY;
+    clone.posZ = this.posZ;
+    clone.posE = this.posE;
+    clone.offsetX = this.offsetX;
+    clone.offsetY = this.offsetY;
+    clone.offsetZ = this.offsetZ;
+    return clone;
   }
 
   getDangerousCommands(): string[] {
-    return Array.from(this.dangerousCommands);
+    if (!this.altAccumulator) {
+      return Array.from(this.dangerousCommands);
+    }
+    const merged = new Set(this.dangerousCommands);
+    for (const cmd of this.altAccumulator.dangerousCommands) {
+      if (merged.size < 20) {
+        merged.add(cmd);
+      }
+    }
+    return Array.from(merged);
   }
 
   build(thumbnail: GcodeThumbnail | null): GcodeMetadata {
     const printBounds = this.layerExtrusionBounds.hasXY()
       ? this.layerExtrusionBounds.toGcodeBounds()
       : this.extrusionBounds.toGcodeBounds();
+
+    const baseBounds = this.machineBounds.toGcodeBounds();
+    const alt = this.altAccumulator;
+    const altBounds = alt ? alt.machineBounds.toGcodeBounds() : null;
+
+    const mergedBounds = altBounds
+      ? {
+          minX: mergeMin(baseBounds.minX, altBounds.minX),
+          maxX: mergeMax(baseBounds.maxX, altBounds.maxX),
+          minY: mergeMin(baseBounds.minY, altBounds.minY),
+          maxY: mergeMax(baseBounds.maxY, altBounds.maxY),
+          minZ: mergeMin(baseBounds.minZ, altBounds.minZ),
+          maxZ: mergeMax(baseBounds.maxZ, altBounds.maxZ),
+        }
+      : baseBounds;
+
+    const mergedMaxNozzle = alt
+      ? mergeMax(this.maxNozzleTemp, alt.maxNozzleTemp)
+      : this.maxNozzleTemp;
+    const mergedMaxBed = alt
+      ? mergeMax(this.maxBedTemp, alt.maxBedTemp)
+      : this.maxBedTemp;
 
     return {
       slicer: this.slicer,
@@ -280,9 +274,9 @@ export class MetadataAccumulator {
       declaredBedX: this.declaredBedX,
       declaredBedY: this.declaredBedY,
       declaredBedZ: this.declaredBedZ,
-      maxNozzleTemp: this.maxNozzleTemp,
-      maxBedTemp: this.maxBedTemp,
-      bounds: this.machineBounds.toGcodeBounds(),
+      maxNozzleTemp: mergedMaxNozzle,
+      maxBedTemp: mergedMaxBed,
+      bounds: mergedBounds,
       printBounds,
       commandLines: this.commandLines,
       movementCommands: this.movementCommands,
@@ -427,11 +421,14 @@ export class MetadataAccumulator {
   }
 
   private parseCommand(rawCommandLine: string): void {
-    // Strip optional Marlin line-number prefix (N12) and checksum suffix (*34)
-    const stripped = rawCommandLine
-      .replace(CHECKSUM_SUFFIX_RE, "")
-      .replace(LINE_NUMBER_PREFIX_RE, "")
-      .trim();
+    // Strip optional Marlin/Klipper line-number prefix (N12) and checksum suffix (*34).
+    // Reject malformed Klipper-exploitable N prefixes (e.g. `N 1 M104 S500`, `N-1 ...`, `N ...`)
+    // while still parsing the underlying command so all violations are reported.
+    const { rest: stripped, malformedLineNumber } =
+      stripAndValidateLineNumber(rawCommandLine);
+    if (malformedLineNumber) {
+      this.addDangerousCommand("MALFORMED_LINE_NUMBER");
+    }
 
     if (stripped.length === 0) {
       return;
@@ -457,9 +454,7 @@ export class MetadataAccumulator {
         DANGEROUS_STANDARD_COMMANDS.has(cmd) ||
         DANGEROUS_STANDARD_COMMANDS.has(baseCmd)
       ) {
-        if (this.dangerousCommands.size < 20) {
-          this.dangerousCommands.add(baseCmd);
-        }
+        this.addDangerousCommand(baseCmd);
         return;
       }
 
@@ -513,20 +508,40 @@ export class MetadataAccumulator {
         case "M190":
           this.handleTempParams(params, "bed");
           return;
+        case "M141":
+        case "M191":
+          this.handleChamberTempCommand(baseCmd, params);
+          return;
         default:
           return;
       }
     }
 
-    // 2. Klipper / extended named macros (e.g. START_PRINT, SET_HEATER_TEMPERATURE)
-    const tokens = stripped.split(/\s+/);
-    const macroName = (tokens[0] ?? "").toUpperCase();
+    // 2. Klipper / extended named macros using POSIX shlex tokenization (matches Klipper klippy/gcode.py).
+    // Klipper's extended_r stops macro parameter matching at `#` or `*` and splits command names on `*`,
+    // while some forks preserve `#` inside quotes; evaluate BOTH the `#`/`*`-truncated prefix AND the full line.
+    const klipperTruncated = stripped.split(/[#*]/, 1)[0]!.trim();
+    if (klipperTruncated.length > 0) {
+      this.processKlipperMacroLine(klipperTruncated);
+    }
+    if (klipperTruncated !== stripped) {
+      this.processKlipperMacroLine(stripped);
+    }
+  }
+
+  private processKlipperMacroLine(line: string): void {
+    const shlex = tokenizePosixShlex(line);
+    if (shlex.malformed) {
+      this.addDangerousCommand("MALFORMED_MACRO_QUOTING");
+    }
+    const tokens = shlex.tokens;
+    const rawMacroName = (tokens[0] ?? "").toUpperCase();
+    // Klipper args_r splits command names on `*`, so `RESTART*abc` executes `RESTART`.
+    const macroName = rawMacroName.split("*", 1)[0] ?? "";
     const macroArgs = tokens.slice(1);
 
     if (DANGEROUS_MACRO_COMMANDS.has(macroName)) {
-      if (this.dangerousCommands.size < 20) {
-        this.dangerousCommands.add(macroName);
-      }
+      this.addDangerousCommand(macroName);
       return;
     }
 
@@ -554,6 +569,11 @@ export class MetadataAccumulator {
 
   private handleHome(rest: string): void {
     const upper = rest.toUpperCase();
+    // Marlin `G28 O` skips homing axes that are already homed (preserving offsets and position).
+    // Refuse to zero logical coordinates/offsets when `O` is present so bounds cannot be reset mid-print.
+    if (upper.includes("O")) {
+      return;
+    }
     const hasX = upper.includes("X");
     const hasY = upper.includes("Y");
     const hasZ = upper.includes("Z");
@@ -624,6 +644,16 @@ export class MetadataAccumulator {
     let arcJ: number | null = null;
     let arcR: number | null = null;
 
+    const startLogicalX = this.posX ?? 0;
+    const startLogicalY = this.posY ?? 0;
+    const startLogicalZ = this.posZ ?? 0;
+    let nextLogicalX: number | null = null;
+    let nextLogicalY: number | null = null;
+    let nextLogicalZ: number | null = null;
+
+    // Both Marlin and Klipper keep the LAST parameter value per axis on a single line.
+    // Record bounds for every candidate parameter (first-wins defense) while advancing
+    // logical state once at line end with the final value (prevents `G91` + `G1 X-100 X100` bypass).
     for (const param of params) {
       if (param.letter === "E") {
         extrudeParam = param.value;
@@ -635,30 +665,34 @@ export class MetadataAccumulator {
         arcR = param.value;
       } else if (param.letter === "X") {
         movedX = true;
-        const nextLogical =
+        const cand =
           this.positioningMode === "absolute"
             ? param.value
-            : (this.posX ?? 0) + param.value;
-        this.posX = nextLogical;
-        this.recordAxisBound("X", nextLogical + this.offsetX);
+            : startLogicalX + param.value;
+        nextLogicalX = cand;
+        this.recordAxisBound("X", cand + this.offsetX);
       } else if (param.letter === "Y") {
         movedY = true;
-        const nextLogical =
+        const cand =
           this.positioningMode === "absolute"
             ? param.value
-            : (this.posY ?? 0) + param.value;
-        this.posY = nextLogical;
-        this.recordAxisBound("Y", nextLogical + this.offsetY);
+            : startLogicalY + param.value;
+        nextLogicalY = cand;
+        this.recordAxisBound("Y", cand + this.offsetY);
       } else if (param.letter === "Z") {
         movedZ = true;
-        const nextLogical =
+        const cand =
           this.positioningMode === "absolute"
             ? param.value
-            : (this.posZ ?? 0) + param.value;
-        this.posZ = nextLogical;
-        this.recordAxisBound("Z", nextLogical + this.offsetZ);
+            : startLogicalZ + param.value;
+        nextLogicalZ = cand;
+        this.recordAxisBound("Z", cand + this.offsetZ);
       }
     }
+
+    if (nextLogicalX !== null) this.posX = nextLogicalX;
+    if (nextLogicalY !== null) this.posY = nextLogicalY;
+    if (nextLogicalZ !== null) this.posZ = nextLogicalZ;
 
     let deltaE = 0;
     if (extrudeParam !== null) {
@@ -814,7 +848,12 @@ export class MetadataAccumulator {
     let sawPositive = false;
 
     for (const param of params) {
-      if (param.letter !== "S" && param.letter !== "R") {
+      // Check S, R, and Marlin AUTOTEMP B (maximum hotend temp target) on M104/M109.
+      const isTempParam =
+        param.letter === "S" ||
+        param.letter === "R" ||
+        (target === "nozzle" && param.letter === "B");
+      if (!isTempParam) {
         continue;
       }
       if (param.value < 0) {
@@ -830,6 +869,15 @@ export class MetadataAccumulator {
 
     if (sawZero && !sawPositive) {
       this.markEndIfAfterMovement();
+    }
+  }
+
+  private handleChamberTempCommand(cmd: string, params: ParsedParam[]): void {
+    for (const param of params) {
+      if ((param.letter === "S" || param.letter === "R") && param.value > 0) {
+        this.addDangerousCommand(cmd);
+        return;
+      }
     }
   }
 
@@ -861,40 +909,71 @@ export class MetadataAccumulator {
 
   private handleSetHeaterTemperature(args: string[]): void {
     const kv = parseMacroKeyValues(args);
-    const heater = (kv.get("HEATER") ?? "").toLowerCase();
-    const targetRaw = kv.get("TARGET");
-    if (targetRaw === undefined) return;
-
-    const temp = Number.parseFloat(targetRaw);
-    if (!Number.isFinite(temp) || temp < 0) return;
-
-    if (temp === 0) {
-      this.markEndIfAfterMovement();
-      return;
+    const heaters: string[] = [];
+    const targets: string[] = [];
+    for (const [key, val] of kv) {
+      if (key === "HEATER") {
+        heaters.push(val.toLowerCase());
+      } else if (key === "TARGET") {
+        targets.push(val);
+      }
     }
+    if (targets.length === 0) return;
 
-    if (heater.includes("bed")) {
-      this.recordTemp("bed", temp);
-    } else if (heater.includes("extruder") || heater.includes("hotend")) {
-      this.recordTemp("nozzle", temp);
+    for (const targetRaw of targets) {
+      const temp = Number.parseFloat(targetRaw);
+      if (!Number.isFinite(temp)) {
+        this.addDangerousCommand("SET_HEATER_TEMPERATURE");
+        continue;
+      }
+      if (temp < 0) continue;
+
+      if (temp === 0) {
+        this.markEndIfAfterMovement();
+        continue;
+      }
+
+      if (heaters.length === 0) {
+        this.addDangerousCommand("SET_HEATER_TEMPERATURE");
+        continue;
+      }
+
+      for (const heater of heaters) {
+        if (heater.includes("bed")) {
+          this.recordTemp("bed", temp);
+        } else if (heater.includes("extruder") || heater.includes("hotend")) {
+          this.recordTemp("nozzle", temp);
+        } else {
+          // Fail-closed for unguarded/chamber/generic heaters energized above 0 C.
+          this.addDangerousCommand("SET_HEATER_TEMPERATURE");
+        }
+      }
     }
   }
 
   private handleTemperatureWait(args: string[]): void {
     const kv = parseMacroKeyValues(args);
-    const sensor = (kv.get("SENSOR") ?? "").toLowerCase();
-    const target: "nozzle" | "bed" | null = sensor.includes("bed")
-      ? "bed"
-      : sensor.includes("extruder") || sensor.includes("hotend")
-        ? "nozzle"
-        : null;
-    if (target === null) return;
+    const targets = new Set<"nozzle" | "bed">();
+    const temps: number[] = [];
 
-    for (const key of ["MINIMUM", "MAXIMUM"]) {
-      const raw = kv.get(key);
-      if (raw === undefined) continue;
-      const temp = Number.parseFloat(raw);
-      if (Number.isFinite(temp) && temp > 0) {
+    for (const [key, raw] of kv) {
+      if (key === "SENSOR") {
+        const sensor = raw.toLowerCase();
+        if (sensor.includes("bed")) {
+          targets.add("bed");
+        } else if (sensor.includes("extruder") || sensor.includes("hotend")) {
+          targets.add("nozzle");
+        }
+      } else if (key === "MINIMUM" || key === "MAXIMUM") {
+        const temp = Number.parseFloat(raw);
+        if (Number.isFinite(temp) && temp > 0) {
+          temps.push(temp);
+        }
+      }
+    }
+
+    for (const target of targets) {
+      for (const temp of temps) {
         this.recordTemp(target, temp);
       }
     }
@@ -960,16 +1039,137 @@ function parseGcodeParams(rest: string): ParsedParam[] {
   return params;
 }
 
-function parseMacroKeyValues(args: string[]): Map<string, string> {
-  const map = new Map<string, string>();
+function mergeMin(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.min(a, b);
+}
+
+function mergeMax(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
+function stripAndValidateLineNumber(rawCommandLine: string): {
+  rest: string;
+  malformedLineNumber: boolean;
+} {
+  let cur = rawCommandLine.replace(CHECKSUM_SUFFIX_RE, "").trim();
+  let malformedLineNumber = false;
+  let count = 0;
+
+  while (count < 4 && KLIPPER_ANY_N_PREFIX_RE.test(cur)) {
+    if (count > 0 || !VALID_LINE_NUMBER_PREFIX_RE.test(cur)) {
+      malformedLineNumber = true;
+    }
+    const next = cur.replace(KLIPPER_STRIP_N_PREFIX_RE, "").trim();
+    if (next === cur) {
+      break;
+    }
+    cur = next;
+    count += 1;
+  }
+
+  return { rest: cur, malformedLineNumber };
+}
+
+/**
+ * POSIX shlex-compatible tokenizer matching Klipper `klippy/gcode.py:_get_extended_params`
+ * (`shlex.shlex(..., posix=True)` with `whitespace_split = True`).
+ */
+function tokenizePosixShlex(input: string): {
+  tokens: string[];
+  malformed: boolean;
+} {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+
+    if (escaped) {
+      current += ch;
+      inToken = true;
+      escaped = false;
+      continue;
+    }
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      inToken = true;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === "\\") {
+        const next = input[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          escaped = true;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      inToken = true;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      escaped = true;
+      inToken = true;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+
+    current += ch;
+    inToken = true;
+  }
+
+  if (escaped) {
+    current += "\\";
+  }
+  if (inToken) {
+    tokens.push(current);
+  }
+
+  return { tokens, malformed: quote !== null };
+}
+
+function parseMacroKeyValues(args: string[]): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
   for (const arg of args) {
     const eq = arg.indexOf("=");
     if (eq <= 0) continue;
-    const key = arg.slice(0, eq).toUpperCase();
-    const val = stripQuotes(arg.slice(eq + 1));
-    map.set(key, val);
+    const key = arg.slice(0, eq).trim().toUpperCase();
+    const val = arg.slice(eq + 1).trim();
+    entries.push([key, val]);
   }
-  return map;
+  return entries;
 }
 
 function normalizeAngle(rad: number): number {

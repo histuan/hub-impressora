@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsp, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -27,6 +28,7 @@ export interface ValidatedOpenGcodeFile {
 export async function openAndValidateGcodeFile(
   filePath: string,
   gcodeBaseDir?: string,
+  expectedSha256?: string,
 ): Promise<ValidatedOpenGcodeFile> {
   if (
     typeof filePath !== "string" ||
@@ -70,6 +72,25 @@ export async function openAndValidateGcodeFile(
       await handle.close();
       throw new Error("GCODE_NOT_A_VALID_FILE");
     }
+
+    // Stream-verify SHA-256 against the immutable FileHandle BEFORE sending any command to hardware.
+    if (expectedSha256) {
+      const hash = crypto.createHash("sha256");
+      const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+      let offset = 0;
+      for (;;) {
+        const { bytesRead } = await handle.read(buf, 0, READ_CHUNK_BYTES, offset);
+        if (bytesRead === 0) break;
+        hash.update(buf.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      const actualSha = hash.digest("hex");
+      if (actualSha !== expectedSha256.toLowerCase()) {
+        await handle.close();
+        throw new Error("GCODE_CHECKSUM_MISMATCH");
+      }
+    }
+
     return { handle, resolvedPath, totalBytes: stats.size };
   } catch (err) {
     await handle.close().catch(() => {});
@@ -102,6 +123,7 @@ export class StreamingGcodeLineSource {
   private readonly pendingLines: string[] = [];
   private carry = "";
   private eof = false;
+  private fileOffset = 0;
   private bytesRead = 0;
   private closed = false;
 
@@ -172,8 +194,9 @@ export class StreamingGcodeLineSource {
         this.chunkBuf,
         0,
         READ_CHUNK_BYTES,
-        null,
+        this.fileOffset,
       );
+      this.fileOffset += bytesRead;
 
       if (bytesRead === 0) {
         this.eof = true;

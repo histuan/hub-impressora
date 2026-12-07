@@ -37,7 +37,7 @@ LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 UMask=0027
-ReadWritePaths=/opt/lapin-print-hub/data -/var/log/lapin-print-hub -/run/lapin-serial-daemon
+ReadWritePaths=-/opt/lapin-print-hub/data -/var/log/lapin-print-hub -/run/lapin-serial-daemon
 
 [Install]
 WantedBy=multi-user.target

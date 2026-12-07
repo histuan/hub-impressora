@@ -191,6 +191,102 @@ check_serial_daemon_safe_to_restart() {
   return 0
 }
 
+# Atomically requests graceful shutdown via POST /v1/shutdown (eliminates TOCTOU vs SIGKILL).
+# Fails closed unless HTTP 200 JSON returns ok === true and shuttingDown === true.
+request_serial_daemon_graceful_shutdown() {
+  require_cmd curl
+  require_cmd node
+
+  local ipc_path="${LAPIN_SERIAL_IPC_PATH:-}"
+  local daemon_url="${LAPIN_SERIAL_DAEMON_URL:-}"
+  local ipc_token="${LAPIN_SERIAL_IPC_TOKEN:-}"
+
+  local -a curl_args=(
+    --silent
+    --show-error
+    --request POST
+    --max-time 10
+    --connect-timeout 3
+    --output -
+    --write-out $'\n%{http_code}'
+  )
+
+  local target_url=""
+  if [[ -n "$ipc_path" ]]; then
+    if [[ ! -S "$ipc_path" ]]; then
+      err "Serial daemon UNIX socket not found (${ipc_path}); blocking atomic shutdown (fail-closed)"
+      return 1
+    fi
+    curl_args+=(--unix-socket "$ipc_path")
+    target_url="http://localhost/v1/shutdown"
+  elif [[ -n "$daemon_url" ]]; then
+    validate_loopback_url "$daemon_url" || return 1
+    target_url="${daemon_url%/}/v1/shutdown"
+  else
+    ipc_path="$DEFAULT_IPC_PATH"
+    if [[ ! -S "$ipc_path" ]]; then
+      err "Serial daemon UNIX socket not found (${ipc_path}); blocking atomic shutdown (fail-closed)"
+      return 1
+    fi
+    curl_args+=(--unix-socket "$ipc_path")
+    target_url="http://localhost/v1/shutdown"
+  fi
+
+  local response=""
+  local curl_status=0
+  if [[ -n "$ipc_token" ]]; then
+    local header_cfg
+    header_cfg="$(IPC_TOKEN="$ipc_token" node -e 'process.stdout.write("header = " + JSON.stringify("X-Lapin-Ipc-Token: " + process.env.IPC_TOKEN) + "\n")')"
+    response="$(printf '%s' "$header_cfg" | curl "${curl_args[@]}" --config - "$target_url")" || curl_status=$?
+  else
+    response="$(curl "${curl_args[@]}" "$target_url")" || curl_status=$?
+  fi
+
+  if [[ "$curl_status" -ne 0 ]]; then
+    err "Failed to reach lapin-serial-daemon /v1/shutdown (curl exit ${curl_status}); blocking restart (fail-closed)"
+    return 1
+  fi
+
+  local http_code body
+  http_code="${response##*$'\n'}"
+  http_code="${http_code%$'\r'}"
+  if [[ "$response" == *$'\n'* ]]; then
+    body="${response%$'\n'*}"
+  else
+    body=""
+  fi
+
+  if [[ "$http_code" != "200" ]]; then
+    err "lapin-serial-daemon /v1/shutdown returned HTTP ${http_code} (active USB print or auth error); blocking restart"
+    return 1
+  fi
+
+  if ! printf '%s' "$body" | node -e '
+    const fs = require("node:fs");
+    let data;
+    try { data = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(1); }
+    if (!data || typeof data !== "object" || data.ok !== true || data.shuttingDown !== true) {
+      process.exit(1);
+    }
+  '; then
+    err "Unexpected payload from /v1/shutdown; blocking restart (fail-closed)"
+    return 1
+  fi
+
+  # Wait cleanly for the daemon service to finish exiting before starting the updated build.
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if ! systemctl is-active --quiet "$SERIAL_SERVICE"; then
+      log "${SERIAL_SERVICE} exited cleanly after atomic /v1/shutdown."
+      return 0
+    fi
+    sleep 1
+  done
+
+  err "${SERIAL_SERVICE} did not exit within 15s after /v1/shutdown; aborting to avoid SIGKILL"
+  return 1
+}
+
 check_env_permissions() {
   local file="$1"
   if [[ ! -f "$file" ]]; then
@@ -299,16 +395,28 @@ main() {
       exit 1
     fi
 
-    local prev_head new_head
+    local prev_head new_head upstream_ref
     prev_head="$(git rev-parse HEAD)"
+
+    # Inspect incoming daemon/shared/lockfile changes BEFORE pulling or modifying node_modules.
+    if upstream_ref="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
+      log "Fetching latest commits from ${upstream_ref}..."
+      git fetch --quiet
+      if [[ -n "$(git diff --name-only "$prev_head" "$upstream_ref" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then
+        SERIAL_DAEMON_CHANGED=1
+        log "Incoming changes affect serial-daemon/shared/dependencies; checking ${SERIAL_SERVICE} safety before pull..."
+        check_serial_daemon_safe_to_restart
+      fi
+    fi
+
     log "Pulling latest commits (fast-forward only)..."
     git pull --ff-only
     new_head="$(git rev-parse HEAD)"
 
-    if [[ "$prev_head" != "$new_head" ]]; then
-      if [[ -n "$(git diff --name-only "$prev_head" "$new_head" -- apps/serial-daemon)" ]]; then
+    if [[ "$prev_head" != "$new_head" && "$SERIAL_DAEMON_CHANGED" -eq 0 ]]; then
+      if [[ -n "$(git diff --name-only "$prev_head" "$new_head" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then
         SERIAL_DAEMON_CHANGED=1
-        log "Detected changes under apps/serial-daemon; checking ${SERIAL_SERVICE} safety..."
+        log "Detected changes under apps/serial-daemon/packages/shared; checking ${SERIAL_SERVICE} safety..."
         check_serial_daemon_safe_to_restart
       fi
     fi
@@ -326,11 +434,11 @@ main() {
   require_cmd systemctl
 
   if [[ "$RESTART_SERIAL_DAEMON" -eq 1 || "$SERIAL_DAEMON_CHANGED" -eq 1 ]]; then
-    # Re-verify immediately before restart to close the TOCTOU window during build.
-    log "Re-verifying ${SERIAL_SERVICE} status right before restart..."
-    check_serial_daemon_safe_to_restart
-    log "Restarting ${SERIAL_SERVICE}..."
-    sudo systemctl restart "$SERIAL_SERVICE"
+    # Atomically lock out new jobs and shut down cleanly via POST /v1/shutdown (no TOCTOU / no SIGKILL).
+    log "Requesting atomic graceful shutdown of ${SERIAL_SERVICE} via POST /v1/shutdown..."
+    request_serial_daemon_graceful_shutdown
+    log "Starting updated ${SERIAL_SERVICE}..."
+    sudo systemctl start "$SERIAL_SERVICE"
   else
     log "Keeping ${SERIAL_SERVICE} untouched (active USB prints stay uninterrupted)"
   fi

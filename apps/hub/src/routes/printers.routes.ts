@@ -132,6 +132,18 @@ export async function registerPrinterRoutes(
     },
   );
 
+  app.post<{ Params: { id: string } }>(
+    "/api/printers/:id/reset",
+    { preHandler: deps.requireAuth },
+    async (request) => {
+      const printer = await deps.printerService.resetPrinterError(
+        request.sessionUser!,
+        request.params.id,
+      );
+      return { printer };
+    },
+  );
+
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
     "/api/printers/:id/audit",
     { preHandler: deps.requireAuth },

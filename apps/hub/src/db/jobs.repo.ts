@@ -130,15 +130,43 @@ export class JobsRepository {
     sha256: string,
     sinceIso: string,
   ): StoredJob | null {
+    // Ignore jobs that failed before actually starting (e.g. transient network/checksum failure)
+    // so the user can retry immediately without hitting GCODE_DUPLICATE_RECENT.
     const row = this.db
       .prepare(
         `SELECT * FROM jobs
-         WHERE printer_id = ? AND sha256 = ? AND created_at >= ?
+         WHERE printer_id = ?
+           AND sha256 = ?
+           AND created_at >= ?
+           AND NOT (state = 'failed' AND started_at IS NULL)
          ORDER BY created_at DESC
          LIMIT 1`,
       )
       .get(printerId, sha256, sinceIso) as JobRow | undefined;
     return row ? mapJobRow(row) : null;
+  }
+
+  listProtectedSha256s(sinceIso: string): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT sha256 FROM jobs
+         WHERE state IN ('starting', 'printing', 'paused')
+            OR created_at >= ?`,
+      )
+      .all(sinceIso) as Array<{ sha256: string }>;
+    return new Set(rows.map((r) => r.sha256));
+  }
+
+  isSha256Protected(sha256: string, sinceIso: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS protected FROM jobs
+         WHERE sha256 = ?
+           AND (state IN ('starting', 'printing', 'paused') OR created_at >= ?)
+         LIMIT 1`,
+      )
+      .get(sha256, sinceIso) as { protected: number } | undefined;
+    return row !== undefined;
   }
 
   countBySha256(sha256: string): number {
@@ -227,6 +255,51 @@ export class JobsRepository {
          WHERE id = ? AND state = ?`,
       )
       .run(nextState, startedAt, finishedAt, errorCode, id, expectedState);
+
+    if (Number(result.changes) === 0) {
+      return null;
+    }
+
+    return {
+      ...existing,
+      state: nextState,
+      startedAt,
+      finishedAt,
+      errorCode,
+    };
+  }
+
+  updateStateIfActive(
+    id: string,
+    nextState: JobState,
+    opts?: {
+      startedAt?: string | undefined;
+      finishedAt?: string | undefined;
+      errorCode?: ErrorCode | null | undefined;
+    },
+  ): StoredJob | null {
+    const existing = this.findById(id);
+    if (
+      !existing ||
+      (existing.state !== "starting" &&
+        existing.state !== "printing" &&
+        existing.state !== "paused")
+    ) {
+      return null;
+    }
+
+    const startedAt = opts?.startedAt ?? existing.startedAt;
+    const finishedAt = opts?.finishedAt ?? existing.finishedAt;
+    const errorCode =
+      opts?.errorCode !== undefined ? opts.errorCode : existing.errorCode;
+
+    const result = this.db
+      .prepare(
+        `UPDATE jobs
+         SET state = ?, started_at = ?, finished_at = ?, error_code = ?
+         WHERE id = ? AND state IN ('starting', 'printing', 'paused')`,
+      )
+      .run(nextState, startedAt, finishedAt, errorCode, id);
 
     if (Number(result.changes) === 0) {
       return null;

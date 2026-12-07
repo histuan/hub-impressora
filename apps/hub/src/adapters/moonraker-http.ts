@@ -3,10 +3,14 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { AppError } from "@lapin/shared";
+import {
+  createPinnedLookup,
+  validateUpstreamUrlWithDnsPinning,
+} from "../core/upstream-network.js";
 
 export const DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS = 5_000;
-export const DEFAULT_MOONRAKER_UPLOAD_TIMEOUT_MS = 120_000;
-export const DEFAULT_MOONRAKER_UPLOAD_IDLE_TIMEOUT_MS = 15_000;
+export const DEFAULT_MOONRAKER_UPLOAD_TIMEOUT_MS = 300_000; // 5 min for 150-200 MB files over Pi Wi-Fi
+export const DEFAULT_MOONRAKER_UPLOAD_IDLE_TIMEOUT_MS = 120_000; // 120 s for K1 Max X2000E SHA-256 verification
 export const DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES = 256 * 1024; // 256 KiB cap for JSON responses
 
 const HAS_HEADER_CTL_RE = /[\r\n\u0000]/;
@@ -45,9 +49,20 @@ export interface MoonrakerUploadStreamOptions {
  * with a strict total deadline and hard response byte limit. Never includes apiKey or raw
  * upstream body text in thrown errors.
  */
-export function requestMoonrakerJson(
+export async function requestMoonrakerJson(
   options: MoonrakerJsonRequestOptions,
 ): Promise<MoonrakerJsonResponse> {
+  if (options.signal?.aborted) {
+    throw new AppError("ADAPTER_ERROR", 503, {
+      reason: "Moonraker request aborted",
+    });
+  }
+
+  const pinnedTarget = await validateUpstreamUrlWithDnsPinning(
+    options.url.toString(),
+    { allowLoopback: true, label: "Moonraker" },
+  );
+
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(
@@ -58,7 +73,7 @@ export function requestMoonrakerJson(
       return;
     }
 
-    const client = options.url.protocol === "https:" ? https : http;
+    const client = pinnedTarget.url.protocol === "https:" ? https : http;
     let settled = false;
     let req: http.ClientRequest | null = null;
     let activeRes: http.IncomingMessage | null = null;
@@ -74,12 +89,12 @@ export function requestMoonrakerJson(
       if (settled) return;
       settled = true;
       cleanup();
+      activeRes?.destroy();
+      req?.destroy();
       reject(err);
     };
 
     const onAbort = () => {
-      activeRes?.destroy();
-      req?.destroy();
       fail(
         new AppError("ADAPTER_ERROR", 503, {
           reason: "Moonraker request aborted",
@@ -88,8 +103,6 @@ export function requestMoonrakerJson(
     };
 
     const deadlineTimer = setTimeout(() => {
-      activeRes?.destroy();
-      req?.destroy();
       fail(
         new AppError("ADAPTER_ERROR", 504, {
           reason: "Moonraker request timed out",
@@ -119,11 +132,12 @@ export function requestMoonrakerJson(
 
     try {
       req = client.request(
-        options.url,
+        pinnedTarget.url,
         {
           method: options.method,
           headers,
           timeout: options.timeoutMs,
+          lookup: createPinnedLookup(pinnedTarget),
         },
         (res) => {
           activeRes = res;
@@ -131,7 +145,8 @@ export function requestMoonrakerJson(
 
           // Never follow upstream redirects (prevents SSRF and X-Api-Key leakage).
           if (statusCode >= 300 && statusCode < 400) {
-            res.resume();
+            res.destroy();
+            req?.destroy();
             fail(
               new AppError("ADAPTER_ERROR", 502, {
                 reason: "Moonraker redirect rejected",
@@ -269,6 +284,11 @@ export async function uploadGcodeStreamToMoonraker(
   const totalContentLength =
     prefixBuffer.byteLength + fileSize + suffixBuffer.byteLength;
 
+  const pinnedTarget = await validateUpstreamUrlWithDnsPinning(
+    options.url.toString(),
+    { allowLoopback: true, label: "Moonraker" },
+  );
+
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(
@@ -279,7 +299,7 @@ export async function uploadGcodeStreamToMoonraker(
       return;
     }
 
-    const client = options.url.protocol === "https:" ? https : http;
+    const client = pinnedTarget.url.protocol === "https:" ? https : http;
     let settled = false;
     let req: http.ClientRequest | null = null;
     let fileStream: fs.ReadStream | null = null;
@@ -344,11 +364,12 @@ export async function uploadGcodeStreamToMoonraker(
 
     try {
       req = client.request(
-        options.url,
+        pinnedTarget.url,
         {
           method: "POST",
           headers,
           timeout: options.idleTimeoutMs,
+          lookup: createPinnedLookup(pinnedTarget),
         },
         (res) => {
           activeRes = res;

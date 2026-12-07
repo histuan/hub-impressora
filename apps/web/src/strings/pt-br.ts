@@ -675,6 +675,7 @@ export const STRINGS = {
       "printer.created": "Impressora cadastrada",
       "printer.updated": "Impressora atualizada",
       "printer.deleted": "Impressora removida",
+      "printer.error_cleared": "Erro da impressora limpo",
       "printer.external_print_detected": "Impressão externa detectada (mesa marcada ocupada)",
       "bed.confirmed_clear": "Mesa confirmada livre",
       "print.started": "Impressão iniciada",

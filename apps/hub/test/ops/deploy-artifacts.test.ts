@@ -167,6 +167,8 @@ describe("Raspberry Pi production deploy artifacts", () => {
     assert.doesNotMatch(nonCommentLines, /^\s*(source|\.)\s+/m);
     assert.doesNotMatch(nonCommentLines, /\beval\b/);
     assert.match(scriptContent, /\/v1\/status/);
+    assert.match(scriptContent, /\/v1\/shutdown/);
+    assert.match(scriptContent, /packages\/shared/);
     assert.match(scriptContent, /X-Lapin-Ipc-Token/);
     assert.match(scriptContent, /hasActiveJobs !== false/);
 

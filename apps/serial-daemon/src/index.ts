@@ -1,4 +1,5 @@
-import { pathToFileURL } from "node:url";
+import fs from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WORKSPACE_VERSION } from "@lapin/shared";
 import { loadSerialDaemonConfig, type SerialDaemonConfig } from "./config.js";
 import { SerialDaemonManager } from "./daemon-manager.js";
@@ -134,9 +135,18 @@ export async function startSerialDaemon(
   };
 }
 
-const isDirectEntrypoint =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+const isDirectEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    const entryPath = fs.realpathSync(process.argv[1]);
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === "win32"
+      ? entryPath.toLowerCase() === selfPath.toLowerCase()
+      : entryPath === selfPath;
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+})();
 
 if (isDirectEntrypoint) {
   startSerialDaemon(loadSerialDaemonConfig(), defaultSerialTransportFactory, {

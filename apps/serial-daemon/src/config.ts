@@ -69,12 +69,24 @@ export const SerialDaemonConfigSchema = z
       .min(50)
       .max(300_000)
       .default(30_000),
+    longCommandTimeoutMs: z.coerce
+      .number()
+      .int()
+      .min(50)
+      .max(600_000)
+      .optional(),
     busyTimeoutMs: z.coerce
       .number()
       .int()
       .min(50)
       .max(300_000)
       .default(30_000),
+    tempPollIntervalMs: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(60_000)
+      .default(5_000),
     maxResendRetriesPerLine: z.coerce.number().int().min(1).max(50).default(8),
     historyBufferSize: z.coerce.number().int().min(16).max(1024).default(128),
     cancelMacroTimeoutMs: z.coerce
@@ -112,7 +124,9 @@ export function loadSerialDaemonConfig(
     gcodeBaseDir: env["LAPIN_GCODE_DIR"] || undefined,
     dtrSettleMs: env["LAPIN_SERIAL_DTR_SETTLE_MS"] || undefined,
     commandTimeoutMs: env["LAPIN_SERIAL_CMD_TIMEOUT_MS"] || undefined,
+    longCommandTimeoutMs: env["LAPIN_SERIAL_LONG_CMD_TIMEOUT_MS"] || undefined,
     busyTimeoutMs: env["LAPIN_SERIAL_BUSY_TIMEOUT_MS"] || undefined,
+    tempPollIntervalMs: env["LAPIN_SERIAL_TEMP_POLL_MS"] || undefined,
     maxResendRetriesPerLine: env["LAPIN_SERIAL_MAX_RESENDS"] || undefined,
     historyBufferSize: env["LAPIN_SERIAL_HISTORY_SIZE"] || undefined,
     cancelMacroTimeoutMs: env["LAPIN_SERIAL_CANCEL_TIMEOUT_MS"] || undefined,

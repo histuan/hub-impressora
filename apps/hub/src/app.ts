@@ -83,11 +83,15 @@ export async function createHubApp(
       onJobFailed: (printerId, jobId, reason) => {
         printService.handleAdapterJobFailed(printerId, jobId, reason);
       },
+      onJobCanceled: (printerId, jobId) => {
+        printService.handleAdapterJobCanceled(printerId, jobId);
+      },
       onExternalPrintDetected: (printerId, filename) => {
         printerService.handleExternalPrintDetected(printerId, filename);
       },
     },
     {
+      resolveLiveProfile: (printerId) => printersRepo.findById(printerId),
       serialDaemon: {
         ...(config.serialDaemonIpcPath
           ? { ipcPath: config.serialDaemonIpcPath }
@@ -118,6 +122,7 @@ export async function createHubApp(
     registry,
     eventBus,
     printerLocks,
+    usersRepo,
   );
   printService = new PrintService(
     db,
@@ -130,6 +135,7 @@ export async function createHubApp(
     eventBus,
     config,
     printerLocks,
+    usersRepo,
   );
   const cameraService = new CameraProxyService(printerService, registry, config);
 
@@ -270,10 +276,16 @@ export async function createHubApp(
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    wsRegistry.dispose();
-    await app.close();
-    await registry.disposeAll();
-    db.close();
+    try {
+      wsRegistry.dispose();
+      await app.close();
+    } finally {
+      try {
+        await registry.disposeAll();
+      } finally {
+        db.close();
+      }
+    }
   };
 
   return {

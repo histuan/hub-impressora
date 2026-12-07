@@ -13,6 +13,7 @@ export interface MockAdapterCallbacks {
   onStatusChange?: (status: PrinterStatus) => void;
   onJobCompleted?: (printerId: string, jobId: string) => void;
   onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
+  onJobCanceled?: (printerId: string, jobId: string) => void;
   onExternalPrintDetected?: (printerId: string, filename: string) => void;
 }
 
@@ -101,6 +102,14 @@ export class MockPrinterAdapter implements PrinterAdapter {
     this.estimatedTotalSec = null;
     this.message = "Canceled and cooled down safely";
     this.emitStatus();
+  }
+
+  async resetError(): Promise<void> {
+    if (this.state === "error") {
+      this.state = "idle";
+      this.message = null;
+      this.emitStatus();
+    }
   }
 
   async getCameraSource(): Promise<CameraSource | null> {

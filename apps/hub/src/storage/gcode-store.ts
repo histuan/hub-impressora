@@ -5,6 +5,8 @@ import {
   readdir,
   readFile,
   rename,
+  stat,
+  statfs,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -21,6 +23,7 @@ import { AppError } from "@lapin/shared";
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_THUMBNAIL_BYTES = 512 * 1024;
+const MIN_LOCAL_HEADROOM_BYTES = 256 * 1024 * 1024; // Reserve 256 MiB for SQLite WAL + OS on Pi 4 microSD
 
 export interface StoredGcodeFile {
   analysis: GcodeAnalysis;
@@ -38,26 +41,108 @@ export interface StoredGcodeFile {
 }
 
 export class GcodeStore {
+  private readonly storageDir: string;
   private readonly inflightShaRefs = new Map<string, number>();
+  private readonly pendingUnlinks = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly storageDir: string,
+    storageDir: string,
     private readonly maxUploadBytes: number,
-  ) {}
+  ) {
+    // Always store absolute resolved paths so lapin-hub and lapin-serial-daemon never disagree across CWDs.
+    this.storageDir = path.resolve(storageDir);
+  }
 
   async cleanupStaleTempFiles(): Promise<void> {
-    if (!existsSync(this.storageDir)) {
-      return;
+    if (existsSync(this.storageDir)) {
+      try {
+        const entries = await readdir(this.storageDir);
+        await Promise.all(
+          entries
+            .filter((name) => name.startsWith(".tmp-") && name.endsWith(".gcode"))
+            .map((name) => this.removeFile(path.join(this.storageDir, name))),
+        );
+      } catch {
+        // Best-effort startup cleanup
+      }
     }
+
+    const thumbDir = path.join(this.storageDir, "thumbs");
+    if (existsSync(thumbDir)) {
+      try {
+        const thumbEntries = await readdir(thumbDir);
+        await Promise.all(
+          thumbEntries
+            .filter((name) => name.startsWith(".tmp-") && name.endsWith(".png"))
+            .map((name) => this.removeFile(path.join(thumbDir, name))),
+        );
+      } catch {
+        // Best-effort startup cleanup
+      }
+    }
+  }
+
+  /**
+   * Prunes old finished `.gcode` files from local storage while preserving all protected SHA-256 hashes
+   * (active jobs, recent dedup window) plus the newest `keepRecentCount` stored files so microSD space
+   * never fills up over weeks of laboratory prints.
+   */
+  async pruneOldGcodeFiles(
+    protectedCheck: ReadonlySet<string> | ((sha: string) => boolean),
+    keepRecentCount = 25,
+  ): Promise<number> {
+    if (!existsSync(this.storageDir)) {
+      return 0;
+    }
+    const isProtected =
+      typeof protectedCheck === "function"
+        ? protectedCheck
+        : (sha: string) => protectedCheck.has(sha);
     try {
       const entries = await readdir(this.storageDir);
-      await Promise.all(
-        entries
-          .filter((name) => name.startsWith(".tmp-") && name.endsWith(".gcode"))
-          .map((name) => this.removeFile(path.join(this.storageDir, name))),
-      );
+      const candidates: Array<{ sha: string; filePath: string; mtimeMs: number }> = [];
+
+      for (const name of entries) {
+        if (!name.endsWith(".gcode") || name.startsWith(".tmp-")) continue;
+        const sha = name.slice(0, -".gcode".length);
+        if (!SHA256_RE.test(sha)) continue;
+        if (isProtected(sha) || this.inflightShaRefs.has(sha)) continue;
+
+        const fullPath = path.join(this.storageDir, name);
+        try {
+          const st = await stat(fullPath);
+          if (st.isFile()) {
+            candidates.push({ sha, filePath: fullPath, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // File disappeared concurrently
+        }
+      }
+
+      if (candidates.length <= keepRecentCount) {
+        return 0;
+      }
+
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const toRemove = candidates.slice(keepRecentCount);
+      let removed = 0;
+
+      for (const item of toRemove) {
+        if (isProtected(item.sha) || this.inflightShaRefs.has(item.sha)) {
+          continue;
+        }
+        const didRemove = await this.unlinkShaSerialized(
+          item.sha,
+          item.filePath,
+          isProtected,
+        );
+        if (didRemove) {
+          removed += 1;
+        }
+      }
+      return removed;
     } catch {
-      // Best-effort startup cleanup
+      return 0;
     }
   }
 
@@ -84,6 +169,10 @@ export class GcodeStore {
     }
 
     await mkdir(this.storageDir, { recursive: true });
+
+    // Best-effort local disk headroom check before streaming up to 200 MiB onto the Pi 4 microSD.
+    await this.assertSufficientLocalDiskSpace();
+
     const tempPath = path.join(this.storageDir, `.tmp-${randomUUID()}.gcode`);
 
     let totalBytes = 0;
@@ -128,16 +217,34 @@ export class GcodeStore {
       const sha = analysis.sha256;
       const finalPath = path.join(this.storageDir, `${sha}.gcode`);
 
-      // Acquire in-flight ref synchronously BEFORE checking/renaming finalPath so a
-      // concurrent rejected upload can never unlink finalPath out from under us.
+      // Wait for any in-flight unlink of this SHA before acquiring ref so an async unlink
+      // can never delete `finalPath` right after we check `existsSync(finalPath)`.
+      while (this.pendingUnlinks.has(sha)) {
+        await this.pendingUnlinks.get(sha);
+      }
+
+      // Acquire in-flight ref synchronously BEFORE checking/renaming finalPath.
       this.acquireShaRef(sha);
       let createdNewFile = false;
       try {
         if (existsSync(finalPath)) {
           await this.removeFile(tempPath);
         } else {
-          await rename(tempPath, finalPath);
-          createdNewFile = true;
+          try {
+            await rename(tempPath, finalPath);
+            createdNewFile = true;
+          } catch (renameErr) {
+            // On Windows, concurrent rename over an already-present/open target throws EPERM/EACCES/EEXIST.
+            const code = (renameErr as NodeJS.ErrnoException | null)?.code;
+            if (
+              (code === "EEXIST" || code === "EPERM" || code === "EACCES") &&
+              existsSync(finalPath)
+            ) {
+              await this.removeFile(tempPath);
+            } else {
+              throw renameErr;
+            }
+          }
         }
       } catch (renameErr) {
         this.decrementShaRef(sha);
@@ -157,7 +264,7 @@ export class GcodeStore {
           remaining === 0 &&
           !(releaseOpts.isReferencedInDb?.() ?? false)
         ) {
-          await this.removeFile(finalPath);
+          await this.unlinkShaSerialized(sha, finalPath);
         }
       };
 
@@ -215,6 +322,48 @@ export class GcodeStore {
       await unlink(filePath);
     } catch {
       // Ignore missing files on cleanup.
+    }
+  }
+
+  private async unlinkShaSerialized(
+    sha: string,
+    filePath: string,
+    isProtected?: (sha: string) => boolean,
+  ): Promise<boolean> {
+    if (this.inflightShaRefs.has(sha) || isProtected?.(sha)) {
+      return false;
+    }
+    const existing = this.pendingUnlinks.get(sha);
+    if (existing) {
+      await existing;
+      return false;
+    }
+    const p = this.removeFile(filePath).finally(() => {
+      if (this.pendingUnlinks.get(sha) === p) {
+        this.pendingUnlinks.delete(sha);
+      }
+    });
+    this.pendingUnlinks.set(sha, p);
+    await p;
+    return true;
+  }
+
+  private async assertSufficientLocalDiskSpace(): Promise<void> {
+    try {
+      const fsStats = await statfs(this.storageDir);
+      const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+      const minRequired = this.maxUploadBytes + MIN_LOCAL_HEADROOM_BYTES;
+      if (Number.isFinite(freeBytes) && freeBytes < minRequired) {
+        throw new AppError("PRINTER_STORAGE_LOW", 409, {
+          freeBytes,
+          requiredBytes: minRequired,
+        });
+      }
+    } catch (err) {
+      if (err instanceof AppError) {
+        throw err;
+      }
+      // Ignore unsupported filesystem statfs errors (e.g. virtual/network test volumes)
     }
   }
 

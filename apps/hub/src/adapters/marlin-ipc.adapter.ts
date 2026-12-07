@@ -13,8 +13,9 @@ import {
 import type { MockAdapterCallbacks } from "./mock.adapter.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
-const DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS = 20_000;
-const CANCEL_REQUEST_TIMEOUT_MS = 20_000;
+const DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS = 45_000;
+const CANCEL_REQUEST_TIMEOUT_MS = 35_000;
+const RESUME_REQUEST_TIMEOUT_MS = 210_000;
 const DEFAULT_SSE_INACTIVITY_TIMEOUT_MS = 45_000;
 const MAX_IPC_RESPONSE_BYTES = 256 * 1024;
 const MAX_SSE_BUFFER_BYTES = 128 * 1024;
@@ -27,6 +28,7 @@ export interface SerialDaemonClientConfig {
   ipcToken?: string;
   requestTimeoutMs?: number;
   cancelTimeoutMs?: number;
+  resumeTimeoutMs?: number;
   sseInactivityTimeoutMs?: number;
 }
 
@@ -302,7 +304,9 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       "POST",
       `/v1/printers/${encodeURIComponent(this.printerId)}/resume`,
       undefined,
-      this.clientConfig.cancelTimeoutMs ?? CANCEL_REQUEST_TIMEOUT_MS,
+      this.clientConfig.resumeTimeoutMs ??
+        this.clientConfig.cancelTimeoutMs ??
+        RESUME_REQUEST_TIMEOUT_MS,
     );
     this.assertNotDisposed();
     const snapshot = parseSnapshotEnvelope(body);
@@ -322,7 +326,38 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     );
     this.assertNotDisposed();
     const snapshot = parseSnapshotEnvelope(body);
+    if (
+      snapshot.status.state === "error" ||
+      snapshot.lastTerminalJob?.outcome === "failed"
+    ) {
+      this.reconcileSnapshotJobState(snapshot);
+      this.knownActiveJobId = null;
+      this.updateCachedStatus(snapshot.status);
+      this.callbacks.onStatusChange?.(this.lastStatus);
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason:
+          snapshot.lastTerminalJob?.reason ??
+          snapshot.status.message ??
+          "MARLIN_CANCEL_UNCONFIRMED",
+      });
+    }
     this.knownActiveJobId = null;
+    this.updateCachedStatus(snapshot.status);
+    this.callbacks.onStatusChange?.(this.lastStatus);
+  }
+
+  async resetError(): Promise<void> {
+    this.assertNotDisposed();
+    await this.ensureRegisteredOnDaemon();
+    this.assertNotDisposed();
+    const body = await this.requestJson(
+      "POST",
+      `/v1/printers/${encodeURIComponent(this.printerId)}/reset`,
+      undefined,
+      this.clientConfig.requestTimeoutMs ?? DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS,
+    );
+    this.assertNotDisposed();
+    const snapshot = parseSnapshotEnvelope(body);
     this.updateCachedStatus(snapshot.status);
     this.callbacks.onStatusChange?.(this.lastStatus);
   }
@@ -848,7 +883,9 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         if (this.knownActiveJobId === record["jobId"]) {
           this.knownActiveJobId = null;
         }
-        this.markTerminalJobOnce(record["jobId"]);
+        if (this.markTerminalJobOnce(record["jobId"])) {
+          this.callbacks.onJobCanceled?.(this.printerId, record["jobId"]);
+        }
       }
     }
   }
@@ -873,6 +910,8 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       if (this.markTerminalJobOnce(terminal.jobId)) {
         if (terminal.outcome === "completed") {
           this.callbacks.onJobCompleted?.(this.printerId, terminal.jobId);
+        } else if (terminal.outcome === "canceled") {
+          this.callbacks.onJobCanceled?.(this.printerId, terminal.jobId);
         } else if (terminal.outcome === "failed") {
           this.callbacks.onJobFailed?.(
             this.printerId,
@@ -1001,6 +1040,9 @@ function mapIpcHttpError(statusCode: number, body: unknown): AppError {
     return new AppError("SERIAL_DAEMON_UNAVAILABLE", 503, {
       reason: "daemon_shutting_down",
     });
+  }
+  if (statusCode === 422 && errCode === "GCODE_CHECKSUM_MISMATCH") {
+    return new AppError("GCODE_CHECKSUM_MISMATCH", 422);
   }
   if (statusCode === 400) {
     return new AppError("VALIDATION_ERROR", 400, {

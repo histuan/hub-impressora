@@ -1,4 +1,4 @@
-import type { PrinterAdapter, PrinterProfile } from "@lapin/shared";
+import { AppError, type PrinterAdapter, type PrinterProfile } from "@lapin/shared";
 import {
   MarlinIpcAdapter,
   type SerialDaemonClientConfig,
@@ -8,6 +8,7 @@ import { MoonrakerAdapter } from "./moonraker.adapter.js";
 
 export interface AdapterRegistryOptions {
   serialDaemon?: SerialDaemonClientConfig;
+  resolveLiveProfile?: (printerId: string) => PrinterProfile | null;
 }
 
 export class AdapterRegistry {
@@ -28,8 +29,19 @@ export class AdapterRegistry {
       return existing;
     }
 
-    const adapter = this.instantiate(profile);
-    this.adapters.set(profile.id, adapter);
+    // Re-read the live DB row before instantiating so a concurrent deletePrinter or updatePrinter
+    // can never be undone by an in-flight read resurrecting a deleted/stale adapter.
+    let targetProfile = profile;
+    if (this.options.resolveLiveProfile) {
+      const live = this.options.resolveLiveProfile(profile.id);
+      if (!live) {
+        throw new AppError("PRINTER_NOT_FOUND", 404, { printerId: profile.id });
+      }
+      targetProfile = live;
+    }
+
+    const adapter = this.instantiate(targetProfile);
+    this.adapters.set(targetProfile.id, adapter);
     return adapter;
   }
 
@@ -73,7 +85,10 @@ export class AdapterRegistry {
           profile.id,
           profile.connectionConfig,
           this.callbacks,
-          { fallbackCameraUrl: profile.cameraUrl },
+          {
+            fallbackCameraUrl: profile.cameraUrl,
+            cameraCacheTtlMs: 60_000,
+          },
         );
       case "marlin-serial":
         return new MarlinIpcAdapter(

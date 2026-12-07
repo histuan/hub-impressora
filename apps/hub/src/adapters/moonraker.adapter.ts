@@ -8,6 +8,7 @@ import {
   type PrinterStatus,
   type StorageSpaceInfo,
 } from "@lapin/shared";
+import { validateUpstreamUrlWithDnsPinning } from "../core/upstream-network.js";
 import {
   DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES,
   DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS,
@@ -39,6 +40,7 @@ export interface MoonrakerAdapterCallbacks {
   onStatusChange?: (status: PrinterStatus) => void;
   onJobCompleted?: (printerId: string, jobId: string) => void;
   onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
+  onJobCanceled?: (printerId: string, jobId: string) => void;
   onExternalPrintDetected?: (printerId: string, filename: string) => void;
 }
 
@@ -58,6 +60,9 @@ export interface MoonrakerAdapterOptions {
   uploadIdleTimeoutMs?: number;
   wsConnectTimeoutMs?: number;
   wsSubscribeTimeoutMs?: number;
+  wsKeepaliveIntervalMs?: number;
+  wsInactivityTimeoutMs?: number;
+  cameraCacheTtlMs?: number;
   maxResponseBytes?: number;
   maxWsMessageBytes?: number;
   reconnectDelaysMs?: readonly number[];
@@ -74,6 +79,8 @@ const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [
 ];
 const DEFAULT_STATUS_POLL_TIMEOUT_MS = 2_000;
 const DEFAULT_OFFLINE_POLL_COOLDOWN_MS = 5_000;
+const DEFAULT_WS_KEEPALIVE_INTERVAL_MS = 15_000;
+const DEFAULT_WS_INACTIVITY_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_WS_MESSAGE_BYTES = 256 * 1024;
 const WS_OPEN_READY_STATE = 1;
 
@@ -103,11 +110,18 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private readonly uploadIdleTimeoutMs: number;
   private readonly wsConnectTimeoutMs: number;
   private readonly wsSubscribeTimeoutMs: number;
+  private readonly wsKeepaliveIntervalMs: number;
+  private readonly wsInactivityTimeoutMs: number;
+  private readonly cameraCacheTtlMs: number;
   private readonly maxResponseBytes: number;
   private readonly maxWsMessageBytes: number;
   private readonly reconnectDelaysMs: readonly number[];
   private readonly createWebSocket: (url: string) => MoonrakerWebSocketLike;
   private fallbackCameraUrl: string | null;
+  private cachedCameraSource: {
+    source: CameraSource | null;
+    expiresAtMs: number;
+  } | null = null;
 
   private readonly disposeController = new AbortController();
   private disposed = false;
@@ -127,6 +141,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
   // Active Hub job tracking & external print guards
   private activeHubJobId: string | null = null;
+  private activeHubFilename: string | null = null;
   private startingHubJob = false;
   private hubJobConfirmedPrinting = false;
   private cancelRequested = false;
@@ -142,6 +157,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsSubscribeTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private lastWsActivityMs = 0;
   private lastOneshotToken: string | undefined = undefined;
   private inFlightStatusPoll: Promise<void> | null = null;
   private lastPollFailureMs = 0;
@@ -172,6 +189,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
       options.wsConnectTimeoutMs ?? this.requestTimeoutMs;
     this.wsSubscribeTimeoutMs =
       options.wsSubscribeTimeoutMs ?? this.requestTimeoutMs;
+    this.wsKeepaliveIntervalMs =
+      options.wsKeepaliveIntervalMs ?? DEFAULT_WS_KEEPALIVE_INTERVAL_MS;
+    this.wsInactivityTimeoutMs =
+      options.wsInactivityTimeoutMs ?? DEFAULT_WS_INACTIVITY_TIMEOUT_MS;
+    this.cameraCacheTtlMs = options.cameraCacheTtlMs ?? 0;
     this.maxResponseBytes =
       options.maxResponseBytes ?? DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES;
     this.maxWsMessageBytes =
@@ -193,7 +215,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
   }
 
-  async getStatus(): Promise<PrinterStatus> {
+  async getStatus(options?: { bypassCooldown?: boolean }): Promise<PrinterStatus> {
     if (this.disposed) {
       return this.snapshotStatus("offline");
     }
@@ -205,6 +227,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     // Avoid blocking UI/API requests repeatedly when Moonraker is powered off;
     // the background WebSocket reconnect loop will restore live telemetry once reachable.
     if (
+      !options?.bypassCooldown &&
       this.lastPollFailureMs > 0 &&
       Date.now() - this.lastPollFailureMs < this.offlinePollCooldownMs
     ) {
@@ -281,6 +304,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
     this.activeHubJobId = jobId;
+    this.activeHubFilename = filename ? sanitizeUploadFilename(filename) : null;
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = true;
     this.cancelRequested = false;
@@ -297,6 +321,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   detachActiveJob(jobId?: string): void {
     if (jobId === undefined || this.activeHubJobId === jobId) {
       this.activeHubJobId = null;
+      this.activeHubFilename = null;
       this.startingHubJob = false;
       this.hubJobConfirmedPrinting = false;
       this.cancelRequested = false;
@@ -308,6 +333,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
    */
   setFallbackCameraUrl(cameraUrl: string | null): void {
     this.fallbackCameraUrl = cameraUrl;
+    this.cachedCameraSource = null;
   }
 
   async checkStorage(): Promise<StorageSpaceInfo> {
@@ -346,9 +372,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
     const safeSha256 = assertValidSha256(request.sha256);
     const safeFilename = sanitizeUploadFilename(request.filename);
 
-    // Defense-in-depth storage guard against K1 Max 8 GB internal storage lockup.
+    // Defense-in-depth storage guard against K1 Max 8 GB internal storage lockup
+    // (includes incoming upload file size so low minFreeStorageMb thresholds cannot fill eMMC).
     const storage = await this.checkStorage();
-    const minRequiredBytes = this.config.minFreeStorageMb * 1024 * 1024;
+    const minRequiredBytes =
+      this.config.minFreeStorageMb * 1024 * 1024 + (request.sizeBytes ?? 0);
     if (storage.freeBytes < minRequiredBytes) {
       throw new AppError("PRINTER_STORAGE_LOW", 409, {
         freeBytes: storage.freeBytes,
@@ -360,6 +388,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     // during upload completion is never misclassified as an external print.
     this.startingHubJob = true;
     this.activeHubJobId = request.jobId;
+    this.activeHubFilename = safeFilename;
     this.hubJobConfirmedPrinting = false;
     this.cancelRequested = false;
 
@@ -431,6 +460,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     } catch (err) {
       this.startingHubJob = false;
       this.activeHubJobId = null;
+      this.activeHubFilename = null;
       this.hubJobConfirmedPrinting = false;
       throw err;
     }
@@ -467,6 +497,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     this.activeHubJobId = null;
+    this.activeHubFilename = null;
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = false;
     this.externalPrintActive = false;
@@ -484,6 +515,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
     if (this.disposed) {
       return null;
     }
+
+    if (
+      this.cameraCacheTtlMs > 0 &&
+      this.cachedCameraSource !== null &&
+      Date.now() < this.cachedCameraSource.expiresAtMs
+    ) {
+      return this.cachedCameraSource.source;
+    }
+
+    const storeCache = (source: CameraSource | null): CameraSource | null => {
+      if (this.cameraCacheTtlMs > 0 && !this.disposed) {
+        this.cachedCameraSource = {
+          source,
+          expiresAtMs: Date.now() + this.cameraCacheTtlMs,
+        };
+      }
+      return source;
+    };
 
     const inOfflineCooldown =
       this.state === "offline" &&
@@ -510,7 +559,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
             this.baseUrl,
           );
           if (discovered) {
-            return discovered;
+            return storeCache(discovered);
           }
         }
       } catch {
@@ -524,14 +573,14 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.baseUrl,
       );
       if (resolvedFallback) {
-        return {
+        return storeCache({
           streamUrl: resolvedFallback,
           snapshotUrl: resolvedFallback,
-        };
+        });
       }
     }
 
-    return null;
+    return storeCache(null);
   }
 
   async dispose(): Promise<void> {
@@ -539,6 +588,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
     this.disposed = true;
+    this.cachedCameraSource = null;
     this.wsGeneration += 1;
     this.wsSubscribed = false;
     this.pendingSubscribeId = null;
@@ -622,6 +672,33 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
 
+    // Enforce upstream SSRF blocklist before opening outbound WebSocket connection
+    try {
+      await validateUpstreamUrlWithDnsPinning(this.baseUrl.toString(), {
+        allowLoopback: true,
+        label: "Moonraker",
+      });
+    } catch (err: unknown) {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      if (
+        err instanceof AppError &&
+        (err.code === "FORBIDDEN" || err.code === "VALIDATION_ERROR")
+      ) {
+        this.markOffline("Moonraker host blocked", true);
+        return;
+      }
+      // Transient DNS/mDNS failure (e.g. Pi boot or powered-off `k1max.local`): keep retrying.
+      this.markOffline("Moonraker disconnected", true);
+      this.scheduleReconnect(generation);
+      return;
+    }
+
+    if (this.disposed || generation !== this.wsGeneration) {
+      return;
+    }
+
     const wsUrl = buildMoonrakerWsUrl(this.baseUrl, oneshotToken);
     let socket: MoonrakerWebSocketLike;
     try {
@@ -647,6 +724,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         return;
       }
       this.clearWsConnectTimer();
+      this.lastWsActivityMs = Date.now();
       this.sendSubscribe(socket, generation);
     };
 
@@ -654,6 +732,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       if (this.disposed || generation !== this.wsGeneration) {
         return;
       }
+      this.lastWsActivityMs = Date.now();
       this.handleWebSocketMessage(event, generation);
     };
 
@@ -778,6 +857,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.wsSubscribed = true;
       this.reconnectAttempt = 0;
       this.lastPollFailureMs = 0;
+      this.lastWsActivityMs = Date.now();
+      this.startWsKeepalive(generation);
 
       if (patch) {
         this.applyStatusPatch(patch, true);
@@ -904,8 +985,17 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.updatedAt = new Date().toISOString();
 
     let completedJobId: string | null = null;
+    let canceledJobId: string | null = null;
     let failedJob: { jobId: string; reason: string } | null = null;
     let externalFilename: string | null = null;
+
+    // Protect a freshly uploaded job against residual terminal states (`complete`/`cancelled`/`error`)
+    // belonging to a DIFFERENT previous filename before Klippy transitions into `printing`.
+    const isResidualPreviousFileState =
+      !this.hubJobConfirmedPrinting &&
+      this.activeHubFilename !== null &&
+      patch.filename !== undefined &&
+      !moonrakerFilenameMatches(patch.filename, this.activeHubFilename);
 
     if (reportedRawState === "printing") {
       this.cancelRequested = false;
@@ -918,15 +1008,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
     } else if (reportedRawState === "complete") {
       this.externalPrintActive = false;
       this.cancelRequested = false;
-      if (this.activeHubJobId !== null && !this.startingHubJob) {
+      if (
+        this.activeHubJobId !== null &&
+        !this.startingHubJob &&
+        !isResidualPreviousFileState
+      ) {
         completedJobId = this.activeHubJobId;
         this.activeHubJobId = null;
+        this.activeHubFilename = null;
         this.hubJobConfirmedPrinting = false;
       }
     } else if (reportedRawState === "error") {
       this.externalPrintActive = false;
       this.cancelRequested = false;
-      if (this.activeHubJobId !== null && !this.startingHubJob) {
+      if (
+        this.activeHubJobId !== null &&
+        !this.startingHubJob &&
+        !isResidualPreviousFileState
+      ) {
         failedJob = {
           jobId: this.activeHubJobId,
           reason:
@@ -934,21 +1033,32 @@ export class MoonrakerAdapter implements PrinterAdapter {
             "Moonraker print error",
         };
         this.activeHubJobId = null;
+        this.activeHubFilename = null;
         this.hubJobConfirmedPrinting = false;
       }
     } else if (reportedRawState === "cancelled") {
       this.externalPrintActive = false;
       if (this.cancelRequested) {
-        // Hub-initiated cancel already updated the job state; avoid duplicate failure callback.
+        // Hub-initiated cancel already updated the job state; avoid duplicate callback.
         this.cancelRequested = false;
         this.activeHubJobId = null;
+        this.activeHubFilename = null;
         this.hubJobConfirmedPrinting = false;
-      } else if (this.activeHubJobId !== null && !this.startingHubJob) {
-        failedJob = {
-          jobId: this.activeHubJobId,
-          reason: "Print canceled on printer",
-        };
+      } else if (
+        this.activeHubJobId !== null &&
+        !this.startingHubJob &&
+        !isResidualPreviousFileState
+      ) {
+        if (this.callbacks.onJobCanceled) {
+          canceledJobId = this.activeHubJobId;
+        } else {
+          failedJob = {
+            jobId: this.activeHubJobId,
+            reason: "Print canceled on printer",
+          };
+        }
         this.activeHubJobId = null;
+        this.activeHubFilename = null;
         this.hubJobConfirmedPrinting = false;
       }
     } else if (reportedRawState === "standby") {
@@ -965,6 +1075,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
           reason: "Printer returned to standby unexpectedly",
         };
         this.activeHubJobId = null;
+        this.activeHubFilename = null;
         this.hubJobConfirmedPrinting = false;
       }
     }
@@ -985,6 +1096,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
     if (completedJobId !== null) {
       this.callbacks.onJobCompleted?.(this.printerId, completedJobId);
+    }
+    if (canceledJobId !== null) {
+      this.callbacks.onJobCanceled?.(this.printerId, canceledJobId);
     }
     if (failedJob !== null) {
       this.callbacks.onJobFailed?.(
@@ -1115,9 +1229,53 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
   }
 
+  private startWsKeepalive(generation: number): void {
+    this.clearWsKeepaliveTimer();
+    if (this.wsKeepaliveIntervalMs <= 0 || this.wsInactivityTimeoutMs <= 0) {
+      return;
+    }
+    const tickMs = Math.max(
+      100,
+      Math.min(this.wsKeepaliveIntervalMs, Math.floor(this.wsInactivityTimeoutMs / 2)),
+    );
+    this.wsKeepaliveTimer = setInterval(() => {
+      if (this.disposed || generation !== this.wsGeneration || !this.wsSubscribed) {
+        this.clearWsKeepaliveTimer();
+        return;
+      }
+      const idleMs = Date.now() - this.lastWsActivityMs;
+      if (idleMs >= this.wsInactivityTimeoutMs) {
+        this.handleWebSocketDisconnected(generation);
+        return;
+      }
+      if (idleMs >= this.wsKeepaliveIntervalMs && this.ws?.readyState === WS_OPEN_READY_STATE) {
+        try {
+          this.ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "server.info",
+              id: this.nextRpcId++,
+            }),
+          );
+        } catch {
+          this.handleWebSocketDisconnected(generation);
+        }
+      }
+    }, tickMs);
+    this.wsKeepaliveTimer.unref();
+  }
+
+  private clearWsKeepaliveTimer(): void {
+    if (this.wsKeepaliveTimer !== null) {
+      clearInterval(this.wsKeepaliveTimer);
+      this.wsKeepaliveTimer = null;
+    }
+  }
+
   private clearWsHandshakeTimers(): void {
     this.clearWsConnectTimer();
     this.clearWsSubscribeTimer();
+    this.clearWsKeepaliveTimer();
   }
 
   private clearReconnectTimer(): void {
@@ -1131,4 +1289,16 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.clearWsHandshakeTimers();
     this.clearReconnectTimer();
   }
+}
+
+function moonrakerFilenameMatches(
+  reportedFilename: string | null,
+  expectedSafeFilename: string,
+): boolean {
+  if (!reportedFilename) {
+    return false;
+  }
+  const normalized = reportedFilename.replace(/\\/g, "/").trim().toLowerCase();
+  const base = normalized.split("/").pop() ?? normalized;
+  return base === expectedSafeFilename.toLowerCase();
 }

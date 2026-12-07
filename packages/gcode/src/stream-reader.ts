@@ -74,6 +74,11 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
     for (let i = 0; i < text.length; i++) {
       if (text.charCodeAt(i) === 10) {
         const rawLine = text.slice(lineStart, i);
+        if (rawLine.length > MAX_SINGLE_LINE_CHARS) {
+          isBinary = true;
+          carry = "";
+          break;
+        }
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
         if (line.includes("\r")) {
           isBinary = true;
@@ -99,7 +104,7 @@ export async function analyzeGcodeStream(stream: Readable): Promise<GcodeAnalysi
   if (!isBinary) {
     const remainder = carry + decoder.end();
     if (remainder.length > 0) {
-      if (remainder.includes("\r")) {
+      if (remainder.length > MAX_SINGLE_LINE_CHARS || remainder.includes("\r")) {
         isBinary = true;
       } else {
         processLine(remainder, metadataAcc, thumbnailAcc);

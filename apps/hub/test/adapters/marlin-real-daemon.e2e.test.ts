@@ -568,10 +568,27 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
     assert.equal(list1[0]!.status.state, "error");
     assert.equal(mcu.openCount, 1);
 
+    // Explicit POST /api/printers/:id/reset clears the USB error deadlock without restarting daemon!
+    const mcuBeforeReset = mcu;
+    triggerThermal = false;
+    const resetRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/reset`,
+      headers: { cookie },
+    });
+    assert.equal(resetRes.statusCode, 200);
+    assert.equal(
+      (resetRes.json() as { printer: { status: { state: string } } }).printer.status.state,
+      "idle",
+    );
+    assert.notEqual(mcu, mcuBeforeReset);
+    assert.equal(mcu.openCount, 1);
+    const resetAudit = hub.services.printers.getAuditLog(printerId, 10, "master_admin");
+    assert.ok(resetAudit.some((e) => e.action === "printer.error_cleared"));
+
     // Now simulate real daemon restart while Hub stays alive -> SSE reconnects & auto re-registers!
     await daemon1.forceClose();
     daemons.pop();
-    triggerThermal = false;
 
     await startDaemonOnPort(daemonPort);
 
@@ -637,5 +654,128 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
       jobsAfterCrash.json() as { jobs: Array<{ id: string; state: string }> }
     ).jobs.find((j) => j.id === lostJobId);
     assert.equal(lostJob?.state, "failed");
+  });
+
+  it("propagates MARLIN_CANCEL_UNCONFIRMED as HTTP 502 and failed job instead of returning 200 canceled", async () => {
+    const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "lapin-real-unconf-"));
+    tempDirs.push(tempRoot);
+    const gcodeDir = path.join(tempRoot, "gcodes");
+    await fsp.mkdir(gcodeDir, { recursive: true });
+
+    let mcu!: E2eMarlinMcuTransport;
+    let freezeMcu = false;
+
+    const cfg = SerialDaemonConfigSchema.parse({
+      ipcHost: "127.0.0.1",
+      ipcPort: 0,
+      ipcToken: E2E_IPC_TOKEN,
+      gcodeBaseDir: gcodeDir,
+      dtrSettleMs: 30,
+      commandTimeoutMs: 400,
+      cancelMacroTimeoutMs: 500,
+      statusEmitThrottleMs: 0,
+    });
+
+    const daemon = await startSerialDaemon(
+      cfg,
+      (dev, baud) => {
+        mcu = new E2eMarlinMcuTransport(dev, baud);
+        mcu.holdOnCommand = "G1 X40 Y40 E1.2 F1200";
+        const origWrite = mcu.write.bind(mcu);
+        mcu.write = async (data: string) => {
+          if (freezeMcu) {
+            return; // Silently drop all replies so heaters-off cannot be confirmed!
+          }
+          await origWrite(data);
+        };
+        return mcu;
+      },
+      { log: () => {} },
+    );
+    daemons.push(daemon);
+    assert.ok("url" in daemon.ipc.address);
+
+    const hub = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: gcodeDir,
+        LAPIN_SEED_MOCK_PRINTERS: "false",
+        LAPIN_COOKIE_SECURE: "false",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "AdminPassword123!",
+        LAPIN_ADMIN_DISPLAY_NAME: "Admin LAPIN",
+        LAPIN_SERIAL_DAEMON_URL: daemon.ipc.address.url,
+        LAPIN_SERIAL_IPC_TOKEN: E2E_IPC_TOKEN,
+      }),
+    );
+    hubs.push(hub);
+
+    const loginRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "AdminPassword123!" },
+    });
+    const cookie = (loginRes.headers["set-cookie"] as string).split(";")[0]!;
+
+    const created = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "Ender Cancel Hazard",
+        model: "Creality Ender-3 V2",
+        bedX: 220,
+        bedY: 220,
+        bedZ: 250,
+        maxNozzleTemp: 250,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "marlin-serial",
+          devicePath: "/dev/lapin-ender-3",
+          baudRate: 115200,
+        },
+        cameraUrl: null,
+      },
+    });
+    const printerId = (created.json() as { printer: { id: string } }).printer.id;
+
+    await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+
+    const mp = buildMultipartUpload("unconf.gcode", ENDER_GCODE);
+    const startRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": mp.contentType },
+      payload: mp.body,
+    });
+    assert.equal(startRes.statusCode, 201);
+    const jobId = (startRes.json() as { job: { id: string } }).job.id;
+
+    await waitFor(() => mcu.isHolding());
+
+    // Freeze MCU so M110/M104 S0/M140 S0 never acknowledge -> heaters-off is UNCONFIRMED!
+    freezeMcu = true;
+    const cancelRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/cancel`,
+      headers: { cookie },
+    });
+    assert.equal(cancelRes.statusCode, 502);
+    assert.equal(cancelRes.json().error.code, "ADAPTER_ERROR");
+
+    const jobsRes = await hub.app.inject({
+      method: "GET",
+      url: `/api/jobs?printerId=${printerId}`,
+      headers: { cookie },
+    });
+    const failedJob = (
+      jobsRes.json() as { jobs: Array<{ id: string; state: string }> }
+    ).jobs.find((j) => j.id === jobId);
+    assert.equal(failedJob?.state, "failed");
   });
 });

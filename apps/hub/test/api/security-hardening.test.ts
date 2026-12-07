@@ -1348,4 +1348,381 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       rmSync(fkDir, { recursive: true, force: true });
     }
   });
+
+  it("drops Moonraker apiKey when baseUrl changes, destroys leaked MJPEG sockets, prevents AdapterRegistry resurrection, isolates post-auth rate limits, preserves account lockouts against LRU eviction, and prunes old G-code files", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-sec-p1p2-"));
+    const receivedKeysA: Array<string | undefined> = [];
+    const receivedKeysB: Array<string | undefined> = [];
+    let mjpegUpstreamClosed = false;
+
+    const serverA = http.createServer((req, res) => {
+      receivedKeysA.push(req.headers["x-api-key"] as string | undefined);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          result: { status: { print_stats: { state: "standby" } } },
+        }),
+      );
+    });
+    const serverB = http.createServer((req, res) => {
+      receivedKeysB.push(req.headers["x-api-key"] as string | undefined);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          result: { status: { print_stats: { state: "standby" } } },
+        }),
+      );
+    });
+    const mjpegServer = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "multipart/x-mixed-replace; boundary=frame",
+      });
+      res.write("--frame\r\nContent-Type: image/jpeg\r\n\r\nfakejpeg");
+      const timer = setInterval(() => {
+        if (!res.destroyed) {
+          res.write("--frame\r\nContent-Type: image/jpeg\r\n\r\nfakejpeg");
+        }
+      }, 40);
+      res.on("close", () => {
+        clearInterval(timer);
+        mjpegUpstreamClosed = true;
+      });
+    });
+
+    await Promise.all([
+      new Promise<void>((r) => serverA.listen(0, "127.0.0.1", () => r())),
+      new Promise<void>((r) => serverB.listen(0, "127.0.0.1", () => r())),
+      new Promise<void>((r) => mjpegServer.listen(0, "127.0.0.1", () => r())),
+    ]);
+
+    const portA = (serverA.address() as { port: number }).port;
+    const portB = (serverB.address() as { port: number }).port;
+    const portCam = (mjpegServer.address() as { port: number }).port;
+
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: path.join(tempDir, "gcodes"),
+        LAPIN_ADMIN_USERNAME: "master",
+        LAPIN_ADMIN_PASSWORD: "MasterStrongPassword123!",
+        LAPIN_SEED_MOCK_PRINTERS: "true",
+        LAPIN_LOGIN_RATE_LIMIT_MAX: "5",
+      }),
+    );
+
+    try {
+      const loginRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "master", password: "MasterStrongPassword123!" },
+      });
+      assert.equal(loginRes.statusCode, 200);
+      const cookie = (loginRes.headers["set-cookie"] as string).split(";")[0]!;
+
+      // 1. Moonraker apiKey preserved on same baseUrl, DROPPED if baseUrl changes
+      const createRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie },
+        payload: {
+          name: "K1 Key Guard",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: {
+            type: "moonraker",
+            baseUrl: `http://127.0.0.1:${portA}`,
+            apiKey: "super-secret-moonraker-key",
+            minFreeStorageMb: 500,
+          },
+          cameraUrl: `http://127.0.0.1:${portCam}/stream`,
+        },
+      });
+      assert.equal(createRes.statusCode, 201);
+      const printerId = (createRes.json() as { printer: { id: string } }).printer.id;
+
+      // Same baseUrl edit (only minFreeStorageMb changes) MUST preserve apiKey
+      const sameOriginPatch = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie },
+        payload: {
+          connectionConfig: {
+            type: "moonraker",
+            baseUrl: `http://127.0.0.1:${portA}`,
+            minFreeStorageMb: 600,
+          },
+        },
+      });
+      assert.equal(sameOriginPatch.statusCode, 200);
+      await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie },
+      });
+      assert.ok(
+        receivedKeysA.includes("super-secret-moonraker-key"),
+        "apiKey must be preserved when baseUrl does not change",
+      );
+
+      // Changing baseUrl to serverB (omitting apiKey) MUST NOT leak apiKey to serverB!
+      const changedOriginPatch = await ctx.app.inject({
+        method: "PATCH",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie },
+        payload: {
+          connectionConfig: {
+            type: "moonraker",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            minFreeStorageMb: 600,
+          },
+        },
+      });
+      assert.equal(changedOriginPatch.statusCode, 200);
+      await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie },
+      });
+      assert.ok(receivedKeysB.length >= 1, "expected request to serverB");
+      assert.equal(
+        receivedKeysB.some((k) => k !== undefined),
+        false,
+        "Moonraker apiKey leaked to new baseUrl!",
+      );
+
+      // 1b. POST /api/printers/:id/reset on Moonraker (no resetError) MUST return 400 and NOT audit error_cleared
+      const moonrakerResetRes = await ctx.app.inject({
+        method: "POST",
+        url: `/api/printers/${printerId}/reset`,
+        headers: { cookie },
+      });
+      assert.equal(moonrakerResetRes.statusCode, 400);
+      assert.equal(moonrakerResetRes.json().error.code, "VALIDATION_ERROR");
+      const moonrakerAudit = ctx.services.printers.getAuditLog(
+        printerId,
+        20,
+        "master_admin",
+      );
+      assert.equal(
+        moonrakerAudit.some((e) => e.action === "printer.error_cleared"),
+        false,
+      );
+
+      // 2. Camera proxy MUST destroy upstream socket immediately on unsupported MJPEG stream
+      const camRes = await ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${printerId}/camera/snapshot`,
+        headers: { cookie },
+      });
+      assert.equal(camRes.statusCode, 502);
+      const waitDeadline = Date.now() + 1000;
+      while (!mjpegUpstreamClosed && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(
+        mjpegUpstreamClosed,
+        true,
+        "CameraProxyService leaked open MJPEG upstream socket",
+      );
+
+      // 3. AdapterRegistry MUST NOT resurrect deleted printer from stale profile
+      const staleProfile = ctx.services.printers.requirePrinter(printerId);
+      const delPrinterRes = await ctx.app.inject({
+        method: "DELETE",
+        url: `/api/printers/${printerId}`,
+        headers: { cookie },
+      });
+      assert.equal(delPrinterRes.statusCode, 204);
+      assert.throws(
+        () => ctx.registry.getOrCreate(staleProfile),
+        /PRINTER_NOT_FOUND/,
+      );
+      assert.equal(ctx.registry.get(printerId), undefined);
+
+      // 4. Shared-NAT unauthenticated 401 floods MUST NOT exhaust authenticated user rate limits
+      for (let i = 0; i < 35; i += 1) {
+        const unauth = await ctx.app.inject({
+          method: "POST",
+          url: "/api/printers/mock-k1-max/validate",
+          remoteAddress: "10.20.30.40",
+        });
+        assert.equal(unauth.statusCode, 401);
+      }
+      const authAfterFlood = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/validate",
+        headers: { cookie },
+        remoteAddress: "10.20.30.40",
+      });
+      // Reaches handler (400 missing multipart) rather than 429 RATE_LIMITED!
+      assert.notEqual(authAfterFlood.statusCode, 429);
+
+      // 5. Unknown-username flood (>1000 keys) MUST NOT evict real account lockout
+      for (let i = 0; i < 10; i += 1) {
+        await assert.rejects(
+          () =>
+            ctx.services.auth.login({
+              username: "master",
+              password: "wrong-password-123",
+            }),
+          /INVALID_CREDENTIALS/,
+        );
+      }
+      await assert.rejects(
+        () =>
+          ctx.services.auth.login({
+            username: "master",
+            password: "MasterStrongPassword123!",
+          }),
+        /RATE_LIMITED/,
+      );
+      // Flood > 1000 nonexistent usernames (direct tracker saturation test via authService)
+      const internalAuth = ctx.services.auth as unknown as {
+        recordFailedAttempt: (
+          tracker: Map<string, number[]>,
+          key: string,
+          isKnown: boolean,
+        ) => void;
+        failedUnknownLoginAttempts: Map<string, number[]>;
+      };
+      for (let i = 0; i < 1050; i += 1) {
+        internalAuth.recordFailedAttempt(
+          internalAuth.failedUnknownLoginAttempts,
+          `ghost_user_${i}`,
+          false,
+        );
+      }
+      await assert.rejects(
+        () =>
+          ctx.services.auth.login({
+            username: "master",
+            password: "MasterStrongPassword123!",
+          }),
+        /RATE_LIMITED/,
+      );
+
+      // 6. Terminal-state guard: delayed handleAdapterJobFailed MUST NOT overwrite a canceled job or clear_confirmed bed
+      await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/bed/confirm",
+        headers: { cookie },
+        payload: { mode: "local", confirmedTwice: true },
+      });
+      const sampleGcode = readFileSync(path.join(FIXTURES_DIR, "k1-max-orca.gcode"));
+      const boundary = "----LapinSecGuardBoundary";
+      const mpBody = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="k1.gcode"\r\nContent-Type: text/plain\r\n\r\n`,
+        ),
+        sampleGcode,
+        Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]);
+      const startRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/print",
+        headers: {
+          cookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: mpBody,
+      });
+      assert.equal(startRes.statusCode, 201);
+      const jobId = (startRes.json() as { job: { id: string } }).job.id;
+
+      const cancelRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/cancel",
+        headers: { cookie },
+      });
+      assert.equal(cancelRes.statusCode, 200);
+
+      // Re-confirm bed for next print, then simulate stale delayed adapter failure for old jobId
+      await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/bed/confirm",
+        headers: { cookie },
+        payload: { mode: "local", confirmedTwice: true },
+      });
+      ctx.services.prints.handleAdapterJobFailed(
+        "mock-k1-max",
+        jobId,
+        "stale_delayed_event",
+      );
+      const jobRow = ctx.services.prints
+        .listJobs(10, "mock-k1-max")
+        .find((j) => j.id === jobId);
+      assert.equal(jobRow?.state, "canceled");
+      assert.equal(
+        ctx.services.printers.requirePrinter("mock-k1-max").bedState,
+        "clear_confirmed",
+      );
+
+      // 7. GcodeStore absolute path + pruneOldGcodeFiles removes excess old files while keeping protected SHA
+      const gcodeDir = path.join(tempDir, "gcodes");
+      const filesBefore = readdirSync(gcodeDir).filter((f) => f.endsWith(".gcode"));
+      assert.ok(filesBefore.length >= 1);
+      const protectedSha = filesBefore[0]!.replace(/\.gcode$/, "");
+      for (let i = 0; i < 30; i += 1) {
+        const fakeSha = i.toString(16).padStart(64, "0");
+        writeFileSync(path.join(gcodeDir, `${fakeSha}.gcode`), "G28\nM84\n");
+      }
+      const pruned = await ctx.services.prints.pruneStoredGcodeFiles();
+      assert.ok(pruned >= 5, `expected old .gcode files to be pruned, got ${pruned}`);
+      assert.equal(existsSync(path.join(gcodeDir, `${protectedSha}.gcode`)), true);
+
+      // 8. DNS pinning preserves dual-stack resolvedAddresses (IPv6 + IPv4 fallback for localhost/*.local)
+      const { createPinnedLookup } = await import("../../dist/core/upstream-network.js");
+      const dualLookup = createPinnedLookup({
+        url: new URL("http://localhost:8080/snap"),
+        resolvedAddress: "::1",
+        family: 6,
+        resolvedAddresses: [
+          { address: "::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ],
+      });
+      const allResolved = await new Promise<Array<{ address: string; family: number }>>(
+        (resolve, reject) => {
+          (
+            dualLookup as unknown as (
+              host: string,
+              opts: { all: true },
+              cb: (err: Error | null, res: Array<{ address: string; family: number }>) => void,
+            ) => void
+          )("localhost", { all: true }, (err, res) => (err ? reject(err) : resolve(res)));
+        },
+      );
+      assert.equal(allResolved.length, 2);
+      assert.deepEqual(
+        allResolved.map((e) => e.address),
+        ["::1", "127.0.0.1"],
+      );
+      const ipv4Only = await new Promise<{ address: string; family: number }>(
+        (resolve, reject) => {
+          (
+            dualLookup as unknown as (
+              host: string,
+              opts: { family: 4 },
+              cb: (err: Error | null, addr: string, fam: number) => void,
+            ) => void
+          )("localhost", { family: 4 }, (err, addr, fam) =>
+            err ? reject(err) : resolve({ address: addr, family: fam }),
+          );
+        },
+      );
+      assert.deepEqual(ipv4Only, { address: "127.0.0.1", family: 4 });
+    } finally {
+      await ctx.close();
+      await Promise.all([
+        new Promise<void>((r) => serverA.close(() => r())),
+        new Promise<void>((r) => serverB.close(() => r())),
+        new Promise<void>((r) => mjpegServer.close(() => r())),
+      ]);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

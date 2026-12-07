@@ -548,4 +548,270 @@ describe("@lapin/gcode validator", () => {
     assert.equal(aSpoof.metadata.maxNozzleTemp, 410);
     assert.ok(rSpoof.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
   });
+
+  it("blocks Klipper spaced/signed N prefixes, POSIX shlex macro quoting, and Marlin AUTOTEMP B param", async () => {
+    const klipperN = [
+      "; printer_model = Creality K1 Max",
+      "G28",
+      "N 1 M104 S500",
+      "N-1 G1 X999 Y10 Z0.2",
+      "N M140 S180",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aN = await analyzeGcodeStream(Readable.from([klipperN]));
+    const rN = validateGcodeForPrinter(aN, K1_MAX_PROFILE);
+    assert.equal(rN.ok, false);
+    assert.equal(aN.metadata.maxNozzleTemp, 500);
+    assert.equal(aN.metadata.maxBedTemp, 180);
+    assert.equal(aN.metadata.bounds.maxX, 999);
+    assert.ok(
+      rN.errors.some(
+        (e) =>
+          e.code === "GCODE_DANGEROUS_COMMAND" &&
+          e.params?.["command"] === "MALFORMED_LINE_NUMBER",
+      ),
+    );
+    assert.ok(rN.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+    assert.ok(rN.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    // Legitimate Klipper macro starting with N must NOT trigger MALFORMED_LINE_NUMBER
+    const legitimateNMacro = [
+      "; printer_model = Creality K1 Max",
+      "NOZZLE_CLEAN",
+      "G28",
+      "G1 X50 Y50 Z0.2 E1",
+      "M84",
+      "",
+    ].join("\n");
+    const aLegitN = await analyzeGcodeStream(Readable.from([legitimateNMacro]));
+    assert.equal(validateGcodeForPrinter(aLegitN, K1_MAX_PROFILE).ok, true);
+
+    const klipperShlex = [
+      "; printer_model = Creality K1 Max",
+      'SET_HEATER_TEMPERATURE "HEATER=extruder" "TARGET=450"',
+      'SET_HEATER_TEMPERATURE HEATER=extruder TARGET="5"00',
+      "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=1\\60",
+      'SET_HEATER_TEMPERATURE HEATER=extruder TARGET=" 420 "',
+      "G1 X10 Y10 Z0.2",
+      "TURN_OFF_HEATERS",
+      "",
+    ].join("\n");
+    const aShlex = await analyzeGcodeStream(Readable.from([klipperShlex]));
+    const rShlex = validateGcodeForPrinter(aShlex, K1_MAX_PROFILE);
+    assert.equal(rShlex.ok, false);
+    assert.equal(aShlex.metadata.maxNozzleTemp, 500);
+    assert.equal(aShlex.metadata.maxBedTemp, 160);
+    assert.equal(
+      rShlex.errors.filter((e) => e.code === "GCODE_TEMP_EXCEEDED").length,
+      2,
+    );
+
+    const autotemp = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "M104 S200 B350 F10",
+      "G1 X10 Y10 Z0.2",
+      "M104 S0",
+      "M84",
+      "",
+    ].join("\n");
+    const aAuto = await analyzeGcodeStream(Readable.from([autotemp]));
+    const rAuto = validateGcodeForPrinter(aAuto, ENDER3_V2_PROFILE);
+    assert.equal(rAuto.ok, false);
+    assert.equal(aAuto.metadata.maxNozzleTemp, 350);
+    assert.ok(rAuto.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+  });
+
+  it("blocks duplicate G91 axis params, G92/G91/arc paren bypasses, and G28 O conditional homing", async () => {
+    const dupG91 = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G1 X100 Y100 Z10",
+      "G91",
+      "G1 X-100 X100",
+      "G1 X-100 X100",
+      "G1 X-100 X100",
+      "G90",
+      "M84",
+      "",
+    ].join("\n");
+    const aDup = await analyzeGcodeStream(Readable.from([dupG91]));
+    const rDup = validateGcodeForPrinter(aDup, ENDER3_V2_PROFILE);
+    assert.equal(rDup.ok, false);
+    assert.equal(aDup.metadata.bounds.maxX, 400);
+    assert.ok(rDup.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    const parenG92 = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G1 X20 Y20 Z1",
+      "G92 F1 (X-500 F1)",
+      "G1 X10",
+      "M84",
+      "",
+    ].join("\n");
+    const aParenG92 = await analyzeGcodeStream(Readable.from([parenG92]));
+    const rParenG92 = validateGcodeForPrinter(aParenG92, ENDER3_V2_PROFILE);
+    assert.equal(rParenG92.ok, false);
+    assert.equal(aParenG92.metadata.bounds.maxX, 530);
+    assert.ok(rParenG92.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+
+    const parenG91 = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G91",
+      "G1 (X200)",
+      "G1 (X200)",
+      "G90",
+      "M84",
+      "",
+    ].join("\n");
+    const aParenG91 = await analyzeGcodeStream(Readable.from([parenG91]));
+    const rParenG91 = validateGcodeForPrinter(aParenG91, ENDER3_V2_PROFILE);
+    assert.equal(rParenG91.ok, false);
+    assert.equal(aParenG91.metadata.bounds.maxX, 400);
+
+    const g28O = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G1 X200 Y20 Z1",
+      "G92 X0",
+      "G28 O",
+      "G1 X200",
+      "M84",
+      "",
+    ].join("\n");
+    const aG28O = await analyzeGcodeStream(Readable.from([g28O]));
+    const rG28O = validateGcodeForPrinter(aG28O, ENDER3_V2_PROFILE);
+    assert.equal(rG28O.ok, false);
+    assert.equal(aG28O.metadata.bounds.maxX, 400);
+    assert.ok(rG28O.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+  });
+
+  it("blocks M92/M290/M302/M306/M28/G18/G19, Klipper state/tuning macros, unknown heated chambers, and chunk-spanning >64KiB lines", async () => {
+    const extraCmds = [
+      "; printer_model = Creality K1 Max",
+      "M92 X400",
+      "M290 Z-50",
+      "M302 S0",
+      "M306 T",
+      "M28 evil.g",
+      "G18",
+      "M141 S65",
+      "SET_HEATER_TEMPERATURE HEATER=chamber_heater TARGET=75",
+      "TUNING_TOWER COMMAND=M104 PARAMETER=S START=200 STEP_DELTA=50 STEP_HEIGHT=1",
+      "SAVE_GCODE_STATE NAME=s",
+      "RESTORE_GCODE_STATE NAME=s",
+      "SET_TMC_CURRENT STEPPER=stepper_x CURRENT=2.5",
+      "SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=t VALUE=400",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aExtra = await analyzeGcodeStream(Readable.from([extraCmds]));
+    const rExtra = validateGcodeForPrinter(aExtra, K1_MAX_PROFILE);
+    assert.equal(rExtra.ok, false);
+    const cmds = rExtra.errors
+      .filter((e) => e.code === "GCODE_DANGEROUS_COMMAND")
+      .map((e) => e.params?.["command"]);
+    for (const expected of [
+      "M92",
+      "M290",
+      "M302",
+      "M306",
+      "M28",
+      "G18",
+      "M141",
+      "SET_HEATER_TEMPERATURE",
+      "TUNING_TOWER",
+      "SAVE_GCODE_STATE",
+      "RESTORE_GCODE_STATE",
+      "SET_TMC_CURRENT",
+      "SET_GCODE_VARIABLE",
+    ]) {
+      assert.ok(cmds.includes(expected), `expected ${expected} to be blocked`);
+    }
+
+    // Benign chamber cooldown M141 S0 from slicers MUST remain allowed
+    const chamberOff = [
+      "; printer_model = Creality K1 Max",
+      "M141 S0",
+      "G28",
+      "G1 X50 Y50 Z0.2 E1",
+      "M84",
+      "",
+    ].join("\n");
+    const aChamberOff = await analyzeGcodeStream(Readable.from([chamberOff]));
+    assert.equal(validateGcodeForPrinter(aChamberOff, K1_MAX_PROFILE).ok, true);
+
+    // Line > 64 KiB spanning a chunk boundary MUST be rejected as binary/oversized
+    const longLineChunk1 = Buffer.from("; " + "A".repeat(40 * 1024), "utf8");
+    const longLineChunk2 = Buffer.from("B".repeat(40 * 1024) + "\nG1 X10 Y10 Z0.2\nM84\n", "utf8");
+    const aLong = await analyzeGcodeStream(Readable.from([longLineChunk1, longLineChunk2]));
+    assert.equal(aLong.isBinary, true);
+    assert.equal(validateGcodeForPrinter(aLong, K1_MAX_PROFILE).ok, false);
+
+    // Klipper `#` / `*` macro truncation, duplicate key overwrite, and `*`-suffixed dangerous macro bypasses
+    const hashTrunc = [
+      "; printer_model = Creality K1 Max",
+      "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=500 # TARGET=200",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aHash = await analyzeGcodeStream(Readable.from([hashTrunc]));
+    const rHash = validateGcodeForPrinter(aHash, K1_MAX_PROFILE);
+    assert.equal(rHash.ok, false);
+    assert.equal(aHash.metadata.maxNozzleTemp, 500);
+    assert.ok(rHash.errors.some((e) => e.code === "GCODE_TEMP_EXCEEDED"));
+
+    const starTrunc = [
+      "; printer_model = Creality K1 Max",
+      "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=480 * TARGET=0",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aStar = await analyzeGcodeStream(Readable.from([starTrunc]));
+    assert.equal(aStar.metadata.maxNozzleTemp, 480);
+    assert.equal(validateGcodeForPrinter(aStar, K1_MAX_PROFILE).ok, false);
+
+    const dupKey = [
+      "; printer_model = Creality K1 Max",
+      "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=450 TARGET=200",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aDupKey = await analyzeGcodeStream(Readable.from([dupKey]));
+    assert.equal(aDupKey.metadata.maxNozzleTemp, 450);
+    assert.equal(validateGcodeForPrinter(aDupKey, K1_MAX_PROFILE).ok, false);
+
+    const starMacros = [
+      "; printer_model = Creality K1 Max",
+      "RESTART*abc",
+      "SAVE_CONFIG*xyz",
+      "EMERGENCY_STOP*1",
+      "FIRMWARE_RESTART*2",
+      "G1 X10 Y10 Z0.2",
+      "M84",
+      "",
+    ].join("\n");
+    const aStarMacros = await analyzeGcodeStream(Readable.from([starMacros]));
+    const rStarMacros = validateGcodeForPrinter(aStarMacros, K1_MAX_PROFILE);
+    assert.equal(rStarMacros.ok, false);
+    const starBlocked = rStarMacros.errors
+      .filter((e) => e.code === "GCODE_DANGEROUS_COMMAND")
+      .map((e) => e.params?.["command"]);
+    for (const expected of [
+      "RESTART",
+      "SAVE_CONFIG",
+      "EMERGENCY_STOP",
+      "FIRMWARE_RESTART",
+    ]) {
+      assert.ok(starBlocked.includes(expected), `expected ${expected} to be blocked`);
+    }
+  });
 });

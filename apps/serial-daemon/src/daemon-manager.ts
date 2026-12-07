@@ -238,6 +238,22 @@ export class SerialDaemonManager {
     return session.getSnapshot();
   }
 
+  async resetPrinterError(printerId: string): Promise<MarlinPrinterSnapshot> {
+    if (this.shuttingDown) {
+      throw new DaemonHttpError(503, "DAEMON_SHUTTING_DOWN");
+    }
+    const session = this.requireSession(printerId);
+    if (session.hasActiveJob()) {
+      throw new DaemonHttpError(409, "PRINTER_BUSY");
+    }
+    try {
+      await session.resetError();
+    } catch (err) {
+      throw mapSessionError(err);
+    }
+    return session.getSnapshot();
+  }
+
   async removePrinter(printerId: string): Promise<void> {
     const session = this.sessions.get(printerId);
     if (!session) {
@@ -309,6 +325,8 @@ function mapSessionError(err: unknown): DaemonHttpError {
     case "CANNOT_PAUSE_WHILE_HEATING":
     case "PRINTER_RESUMING":
       return new DaemonHttpError(409, msg);
+    case "GCODE_CHECKSUM_MISMATCH":
+      return new DaemonHttpError(422, msg);
     case "INVALID_GCODE_PATH":
     case "GCODE_FILE_NOT_FOUND":
     case "GCODE_BASE_DIR_UNAVAILABLE":

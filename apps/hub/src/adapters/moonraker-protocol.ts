@@ -211,6 +211,7 @@ export function parseOneshotTokenResponse(payload: unknown): string {
 export function resolveMoonrakerCameraUrl(
   rawUrl: unknown,
   baseUrl: URL,
+  options?: { enforceSameHost?: boolean },
 ): string | null {
   if (typeof rawUrl !== "string") {
     return null;
@@ -242,6 +243,16 @@ export function resolveMoonrakerCameraUrl(
     return null;
   }
 
+  // For untrusted auto-discovered `/server/webcams/list` URLs, enforce same hostname as Moonraker
+  // so a printer on `wlan0` cannot pivot CameraProxyService to Pi loopback (127.0.0.1) or UNIFOR LAN.
+  if (options?.enforceSameHost) {
+    const targetHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const baseHost = baseUrl.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (targetHost !== baseHost) {
+      return null;
+    }
+  }
+
   return parsed.toString();
 }
 
@@ -261,8 +272,12 @@ export function parseWebcamsListResponse(
     if (!cam) continue;
     if (cam["enabled"] === false) continue;
 
-    const streamUrl = resolveMoonrakerCameraUrl(cam["stream_url"], baseUrl);
-    const snapshotUrl = resolveMoonrakerCameraUrl(cam["snapshot_url"], baseUrl);
+    const streamUrl = resolveMoonrakerCameraUrl(cam["stream_url"], baseUrl, {
+      enforceSameHost: true,
+    });
+    const snapshotUrl = resolveMoonrakerCameraUrl(cam["snapshot_url"], baseUrl, {
+      enforceSameHost: true,
+    });
 
     if (streamUrl) {
       return {

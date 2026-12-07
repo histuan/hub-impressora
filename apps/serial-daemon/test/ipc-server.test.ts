@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -14,6 +15,11 @@ import {
 const VALID_TOKEN = "ipc-super-secret-token-0123456789";
 const VALID_DEVICE = "/dev/lapin-ender-1";
 const TEST_SHA256 = "b".repeat(64);
+
+async function sha256File(filePath: string): Promise<string> {
+  const data = await fsp.readFile(filePath);
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
 
 class ControllableFakeTransport implements SerialTransport {
   private openFlag = false;
@@ -355,7 +361,7 @@ describe("Serial daemon IPC server security & lifecycle", () => {
         jobId: "job-active",
         filename: "job.gcode",
         filePath: gcodeFile,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(gcodeFile),
       }),
     });
     assert.equal(startRes.statusCode, 200);
@@ -452,12 +458,24 @@ describe("Serial daemon IPC server security & lifecycle", () => {
     });
     assert.equal(openCount, 1);
 
+    // Checksum mismatch MUST be rejected with HTTP 422 before opening/streaming serial
+    const badShaRes = await httpRequest(baseUrl, "POST", "/v1/printers/ender-err/print", {
+      body: JSON.stringify({
+        jobId: "job-bad-sha",
+        filename: "err.gcode",
+        filePath: gcodeFile,
+        sha256: TEST_SHA256,
+      }),
+    });
+    assert.equal(badShaRes.statusCode, 422);
+    assert.equal(badShaRes.body["error"], "GCODE_CHECKSUM_MISMATCH");
+
     await httpRequest(baseUrl, "POST", "/v1/printers/ender-err/print", {
       body: JSON.stringify({
         jobId: "job-err",
         filename: "err.gcode",
         filePath: gcodeFile,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(gcodeFile),
       }),
     });
 
@@ -482,6 +500,13 @@ describe("Serial daemon IPC server security & lifecycle", () => {
     assert.equal(openCount, 1);
     const snap = ensureAfterErr.body["snapshot"] as { status: { state: string } };
     assert.equal(snap.status.state, "error");
+
+    // Explicit POST /reset clears error state and performs a fresh serial reconnect handshake
+    const resetRes = await httpRequest(baseUrl, "POST", "/v1/printers/ender-err/reset");
+    assert.equal(resetRes.statusCode, 200);
+    assert.equal(openCount, 2);
+    const resetSnap = resetRes.body["snapshot"] as { status: { state: string } };
+    assert.equal(resetSnap.status.state, "idle");
   });
 
   it("rejects GET /v1/events during shutdown and closes cleanly without server.close() deadlock (P1 #8)", async () => {

@@ -39,8 +39,13 @@ function formatCoord(value: number): string {
  * Deterministic safe cancel & cooldown macro (AGENTS.md Rule 3 / docs/protocols/marlin-serial.md).
  * Heaters and fan are ALWAYS turned off first before any motion.
  * Park coordinates are clamped against the printer's physical bed limits so smaller printers never crash an axis.
+ * When motion context is provided, Z-lift is clamped to remaining travel (accounting for any active pause lift)
+ * and X/Y parking is skipped when axes are not yet homed (e.g. canceling during initial M190/M109 preheat).
  */
-export function buildSafeCancelMacro(limits?: Partial<MotionLimits>): string[] {
+export function buildSafeCancelMacro(
+  limits?: Partial<MotionLimits>,
+  motion?: Partial<SavedMotionState>,
+): string[] {
   const bedY =
     limits?.bedY !== undefined && Number.isFinite(limits.bedY) && limits.bedY > 0
       ? limits.bedY
@@ -50,24 +55,41 @@ export function buildSafeCancelMacro(limits?: Partial<MotionLimits>): string[] {
       ? limits.bedZ
       : DEFAULT_LIMITS.bedZ;
 
-  const liftZ = clampNumber(10, 0, Math.floor(bedZ));
+  const alreadyLifted =
+    motion?.zLiftApplied !== undefined &&
+    Number.isFinite(motion.zLiftApplied) &&
+    motion.zLiftApplied > 0
+      ? motion.zLiftApplied
+      : 0;
+  const remainingZ =
+    motion?.lastZ !== undefined &&
+    motion.lastZ !== null &&
+    Number.isFinite(motion.lastZ)
+      ? Math.max(0, bedZ - (motion.lastZ + alreadyLifted))
+      : Math.max(0, bedZ - alreadyLifted);
+
+  const liftZ = clampNumber(10, 0, Math.floor(remainingZ));
   // Present bed forward safely: 200 mm on 220+ mm beds, or bedY - 10 mm on smaller beds.
   const parkY = clampNumber(
     bedY >= 210 ? 200 : Math.max(0, Math.floor(bedY - 10)),
     0,
     Math.floor(bedY),
   );
+  // Only park X/Y when axes are homed (or when called standalone without motion context).
+  const canParkXY =
+    motion === undefined ? true : Boolean(motion.homedX && motion.homedY);
 
-  return [
-    "M104 S0",
-    "M140 S0",
-    "M106 S0",
-    "G91",
-    `G1 Z${formatCoord(liftZ)} F600`,
-    "G90",
-    `G1 X0 Y${formatCoord(parkY)} F3000`,
-    "M84",
-  ];
+  const commands: string[] = ["M104 S0", "M140 S0", "M106 S0"];
+  if (liftZ > 0) {
+    commands.push("G91");
+    commands.push(`G1 Z${formatCoord(liftZ)} F600`);
+  }
+  if (canParkXY) {
+    commands.push("G90");
+    commands.push(`G1 X0 Y${formatCoord(parkY)} F3000`);
+  }
+  commands.push("M84");
+  return commands;
 }
 
 /**
@@ -132,6 +154,11 @@ export function buildSafePauseMacro(
 export function buildSafeResumeMacro(
   saved: SavedMotionState,
   limits?: Partial<MotionLimits>,
+  thermal?: {
+    currentNozzleTemp?: number;
+    currentNozzleTarget?: number;
+    targetNozzleTemp?: number;
+  },
 ): string[] {
   const bedX =
     limits?.bedX !== undefined && Number.isFinite(limits.bedX) && limits.bedX > 0
@@ -147,6 +174,28 @@ export function buildSafeResumeMacro(
       : DEFAULT_LIMITS.bedZ;
 
   const commands: string[] = [];
+
+  // If Marlin HOTEND_IDLE_TIMEOUT dropped the target or cooled the nozzle during a long pause,
+  // reheat BEFORE lowering Z/priming to prevent cold-extrusion skips or nozzle collisions.
+  const savedTarget = thermal?.targetNozzleTemp;
+  if (
+    savedTarget !== undefined &&
+    Number.isFinite(savedTarget) &&
+    savedTarget >= MIN_EXTRUSION_TEMP_C
+  ) {
+    const tempTooLow =
+      thermal?.currentNozzleTemp !== undefined &&
+      Number.isFinite(thermal.currentNozzleTemp) &&
+      (thermal.currentNozzleTemp < MIN_EXTRUSION_TEMP_C ||
+        thermal.currentNozzleTemp < savedTarget - 5);
+    const targetDropped =
+      thermal?.currentNozzleTarget !== undefined &&
+      Number.isFinite(thermal.currentNozzleTarget) &&
+      thermal.currentNozzleTarget < savedTarget;
+    if (tempTooLow || targetDropped) {
+      commands.push(`M109 S${Math.round(savedTarget)}`);
+    }
+  }
 
   if (saved.parkedXY && saved.lastX !== null && saved.lastY !== null) {
     const x = clampNumber(saved.lastX, 0, bedX);

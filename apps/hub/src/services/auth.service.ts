@@ -41,6 +41,7 @@ const DISALLOWED_BOOTSTRAP_PASSWORDS = new Set([
 
 const LOGIN_WINDOW_MS = 60_000;
 const MAX_TRACKED_USERNAMES = 1000;
+const MAX_CONCURRENT_SCRYPT = 8;
 
 export interface SessionRevocationScope {
   tokenHash?: string;
@@ -52,7 +53,11 @@ export interface SessionRevocationScope {
 
 export class AuthService {
   private readonly failedLoginAttemptsByUser = new Map<string, number[]>();
+  private readonly failedUnknownLoginAttempts = new Map<string, number[]>();
   private readonly failedPasswordAttemptsByUser = new Map<string, number[]>();
+  private readonly inFlightLoginByUser = new Map<string, number>();
+  private readonly inFlightPasswordByUser = new Map<string, number>();
+  private activeScryptOps = 0;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -101,19 +106,35 @@ export class AuthService {
     input: LoginInput,
   ): Promise<{ user: SessionUser; token: string; maxAgeSec: number }> {
     const normalizedUser = input.username.trim().toLowerCase();
-    this.assertNotRateLimited(this.failedLoginAttemptsByUser, normalizedUser);
-
     const stored = this.usersRepo.findByUsername(input.username);
-    if (!stored || !stored.active) {
-      await verifyPassword(input.password, DUMMY_SCRYPT_HASH);
-      this.recordFailedAttempt(this.failedLoginAttemptsByUser, normalizedUser);
-      throw new AppError("INVALID_CREDENTIALS", 401);
+    const tracker = stored
+      ? this.failedLoginAttemptsByUser
+      : this.failedUnknownLoginAttempts;
+
+    this.assertNotRateLimited(tracker, normalizedUser, this.inFlightLoginByUser);
+
+    if (this.activeScryptOps >= MAX_CONCURRENT_SCRYPT) {
+      throw new AppError("RATE_LIMITED", 429);
     }
 
-    const valid = await verifyPassword(input.password, stored.passwordHash);
-    if (!valid) {
-      this.recordFailedAttempt(this.failedLoginAttemptsByUser, normalizedUser);
-      throw new AppError("INVALID_CREDENTIALS", 401);
+    this.incrementInFlight(this.inFlightLoginByUser, normalizedUser);
+    this.activeScryptOps += 1;
+    let valid = false;
+    try {
+      if (!stored || !stored.active) {
+        await verifyPassword(input.password, DUMMY_SCRYPT_HASH);
+        this.recordFailedAttempt(tracker, normalizedUser, Boolean(stored));
+        throw new AppError("INVALID_CREDENTIALS", 401);
+      }
+
+      valid = await verifyPassword(input.password, stored.passwordHash);
+      if (!valid) {
+        this.recordFailedAttempt(tracker, normalizedUser, true);
+        throw new AppError("INVALID_CREDENTIALS", 401);
+      }
+    } finally {
+      this.activeScryptOps = Math.max(0, this.activeScryptOps - 1);
+      this.decrementInFlight(this.inFlightLoginByUser, normalizedUser);
     }
 
     const token = generateSessionToken();
@@ -195,20 +216,35 @@ export class AuthService {
       throw new AppError("UNAUTHORIZED", 401);
     }
 
-    this.assertNotRateLimited(this.failedPasswordAttemptsByUser, actor.id);
+    this.assertNotRateLimited(
+      this.failedPasswordAttemptsByUser,
+      actor.id,
+      this.inFlightPasswordByUser,
+    );
 
     const existingPre = this.usersRepo.findById(actor.id);
     if (!existingPre || !existingPre.active) {
       throw new AppError("UNAUTHORIZED", 401);
     }
 
-    const valid = await verifyPassword(
-      input.currentPassword,
-      existingPre.passwordHash,
-    );
-    if (!valid) {
-      this.recordFailedAttempt(this.failedPasswordAttemptsByUser, actor.id);
-      throw new AppError("CURRENT_PASSWORD_INVALID", 400);
+    if (this.activeScryptOps >= MAX_CONCURRENT_SCRYPT) {
+      throw new AppError("RATE_LIMITED", 429);
+    }
+
+    this.incrementInFlight(this.inFlightPasswordByUser, actor.id);
+    this.activeScryptOps += 1;
+    try {
+      const valid = await verifyPassword(
+        input.currentPassword,
+        existingPre.passwordHash,
+      );
+      if (!valid) {
+        this.recordFailedAttempt(this.failedPasswordAttemptsByUser, actor.id, true);
+        throw new AppError("CURRENT_PASSWORD_INVALID", 400);
+      }
+    } finally {
+      this.activeScryptOps = Math.max(0, this.activeScryptOps - 1);
+      this.decrementInFlight(this.inFlightPasswordByUser, actor.id);
     }
 
     const passwordHash = await hashPassword(input.newPassword);
@@ -548,20 +584,24 @@ export class AuthService {
   private assertNotRateLimited(
     tracker: Map<string, number[]>,
     key: string,
+    inFlightMap: Map<string, number>,
   ): void {
     const now = Date.now();
     const maxAttempts = Math.max(this.config.loginRateLimitMax * 2, 10);
+    const inFlight = inFlightMap.get(key) ?? 0;
     const list = tracker.get(key);
-    if (!list) return;
-
-    const recent = list.filter((ts) => now - ts < LOGIN_WINDOW_MS);
-    if (recent.length === 0) {
-      tracker.delete(key);
-      return;
+    let recentCount = 0;
+    if (list) {
+      const recent = list.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+      if (recent.length === 0) {
+        tracker.delete(key);
+      } else {
+        tracker.delete(key);
+        tracker.set(key, recent);
+        recentCount = recent.length;
+      }
     }
-    tracker.delete(key);
-    tracker.set(key, recent);
-    if (recent.length >= maxAttempts) {
+    if (recentCount + inFlight >= maxAttempts) {
       throw new AppError("RATE_LIMITED", 429);
     }
   }
@@ -569,6 +609,7 @@ export class AuthService {
   private recordFailedAttempt(
     tracker: Map<string, number[]>,
     key: string,
+    isKnownAccount: boolean,
   ): void {
     const now = Date.now();
     if (!tracker.has(key) && tracker.size >= MAX_TRACKED_USERNAMES) {
@@ -579,7 +620,7 @@ export class AuthService {
           tracker.delete(entryKey);
         }
       }
-      if (tracker.size >= MAX_TRACKED_USERNAMES) {
+      if (tracker.size >= MAX_TRACKED_USERNAMES && !isKnownAccount) {
         const oldestKey = tracker.keys().next().value;
         if (oldestKey !== undefined) {
           tracker.delete(oldestKey);
@@ -591,6 +632,19 @@ export class AuthService {
     recent.push(now);
     tracker.delete(key);
     tracker.set(key, recent);
+  }
+
+  private incrementInFlight(map: Map<string, number>, key: string): void {
+    map.set(key, (map.get(key) ?? 0) + 1);
+  }
+
+  private decrementInFlight(map: Map<string, number>, key: string): void {
+    const next = (map.get(key) ?? 1) - 1;
+    if (next <= 0) {
+      map.delete(key);
+    } else {
+      map.set(key, next);
+    }
   }
 }
 

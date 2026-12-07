@@ -27,9 +27,12 @@ import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
 import { toPublicJob, type JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
+import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
 import type { PrinterService } from "./printer.service.js";
+
+const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
 
 export interface StartPrintOptions {
   confirmWarnings: boolean;
@@ -37,6 +40,8 @@ export interface StartPrintOptions {
 }
 
 export class PrintService {
+  private activePersistUploads = 0;
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly printersRepo: PrintersRepository,
@@ -48,6 +53,7 @@ export class PrintService {
     private readonly eventBus: HubEventBus,
     private readonly config: HubConfig,
     private readonly printerLocks: Set<string>,
+    private readonly usersRepo?: UsersRepository,
   ) {}
 
   /**
@@ -69,14 +75,18 @@ export class PrintService {
         try {
           adapter = this.registry.getOrCreate(profile);
           if (adapter instanceof MarlinIpcAdapter) {
-            const snap = await adapter.getReconciliationSnapshot();
+            const snap = await retryOnTransientBootError(() =>
+              (adapter as MarlinIpcAdapter).getReconciliationSnapshot(),
+            );
             if (snap.activeJobId === job.id) {
               adapterActive = true;
               if (job.state === "starting") {
+                const targetState =
+                  snap.status.state === "paused" ? "paused" : "printing";
                 this.jobsRepo.updateStateIfCurrent(
                   job.id,
                   "starting",
-                  "printing",
+                  targetState,
                   { startedAt: new Date().toISOString() },
                 );
               }
@@ -88,7 +98,7 @@ export class PrintService {
               // Re-attach synchronously BEFORE polling so live WS/HTTP updates
               // never misclassify an active Hub print as an external print and keep tracking completion.
               adapter.attachActiveJob(job.id, job.filename);
-              const status = await adapter.getStatus();
+              const status = await retryMoonrakerStatusOnBoot(adapter);
               const freshJob = this.jobsRepo.findById(job.id);
               if (!freshJob || !ACTIVE_JOB_STATES.has(freshJob.state)) {
                 reconciledViaCallback = true;
@@ -104,7 +114,7 @@ export class PrintService {
             } else {
               // For `starting` jobs (crash mid-upload), only re-attach when Moonraker is
               // actively printing this uploaded file; never mistake an older `complete` print.
-              const status = await adapter.getStatus();
+              const status = await retryMoonrakerStatusOnBoot(adapter);
               const isActivelyPrinting =
                 status.state === "printing" ||
                 status.state === "heating" ||
@@ -118,10 +128,12 @@ export class PrintService {
               ) {
                 adapter.attachActiveJob(job.id, job.filename);
                 adapterActive = true;
+                const targetState =
+                  status.state === "paused" ? "paused" : "printing";
                 this.jobsRepo.updateStateIfCurrent(
                   job.id,
                   "starting",
-                  "printing",
+                  targetState,
                   { startedAt: new Date().toISOString() },
                 );
                 this.printersRepo.updateBedState(
@@ -203,6 +215,17 @@ export class PrintService {
         );
       }
     }
+
+    await this.pruneStoredGcodeFiles();
+  }
+
+  async pruneStoredGcodeFiles(): Promise<number> {
+    return this.gcodeStore.pruneOldGcodeFiles((sha) =>
+      this.jobsRepo.isSha256Protected(
+        sha,
+        computeDedupCutoffIso(Date.now(), this.config.dedupWindowSec),
+      ),
+    );
   }
 
   async validateUpload(
@@ -242,8 +265,21 @@ export class PrintService {
       throw preFailure;
     }
 
+    if (this.activePersistUploads >= MAX_CONCURRENT_PERSIST_UPLOADS) {
+      await drainStreamQuietly(stream);
+      throw new AppError("RATE_LIMITED", 429, {
+        reason: "Too many concurrent G-code uploads in progress",
+      });
+    }
+
     // Stream upload to disk with native backpressure, then stream-analyze from disk.
-    const stored = await this.gcodeStore.ingestStream(stream, { persist: true });
+    this.activePersistUploads += 1;
+    let stored: Awaited<ReturnType<GcodeStore["ingestStream"]>>;
+    try {
+      stored = await this.gcodeStore.ingestStream(stream, { persist: true });
+    } finally {
+      this.activePersistUploads = Math.max(0, this.activePersistUploads - 1);
+    }
     const { analysis, filePath, releaseRef } = stored;
     const sha = analysis.sha256;
 
@@ -272,7 +308,8 @@ export class PrintService {
       ) {
         const storage = await adapter.checkStorage();
         const minBytes =
-          latestBeforeAdapter.connectionConfig.minFreeStorageMb * 1024 * 1024;
+          latestBeforeAdapter.connectionConfig.minFreeStorageMb * 1024 * 1024 +
+          analysis.sizeBytes;
         if (storage && storage.freeBytes < minBytes) {
           throw new AppError("PRINTER_STORAGE_LOW", 409, {
             freeBytes: storage.freeBytes,
@@ -282,9 +319,19 @@ export class PrintService {
       }
 
       const candidateThumbnailBase64 = analysis.metadata.thumbnail?.dataBase64 ?? null;
+      const thumbnailSaved =
+        candidateThumbnailBase64 !== null
+          ? await this.gcodeStore.saveThumbnail(sha, candidateThumbnailBase64)
+          : false;
 
       const nowMs = Date.now();
       const reserved = withImmediateTransaction(this.db, () => {
+        if (this.usersRepo) {
+          const freshActor = this.usersRepo.findById(actor.id);
+          if (!freshActor || !freshActor.active) {
+            throw new AppError("UNAUTHORIZED", 401);
+          }
+        }
         const profile = this.printerService.requirePrinter(printerId);
         const activeJob = this.jobsRepo.findActiveForPrinter(printerId);
 
@@ -365,16 +412,12 @@ export class PrintService {
           filePath,
           state: "starting",
           metadata: validation.metadata,
-          hasThumbnail: candidateThumbnailBase64 !== null,
+          hasThumbnail: thumbnailSaved,
         });
 
         return { job, previousBed, validation };
       });
       jobPersisted = true;
-
-      if (candidateThumbnailBase64 !== null) {
-        await this.gcodeStore.saveThumbnail(sha, candidateThumbnailBase64);
-      }
 
       try {
         await adapter.startPrint({
@@ -382,6 +425,7 @@ export class PrintService {
           filename,
           filePath: reserved.job.filePath,
           sha256: reserved.job.sha256,
+          sizeBytes: analysis.sizeBytes,
         });
       } catch (adapterErr) {
         const failedAt = new Date().toISOString();
@@ -491,76 +535,118 @@ export class PrintService {
     if (this.printerLocks.has(printerId)) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
-    const profile = this.printerService.requirePrinter(printerId);
-    const adapter = this.registry.getOrCreate(profile);
-    await adapter.pause();
+    this.printerLocks.add(printerId);
+    try {
+      const profile = this.printerService.requirePrinter(printerId);
+      const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
+      const adapter = this.registry.getOrCreate(profile);
+      await adapter.pause();
 
-    const active = this.jobsRepo.findActiveForPrinter(printerId);
-    if (active) {
-      const updated = this.jobsRepo.updateState(active.id, "paused");
+      const updated = withImmediateTransaction(this.db, () => {
+        const nextJob = capturedJob
+          ? this.jobsRepo.updateStateIfActive(capturedJob.id, "paused")
+          : null;
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "print.paused",
+          details: { jobId: capturedJob?.id ?? null },
+        });
+        return nextJob;
+      });
       if (updated) {
         this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
       }
+    } finally {
+      this.printerLocks.delete(printerId);
     }
-
-    this.auditRepo.record({
-      userId: actor.id,
-      printerId,
-      action: "print.paused",
-      details: { jobId: active?.id ?? null },
-    });
   }
 
   async resumePrint(actor: SessionUser, printerId: string): Promise<void> {
     if (this.printerLocks.has(printerId)) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
-    const profile = this.printerService.requirePrinter(printerId);
-    const adapter = this.registry.getOrCreate(profile);
-    await adapter.resume();
+    this.printerLocks.add(printerId);
+    try {
+      const profile = this.printerService.requirePrinter(printerId);
+      const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
+      const adapter = this.registry.getOrCreate(profile);
+      await adapter.resume();
 
-    const active = this.jobsRepo.findActiveForPrinter(printerId);
-    if (active) {
-      const updated = this.jobsRepo.updateState(active.id, "printing");
+      const updated = withImmediateTransaction(this.db, () => {
+        const nextJob = capturedJob
+          ? this.jobsRepo.updateStateIfActive(capturedJob.id, "printing")
+          : null;
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "print.resumed",
+          details: { jobId: capturedJob?.id ?? null },
+        });
+        return nextJob;
+      });
       if (updated) {
         this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
       }
+    } finally {
+      this.printerLocks.delete(printerId);
     }
-
-    this.auditRepo.record({
-      userId: actor.id,
-      printerId,
-      action: "print.resumed",
-      details: { jobId: active?.id ?? null },
-    });
   }
 
   async cancelPrint(actor: SessionUser, printerId: string): Promise<void> {
     if (this.printerLocks.has(printerId)) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
-    const profile = this.printerService.requirePrinter(printerId);
-    const adapter = this.registry.getOrCreate(profile);
-    await adapter.cancel();
+    this.printerLocks.add(printerId);
+    try {
+      const profile = this.printerService.requirePrinter(printerId);
+      // Capture active job BEFORE awaiting hardware cancel so a concurrent start can never be clobbered.
+      const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
+      const adapter = this.registry.getOrCreate(profile);
+      await adapter.cancel();
 
-    const nowIso = new Date().toISOString();
-    const active = this.jobsRepo.findActiveForPrinter(printerId);
-    if (active) {
-      const updated = this.jobsRepo.updateState(active.id, "canceled", {
-        finishedAt: nowIso,
-      });
-      if (updated) {
-        this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
+      const nowIso = new Date().toISOString();
+      const { updatedJob, updatedPrinter } = withImmediateTransaction(
+        this.db,
+        () => {
+          const nextJob = capturedJob
+            ? this.jobsRepo.updateStateIfActive(capturedJob.id, "canceled", {
+                finishedAt: nowIso,
+              })
+            : null;
+          const nextBed = transitionToOccupied();
+          const printerRow = this.printersRepo.updateBedState(
+            printerId,
+            nextBed.bedState,
+            nextBed.bedConfirmedBy,
+            nextBed.bedConfirmedAt,
+          );
+          this.auditRepo.record({
+            userId: actor.id,
+            printerId,
+            action: "print.canceled",
+            details: { jobId: capturedJob?.id ?? null },
+          });
+          return { updatedJob: nextJob, updatedPrinter: printerRow };
+        },
+      );
+
+      if (updatedJob) {
+        this.eventBus.emit({ type: "job.updated", job: toPublicJob(updatedJob) });
       }
+      if (updatedPrinter) {
+        this.eventBus.emit({
+          type: "printer.bed_state",
+          printerId,
+          bedState: updatedPrinter.bedState,
+          bedConfirmedBy: updatedPrinter.bedConfirmedBy,
+          bedConfirmedAt: updatedPrinter.bedConfirmedAt,
+        });
+      }
+      void this.pruneStoredGcodeFiles();
+    } finally {
+      this.printerLocks.delete(printerId);
     }
-
-    this.markBedOccupied(printerId);
-    this.auditRepo.record({
-      userId: actor.id,
-      printerId,
-      action: "print.canceled",
-      details: { jobId: active?.id ?? null },
-    });
   }
 
   listJobs(limit = 50, printerId?: string): PrintJob[] {
@@ -568,19 +654,85 @@ export class PrintService {
   }
 
   handleAdapterJobCompleted(printerId: string, jobId: string): void {
-    const updated = this.jobsRepo.updateState(jobId, "completed", {
-      finishedAt: new Date().toISOString(),
+    const result = withImmediateTransaction(this.db, () => {
+      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "completed", {
+        finishedAt: new Date().toISOString(),
+      });
+      if (!updatedJob) {
+        return null;
+      }
+      const nextBed = transitionToOccupied();
+      const updatedPrinter = this.printersRepo.updateBedState(
+        printerId,
+        nextBed.bedState,
+        nextBed.bedConfirmedBy,
+        nextBed.bedConfirmedAt,
+      );
+      this.auditRepo.record({
+        userId: null,
+        printerId,
+        action: "print.completed",
+        details: { jobId },
+      });
+      return { updatedJob, updatedPrinter };
     });
-    this.markBedOccupied(printerId);
-    if (updated) {
-      this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
+
+    if (!result) return;
+    this.eventBus.emit({
+      type: "job.updated",
+      job: toPublicJob(result.updatedJob),
+    });
+    if (result.updatedPrinter) {
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: result.updatedPrinter.bedState,
+        bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
+        bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+      });
     }
-    this.auditRepo.record({
-      userId: null,
-      printerId,
-      action: "print.completed",
-      details: { jobId },
+    void this.pruneStoredGcodeFiles();
+  }
+
+  handleAdapterJobCanceled(printerId: string, jobId: string): void {
+    const result = withImmediateTransaction(this.db, () => {
+      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "canceled", {
+        finishedAt: new Date().toISOString(),
+      });
+      if (!updatedJob) {
+        return null;
+      }
+      const nextBed = transitionToOccupied();
+      const updatedPrinter = this.printersRepo.updateBedState(
+        printerId,
+        nextBed.bedState,
+        nextBed.bedConfirmedBy,
+        nextBed.bedConfirmedAt,
+      );
+      this.auditRepo.record({
+        userId: null,
+        printerId,
+        action: "print.canceled",
+        details: { jobId, source: "printer_or_daemon" },
+      });
+      return { updatedJob, updatedPrinter };
     });
+
+    if (!result) return;
+    this.eventBus.emit({
+      type: "job.updated",
+      job: toPublicJob(result.updatedJob),
+    });
+    if (result.updatedPrinter) {
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: result.updatedPrinter.bedState,
+        bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
+        bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+      });
+    }
+    void this.pruneStoredGcodeFiles();
   }
 
   handleAdapterJobFailed(
@@ -588,20 +740,45 @@ export class PrintService {
     jobId: string,
     reason: string,
   ): void {
-    const updated = this.jobsRepo.updateState(jobId, "failed", {
-      finishedAt: new Date().toISOString(),
-      errorCode: "ADAPTER_ERROR",
+    const result = withImmediateTransaction(this.db, () => {
+      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "failed", {
+        finishedAt: new Date().toISOString(),
+        errorCode: "ADAPTER_ERROR",
+      });
+      if (!updatedJob) {
+        return null;
+      }
+      const nextBed = transitionToOccupied();
+      const updatedPrinter = this.printersRepo.updateBedState(
+        printerId,
+        nextBed.bedState,
+        nextBed.bedConfirmedBy,
+        nextBed.bedConfirmedAt,
+      );
+      this.auditRepo.record({
+        userId: null,
+        printerId,
+        action: "print.failed",
+        details: { jobId, reason },
+      });
+      return { updatedJob, updatedPrinter };
     });
-    this.markBedOccupied(printerId);
-    if (updated) {
-      this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
+
+    if (!result) return;
+    this.eventBus.emit({
+      type: "job.updated",
+      job: toPublicJob(result.updatedJob),
+    });
+    if (result.updatedPrinter) {
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: result.updatedPrinter.bedState,
+        bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
+        bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+      });
     }
-    this.auditRepo.record({
-      userId: null,
-      printerId,
-      action: "print.failed",
-      details: { jobId, reason },
-    });
+    void this.pruneStoredGcodeFiles();
   }
 
   private checkFastPreconditions(
@@ -671,6 +848,38 @@ function matchesMoonrakerUploadFilename(
     normalizedReported === `lapin/${safeExpected}` ||
     normalizedReported.endsWith(`/${safeExpected}`)
   );
+}
+
+async function retryOnTransientBootError<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  delayMs = 120,
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function retryMoonrakerStatusOnBoot(
+  adapter: MoonrakerAdapter,
+  maxAttempts = 2,
+  delayMs = 120,
+): Promise<Awaited<ReturnType<MoonrakerAdapter["getStatus"]>>> {
+  let status = await adapter.getStatus({ bypassCooldown: true });
+  for (let attempt = 1; attempt < maxAttempts && status.state === "offline"; attempt += 1) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    status = await adapter.getStatus({ bypassCooldown: true });
+  }
+  return status;
 }
 
 async function drainStreamQuietly(stream: Readable): Promise<void> {

@@ -9,7 +9,10 @@ import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
 import { AppError, type PrinterStatus } from "@lapin/shared";
-import { MoonrakerAdapter } from "../../dist/adapters/moonraker.adapter.js";
+import {
+  MoonrakerAdapter,
+  type MoonrakerWebSocketLike,
+} from "../../dist/adapters/moonraker.adapter.js";
 import { createHubApp } from "../../dist/app.js";
 import { loadHubConfig } from "../../dist/config.js";
 
@@ -1322,6 +1325,11 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     assert.equal(cached.state, "offline");
     assert.equal(queryCount, 1);
     assert.ok(Date.now() - t0 < 50);
+
+    // Boot reconciliation retry (`bypassCooldown: true`) MUST issue a fresh probe
+    const retried = await adapter.getStatus({ bypassCooldown: true });
+    assert.equal(retried.state, "offline");
+    assert.equal(queryCount, 2);
   });
 
   it("re-subscribes on notify_klippy_ready, supports attachActiveJob after restart, and rejects CR/LF apiKey safely", async () => {
@@ -1744,5 +1752,214 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       .find((j) => j.id === "job-stale-starting");
     assert.equal(staleJob?.state, "failed");
     assert.equal(hub4.services.printers.requirePrinter(printerId).bedState, "unknown");
+  });
+
+  it("enforces same-host webcam discovery, caches getCameraSource, includes fileSize in storage guard, ignores residual complete, and disconnects silent half-open WS", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    // 1. Cross-host webcam discovery (e.g. K1 Max trying to pivot to LAN or localhost) MUST be rejected
+    server.setWebcams([
+      {
+        name: "Cross Host Pivot",
+        enabled: true,
+        stream_url: "http://192.168.1.99:8080/stream",
+        snapshot_url: "http://192.168.1.99:8080/snapshot",
+      },
+      {
+        name: "Localhost Alias Pivot",
+        enabled: true,
+        stream_url: "http://localhost:8080/stream",
+        snapshot_url: "http://localhost:8080/snapshot",
+      },
+    ]);
+
+    const camAdapter = new MoonrakerAdapter(
+      "k1-sec-p1",
+      {
+        type: "moonraker",
+        baseUrl: server.baseUrl,
+        minFreeStorageMb: 500,
+      },
+      {},
+      {
+        autoConnect: false,
+        cameraCacheTtlMs: 60_000,
+      },
+    );
+    disposables.push(() => camAdapter.dispose());
+
+    assert.equal(await camAdapter.getCameraSource(), null);
+
+    // 2. Same-host webcam is accepted and cached; live setFallbackCameraUrl invalidates cache
+    server.setWebcams([
+      {
+        name: "Same Host Cam",
+        enabled: true,
+        stream_url: "http://127.0.0.1:8082/stream",
+        snapshot_url: "http://127.0.0.1:8082/snapshot",
+      },
+    ]);
+    // Still cached as null until invalidated
+    assert.equal(await camAdapter.getCameraSource(), null);
+    camAdapter.setFallbackCameraUrl(null);
+    const camFresh = await camAdapter.getCameraSource();
+    assert.equal(camFresh?.snapshotUrl, "http://127.0.0.1:8082/snapshot");
+
+    // 3. Storage guard MUST include incoming file sizeBytes
+    const gcode = createTempGcodeFile(2048);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+    const minBytes = 500 * 1024 * 1024;
+    server.setDiskUsage(minBytes + 1024, 8 * 1024 * 1024 * 1024);
+    await assert.rejects(
+      () =>
+        camAdapter.startPrint({
+          jobId: "job-size-guard",
+          filename: "big.gcode",
+          filePath: gcode.filePath,
+          sha256: gcode.sha256,
+          sizeBytes: 10 * 1024 * 1024,
+        }),
+      (err: unknown) =>
+        err instanceof AppError && err.code === "PRINTER_STORAGE_LOW",
+    );
+
+    // 4. Residual `complete` for an OLD filename right after startPrint MUST be ignored
+    server.setDiskUsage(7 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+    const completed: string[] = [];
+    const wsAdapter = new MoonrakerAdapter(
+      "k1-residual",
+      {
+        type: "moonraker",
+        baseUrl: server.baseUrl,
+        minFreeStorageMb: 500,
+      },
+      {
+        onJobCompleted: (_p, jobId) => completed.push(jobId),
+      },
+      {
+        autoConnect: true,
+        wsKeepaliveIntervalMs: 80,
+        wsInactivityTimeoutMs: 220,
+        reconnectDelaysMs: [5000],
+      },
+    );
+    disposables.push(() => wsAdapter.dispose());
+
+    await waitFor(() => server.getState().activeWsCount >= 1);
+    await wsAdapter.startPrint({
+      jobId: "job-new-1",
+      filename: "new_part.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+    });
+
+    // Broadcast residual `complete` for a DIFFERENT old file BEFORE new_part enters `printing`
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/older_finished.gcode" },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(completed, [], "Residual complete from previous file must NOT complete new job");
+
+    // Once new_part transitions printing -> complete, completion fires normally
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/new_part.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/new_part.gcode" },
+    });
+    await waitFor(() => completed.length === 1);
+    assert.deepEqual(completed, ["job-new-1"]);
+
+    // 5. Silent half-open WebSocket (no ping responses) MUST trigger inactivity disconnect -> offline
+    let fakeSocketClosed = false;
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const silentAdapter = new MoonrakerAdapter(
+      "k1-half-open",
+      {
+        type: "moonraker",
+        baseUrl: server.baseUrl,
+        minFreeStorageMb: 500,
+      },
+      {},
+      {
+        autoConnect: true,
+        wsKeepaliveIntervalMs: 60,
+        wsInactivityTimeoutMs: 160,
+        reconnectDelaysMs: [5000],
+        createWebSocket: () => {
+          const fakeWs: MoonrakerWebSocketLike = {
+            readyState: 1,
+            send(data: string) {
+              const parsed = JSON.parse(data) as { id?: number; method?: string };
+              if (parsed.method === "printer.objects.subscribe") {
+                queueMicrotask(() => {
+                  for (const fn of listeners.get("message") ?? []) {
+                    fn({
+                      data: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        result: {
+                          status: {
+                            print_stats: { state: "standby", filename: "" },
+                          },
+                        },
+                      }),
+                    });
+                  }
+                });
+              }
+              // Intentionally ignore `server.info` pings to simulate half-open Wi-Fi drop!
+            },
+            close() {
+              fakeSocketClosed = true;
+            },
+            addEventListener(type, listener) {
+              const list = listeners.get(type) ?? [];
+              list.push(listener);
+              listeners.set(type, list);
+              if (type === "open") {
+                queueMicrotask(() => listener({}));
+              }
+            },
+            removeEventListener() {},
+          };
+          return fakeWs;
+        },
+      },
+    );
+    disposables.push(() => silentAdapter.dispose());
+
+    await waitFor(() => fakeSocketClosed, 1500);
+    assert.equal(fakeSocketClosed, true);
+
+    // 6. Transient DNS/mDNS lookup failure MUST schedule reconnect (not permanently "Moonraker host blocked")
+    const statusLog: PrinterStatus[] = [];
+    const dnsRetryAdapter = new MoonrakerAdapter(
+      "k1-dns-transient",
+      {
+        type: "moonraker",
+        baseUrl: "http://nonexistent-printer-lapin.invalid:7125",
+        minFreeStorageMb: 500,
+      },
+      {
+        onStatusChange: (s) => statusLog.push(s),
+      },
+      {
+        autoConnect: true,
+        reconnectDelaysMs: [40, 80],
+      },
+    );
+    disposables.push(() => dnsRetryAdapter.dispose());
+
+    await waitFor(() => statusLog.length >= 1, 2000);
+    assert.equal(statusLog[0]?.state, "offline");
+    assert.equal(statusLog[0]?.message, "Moonraker disconnected");
+    assert.notEqual(statusLog[0]?.message, "Moonraker host blocked");
+    assert.notEqual(
+      (dnsRetryAdapter as unknown as { reconnectTimer: unknown }).reconnectTimer,
+      null,
+      "Transient DNS failure must schedule WebSocket reconnect",
+    );
   });
 });

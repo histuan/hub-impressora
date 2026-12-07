@@ -1,6 +1,8 @@
 import type { PrinterTemperatures } from "@lapin/shared";
 
 const LEADING_LINE_NUMBER_RE = /^N\d+\s*/i;
+const ANY_N_PREFIX_RE = /^N(?![A-Z_])/i;
+const VALID_N_PREFIX_RE = /^N\d+(?:$|\s+|[A-Z_])/i;
 const TRAILING_CHECKSUM_RE = /\s*\*\d+\s*$/;
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const MAX_CLEAN_COMMAND_LENGTH = 256;
@@ -94,8 +96,17 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
     return null;
   }
 
+  // Reject malformed Klipper/Marlin line-number prefixes (e.g. `N 1 M118 ok`, `N-1 M104 S500`)
+  if (ANY_N_PREFIX_RE.test(cleaned) && !VALID_N_PREFIX_RE.test(cleaned)) {
+    throw new Error("G-code line contains malformed line-number prefix");
+  }
+
   // Strip pre-numbered prefixes or checksums if a slicer emitted them
   cleaned = cleaned.replace(LEADING_LINE_NUMBER_RE, "").trim();
+  // Reject duplicate/stacked N prefixes (e.g. `N1 N2 M118 ok`)
+  if (ANY_N_PREFIX_RE.test(cleaned)) {
+    throw new Error("G-code line contains malformed line-number prefix");
+  }
   cleaned = cleaned.replace(TRAILING_CHECKSUM_RE, "").trim();
 
   if (cleaned.length === 0) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +13,11 @@ import {
 } from "../dist/index.js";
 
 const VALID_DEVICE = "/dev/lapin-ender-1";
-const TEST_SHA256 = "a".repeat(64);
+
+async function sha256File(filePath: string): Promise<string> {
+  const data = await fsp.readFile(filePath);
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
 
 interface FakeFrame {
   raw: string;
@@ -233,7 +238,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-1",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => completedJobId === "job-1");
@@ -308,7 +313,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-resend-ok",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => completedJobId === "job-resend-ok");
@@ -363,7 +368,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-resend-fail",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => failedReason !== null);
@@ -430,7 +435,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-busy",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => completedJobId === "job-busy");
@@ -478,7 +483,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-hang",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => failedReason !== null);
@@ -529,7 +534,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-unplug",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => failedJobId === "job-unplug");
@@ -579,7 +584,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-thermal",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => failedReason !== null);
@@ -647,7 +652,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-pause",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => releaseFirstMove !== null);
@@ -722,7 +727,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-cancel",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => reachedM109);
@@ -735,15 +740,15 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       const cmds = transport.sentFrames.map((f) => f.command);
       assert.ok(cmds.includes("M108"));
       assert.equal(cmds.includes("G1 X50 Y50 E5"), false);
-      const cancelTail = cmds.slice(-8);
+      // Axes were NOT homed yet (preheat before G28): MUST skip X0 Y200 park to prevent endstop crash!
+      assert.equal(cmds.includes("G1 X0 Y200 F3000"), false);
+      const cancelTail = cmds.slice(-6);
       assert.deepEqual(cancelTail, [
         "M104 S0",
         "M140 S0",
         "M106 S0",
         "G91",
         "G1 Z10 F600",
-        "G90",
-        "G1 X0 Y200 F3000",
         "M84",
       ]);
     } finally {
@@ -792,7 +797,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-fatal-paused",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => releaseMove !== null);
@@ -862,7 +867,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-cancel-failsafe",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => releaseMove !== null);
@@ -916,7 +921,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-cr",
         filename: "smuggle.gcode",
         filePath: bareCrPath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(bareCrPath),
       });
       await waitFor(() => failedReason !== null);
       assert.match(failedReason!, /GCODE_ILLEGAL_CR/);
@@ -966,7 +971,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-m110-race",
         filename: "normal.gcode",
         filePath: normalPath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(normalPath),
       });
       await waitFor(() => m110Count === 2);
       const cancelP = session2.cancel();
@@ -1022,7 +1027,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-heat-oow",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
       await waitFor(() => releaseHeat !== null);
       assert.equal(session.getSnapshot().status.state, "heating");
@@ -1077,7 +1082,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
         jobId: "job-same-chunk-fatal",
         filename: "sample.gcode",
         filePath,
-        sha256: TEST_SHA256,
+        sha256: await sha256File(filePath),
       });
 
       await waitFor(() => events.length >= 1);
@@ -1090,6 +1095,143 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       const cmds = transport.sentFrames.map((f) => f.command);
       assert.ok(cmds.includes("M104 S0"));
       assert.ok(cmds.includes("M140 S0"));
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("aborts immediately on unexpected mid-print Marlin reboot instead of rewinding Resend: 1 to G28", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "G1 X20 Y20 Z0.2 F1500",
+      "G1 X50 Y50 Z0.4 F1500",
+      "G1 X80 Y80 Z0.6 F1500",
+    ]);
+
+    const events: string[] = [];
+    let transport!: FakeMarlinTransport;
+    let rebootTriggered = false;
+
+    const session = new MarlinPrinterSession(
+      "ender-reboot",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+      (dev, baud) => {
+        transport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X50 Y50 Z0.4 F1500" && !rebootTriggered) {
+            rebootTriggered = true;
+            // Simulate brownout / MCU reset emitting boot banner + trailing kill + Resend: 1
+            t.emitLine("start");
+            t.emitLine("echo:Marlin 2.1.2");
+            t.emitLine("Resend: 1");
+            setTimeout(() => {
+              if (t.isOpen()) {
+                t.emitLine("Error:Printer halted. kill() called!");
+              }
+            }, 5);
+            return;
+          }
+          t.emitLine("ok");
+        });
+        return transport;
+      },
+      {
+        onJobCompleted: () => events.push("completed"),
+        onJobFailed: (_p, _j, reason) => events.push(`failed:${reason}`),
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-reboot",
+        filename: "sample.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => events.length >= 1);
+      assert.equal(events.length, 1);
+      assert.match(events[0]!, /^failed:MARLIN_FATAL_ERROR: MARLIN_UNEXPECTED_REBOOT/);
+      assert.equal(session.getSnapshot().status.state, "error");
+      // G28 must NEVER have been re-executed after reboot!
+      const g28Count = transport.sentFrames.filter((f) => f.command === "G28").length;
+      assert.equal(g28Count, 1);
+      // Homing was invalidated by MCU reboot -> MUST NOT send absolute XY park (`G1 X0 Y200`)!
+      const cmds = transport.sentFrames.map((f) => f.command);
+      assert.equal(cmds.includes("G1 X0 Y200 F3000"), false);
+      // Safe heater-off macro MUST complete despite trailing kill() line!
+      assert.ok(cmds.includes("M104 S0"));
+      assert.ok(cmds.includes("M140 S0"));
+      assert.ok(cmds.includes("M106 S0"));
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("supports stock Ender-3 V2 without M155 via M105 fallback polling and uses longCommandTimeoutMs for G28", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "G1 X10 Y10 Z0.2 F1500",
+    ]);
+
+    let completed = false;
+    let m105Seen = 0;
+
+    const session = new MarlinPrinterSession(
+      "ender-stock-compat",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir,
+        commandTimeoutMs: 120,
+        longCommandTimeoutMs: 500,
+        tempPollIntervalMs: 60,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M155 S2") {
+            // Simulate stock firmware ignoring/rejecting M155 S2
+            t.emitLine('echo:Unknown command: "M155 S2"');
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "M105") {
+            m105Seen += 1;
+            t.emitLine("ok T:208.50 /210.00 B:60.00 /60.00");
+            return;
+          }
+          if (frame.command === "G28") {
+            // Takes 220ms (> 120ms commandTimeoutMs, < 500ms longCommandTimeoutMs) without busy:
+            setTimeout(() => {
+              if (t.isOpen()) t.emitLine("ok");
+            }, 220);
+            return;
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobCompleted: () => {
+          completed = true;
+        },
+      },
+    );
+
+    try {
+      await session.ensureConnected();
+      // Wait for idle M105 fallback poll to populate temperatures
+      await waitFor(() => m105Seen >= 1, 1500);
+      assert.equal(session.getSnapshot().status.temperatures.nozzleCurrent, 208.5);
+
+      await session.startPrint({
+        jobId: "job-stock-g28",
+        filename: "sample.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => completed, 2000);
+      assert.equal(session.getSnapshot().status.state, "idle");
     } finally {
       await session.dispose();
     }

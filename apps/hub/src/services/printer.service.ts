@@ -12,6 +12,7 @@ import {
   type UserRole,
 } from "@lapin/shared";
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
+import { normalizeMoonrakerBaseUrl } from "../adapters/moonraker-protocol.js";
 import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
@@ -25,6 +26,7 @@ import {
 } from "../db/database.js";
 import type { JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
+import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
 
 export interface PrinterWithStatus {
@@ -72,6 +74,7 @@ export class PrinterService {
     private readonly registry: AdapterRegistry,
     private readonly eventBus: HubEventBus,
     private readonly printerLocks: Set<string>,
+    private readonly usersRepo?: UsersRepository,
   ) {}
 
   seedDefaultMockPrintersIfEmpty(): void {
@@ -215,6 +218,7 @@ export class PrinterService {
       }
 
       const updated = withImmediateTransaction(this.db, () => {
+        this.assertFreshActor(actor, "admin");
         const existing = this.requirePrinter(printerId);
         if (
           touchesLiveHardwareConfig &&
@@ -224,13 +228,18 @@ export class PrinterService {
           throw new AppError("PRINTER_BUSY", 409, { printerId });
         }
 
-        // Preserve stored Moonraker apiKey using the fresh row inside the transaction.
+        // Preserve stored Moonraker apiKey ONLY when baseUrl origin+path has NOT changed
+        // (prevents an admin from pointing baseUrl to an attacker host to exfiltrate write-only apiKey).
         let mergedPatch = patch;
         if (
           patch.connectionConfig?.type === "moonraker" &&
           patch.connectionConfig.apiKey === undefined &&
           existing.connectionConfig.type === "moonraker" &&
-          existing.connectionConfig.apiKey !== undefined
+          existing.connectionConfig.apiKey !== undefined &&
+          sameMoonrakerBaseUrl(
+            patch.connectionConfig.baseUrl,
+            existing.connectionConfig.baseUrl,
+          )
         ) {
           mergedPatch = {
             ...patch,
@@ -270,11 +279,13 @@ export class PrinterService {
         patch.bedY !== undefined ||
         patch.bedZ !== undefined;
 
-      if (
-        existingPre.adapterType === "marlin-serial" &&
+      const marlinDaemonChanged =
+        existingPre.connectionConfig.type === "marlin-serial" &&
         patch.connectionConfig !== undefined &&
-        patch.connectionConfig.type !== "marlin-serial"
-      ) {
+        (patch.connectionConfig.type !== "marlin-serial" ||
+          patch.connectionConfig.daemonUrl !==
+            existingPre.connectionConfig.daemonUrl);
+      if (marlinDaemonChanged) {
         await this.unregisterMarlinPrinterBestEffort(existingPre);
       }
 
@@ -318,6 +329,7 @@ export class PrinterService {
       await this.assertNotPrintingOrBusy(existing);
 
       withImmediateTransaction(this.db, () => {
+        this.assertFreshActor(actor, "master_admin");
         const fresh = this.requirePrinter(printerId);
         if (
           fresh.bedState === "printing" ||
@@ -362,6 +374,7 @@ export class PrinterService {
       await this.assertNotPrintingOrBusy(profile);
 
       const updated = withImmediateTransaction(this.db, () => {
+        this.assertFreshActor(actor);
         const fresh = this.requirePrinter(printerId);
         if (
           fresh.bedState === "printing" ||
@@ -400,6 +413,48 @@ export class PrinterService {
       });
 
       return sanitizePrinterProfile(updated, actor.role);
+    } finally {
+      this.printerLocks.delete(printerId);
+    }
+  }
+
+  async resetPrinterError(
+    actor: SessionUser,
+    printerId: string,
+  ): Promise<PrinterWithStatus> {
+    const profile = this.requirePrinter(printerId);
+    if (this.printerLocks.has(printerId)) {
+      throw new AppError("PRINTER_BUSY", 409, { printerId });
+    }
+    this.printerLocks.add(printerId);
+    try {
+      withImmediateTransaction(this.db, () => {
+        this.assertFreshActor(actor);
+        const fresh = this.requirePrinter(printerId);
+        if (
+          fresh.bedState === "printing" ||
+          this.jobsRepo.findActiveForPrinter(printerId) !== null
+        ) {
+          throw new AppError("PRINTER_BUSY", 409, { printerId });
+        }
+      });
+
+      const adapter = this.registry.getOrCreate(profile);
+      if (!adapter.resetError) {
+        throw new AppError("VALIDATION_ERROR", 400, {
+          reason: "Printer adapter does not support remote error reset",
+        });
+      }
+      await adapter.resetError();
+
+      this.auditRepo.record({
+        userId: actor.id,
+        printerId,
+        action: "printer.error_cleared",
+        details: { clearedBy: actor.displayName },
+      });
+
+      return await this.getPrinterWithStatus(printerId, actor.role);
     } finally {
       this.printerLocks.delete(printerId);
     }
@@ -456,6 +511,23 @@ export class PrinterService {
     }
   }
 
+  private assertFreshActor(
+    actor: SessionUser,
+    requiredRole?: "admin" | "master_admin",
+  ): void {
+    if (!this.usersRepo) return;
+    const fresh = this.usersRepo.findById(actor.id);
+    if (!fresh || !fresh.active) {
+      throw new AppError("UNAUTHORIZED", 401);
+    }
+    if (requiredRole === "master_admin" && !isMasterAdminRole(fresh.role)) {
+      throw new AppError("FORBIDDEN", 403);
+    }
+    if (requiredRole === "admin" && !isAdminRole(fresh.role)) {
+      throw new AppError("FORBIDDEN", 403);
+    }
+  }
+
   private async safeHasCamera(profile: PrinterProfile): Promise<boolean> {
     if (profile.cameraUrl !== null && profile.cameraUrl.trim().length > 0) {
       return true;
@@ -463,7 +535,8 @@ export class PrinterService {
     try {
       const adapter = this.registry.getOrCreate(profile);
       const source = await adapter.getCameraSource();
-      return Boolean(source?.snapshotUrl || source?.streamUrl);
+      // Match CameraProxyService.getSnapshot, which requires an actual snapshotUrl.
+      return Boolean(source?.snapshotUrl);
     } catch {
       return false;
     }
@@ -504,5 +577,15 @@ export class PrinterService {
         updatedAt: new Date().toISOString(),
       };
     }
+  }
+}
+
+function sameMoonrakerBaseUrl(a: string, b: string): boolean {
+  try {
+    return (
+      normalizeMoonrakerBaseUrl(a).href === normalizeMoonrakerBaseUrl(b).href
+    );
+  } catch {
+    return false;
   }
 }

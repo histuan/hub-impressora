@@ -5,6 +5,7 @@ export interface AdapterStartPrintRequest {
   filename: string;
   filePath: string;
   sha256: string;
+  sizeBytes?: number;
 }
 
 export interface CameraSource {
@@ -24,6 +25,7 @@ export interface PrinterAdapter {
   pause(): Promise<void>;
   resume(): Promise<void>;
   cancel(): Promise<void>;
+  resetError?(): Promise<void>;
   getCameraSource(): Promise<CameraSource | null>;
   checkStorage?(): Promise<StorageSpaceInfo | null>;
   dispose(): Promise<void>;
