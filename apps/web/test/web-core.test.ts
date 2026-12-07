@@ -458,11 +458,11 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     }
   });
 
-  it("enables dashboard fleet search only at 5+ printers and filters/sorts deterministically", () => {
-    assert.equal(DASHBOARD_FLEET_SEARCH_THRESHOLD, 5);
+  it("enables dashboard fleet search whenever 1+ printers exist and filters/sorts deterministically", () => {
+    assert.equal(DASHBOARD_FLEET_SEARCH_THRESHOLD, 1);
     assert.equal(isFleetSearchEnabled(0), false);
-    assert.equal(isFleetSearchEnabled(4), false);
-    assert.equal(isFleetSearchEnabled(5), true);
+    assert.equal(isFleetSearchEnabled(1), true);
+    assert.equal(isFleetSearchEnabled(2), true);
     assert.equal(isFleetSearchEnabled(12), true);
 
     const enderProfile: PrinterProfile = {

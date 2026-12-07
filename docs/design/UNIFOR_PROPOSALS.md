@@ -15,7 +15,7 @@ Documento de análise crítica e propostas **opcionais e modulares** levantadas 
 | **2 · Header translúcido + conta refinada** | **Forte candidata** | Translucidez sutil (`92%` branco + `blur(8px)` com fallback sólido) só aparece ao rolar e não vira glassmorphism decorativo. Avatar circular na conta diferencia pessoas das bancadas quadradas (`01`, `02`), e o popover fica mais limpo mantendo a borda WCAG 1.4.11 (`--border-control`). |
 | **3 · Câmera borda a borda (estilo AVA)** | **Descartada** | Piora o estado real `Sem câmera conectada` (destrói o visual de visor/câmara de equipamento), quebra o alinhamento de `20 px` do card e traz ganho mínimo porque já existe o botão `Ampliar`. |
 | **4 · Controle `A- / A / A+` no menu da conta** | **Boa candidata (com piso de 12 px)** | Mantém a Topbar limpa e ajuda na leitura à distância em tablets ou monitores de bancada (`A+` em `110%` passa em `320 px` a `1440 px` sem overflow). Exige proteger micro-rótulos (`max(12px, ...)`) para `A-` (`94%`) nunca derrubar badges abaixo do piso de `12 px`. |
-| **5 · Busca e ordenação para 5+ máquinas** | **Forte candidata (custo zero hoje)** | Fica 100% oculta enquanto o laboratório tiver até 4 impressoras. Acima disso, reutiliza `.search-box` e `.filter-select` já existentes no `Histórico` sem esconder os filtros de estado dentro de um `<select>`. |
+| **5 · Busca e ordenação no painel** | **Aprovada (sempre visível com 1+ impressora)** | Reutiliza `.search-box` (com autocomplete) e `.filter-select` já existentes no `Histórico` sem esconder os filtros de estado dentro de um `<select>`. Em produção, fica sempre visível a partir de 1 impressora (`DASHBOARD_FLEET_SEARCH_THRESHOLD = 1`) para deixar a busca e a ordenação descobertas desde o início. |
 
 ---
 
@@ -25,7 +25,7 @@ Documento de análise crítica e propostas **opcionais e modulares** levantadas 
 
 1. **Proposta 2 + Proposta 4 formam um par natural:** o seletor `A- / A / A+` mora dentro do popover refinado da conta, mantendo a barra superior limpa.
 2. **Proposta 1 substitui o `.seg` (não empilha):** os 4 KPIs clicáveis assumem o papel do filtro segmentado atual e sobem o botão `Enviar .gcode` para a linha do título, evitando duplicação de contadores e preservando a dobra de notebook (`1280×720`).
-3. **Proposta 5 complementa os KPIs só a partir de 5 máquinas:** quando a frota cresce, adiciona apenas busca textual e ordenação (sem repetir um dropdown de estado), permanecendo invisível hoje com 2 impressoras.
+3. **Proposta 5 complementa os KPIs (sempre visível com 1+ impressora):** adiciona busca textual com autocomplete e ordenação sem repetir um dropdown de estado; no mock histórico o alternador `2 vs 6 impressoras` segue disponível para comparação.
 
 ---
 

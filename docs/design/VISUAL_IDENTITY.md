@@ -1,84 +1,87 @@
-# Visual Identity & Prototype Brief — LAPIN Print Hub
+# Visual Identity & UI Decisions (v3.1)
 
-This document tracks the visual identity and UI specification for **LAPIN (Laboratório de Pesquisa e Inovação — TEC Unifor)** ahead of Phase 3 (`apps/web`).
+Single source of truth for every approved visual, layout, typography, and UX decision for the **LAPIN Print Hub** (Laboratório de Pesquisa e Inovação, TEC Unifor). All values below match the live implementation in `apps/web/src/`.
 
-**Status:** **v2.86 Final v1.0 Spec** — precision benchtop hardware-dashboard direction inspired by Bambu Handy/Studio/Farm Manager, Prusa Connect, and Creality Print, consolidated in [`prototype-v2.html`](./prototype-v2.html).
-
-**Official Brand Asset:** [`lapin-logo.png`](./lapin-logo.png) (`640×640` PNG — lightbulb-rabbit mark on `#FF6501` orange ground, `#FFFFFF` body, `#B2B2B2` back ear, `#000000` linework).
-
-**Approved Prototype:** [`prototype-v2.html`](./prototype-v2.html) — standalone interactive HTML/CSS/JS prototype (`zero` external CDN dependencies) optimized for lean code and visually/programmatically audited across `1440px`, `1280×680` laptop, `1024px`, `768px` tablet, `390px`, and `320px` with zero JS errors, zero horizontal overflow, and ≥44px mobile touch targets.
-
----
-
-## 1. What Evolved from v2.0 to v2.86
-
-- **Removed visual noise & AI clichés (`v2.2`):**
-  - Removed the permanent black Raspberry Pi telemetry strip (`PID 842`, `SQLite WAL`, `41 °C`) — replaced by a compact `Hub online` button in the single topbar opening a CSS-anchored native `popover`.
-  - Removed decorative graph-paper grid backgrounds, uppercase eyebrow kickers with colored squares, fake PID sparklines, fabricated metrics absent from `packages/shared` (volumetric flow, layer counter, thermal anomalies), camera reticle crosshair button, hazard zebra stripes, and redundant disabled lock buttons.
-  - Replaced theatrical jargon with direct Brazilian Portuguese (`Impressoras`, `Bico`, `Mesa`, `Histórico`, `Pausar`, `Cancelar`, `Confirmar mesa livre`).
-- **Layout symmetry, ergonomics & breakpoint precision (`v2.3` – `v2.82`):**
-  - Independent `<details>` disclosure per printer card (`.grid { align-items: start; }`) with equalized closed heights (`677px × 677px` at `1440px`, `670px × 670px` fitting 100% above the `680px` laptop fold).
-  - Unified toolbar placing `Enviar .gcode` right-aligned on the filter row; symmetric two-column `Enviar arquivo` layout (`621px × 621px`) with live Smart Match tags (`Compatível` / `Liberar mesa` / `Incompatível`), centered `Ocupação na mesa` SVG with `0,0` / `X →` / `Y ↑` slicer axes, and labeled dual thermal meters (`Bico` / `Mesa`).
-  - Distinct semantic top-edge signal bars (`#12151A` graphite for active printing, `#E5B32E` warm honey line for bed occupied/action needed, `#1D663C` green for ready, `#8A94A3` neutral for paused, `#B42318` brick red for error) plus bench nameplate indices (`01` / `02`) and full-width target thermal bars.
-- **Honey yellow refinement, code optimization & QoL state coherence (`v2.83` – `v2.86`):**
-  - Updated primary accent to **honey yellow (`#FDCE4C`, `12.3:1` WCAG AAA with `#12151A`)** paired with **`--accent-line: #E5B32E`** strictly for crisp 2–3px hairlines and tiny status dots over white.
-  - Optimized HTML/CSS/JS in `v2.84` (removed dead CSS variables, deduplicated media queries/utilities, eliminated duplicate base64 logo copies, cut inline styles by ~80%) with pixel-diff verification across 22 screenshots.
-  - End-to-end stateful QoL (`v2.85`–`v2.86`): live K1 Max pause/resume and post-cancel cooldown transitions (`Mesa ocupada` with unfinished yellow PLA camera scene) sharing the dynamic 2-step bed-release modal (`Ender-3 V2` and `K1 Max`), live queue-count sync in `Enviar arquivo` and post-unlock `Ver fila` actions, real drag-and-drop `.gcode` validation, accurate History status badges (`Imprimindo · 68%` / `Pausada · 68%` / `Iniciando`), and unobtrusive keyboard shortcuts (`1`–`4` tabs, `/` search focus, `Esc` clear).
+- **Status:** **v3.1 UNIFOR + LAPIN (Production)**, applied across `apps/web/src/styles/` (12 domain stylesheets) and verified in a live browser across `1440x900`, `1024x768`, `860x768`, `740x768`, `640x760`, `390x844`, and `320x568` at both `100%` (`A`) and `110%` (`A+`).
+- **Official brand asset:** [`lapin-logo.png`](./lapin-logo.png) (`640x640` PNG: lightbulb-rabbit mark on `#FF6501` ground, `#FFFFFF` body, `#B2B2B2` back ear, `#000000` linework). The `#FF6501` orange is reserved exclusively for the logo badge (`--brand-logo-bg`).
+- **Related artifacts in this folder:**
+  - [`UNIFOR_PROPOSALS.md`](./UNIFOR_PROPOSALS.md): critical evaluation of UNIFOR portal proposals (1B, 2, 4, 5 approved; 1A greeting and 3 edge-to-edge camera rejected).
+  - [`prototype-v2.html`](./prototype-v2.html): historical standalone v2.86 layout spec.
+  - [`unifor-proposals-mock.html`](./unifor-proposals-mock.html): interactive comparison simulator for the UNIFOR visual proposals.
 
 ---
 
-## 2. Visual Direction (Keep)
+## 1. Color System & Semantic Tokens (`apps/web/src/styles/tokens.css`)
 
-- **Clean cool-light base (v1.0 default):**
-  - Canvas `--bg-canvas`: `#EEF1F5` (flat cool slate-alabaster — no grid pattern).
-  - Surface `--bg-surface`: `#FFFFFF` cards/dialogs with `--bg-subtle: #F5F7FA` recessed inner wells and `--border-default: #D8DFE8` (tightening to `#B8C2CF` on hover/focus).
-  - Graphite text (mathematically verified WCAG 2.1 AA/AAA ratios): `--text-primary: #12151A` (18.3:1 on white, 16.1:1 on canvas), `--text-secondary: #343B45` (11.3:1), `--text-muted: #505966` (7.1:1 on white, 6.3:1 on canvas).
-- **Restrained honey yellow accent (≤4% area):**
-  - `--accent: #FDCE4C` (progress bar fill and bed-release CTA; `12.3:1` WCAG AAA with `#12151A`; hover `#EEBD39`, active `#DDA928`).
-  - `--accent-line: #E5B32E` (2–3px hairlines: active tab indicator, bed-occupied top bar/callout border, active thermal bars, and printing status dot over white).
-  - `--accent-text: #7A570A` (`6.6:1` on white, `6.2:1` on `#FCF8EC`).
-  - `--warn-bg: #FCF8EC` and `--warn-border: #E5CE96`.
-  - Official LAPIN mark keeps its untouched `#FF6501` ground exclusively inside the logo badge.
-- **Semantic status colors:** Office green (`#1D663C`, 7.0:1 on white), brick red (`#B42318`, 6.6:1), warm ochre (`#7A570A`, 6.6:1), always paired with icons/shapes (never color alone).
-- **Single dark focal region:** Camera viewport (`#12161B`) remains dark regardless of page theme.
-- **Typography split:**
-  - Clean Sans (`Inter`) across all UI prose, labels, kickers, and table headers (`>= 12px`, `font-variant-numeric: tabular-nums`).
-  - Monospace (`JetBrains Mono`) strictly limited to literal technical strings: `.gcode` filenames, error codes (`GCODE_PRINTER_MISMATCH`), endpoints, and USB `/dev/serial/by-path/*` paths.
-  - **Offline fonts in Phase 3:** Bundle `@fontsource-variable/inter` + `@fontsource-variable/jetbrains-mono` — never rely on Google Fonts CDN.
+All component stylesheets consume semantic CSS custom properties only. Raw hex or `rgba()` values are forbidden outside `tokens.css`. Derived tints, borders, hover/active states, rings, and shadows are generated from 7 base tokens via `color-mix()`:
 
----
+| Base Token | Value | Role & Verified Contrast |
+| :--- | :--- | :--- |
+| `--lapin-yellow` | `#ffcc3d` | Master brand graphic accent (`<= 4%` area; `12.2:1` with `#141922`, `8.84:1` on `--gauge-track`). |
+| `--lapin-ink` | `#141922` | Primary graphite ink (`17.6:1` on white, `15.6:1` on canvas). |
+| `--lapin-surface` | `#ffffff` | Card, topbar, popover, and dialog surface. |
+| `--lapin-canvas` | `#eef2f7` | Flat cool-slate academic workspace canvas (no grid background). |
+| `--lapin-ok` | `#1d663c` | Ready / success status (`7.0:1` on white). |
+| `--lapin-err` | `#b42318` | Hard error / safety block (`6.6:1` on white). |
+| `--lapin-paused` | `#7b8696` | Paused / neutral slate status bar. |
 
-## 3. Rejected Directions (Do Not Repeat)
-
-- **AI visual clichés:** Purple/violet tones, neon highlights, artificial glows, decorative gradients, glassmorphism, blueprint grid backgrounds, uppercase eyebrow kickers with colored squares, fake telemetry bars, or hazard zebra stripes.
-- **Warm beige / cream canvas (`#EFECE6`).**
-- **Condensed or robotic UI fonts** (`Bahnschrift`, monospace in UI headings or table `<th>` headers).
-- **Floating pill bubbles (`border-radius: 999px`)** for KPI counters, status chips, and filter buttons.
-- **Fabricated telemetry** not backed by `packages/shared` (`PrinterStatus`, `PrinterProfile`, `GcodeMetadata`).
+Additional locked tokens:
+- `--accent-text`: `color-mix(in srgb, var(--lapin-yellow) 44%, #000000)` (`~6.5:1` AA on white for warning/accent text).
+- `--border-control`: `#767f8c` (WCAG 1.4.11 non-text contrast `>= 3:1` on white and subtle surfaces for interactive inputs, KPI chips, and topbar buttons).
+- `--gauge-track`: `#263040` (dark instrument track behind `#ffcc3d` progress/thermal fills).
+- `--cam-bg` / `--cam-surface`: `#12171e` / `#181f29` (fixed dark camera chamber regardless of page theme).
+- Layered physical elevation shadows (`--shadow-xs`, `--shadow-topbar`, `--shadow-card`, `--shadow-card-hover`, `--shadow-btn`, `--shadow-pop`, `--shadow-dialog`).
 
 ---
 
-## 4. Saved Future Requirement — Automatic System Light/Dark Theme
+## 2. Typography & Font Scale (`tokens.css` & `FontScaleControl.tsx`)
 
-> **Current scope (Phase 3 / v1.0):** Build and polish **Light Mode only** (`<meta name="color-scheme" content="light">`, `:root { color-scheme: light; }`).
->
-> **Saved for later (Post-v1.0 enhancement):** Adapt automatically to the user's operating system color preference (dark OS → dark UI, light OS → light UI) without forcing a noisy header toggle.
-
-To make future activation trivial without refactoring components:
-1. **Semantic CSS tokens only:** Every component in `apps/web` must consume semantic custom properties (`--bg-canvas`, `--bg-surface`, `--bg-subtle`, `--bg-well`, `--border-subtle`, `--border-default`, `--border-strong`, `--text-primary`, `--text-secondary`, `--text-muted`, `--accent`, `--accent-text`, `--ok`, `--warn`, `--err`) — never raw hex literals in component stylesheets (except the isolated dark camera frame `--cam-bg`).
-2. **Future activation mechanism (per `modern-web-guidance: dark-mode`):**
-   - Update `<meta name="color-scheme" content="light dark">` in `index.html` and `color-scheme: light dark;` on `:root` so scrollbars, form controls, and initial canvas adapt natively without white flashes.
-   - Map semantic tokens to their `-light` / `-dark` raw pairs using `light-dark()` behind `@supports (color: light-dark(white, black))` with a `@media (prefers-color-scheme: dark)` fallback on `:root` (draft dark tokens are already reserved in [`prototype-v2.html`](./prototype-v2.html)).
-   - Keep camera viewports scoped dark (`--cam-bg: #12161B`) and verify WCAG AA contrast (≥4.5:1 text, ≥3:1 non-text) in both light and dark modes.
+- **UI Sans (`--display`, `--sans`):** `"Satoshi", "Plus Jakarta Sans Variable", ...` bundled offline via `@fontsource-variable/plus-jakarta-sans` (zero external CDN requests; strict CSP `font-src 'self'`). Uses `font-variant-numeric: tabular-nums` for temperatures, progress, ETA, and counters.
+- **Monospace (`--mono`):** `@fontsource-variable/jetbrains-mono` strictly limited to technical literals (`.gcode` filenames, error codes, endpoints, `/dev/serial/by-path/*` paths, bench index badges `01`/`02`).
+- **Persisted text scale (`A-` / `A` / `A+`):** `94%`, `100%`, and `110%` stored in `localStorage` (`apps/web/src/core/font-scale.ts` and `apps/web/src/lib/font-scale.ts`), accessible from the Topbar account popover and the `/profile` page. Micro-labels use `max(12px, ...)` so `A-` never drops below the `12px` legibility floor.
 
 ---
 
-## 5. Technical & Accessibility Standards (Phase 3)
+## 3. Approved Layout & Navigation Decisions
 
-1. **Native modern HTML/CSS patterns:**
-   - Single compact sticky topbar; secondary status behind native `popover` and secondary card specs behind native `<details>` (no headings inside `<summary>`).
-   - Native `<dialog>` (`showModal()`, `overscroll-behavior: contain`, `closedby="any"` with pointer fallback) and native `<progress>`.
-   - `container-type: inline-size` + `@container` rules on printer cards and responsive history table.
-   - **Phase 3 routing note:** `prototype-v2.html` uses `role="tablist"` for single-file tab switching, while the real React SPA top navigation (`/`, `/upload`, `/history`, `/admin`) must use semantic `<nav>` + `<a aria-current="page">`.
-2. **Accessibility:** WCAG 2.1 AA contrast, ≥12px minimum font size, ≥44px mobile touch targets, `@media (forced-colors: active)` and `@media (prefers-reduced-motion: reduce)` fallbacks, zero horizontal overflow down to `320px`.
-3. **Domain safety visibility:** Physical bed-lock state (`unknown` / `occupied` / `clear_confirmed`), double confirmation (`local` or `remote_camera`), and hard G-code rejection reasons must remain unmistakable on both desktop and mobile.
+### Topbar & Shell (`Topbar.tsx`, `MobileNav.tsx`, `shell.css`)
+- **Translucent sticky topbar:** `92%` surface opacity with `backdrop-filter: blur(8px)` and solid fallback (`z-index: 20`).
+- **5 semantic navigation links (`<nav>` + `<a aria-current="page">`):** `Impressoras` (`/`), `Enviar arquivo` (`/upload`), `Histórico` (`/history`), `Admin` (`/admin`, admin roles only), and `Perfil` (`/profile`). Breakpoints at `1240px`, `1080px`, `860px`, and `720px` prevent wrapping or clipping even at `A+` (`110%`).
+- **Compact status & account popovers:** Hub connectivity pill (`Hub online` / offline) and circular `UserAvatar` button open native `popover` panels (no permanent dark telemetry strip).
+- **Compact mobile topbar & bottom navigation (`<= 720px`):** Topbar trims to logo + status pill + circular avatar (all `>= 44px` touch targets); bottom tab bar displays all 5 short labels (`Painel`, `Enviar`, `Histórico`, `Admin`, `Perfil`) cleanly down to `320px`.
+
+### Dashboard (`DashboardPage.tsx`, `PrinterSearchBox.tsx`, `PrinterCard.tsx`, `printers.css`)
+- **Proposal 1B (no greeting):** Keeps `<h1>Impressoras</h1>` aligned with other pages, places `Enviar .gcode` (compact `Enviar` on mobile) in the header row, and replaces segmented filter buttons with a 4-item clickable KPI filter strip (`Todas`, `Imprimindo`, `Ação necessária`, `Prontas`) using a `#ffcc3d` active bar. On mobile, the KPI strip collapses into a single horizontal scrollable row (`>= 44px` height).
+- **Proposal 5 + Autocomplete (`DASHBOARD_FLEET_SEARCH_THRESHOLD = 1`):** The `.fleet-tools` bar (search input with live ARIA combobox suggestions, match highlighting, `"Nenhuma impressora encontrada"` empty state, result counter, and sort dropdown) stays visible whenever at least `1` printer is registered (`apps/web/src/core/printer-view-model.ts`) so search and sorting remain immediately discoverable even with 2 lab printers. `.search-suggestions` sits at `z-index: 15`, beneath the sticky topbar (`20`).
+- **Printer cards:** State-coded top edge bar (`#141922` printing, `#ffcc3d` bed occupied/attention, `#1d663c` ready, `#7b8696` paused, `#b42318` error), square bench nameplate (`01`, `02`), dark camera chamber with explicit `Sem câmera conectada` state when `hasCamera: false` (no fake SVG camera feeds), independent `<details>` spec disclosure, and unmistakable physical bed-lock callouts.
+
+### Self-Service Profile (`/profile`, `ProfilePage.tsx`, `UserAvatar.tsx`, `profile.css`)
+- Circular `UserAvatar` (initials fallback or uploaded PNG/JPEG/WebP photo) distinguishes people from square printer bench badges (`01`, `02`) across Topbar, Profile, and Admin.
+- Authenticated users edit their display name, upload/remove their avatar (client resize + server binary validation `<= 512 KB`, `<= 2048 px`, `nosniff`, sandbox CSP, owner/admin access control), adjust `A- / A / A+`, and rotate their password (revoking peer sessions/WebSockets and reconnecting the active WebSocket cleanly via `4402`).
+
+### Secondary Workflows
+- **Upload (`/upload`):** Symmetric 2-column layout with real part footprint `BedFootprintSvg` (using extruded `printBounds` while `validator.ts` enforces full machine travel `bounds`), extracted PNG thumbnail, and Smart Match compatibility badges.
+- **History (`/history`):** `@container` responsive table/card layout with printer filter, status filter, and keyboard search (`Alt+/` or `Ctrl+K`).
+- **Dialogs:** Native `<dialog>` (`ModalDialog.tsx`) for 2-step bed confirmation (`BedConfirmModal.tsx`), armed print cancellation (`CancelPrintModal.tsx`), expanded camera (`CameraModal.tsx`), and danger confirmations (`ConfirmDangerModal.tsx`).
+
+---
+
+## 4. Rejected Directions (Do Not Reintroduce)
+
+- **Proposal 1A greeting (`Olá, <Nome>`):** Rejected to preserve heading consistency across tabs (`Impressoras`, `Enviar arquivo`, `Histórico`, `Admin`, `Perfil`).
+- **Proposal 3 edge-to-edge camera (AVA card style):** Rejected because it degrades the `Sem câmera conectada` state and breaks the `20px` card rhythm.
+- **Visual noise & AI clichés:** Purple/violet accents, neon glows, decorative gradients, glassmorphism over content cards, blueprint grid backgrounds, fake metrics absent from `packages/shared`, pill bubbles (`999px`) for KPIs/filters, fake SVG camera streams, and condensed/robotic UI fonts.
+
+---
+
+## 5. CSS Architecture & Accessibility Guardrails
+
+- **Deterministic cascade in `apps/web/src/main.tsx`:** `tokens.css` -> `primitives.css` -> `shell.css` -> `login.css` -> `camera.css` -> `printers.css` -> `tables.css` -> `detail.css` -> `upload.css` -> `admin.css` -> `profile.css` -> `modals.css`.
+- **Responsive rules co-located by domain:** Media queries, `@container`, `@media (pointer: coarse)`, `@media (forced-colors: active)`, and `@media (prefers-reduced-motion: reduce)` live inside their owning stylesheet.
+- **Non-negotiable browser gate:** `0` console errors, `0` CSP violations, `0` horizontal overflow down to `320px`, `>= 44px` mobile/coarse touch targets, and WCAG 2.1 AA contrast.
+
+---
+
+## 6. Saved Future Requirement (Post-v1.0)
+
+**Automatic OS Light/Dark Mode:** v1.0 ships light mode only (`color-scheme: light`). Because all components consume semantic tokens in `tokens.css`, enabling automatic system dark mode later only requires updating `<meta name="color-scheme" content="light dark">` and mapping `-light`/`-dark` token pairs via `light-dark()` (with `@media (prefers-color-scheme: dark)` fallback) while keeping `--cam-bg` dark.

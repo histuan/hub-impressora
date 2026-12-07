@@ -21,7 +21,7 @@ export const PRINTER_SORT_KEYS: readonly PrinterSortKey[] = [
   "ready",
 ] as const;
 
-export const DASHBOARD_FLEET_SEARCH_THRESHOLD = 5;
+export const DASHBOARD_FLEET_SEARCH_THRESHOLD = 1;
 
 export const MAX_PRINTER_SUGGESTIONS = 6;
 
