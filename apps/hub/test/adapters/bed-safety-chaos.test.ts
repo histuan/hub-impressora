@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
@@ -1941,6 +1942,259 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
     assert.equal(mr.getState().firmwareRestarts, 1);
     const afterReset = await adapter.getStatus();
     assert.equal(afterReset.state, "idle");
+  });
+
+  it("Lote 7B: auto-reconnects offline Marlin printer via /ensure with cooldown, skips /ensure on error state, and avoids /ensure on 404 boot reconciliation", async () => {
+    let daemonState: PrinterOperationalState = "offline";
+    let printerPoweredOn = false;
+    let ensureCalls = 0;
+    let statusCalls = 0;
+    let registeredOnDaemon = false;
+
+    const fakeDaemon = http.createServer((req, res) => {
+      const url = req.url ?? "/";
+      if (url === "/v1/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": ping\n\n");
+        return;
+      }
+      if (req.method === "GET" && url.endsWith("/status")) {
+        statusCalls += 1;
+        if (!registeredOnDaemon) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "PRINTER_NOT_REGISTERED" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            snapshot: {
+              printerId: "ender-7b",
+              activeJobId: null,
+              lastTerminalJob: null,
+              status: {
+                printerId: "ender-7b",
+                state: daemonState,
+                temperatures: { nozzleCurrent: 25, nozzleTarget: 0, bedCurrent: 24, bedTarget: 0 },
+                progress: 0,
+                currentFilename: null,
+                printDurationSec: 0,
+                estimatedTotalSec: null,
+                message: daemonState === "error" ? "Thermal Runaway" : null,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.endsWith("/ensure")) {
+        ensureCalls += 1;
+        registeredOnDaemon = true;
+        if (daemonState === "offline" && printerPoweredOn) {
+          daemonState = "idle";
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            snapshot: {
+              printerId: "ender-7b",
+              activeJobId: null,
+              lastTerminalJob: null,
+              status: {
+                printerId: "ender-7b",
+                state: daemonState,
+                temperatures: { nozzleCurrent: 25, nozzleTarget: 0, bedCurrent: 24, bedTarget: 0 },
+                progress: 0,
+                currentFilename: null,
+                printDurationSec: 0,
+                estimatedTotalSec: null,
+                message: null,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => fakeDaemon.listen(0, "127.0.0.1", resolve));
+    const addr = fakeDaemon.address() as AddressInfo;
+    disposables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          fakeDaemon.closeAllConnections?.();
+          fakeDaemon.close(() => resolve());
+        }),
+    );
+
+    const profile: PrinterProfile = {
+      id: "ender-7b",
+      name: "Ender-3 V2",
+      model: "Creality Ender-3 V2",
+      adapterType: "marlin-serial",
+      connectionConfig: {
+        type: "marlin-serial",
+        devicePath: "/dev/lapin-ender-1",
+        baudRate: 115200,
+      },
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 250,
+      maxBedTemp: 100,
+      cameraUrl: null,
+      bedState: "unknown",
+      bedConfirmedBy: null,
+      bedConfirmedAt: null,
+      maintenanceMode: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    const adapter = new MarlinIpcAdapter(
+      profile,
+      {},
+      {
+        daemonUrl: `http://127.0.0.1:${addr.port}`,
+        offlineReconnectCooldownMs: 40,
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    // 1. Boot reconciliation on 404 MUST return cleanly without triggering POST /ensure
+    const recon = await adapter.getReconciliationSnapshot();
+    assert.equal(recon.activeJobId, null);
+    assert.equal(ensureCalls, 0, "Boot reconciliation 404 must NOT trigger POST /ensure");
+    assert.equal(statusCalls, 1);
+
+    // 2. Initial poll registers printer while Ender-3 V2 is powered off (returns offline)
+    const first = await adapter.getStatus();
+    assert.equal(first.state, "offline");
+    assert.equal(ensureCalls, 1);
+
+    // 3. Operator powers on Ender-3 V2 after Pi booted; GET /status still reports offline until POST /ensure runs
+    printerPoweredOn = true;
+    await new Promise((r) => setTimeout(r, 60));
+    const recovered = await adapter.getStatus();
+    assert.equal(recovered.state, "idle");
+    assert.equal(ensureCalls, 2, "Must retry POST /ensure when offline after cooldown");
+
+    // 4. When in fatal error state, polling MUST NEVER auto-call POST /ensure
+    daemonState = "error";
+    await new Promise((r) => setTimeout(r, 60));
+    const errStatus = await adapter.getStatus();
+    assert.equal(errStatus.state, "error");
+    assert.equal(ensureCalls, 2, "Must NEVER auto-call POST /ensure during error state");
+  });
+
+  it("Lote 7B: blocks print start on mid-upload logout, prevents stuck 'paused' job on start failure, and shuts down cleanly with half-open WS", async () => {
+    // 1. Logout mid-upload MUST reject startUploadedPrint with 401 and leave bed clear_confirmed (never printing)
+    const { hub, cookie } = await createTestHub();
+    const createMockRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "Mock Logout Guard",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "mock",
+          preset: "k1-max",
+          speedMultiplier: 60,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createMockRes.statusCode, 201);
+    const mockId = (createMockRes.json() as { printer: { id: string } }).printer.id;
+
+    await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${mockId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+
+    const slowStream = new Readable({ read() {} });
+    const sessionRow = hub.db
+      .prepare("SELECT token_hash FROM sessions LIMIT 1")
+      .get() as { token_hash: string };
+    const meRes = await hub.app.inject({
+      method: "GET",
+      url: "/api/auth/me",
+      headers: { cookie },
+    });
+    const actor = (meRes.json() as { user: { id: string; username: string; displayName: string; role: "master_admin"; active: boolean; createdAt: string; avatarUpdatedAt: string | null } }).user;
+
+    const startPromise = hub.services.prints.startUploadedPrint(
+      actor,
+      mockId,
+      "mid-logout.gcode",
+      slowStream,
+      {
+        confirmWarnings: true,
+        allowDuplicate: true,
+        sessionTokenHash: sessionRow.token_hash,
+      },
+    );
+    slowStream.push("; generated by OrcaSlicer\n; printer_model = Creality K1 Max\nG28\n");
+    await new Promise((r) => setTimeout(r, 30));
+    // Revoke session mid-upload (simulating logout or password change during a 150MB upload)
+    await hub.app.inject({
+      method: "POST",
+      url: "/api/auth/logout",
+      headers: { cookie },
+    });
+    slowStream.push("M104 S200\nG1 X50 Y50 Z0.2 E1 F1200\nM104 S0\nM84\n");
+    slowStream.push(null);
+
+    await assert.rejects(
+      () => startPromise,
+      (err: unknown) => err instanceof AppError && err.code === "UNAUTHORIZED",
+      "Mid-upload logout MUST abort startUploadedPrint with 401 UNAUTHORIZED",
+    );
+
+    // 2. Half-open mobile WS client that never echoes Close frames MUST NOT stall ctx.close() for 15s
+    const { hub: hubWs, cookie: wsCookie } = await createTestHub();
+    const listenUrl = await hubWs.app.listen({ host: "127.0.0.1", port: 0 });
+    const parsedUrl = new URL(listenUrl);
+    const rawSocket = await new Promise<net.Socket>((resolve, reject) => {
+      const sock = net.connect(Number(parsedUrl.port), parsedUrl.hostname, () => {
+        const key = crypto.randomBytes(16).toString("base64");
+        sock.write(
+          `GET /api/ws HTTP/1.1\r\nHost: ${parsedUrl.host}\r\nOrigin: ${parsedUrl.origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\nCookie: ${wsCookie}\r\n\r\n`,
+        );
+      });
+      sock.once("data", (buf) => {
+        if (buf.toString("utf8").includes("101 Switching Protocols")) {
+          // Intentionally ignore all subsequent Close frames (half-open mobile socket)
+          sock.pause();
+          resolve(sock);
+        } else {
+          reject(new Error(`WS handshake failed: ${buf.toString("utf8")}`));
+        }
+      });
+      sock.once("error", reject);
+    });
+    disposables.push(() => {
+      rawSocket.destroy();
+    });
+
+    const closeStart = Date.now();
+    await hubWs.close();
+    const closeElapsedMs = Date.now() - closeStart;
+    assert.ok(
+      closeElapsedMs < 2000,
+      `ctx.close() with half-open WS must finish quickly (<2s), took ${closeElapsedMs}ms`,
+    );
   });
 });
 

@@ -14,6 +14,8 @@ import type { MockAdapterCallbacks } from "./mock.adapter.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS = 45_000;
+const DEFAULT_RECONCILE_STATUS_TIMEOUT_MS = 3_000;
+const DEFAULT_OFFLINE_RECONNECT_COOLDOWN_MS = 5_000;
 const CANCEL_REQUEST_TIMEOUT_MS = 35_000;
 // Aligned with lapin-serial-daemon ipc-server.ts (240s /pause waiting for G28/G29, 600s /resume for M190+M109).
 export const MARLIN_PAUSE_REQUEST_TIMEOUT_MS = 245_000;
@@ -33,6 +35,7 @@ export interface SerialDaemonClientConfig {
   cancelTimeoutMs?: number;
   resumeTimeoutMs?: number;
   sseInactivityTimeoutMs?: number;
+  offlineReconnectCooldownMs?: number;
 }
 
 export type ResolvedIpcTarget =
@@ -178,6 +181,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   private knownActiveJobId: string | null = null;
   private controlGeneration = 0;
   private registered = false;
+  private lastOfflineEnsureAttemptMs = 0;
   private ensurePromise: Promise<DaemonSnapshotPayload> | null = null;
   private sseStarted = false;
   private sseRequest: ClientRequest | null = null;
@@ -242,10 +246,46 @@ export class MarlinIpcAdapter implements PrinterAdapter {
    * Returns full reconciliation state (`activeJobId`, `lastTerminalJob`, `status`)
    * so `PrintService.reconcileInterruptedJobsOnStartup()` accurately handles prints that
    * continued, completed, failed, or were canceled during a Hub restart.
+   *
+   * Uses lightweight `GET /status` first so boot reconciliation NEVER triggers a blocking
+   * `POST /ensure` / DTR handshake when the printer is powered off or unplugged.
    */
   async getReconciliationSnapshot(): Promise<DaemonSnapshotPayload> {
     this.assertNotDisposed();
-    const snapshot = await this.fetchCurrentSnapshot();
+    const statusTimeoutMs = Math.min(
+      this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      DEFAULT_RECONCILE_STATUS_TIMEOUT_MS,
+    );
+    let snapshot: DaemonSnapshotPayload;
+    try {
+      const body = await this.requestJson(
+        "GET",
+        `/v1/printers/${encodeURIComponent(this.printerId)}/status`,
+        undefined,
+        statusTimeoutMs,
+      );
+      this.registered = true;
+      snapshot = parseSnapshotEnvelope(body);
+    } catch (err) {
+      if (err instanceof AppError && err.statusCode === 404) {
+        // Daemon is reachable and has no session for this printer -> definitively no active job.
+        this.registered = false;
+        this.assertNotDisposed();
+        this.ensureSseConnected();
+        return {
+          printerId: this.printerId,
+          activeJobId: null,
+          lastTerminalJob: null,
+          status: {
+            ...this.lastStatus,
+            state: "offline",
+            updatedAt: new Date().toISOString(),
+            temperatures: { ...this.lastStatus.temperatures },
+          },
+        };
+      }
+      throw err;
+    }
     this.assertNotDisposed();
     this.ensureSseConnected();
     this.updateCachedStatus(snapshot.status);
@@ -455,7 +495,9 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   /**
    * Uses lightweight `GET /v1/printers/:id/status` once registered;
-   * automatically falls back to `POST /ensure` on initial connect or after daemon restart (404).
+   * automatically falls back to `POST /ensure` on initial connect, after daemon restart (404),
+   * or with a short cooldown when the printer is currently `offline` (e.g. Ender-3 V2 powered on
+   * after the Pi booted). NEVER auto-calls `/ensure` when `state === "error"`.
    */
   private async fetchCurrentSnapshot(): Promise<DaemonSnapshotPayload> {
     if (this.registered) {
@@ -466,7 +508,19 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           undefined,
           this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
         );
-        return parseSnapshotEnvelope(body);
+        const snapshot = parseSnapshotEnvelope(body);
+        const cooldownMs =
+          this.clientConfig.offlineReconnectCooldownMs ??
+          DEFAULT_OFFLINE_RECONNECT_COOLDOWN_MS;
+        if (
+          snapshot.status.state === "offline" &&
+          snapshot.activeJobId === null &&
+          Date.now() - this.lastOfflineEnsureAttemptMs >= cooldownMs
+        ) {
+          this.lastOfflineEnsureAttemptMs = Date.now();
+          return this.ensureRegisteredOnDaemon();
+        }
+        return snapshot;
       } catch (err) {
         if (err instanceof AppError && err.statusCode === 404) {
           this.registered = false;
@@ -475,6 +529,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         }
       }
     }
+    this.lastOfflineEnsureAttemptMs = Date.now();
     return this.ensureRegisteredOnDaemon();
   }
 

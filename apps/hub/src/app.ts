@@ -142,11 +142,12 @@ export async function createHubApp(
     config,
     printerLocks,
     usersRepo,
+    sessionsRepo,
   );
   const cameraService = new CameraProxyService(printerService, registry, config);
 
   await gcodeStore.cleanupStaleTempFiles();
-  await authService.bootstrapInitialAdminIfNeeded();
+  const bootstrappedAdmin = await authService.bootstrapInitialAdminIfNeeded();
   if (config.seedMockPrinters) {
     printerService.seedDefaultMockPrintersIfEmpty();
   }
@@ -159,6 +160,17 @@ export async function createHubApp(
     // (Tailscale Serve/Funnel or local reverse proxy).
     trustProxy: ["127.0.0.1", "::1"],
   });
+
+  if (bootstrappedAdmin) {
+    app.log.info(
+      { username: bootstrappedAdmin.username },
+      "Initial master_admin account created. Remove LAPIN_ADMIN_PASSWORD from .env after verifying login.",
+    );
+  } else if (usersRepo.count() === 0) {
+    app.log.warn(
+      "No user accounts exist in SQLite. Set LAPIN_ADMIN_USERNAME and LAPIN_ADMIN_PASSWORD in .env and restart lapin-hub to bootstrap the initial master_admin.",
+    );
+  }
 
   await app.register(fastifyCookie);
   await app.register(fastifyRateLimit, {

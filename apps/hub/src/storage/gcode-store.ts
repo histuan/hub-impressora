@@ -150,7 +150,11 @@ export class GcodeStore {
 
   async ingestStream(
     source: Readable,
-    options: { persist: boolean; activeUploads?: number },
+    options: {
+      persist: boolean;
+      activeUploads?: number;
+      onBeforeDiskFull?: () => Promise<number>;
+    },
   ): Promise<StoredGcodeFile> {
     const maxBytes = this.maxUploadBytes;
     const noopRelease = async (): Promise<void> => undefined;
@@ -191,7 +195,10 @@ export class GcodeStore {
       await mkdir(this.storageDir, { recursive: true });
 
       // Best-effort pessimistic local disk headroom check accounting for all concurrent uploads.
-      await this.assertSufficientLocalDiskSpace(concurrentUploads);
+      await this.assertSufficientLocalDiskSpace(
+        concurrentUploads,
+        options.onBeforeDiskFull,
+      );
 
       const sizeGuard = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
@@ -369,15 +376,26 @@ export class GcodeStore {
     return true;
   }
 
-  private async assertSufficientLocalDiskSpace(activeUploads = 1): Promise<void> {
+  private async assertSufficientLocalDiskSpace(
+    activeUploads = 1,
+    onBeforeDiskFull?: () => Promise<number>,
+  ): Promise<void> {
     try {
-      const fsStats = await statfs(this.storageDir);
-      const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
       const effectiveUploads = Math.max(1, Math.trunc(activeUploads));
       const minRequired =
         effectiveUploads * this.maxUploadBytes + MIN_LOCAL_HEADROOM_BYTES;
+      let fsStats = await statfs(this.storageDir);
+      let freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+      if (Number.isFinite(freeBytes) && freeBytes < minRequired && onBeforeDiskFull) {
+        const freedCount = await onBeforeDiskFull();
+        if (freedCount > 0) {
+          fsStats = await statfs(this.storageDir);
+          freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+        }
+      }
       if (Number.isFinite(freeBytes) && freeBytes < minRequired) {
         throw new AppError("PRINTER_STORAGE_LOW", 409, {
+          target: "hub",
           freeBytes,
           requiredBytes: minRequired,
         });

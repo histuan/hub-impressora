@@ -27,6 +27,7 @@ import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
 import { toPublicJob, type JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
+import type { SessionsRepository } from "../db/sessions.repo.js";
 import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
@@ -37,6 +38,7 @@ const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
 export interface StartPrintOptions {
   confirmWarnings: boolean;
   allowDuplicate: boolean;
+  sessionTokenHash?: string;
 }
 
 export class PrintService {
@@ -57,6 +59,7 @@ export class PrintService {
     private readonly config: HubConfig,
     private readonly printerLocks: Set<string>,
     private readonly usersRepo?: UsersRepository,
+    private readonly sessionsRepo?: SessionsRepository,
   ) {}
 
   /**
@@ -263,12 +266,14 @@ export class PrintService {
     await this.pruneStoredGcodeFiles();
   }
 
-  async pruneStoredGcodeFiles(): Promise<number> {
-    return this.gcodeStore.pruneOldGcodeFiles((sha) =>
-      this.jobsRepo.isSha256Protected(
-        sha,
-        computeDedupCutoffIso(Date.now(), this.config.dedupWindowSec),
-      ),
+  async pruneStoredGcodeFiles(keepRecentCount = 25): Promise<number> {
+    return this.gcodeStore.pruneOldGcodeFiles(
+      (sha) =>
+        this.jobsRepo.isSha256Protected(
+          sha,
+          computeDedupCutoffIso(Date.now(), this.config.dedupWindowSec),
+        ),
+      keepRecentCount,
     );
   }
 
@@ -324,6 +329,7 @@ export class PrintService {
       stored = await this.gcodeStore.ingestStream(stream, {
         persist: true,
         activeUploads,
+        onBeforeDiskFull: () => this.pruneStoredGcodeFiles(0),
       });
     } catch (err) {
       if (!stream.readableEnded && !stream.destroyed) {
@@ -451,16 +457,14 @@ export class PrintService {
         const errorCode =
           adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
 
+        // Use updateStateIfActive (not updateStateIfCurrent("starting")) so if an early WS
+        // `paused` event arrived before adapter.startPrint threw, the job still transitions to failed
+        // instead of staying permanently stuck in "paused" / PRINTER_BUSY.
         const failedJob =
-          this.jobsRepo.updateStateIfCurrent(
-            reserved.job.id,
-            "starting",
-            "failed",
-            {
-              finishedAt: failedAt,
-              errorCode,
-            },
-          ) ?? this.jobsRepo.findById(reserved.job.id);
+          this.jobsRepo.updateStateIfActive(reserved.job.id, "failed", {
+            finishedAt: failedAt,
+            errorCode,
+          }) ?? this.jobsRepo.findById(reserved.job.id);
 
         // Adapter failures are ambiguous (e.g., network timeout after printer started):
         // move bed to `unknown` so a human must re-confirm before retrying.
@@ -494,6 +498,7 @@ export class PrintService {
             bedConfirmedAt: updatedPrinter.bedConfirmedAt,
           });
         }
+        void this.pruneStoredGcodeFiles();
         throw adapterErr;
       }
 
@@ -510,7 +515,7 @@ export class PrintService {
 
       const publicJob = toPublicJob(printingJob);
       this.eventBus.emit({ type: "job.updated", job: publicJob });
-      if (printingJob.state === "printing") {
+      if (printingJob.state === "printing" || printingJob.state === "paused") {
         this.auditRepo.record({
           userId: actor.id,
           printerId,
@@ -927,6 +932,17 @@ export class PrintService {
     if (this.usersRepo) {
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
+        throw new AppError("UNAUTHORIZED", 401);
+      }
+    }
+    // Re-check session validity after streaming upload (which can take 30-180s over Wi-Fi)
+    // so logout, password change, or TTL expiration mid-upload NEVER starts a physical print.
+    if (this.sessionsRepo && options.sessionTokenHash) {
+      const validSession = this.sessionsRepo.findValidSession(
+        options.sessionTokenHash,
+        new Date(nowMs).toISOString(),
+      );
+      if (!validSession || validSession.user.id !== actor.id) {
         throw new AppError("UNAUTHORIZED", 401);
       }
     }

@@ -102,17 +102,36 @@ export class WsSessionRegistry {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    for (const entry of this.connections) {
-      this.closeEntry(entry, 1001, "Server shutting down");
+    for (const entry of Array.from(this.connections)) {
+      this.closeEntry(entry, 1001, "Server shutting down", true);
     }
     this.connections.clear();
   }
 
-  private closeEntry(entry: TrackedSocket, code: number, reason: string): void {
+  private closeEntry(
+    entry: TrackedSocket,
+    code: number,
+    reason: string,
+    forceTerminateAfterGrace = false,
+  ): void {
     this.connections.delete(entry);
     try {
       if (entry.socket.readyState === 1 || entry.socket.readyState === 0) {
         entry.socket.close(code, reason);
+      }
+      if (forceTerminateAfterGrace) {
+        // Half-open mobile sockets never echo Close frames; terminate after a short grace so
+        // app.close() finishes cleanly instead of stalling 15s and skipping db.close().
+        const killTimer = setTimeout(() => {
+          try {
+            if (entry.socket.readyState !== 3) {
+              entry.socket.terminate();
+            }
+          } catch {
+            // Ignore already-closed sockets
+          }
+        }, 150);
+        killTimer.unref();
       }
     } catch {
       entry.socket.terminate();

@@ -109,7 +109,13 @@ export async function registerJobRoutes(
         request.params.id,
         sanitizeFilename(filePart.filename),
         filePart.file,
-        { confirmWarnings, allowDuplicate },
+        {
+          confirmWarnings,
+          allowDuplicate,
+          ...(request.sessionTokenHash
+            ? { sessionTokenHash: request.sessionTokenHash }
+            : {}),
+        },
       );
 
       return reply.code(201).send(result);
