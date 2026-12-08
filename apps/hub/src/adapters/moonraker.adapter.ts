@@ -156,6 +156,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private hubJobFilenameObserved = false;
   private cancelRequested = false;
   private externalPrintActive = false;
+  private externalEventVersion = 0;
+  private uploadAbortController: AbortController | null = null;
   private klippyShutdown = false;
   private controlGeneration = 0;
 
@@ -400,12 +402,35 @@ export class MoonrakerAdapter implements PrinterAdapter {
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
     this.assertNotDisposed();
 
+    if (
+      this.externalPrintActive ||
+      this.state === "printing" ||
+      this.state === "paused" ||
+      this.state === "heating"
+    ) {
+      throw new AppError("PRINTER_BUSY", 409, { state: this.state });
+    }
+    const externalVersionBefore = this.externalEventVersion;
+
     const safeSha256 = assertValidSha256(request.sha256);
     const safeFilename = sanitizeUploadFilename(request.filename);
 
     // Defense-in-depth storage guard against K1 Max 8 GB internal storage lockup
     // (includes incoming upload file size so low minFreeStorageMb thresholds cannot fill eMMC).
     const storage = await this.checkStorage();
+    this.assertNotDisposed();
+    const stateAfterStorageCheck = this.snapshotStatus().state;
+    if (
+      this.externalPrintActive ||
+      this.externalEventVersion !== externalVersionBefore ||
+      stateAfterStorageCheck === "printing" ||
+      stateAfterStorageCheck === "paused" ||
+      stateAfterStorageCheck === "heating"
+    ) {
+      throw new AppError("BED_NOT_CONFIRMED", 409, {
+        reason: "External print activity detected before upload",
+      });
+    }
     const minRequiredBytes =
       this.config.minFreeStorageMb * 1024 * 1024 + (request.sizeBytes ?? 0);
     if (storage.freeBytes < minRequiredBytes) {
@@ -429,6 +454,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.baseUrl,
       "/server/files/upload",
     );
+    const uploadController = new AbortController();
+    const onDisposeAbort = () => uploadController.abort();
+    this.disposeController.signal.addEventListener("abort", onDisposeAbort, {
+      once: true,
+    });
+    this.uploadAbortController = uploadController;
 
     try {
       const response = await uploadGcodeStreamToMoonraker({
@@ -445,7 +476,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         timeoutMs: this.uploadTimeoutMs,
         idleTimeoutMs: this.uploadIdleTimeoutMs,
         maxResponseBytes: this.maxResponseBytes,
-        signal: this.disposeController.signal,
+        signal: uploadController.signal,
       });
 
       if (response.statusCode === 422) {
@@ -503,7 +534,17 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.activeHubFilename = null;
       this.hubJobConfirmedPrinting = false;
       this.hubJobFilenameObserved = false;
+      if (uploadController.signal.aborted && !this.disposed) {
+        throw new AppError("BED_NOT_CONFIRMED", 409, {
+          reason: "External print activity detected during upload",
+        });
+      }
       throw err;
+    } finally {
+      this.disposeController.signal.removeEventListener("abort", onDisposeAbort);
+      if (this.uploadAbortController === uploadController) {
+        this.uploadAbortController = null;
+      }
     }
   }
 
@@ -1265,6 +1306,16 @@ export class MoonrakerAdapter implements PrinterAdapter {
           if (this.activeHubJobId !== null && prevRawState === "paused") {
             resumedJobId = this.activeHubJobId;
           }
+        } else if (
+          this.startingHubJob &&
+          prevRawState !== "printing" &&
+          prevRawState !== "paused"
+        ) {
+          // A new external print with a different filename started on the printer screen
+          // while the Hub was still streaming the upload: abort upload immediately.
+          this.externalPrintActive = true;
+          externalFilename = this.currentFilename ?? "external.gcode";
+          this.uploadAbortController?.abort();
         }
       } else if (!this.externalPrintActive) {
         this.externalPrintActive = true;
@@ -1278,6 +1329,14 @@ export class MoonrakerAdapter implements PrinterAdapter {
           if (this.activeHubJobId !== null && prevRawState !== "paused") {
             pausedJobId = this.activeHubJobId;
           }
+        } else if (
+          this.startingHubJob &&
+          prevRawState !== "printing" &&
+          prevRawState !== "paused"
+        ) {
+          this.externalPrintActive = true;
+          externalFilename = this.currentFilename ?? "external.gcode";
+          this.uploadAbortController?.abort();
         }
       } else if (!this.externalPrintActive) {
         this.externalPrintActive = true;
@@ -1406,6 +1465,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     if (externalFilename !== null) {
+      this.externalEventVersion += 1;
       this.callbacks.onExternalPrintDetected?.(
         this.printerId,
         externalFilename,

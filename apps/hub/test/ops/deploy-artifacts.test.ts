@@ -329,6 +329,7 @@ describe("Raspberry Pi production deploy artifacts", () => {
     assert.match(unit, /^PrivateTmp=yes$/m);
     assert.match(unit, /^SupplementaryGroups=dialout$/m);
     assert.match(unit, /^RuntimeDirectory=lapin-serial-daemon$/m);
+    assert.match(unit, /^RefuseManualStop=yes$/m);
     assert.match(unit, /^RuntimeDirectoryMode=0750$/m);
     assert.match(unit, /^RuntimeDirectoryPreserve=yes$/m);
     assert.match(

@@ -8,6 +8,9 @@
 [Unit]
 Description=LAPIN Isolated Marlin USB Serial Daemon
 After=local-fs.target systemd-udevd.service
+# Block accidental `systemctl stop/restart` from SIGKILLing active USB prints;
+# use `./scripts/deploy-pi.sh --restart-serial-daemon` (atomic POST /v1/shutdown + start).
+RefuseManualStop=yes
 
 [Service]
 Type=simple

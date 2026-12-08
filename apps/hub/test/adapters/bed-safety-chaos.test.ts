@@ -2196,6 +2196,78 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       `ctx.close() with half-open WS must finish quickly (<2s), took ${closeElapsedMs}ms`,
     );
   });
+
+  it("Copilot review: aborts Moonraker startPrint with 409 BED_NOT_CONFIRMED if external print starts during upload", async () => {
+    const mr = await startAdversarialMoonrakerServer();
+    disposables.push(() => mr.close());
+
+    const { hub, cookie } = await createTestHub();
+    const createRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 External Race",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: mr.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const printerId = (createRes.json() as { printer: { id: string } }).printer.id;
+
+    // Wait for WS subscribe on standby
+    await hub.app.inject({
+      method: "GET",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+    });
+    await waitFor(() => mr.getState().subscribeCount >= 1, 2000);
+
+    await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+
+    // Simulate someone starting an external print on the K1 Max touchscreen mid-upload
+    mr.setUploadHook(async () => {
+      mr.broadcastStatusUpdate({
+        print_stats: {
+          state: "printing",
+          filename: "touchscreen_local.gcode",
+          total_duration: 1,
+          print_duration: 1,
+          filament_used: 0,
+          message: "",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 150));
+    });
+
+    const mp = makeMultipart("hub-job.gcode", SAMPLE_K1_GCODE);
+    const startRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": mp.contentType },
+      payload: mp.body,
+    });
+    assert.equal(startRes.statusCode, 409);
+    assert.equal(
+      (startRes.json() as { error: { code: string } }).error.code,
+      "BED_NOT_CONFIRMED",
+    );
+  });
 });
 
 // Keep helper referenced cleanly for future scenarios
