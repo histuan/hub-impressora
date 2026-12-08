@@ -830,3 +830,40 @@ describe("SerialDaemonConfig security invariants", () => {
     assert.throws(() => assertValidMarlinDevicePath("/dev/lapin-ender-1\0"));
   });
 });
+
+describe("Marlin M486 long object name truncation (MAX_CMD_SIZE parity)", () => {
+  it("truncates long M486 A<name> object labels safely under 95B frame cap while still blocking oversized numeric args and '*' injection", () => {
+    const longM486 =
+      "M486 ASuporte_Sensor_Ultrassonico_LAPIN_UNIFOR_Laboratorio_v2_(1).stl_id_0_copy_0_part_1";
+    const cleaned = stripAndCleanGcodeLine(longM486);
+    assert.ok(cleaned !== null);
+    assert.ok(cleaned.startsWith("M486 ASuporte_"));
+    assert.ok(Buffer.byteLength(cleaned, "utf8") <= 75);
+    const frame = formatMarlinFrame(9_999_999, cleaned);
+    assert.ok(
+      Buffer.byteLength(frame.replace(/\n$/, ""), "utf8") <= 95,
+      `framed M486 must fit Marlin MAX_CMD_SIZE (95B before LF), got: ${frame}`,
+    );
+
+    // UTF-8 multibyte boundary safety
+    const utf8M486 = `M486 A${"Peça_ação_".repeat(12)}`;
+    const cleanedUtf8 = stripAndCleanGcodeLine(utf8M486);
+    assert.ok(cleanedUtf8 !== null);
+    assert.ok(Buffer.byteLength(cleanedUtf8, "utf8") <= 75);
+    assert.equal(cleanedUtf8.includes("\uFFFD"), false);
+
+    // Numeric args before `A` still enforce scientific-notation block & non-A long lines still fail closed
+    assert.throws(
+      () => stripAndCleanGcodeLine("M486 S1e2 Aobject"),
+      /scientific-notation/i,
+    );
+    assert.throws(
+      () => stripAndCleanGcodeLine(`M486 S${"1".repeat(90)}`),
+      /maximum safe length/i,
+    );
+    assert.throws(
+      () => stripAndCleanGcodeLine("M486 Aobj*ect"),
+      /checksum delimiter/i,
+    );
+  });
+});

@@ -12,10 +12,13 @@ export const MARLIN_MAX_FRAME_LINE_BYTES = MARLIN_MAX_CMD_SIZE - 1;
 export const MAX_CLEAN_COMMAND_BYTES = 82;
 // `"M117 "` (5 bytes) + <= 70 UTF-8 bytes <= 75 bytes (always fits MAX_CMD_SIZE even at huge line numbers).
 export const MAX_M117_MESSAGE_BYTES = 70;
+// Cap `M486 A<object-name>` commands at 75 UTF-8 bytes so numbered frames always fit Marlin MAX_CMD_SIZE (96B).
+export const MAX_M486_COMMAND_BYTES = 75;
 // Matches Marlin's integer codenum parser: leading zeros, optional spaces, decimal subcodes, and spaceless args.
 const BLOCKED_USER_PROTOCOL_CMD_RE = /^M\s*0*(?:110|118|155)(?![0-9])/i;
 const EXCLUDE_OBJECT_CMD_RE = /^EXCLUDE_OBJECT_(?:DEFINE|START|END)(?:\s|$)/i;
 const M117_CMD_RE = /^M117(?:\s|$)/i;
+const M486_CMD_RE = /^M0*486\s/i;
 const STANDARD_GCODE_CMD_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
 // Defense-in-depth aligned with @lapin/gcode against C++ strtof scientific/hex float parsing (`M109 S4e2`, `G1 X10E5`, `M109 S0x1f4`).
 const SCIENTIFIC_NOTATION_RE = /[0-9.][eE][+-]?\d/;
@@ -154,6 +157,30 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
     }
   } else if (cleaned.includes("*")) {
     throw new Error("G-code command contains reserved checksum delimiter '*'");
+  }
+
+  // OrcaSlicer/PrusaSlicer emit `M486 A<object-name>` for Marlin Cancel Objects; long STL names
+  // can exceed Marlin's 96-byte serial_line_buffer and abort mid-print unless safely truncated.
+  if (
+    M486_CMD_RE.test(cleaned) &&
+    Buffer.byteLength(cleaned, "utf8") > MAX_M486_COMMAND_BYTES
+  ) {
+    const cmdPrefixMatch = /^M0*486/i.exec(cleaned);
+    const cmdLen = cmdPrefixMatch ? cmdPrefixMatch[0].length : 4;
+    const rawArgs = cleaned.slice(cmdLen);
+    const aMatch = /(?:^|\s)A/i.exec(rawArgs);
+    if (aMatch !== null) {
+      const nameStart = cmdLen + aMatch.index + aMatch[0].length;
+      const prefix = cleaned.slice(0, nameStart);
+      const prefixBytes = Buffer.byteLength(prefix, "utf8");
+      if (prefixBytes <= MAX_M486_COMMAND_BYTES) {
+        const truncatedName = truncateUtf8Bytes(
+          cleaned.slice(nameStart),
+          MAX_M486_COMMAND_BYTES - prefixBytes,
+        );
+        cleaned = `${prefix}${truncatedName}`;
+      }
+    }
   }
 
   const numericArgs = extractNumericArgsForFormatCheck(cleaned);

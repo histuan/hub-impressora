@@ -198,7 +198,7 @@ export class MetadataAccumulator {
       this.parseComment(rawLine.slice(commentIndex).trim());
     }
 
-    if (rawCommandPart.length === 0) {
+    if (rawCommandPart.length === 0 || rawCommandPart === "%") {
       return;
     }
 
@@ -219,7 +219,10 @@ export class MetadataAccumulator {
 
     const stripped = stripParenComments(rawCommandPart).trim();
     const compact = stripParenCommentsCompact(rawCommandPart).trim();
-    if (normalizeWhitespace(compact) !== normalizeWhitespace(stripped)) {
+    if (
+      normalizeWhitespace(compact) !== normalizeWhitespace(stripped) &&
+      !isSafeParenInTextArg(rawCommandPart)
+    ) {
       // Marlin PAREN_COMMENTS deletes `(...)` without inserting spaces, so mid-token
       // comments (e.g. `M10(x)9 S450`, `M109 S4(x)50`, `M109 S4(x)e2`) glue tokens.
       this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
@@ -1196,6 +1199,36 @@ function stripParenCommentsCompact(line: string): string {
 
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Allows balanced parentheses inside free-text filename/object arguments of
+ * `M117`, `M486 A<name>`, and Klipper `EXCLUDE_OBJECT_(DEFINE|START|END)`
+ * (e.g. `Suporte_(1).stl`) while keeping strict mid-token paren blocking for
+ * every other command and for all command names / numeric parameters.
+ */
+function isSafeParenInTextArg(rawCommandPart: string): boolean {
+  const { rest, malformedLineNumber } =
+    stripAndValidateLineNumber(rawCommandPart);
+  if (malformedLineNumber || rest.length === 0) {
+    return false;
+  }
+  if (/^M0*117\s/i.test(rest)) {
+    return true;
+  }
+  if (/^EXCLUDE_OBJECT_(?:DEFINE|START|END)\s/i.test(rest)) {
+    return true;
+  }
+  if (/^M0*486\s/i.test(rest)) {
+    const rawArgs = rest.replace(/^M0*486/i, "");
+    const aIdx = rawArgs.search(/(?:^|\s)A/i);
+    if (aIdx < 0) {
+      return false;
+    }
+    const beforeName = rawArgs.slice(0, aIdx);
+    return !beforeName.includes("(") && !beforeName.includes(")");
+  }
+  return false;
 }
 
 function extractNumericArgsForFormatCheck(
