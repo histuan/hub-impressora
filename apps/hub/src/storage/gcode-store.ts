@@ -36,6 +36,7 @@ export interface StoredGcodeFile {
    */
   releaseRef: (options?: {
     cleanupIfOrphan?: boolean;
+    cleanupThumbnail?: boolean;
     isReferencedInDb?: () => boolean;
   }) => Promise<void>;
 }
@@ -44,6 +45,7 @@ export class GcodeStore {
   private readonly storageDir: string;
   private readonly inflightShaRefs = new Map<string, number>();
   private readonly pendingUnlinks = new Map<string, Promise<void>>();
+  private activePersistIngests = 0;
 
   constructor(
     storageDir: string,
@@ -148,7 +150,7 @@ export class GcodeStore {
 
   async ingestStream(
     source: Readable,
-    options: { persist: boolean },
+    options: { persist: boolean; activeUploads?: number },
   ): Promise<StoredGcodeFile> {
     const maxBytes = this.maxUploadBytes;
     const noopRelease = async (): Promise<void> => undefined;
@@ -168,13 +170,16 @@ export class GcodeStore {
       };
     }
 
-    await mkdir(this.storageDir, { recursive: true });
-
-    // Best-effort local disk headroom check before streaming up to 200 MiB onto the Pi 4 microSD.
-    await this.assertSufficientLocalDiskSpace();
+    // Reserve disk-accounting slot synchronously BEFORE any await so concurrent uploads
+    // cannot all pass statfs() against the same free space simultaneously.
+    this.activePersistIngests += 1;
+    const concurrentUploads = Math.max(
+      1,
+      this.activePersistIngests,
+      options.activeUploads ?? 0,
+    );
 
     const tempPath = path.join(this.storageDir, `.tmp-${randomUUID()}.gcode`);
-
     let totalBytes = 0;
     let limitExceeded = false;
     const onLimit = () => {
@@ -182,18 +187,23 @@ export class GcodeStore {
     };
     source.once("limit", onLimit);
 
-    const sizeGuard = new Transform({
-      transform(chunk: Buffer, _encoding, callback) {
-        totalBytes += chunk.length;
-        if (limitExceeded || totalBytes > maxBytes) {
-          callback(new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes }));
-          return;
-        }
-        callback(null, chunk);
-      },
-    });
-
     try {
+      await mkdir(this.storageDir, { recursive: true });
+
+      // Best-effort pessimistic local disk headroom check accounting for all concurrent uploads.
+      await this.assertSufficientLocalDiskSpace(concurrentUploads);
+
+      const sizeGuard = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          totalBytes += chunk.length;
+          if (limitExceeded || totalBytes > maxBytes) {
+            callback(new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes }));
+            return;
+          }
+          callback(null, chunk);
+        },
+      });
+
       // 1. Stream directly to temp file with full native Node.js backpressure.
       await pipeline(source, sizeGuard, createWriteStream(tempPath));
 
@@ -254,6 +264,7 @@ export class GcodeStore {
       let released = false;
       const releaseRef = async (releaseOpts?: {
         cleanupIfOrphan?: boolean;
+        cleanupThumbnail?: boolean;
         isReferencedInDb?: () => boolean;
       }): Promise<void> => {
         if (released) return;
@@ -264,7 +275,9 @@ export class GcodeStore {
           remaining === 0 &&
           !(releaseOpts.isReferencedInDb?.() ?? false)
         ) {
-          await this.unlinkShaSerialized(sha, finalPath);
+          await this.unlinkShaSerialized(sha, finalPath, undefined, {
+            cleanupThumbnail: releaseOpts.cleanupThumbnail ?? false,
+          });
         }
       };
 
@@ -274,6 +287,7 @@ export class GcodeStore {
       throw err;
     } finally {
       source.off("limit", onLimit);
+      this.activePersistIngests = Math.max(0, this.activePersistIngests - 1);
     }
   }
 
@@ -329,6 +343,7 @@ export class GcodeStore {
     sha: string,
     filePath: string,
     isProtected?: (sha: string) => boolean,
+    options?: { cleanupThumbnail?: boolean },
   ): Promise<boolean> {
     if (this.inflightShaRefs.has(sha) || isProtected?.(sha)) {
       return false;
@@ -338,7 +353,13 @@ export class GcodeStore {
       await existing;
       return false;
     }
-    const p = this.removeFile(filePath).finally(() => {
+    const removeTargets = async (): Promise<void> => {
+      await this.removeFile(filePath);
+      if (options?.cleanupThumbnail && SHA256_RE.test(sha)) {
+        await this.removeFile(path.join(this.storageDir, "thumbs", `${sha}.png`));
+      }
+    };
+    const p = removeTargets().finally(() => {
       if (this.pendingUnlinks.get(sha) === p) {
         this.pendingUnlinks.delete(sha);
       }
@@ -348,11 +369,13 @@ export class GcodeStore {
     return true;
   }
 
-  private async assertSufficientLocalDiskSpace(): Promise<void> {
+  private async assertSufficientLocalDiskSpace(activeUploads = 1): Promise<void> {
     try {
       const fsStats = await statfs(this.storageDir);
       const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
-      const minRequired = this.maxUploadBytes + MIN_LOCAL_HEADROOM_BYTES;
+      const effectiveUploads = Math.max(1, Math.trunc(activeUploads));
+      const minRequired =
+        effectiveUploads * this.maxUploadBytes + MIN_LOCAL_HEADROOM_BYTES;
       if (Number.isFinite(freeBytes) && freeBytes < minRequired) {
         throw new AppError("PRINTER_STORAGE_LOW", 409, {
           freeBytes,

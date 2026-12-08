@@ -22,10 +22,10 @@ export interface ValidatedUpstreamTarget {
 }
 
 /**
- * Blocks cloud metadata, link-local, unspecified, NAT64, and multicast targets —
- * including IPv4-mapped IPv6 forms in dotted (`::ffff:169.254.169.254`), URL-normalized
- * hex (`::ffff:a9fe:a9fe`), and expanded (`0:0:0:0:0:ffff:...`) notation — while allowing
- * legitimate LAN printers/cameras and (when enabled) local Pi loopback (`127.0.0.1` / `::1`).
+ * Blocks cloud metadata, link-local, unspecified, NAT64, 6to4, Teredo, discard-only,
+ * deprecated IPv4-compatible (`::/96`), and multicast targets — after stripping `%zone`
+ * IDs and canonicalizing valid IPv6 addresses via `new URL` — while allowing legitimate
+ * LAN printers/cameras and (when enabled) local Pi loopback (`127.0.0.1` / `::1`).
  */
 export function isBlockedUpstreamIp(
   rawIp: string,
@@ -33,28 +33,7 @@ export function isBlockedUpstreamIp(
 ): boolean {
   const allowLoopback = options?.allowLoopback ?? true;
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
-
-  // IPv4-mapped IPv6 in compressed (`::ffff:...`) or expanded (`0:0:0:0:0:ffff:...`) notation
-  const mappedMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(.+)$/i.exec(ip);
-  if (mappedMatch) {
-    const rest = mappedMatch[1]!;
-    if (net.isIPv4(rest)) {
-      return isBlockedUpstreamIp(rest, options);
-    }
-    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(rest);
-    if (hexMatch) {
-      const hi = Number.parseInt(hexMatch[1]!, 16);
-      const lo = Number.parseInt(hexMatch[2]!, 16);
-      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isBlockedUpstreamIp(ipv4, options);
-    }
-    return true;
-  }
-
-  // NAT64 well-known prefix 64:ff9b::/96 (can embed blocked IPv4 targets)
-  if (/^0*64:ff9b:/i.test(ip)) {
-    return true;
-  }
+  if (!ip) return true;
 
   if (net.isIPv4(ip)) {
     const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
@@ -79,16 +58,84 @@ export function isBlockedUpstreamIp(
     return false;
   }
 
-  // IPv6 checks
-  if (ip === "::" || ip === "0:0:0:0:0:0:0:0") return true;
-  if (!allowLoopback && (ip === "::1" || ip === "0:0:0:0:0:0:0:1")) return true;
-  // AWS IPv6 IMDS endpoint fd00:ec2::254
-  if (/^fd00:ec2:(?:0*:)*0*254$/i.test(ip) || ip === "fd00:ec2::254") {
+  // IPv6 checks (strip %zone, canonicalize via WHATWG URL, fail closed on invalid IP strings)
+  const canonical = canonicalizeIpv6(ip);
+  if (!canonical) {
     return true;
   }
-  // Link-local fe80::/10 and multicast ff00::/8
-  if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
-  if (/^ff[0-9a-f]{2}:/i.test(ip)) return true;
+  const hextets = parseIpv6Hextets(canonical);
+  if (!hextets) {
+    return true;
+  }
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  // IPv4-mapped IPv6 `::ffff:0:0/96` -> validate embedded IPv4 target
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    const ipv4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+    return isBlockedUpstreamIp(ipv4, options);
+  }
+
+  // IPv4-translated IPv6 `::ffff:0:0:0/96` (RFC 2765)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return true;
+  }
+
+  // `::/96` (unspecified `::`, loopback `::1`, and deprecated IPv4-compatible `::a.b.c.d`)
+  // Keep `::1` allowed ONLY when `allowLoopback === true`.
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    if (h6 === 0 && h7 === 1) {
+      return !allowLoopback;
+    }
+    return true;
+  }
+
+  // NAT64 `64:ff9b::/96` and Local-Use NAT64 `64:ff9b:1::/48`
+  if (h0 === 0x0064 && h1 === 0xff9b) {
+    return true;
+  }
+
+  // 6to4 `2002::/16` (can embed arbitrary IPv4 targets)
+  if (h0 === 0x2002) {
+    return true;
+  }
+
+  // Teredo `2001::/32` (`2001:0000::/32`)
+  if (h0 === 0x2001 && h1 === 0x0000) {
+    return true;
+  }
+
+  // Discard-Only `100::/64` (RFC 6666)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+    return true;
+  }
+
+  // AWS IPv6 IMDS endpoint `fd00:ec2::254`
+  if (
+    h0 === 0xfd00 &&
+    h1 === 0x0ec2 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0 &&
+    h6 === 0 &&
+    h7 === 0x0254
+  ) {
+    return true;
+  }
+
+  // Link-local `fe80::/10` and multicast `ff00::/8`
+  if ((h0 & 0xffc0) === 0xfe80) return true;
+  if ((h0 & 0xff00) === 0xff00) return true;
+
   return false;
 }
 
@@ -100,19 +147,70 @@ export function isLoopbackHostnameOrIp(rawHost: string): boolean {
     .toLowerCase();
   if (!host) return false;
   if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
   if (net.isIPv4(host)) return host.startsWith("127.");
-  const mappedMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(.+)$/i.exec(host);
-  if (mappedMatch) {
-    const rest = mappedMatch[1]!;
-    if (net.isIPv4(rest)) return rest.startsWith("127.");
-    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(rest);
-    if (hexMatch) {
-      const hi = Number.parseInt(hexMatch[1]!, 16);
-      return ((hi >> 8) & 0xff) === 127;
-    }
+
+  const canonical = canonicalizeIpv6(host);
+  if (!canonical) return false;
+  if (canonical === "::1") return true;
+
+  const hextets = parseIpv6Hextets(canonical);
+  if (!hextets) return false;
+  const [h0, h1, h2, h3, h4, h5, h6] = hextets as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return ((h6 >> 8) & 0xff) === 127;
   }
   return false;
+}
+
+function canonicalizeIpv6(rawIp: string): string | null {
+  const stripped = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const zoneIdx = stripped.indexOf("%");
+  const withoutZone = zoneIdx === -1 ? stripped : stripped.slice(0, zoneIdx);
+  if (!withoutZone || !net.isIPv6(withoutZone)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`http://[${withoutZone}]/`);
+    const host = parsed.hostname;
+    if (!host.startsWith("[") || !host.endsWith("]")) {
+      return null;
+    }
+    return host.slice(1, -1).toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function parseIpv6Hextets(canonical: string): number[] | null {
+  const halves = canonical.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 0) {
+    return null;
+  }
+  const groups = [
+    ...left,
+    ...(halves.length === 2 ? new Array<string>(missing).fill("0") : []),
+    ...right,
+  ];
+  if (groups.length !== 8) return null;
+  const hextets: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(group)) return null;
+    hextets.push(Number.parseInt(group, 16));
+  }
+  return hextets;
 }
 
 /**

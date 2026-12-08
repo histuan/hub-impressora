@@ -43,6 +43,10 @@ export type HubConfig = z.infer<typeof HubConfigSchema>;
 export function loadHubConfig(
   env: Record<string, string | undefined> = process.env,
 ): HubConfig {
+  const isProduction =
+    nonEmptyEnv(env["NODE_ENV"])?.toLowerCase() === "production";
+  const rawSeedMockPrinters = nonEmptyEnv(env["LAPIN_SEED_MOCK_PRINTERS"]);
+
   return HubConfigSchema.parse({
     port: nonEmptyEnv(env["LAPIN_HUB_PORT"]),
     host: nonEmptyEnv(env["LAPIN_HUB_HOST"]),
@@ -54,7 +58,8 @@ export function loadHubConfig(
     cookieSecure: nonEmptyEnv(env["LAPIN_COOKIE_SECURE"]),
     loginRateLimitMax: nonEmptyEnv(env["LAPIN_LOGIN_RATE_LIMIT_MAX"]),
     dedupWindowSec: nonEmptyEnv(env["LAPIN_DEDUP_WINDOW_SEC"]),
-    seedMockPrinters: nonEmptyEnv(env["LAPIN_SEED_MOCK_PRINTERS"]),
+    seedMockPrinters:
+      rawSeedMockPrinters !== undefined ? rawSeedMockPrinters : !isProduction,
     telemetryIntervalMs: nonEmptyEnv(env["LAPIN_TELEMETRY_INTERVAL_MS"]),
     maxCameraStreamsPerPrinter: nonEmptyEnv(env["LAPIN_MAX_CAMERA_STREAMS"]),
     bootstrapAdminUsername: nonEmptyEnv(env["LAPIN_ADMIN_USERNAME"]),

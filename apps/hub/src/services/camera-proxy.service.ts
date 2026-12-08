@@ -40,28 +40,42 @@ export class CameraProxyService {
     signal?: AbortSignal,
   ): Promise<CameraSnapshot> {
     const profile = this.printerService.requirePrinter(printerId);
-    let snapshotUrl: string | null = profile.cameraUrl;
-
-    if (!snapshotUrl) {
-      const adapter = this.registry.getOrCreate(profile);
-      const source = await adapter.getCameraSource();
-      snapshotUrl = source?.snapshotUrl ?? null;
-    }
-    if (!snapshotUrl) {
-      throw new AppError("CAMERA_NOT_CONFIGURED", 404, {
-        reason: "No camera configured",
-      });
-    }
-
-    const target = await validateCameraUpstreamUrl(snapshotUrl);
     if (signal?.aborted) {
       throw new AppError("ADAPTER_ERROR", 502, {
         reason: "Camera request aborted",
       });
     }
+
+    // Acquire concurrency slot BEFORE any adapter I/O or dns.lookup() so burst traffic
+    // cannot exhaust libuv's DNS threadpool or upstream printer connections.
     const releaseSlot = this.acquireStreamSlot(printerId);
 
     try {
+      let snapshotUrl: string | null = profile.cameraUrl;
+
+      if (!snapshotUrl) {
+        const adapter = this.registry.getOrCreate(profile);
+        const source = await adapter.getCameraSource();
+        snapshotUrl = source?.snapshotUrl ?? null;
+      }
+      if (!snapshotUrl) {
+        throw new AppError("CAMERA_NOT_CONFIGURED", 404, {
+          reason: "No camera configured",
+        });
+      }
+      if (signal?.aborted) {
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "Camera request aborted",
+        });
+      }
+
+      const target = await validateCameraUpstreamUrl(snapshotUrl);
+      if (signal?.aborted) {
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "Camera request aborted",
+        });
+      }
+
       return await fetchPinnedCameraSnapshot(target, signal);
     } catch (err) {
       if (err instanceof AppError) {

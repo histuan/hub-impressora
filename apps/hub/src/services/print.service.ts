@@ -315,9 +315,18 @@ export class PrintService {
 
     // Stream upload to disk with native backpressure, then stream-analyze from disk.
     this.activePersistUploads += 1;
+    const activeUploads = this.activePersistUploads;
     let stored: Awaited<ReturnType<GcodeStore["ingestStream"]>>;
     try {
-      stored = await this.gcodeStore.ingestStream(stream, { persist: true });
+      stored = await this.gcodeStore.ingestStream(stream, {
+        persist: true,
+        activeUploads,
+      });
+    } catch (err) {
+      if (!stream.readableEnded && !stream.destroyed) {
+        stream.resume();
+      }
+      throw err;
     } finally {
       this.activePersistUploads = Math.max(0, this.activePersistUploads - 1);
     }
@@ -327,6 +336,7 @@ export class PrintService {
     const cleanupOrphanFile = async (): Promise<void> => {
       await releaseRef({
         cleanupIfOrphan: true,
+        cleanupThumbnail: true,
         isReferencedInDb: () => this.jobsRepo.countBySha256(sha) > 0,
       });
     };
@@ -359,6 +369,18 @@ export class PrintService {
         }
       }
 
+      // Pre-validate G-code bounds, print guards, and dedup BEFORE writing thumbnail PNG
+      // so 422/409 rejections never leave orphan files or waste Pi 4 microSD writes.
+      const preCheckNowMs = Date.now();
+      this.assertStartGuardsOrThrow(
+        actor,
+        latestBeforeAdapter,
+        status.state,
+        analysis,
+        options,
+        preCheckNowMs,
+      );
+
       const candidateThumbnailBase64 = analysis.metadata.thumbnail?.dataBase64 ?? null;
       const thumbnailSaved =
         candidateThumbnailBase64 !== null
@@ -367,64 +389,17 @@ export class PrintService {
 
       const nowMs = Date.now();
       const reserved = withImmediateTransaction(this.db, () => {
-        if (this.usersRepo) {
-          const freshActor = this.usersRepo.findById(actor.id);
-          if (!freshActor || !freshActor.active) {
-            throw new AppError("UNAUTHORIZED", 401);
-          }
-        }
         const profile = this.printerService.requirePrinter(printerId);
-        const activeJob = this.jobsRepo.findActiveForPrinter(printerId);
-
-        // Re-validate against the FRESH printer profile inside the transaction so
-        // concurrent admin limit/model changes can never be bypassed.
-        const validation = validateGcodeForPrinter(analysis, {
-          model: profile.model,
-          bedX: profile.bedX,
-          bedY: profile.bedY,
-          bedZ: profile.bedZ,
-          maxNozzleTemp: profile.maxNozzleTemp,
-          maxBedTemp: profile.maxBedTemp,
-        });
-
-        const decision = evaluatePrintStartGuard({
-          printer: profile,
-          operationalState: status.state,
-          validation,
-          confirmWarnings: options.confirmWarnings,
-          hasActiveJob: activeJob !== null,
+        // Re-validate against the FRESH printer profile & actor inside the transaction so
+        // concurrent admin limit/model/user changes can never be bypassed.
+        const validation = this.assertStartGuardsOrThrow(
+          actor,
+          profile,
+          status.state,
+          analysis,
+          options,
           nowMs,
-          bedConfirmTtlHours: this.config.bedConfirmTtlHours,
-        });
-
-        if (!decision.allowed) {
-          throw new AppError(
-            decision.code,
-            decision.statusCode,
-            decision.details,
-          );
-        }
-
-        const cutoffIso = computeDedupCutoffIso(
-          nowMs,
-          this.config.dedupWindowSec,
         );
-        const recentMatch = this.jobsRepo.findRecentBySha256(
-          printerId,
-          analysis.sha256,
-          cutoffIso,
-        );
-        if (
-          shouldRejectDuplicate(
-            recentMatch !== null,
-            options.allowDuplicate,
-            this.config.dedupWindowSec,
-          )
-        ) {
-          throw new AppError("GCODE_DUPLICATE_RECENT", 409, {
-            previousJobId: recentMatch?.id,
-          });
-        }
 
         if (!filePath) {
           throw new AppError("INTERNAL_ERROR", 500);
@@ -891,6 +866,66 @@ export class PrintService {
       });
     }
     void this.pruneStoredGcodeFiles();
+  }
+
+  private assertStartGuardsOrThrow(
+    actor: SessionUser,
+    profile: ReturnType<PrinterService["requirePrinter"]>,
+    operationalState: Parameters<typeof evaluatePrintStartGuard>[0]["operationalState"],
+    analysis: Awaited<ReturnType<GcodeStore["ingestStream"]>>["analysis"],
+    options: StartPrintOptions,
+    nowMs: number,
+  ): GcodeValidationResult {
+    if (this.usersRepo) {
+      const freshActor = this.usersRepo.findById(actor.id);
+      if (!freshActor || !freshActor.active) {
+        throw new AppError("UNAUTHORIZED", 401);
+      }
+    }
+
+    const activeJob = this.jobsRepo.findActiveForPrinter(profile.id);
+    const validation = validateGcodeForPrinter(analysis, {
+      model: profile.model,
+      bedX: profile.bedX,
+      bedY: profile.bedY,
+      bedZ: profile.bedZ,
+      maxNozzleTemp: profile.maxNozzleTemp,
+      maxBedTemp: profile.maxBedTemp,
+    });
+
+    const decision = evaluatePrintStartGuard({
+      printer: profile,
+      operationalState,
+      validation,
+      confirmWarnings: options.confirmWarnings,
+      hasActiveJob: activeJob !== null,
+      nowMs,
+      bedConfirmTtlHours: this.config.bedConfirmTtlHours,
+    });
+
+    if (!decision.allowed) {
+      throw new AppError(decision.code, decision.statusCode, decision.details);
+    }
+
+    const cutoffIso = computeDedupCutoffIso(nowMs, this.config.dedupWindowSec);
+    const recentMatch = this.jobsRepo.findRecentBySha256(
+      profile.id,
+      analysis.sha256,
+      cutoffIso,
+    );
+    if (
+      shouldRejectDuplicate(
+        recentMatch !== null,
+        options.allowDuplicate,
+        this.config.dedupWindowSec,
+      )
+    ) {
+      throw new AppError("GCODE_DUPLICATE_RECENT", 409, {
+        previousJobId: recentMatch?.id,
+      });
+    }
+
+    return validation;
   }
 
   private checkFastPreconditions(

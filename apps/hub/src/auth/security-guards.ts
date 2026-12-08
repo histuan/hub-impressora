@@ -61,7 +61,7 @@ export function assertSameOriginRequest(
       throw new AppError("FORBIDDEN", 403, { reason: "Unsupported Origin scheme" });
     }
 
-    const expectedProto =
+    const expectedProto: "http:" | "https:" | null =
       request.protocol === "http" || request.protocol === "https"
         ? `${request.protocol}:`
         : null;
@@ -71,10 +71,18 @@ export function assertSameOriginRequest(
       });
     }
 
-    const expectedHost = (request.host || request.headers.host || "")
-      .trim()
-      .toLowerCase();
-    if (!expectedHost || originUrl.host.toLowerCase() !== expectedHost) {
+    const targetProto: "http:" | "https:" =
+      expectedProto ?? (originUrl.protocol as "http:" | "https:");
+    const rawHost =
+      request.host ||
+      (typeof request.headers.host === "string" ? request.headers.host : "");
+    const expectedHost = normalizeExpectedHost(rawHost, targetProto);
+    if (!expectedHost) {
+      throw new AppError("FORBIDDEN", 403, {
+        reason: "Invalid target host",
+      });
+    }
+    if (originUrl.host.toLowerCase() !== expectedHost) {
       throw new AppError("FORBIDDEN", 403, {
         reason: "Origin does not match target host",
       });
@@ -120,6 +128,41 @@ export function applySecurityHeaders(
   if (isPrivateApi && !reply.hasHeader("cache-control")) {
     reply.header("cache-control", "no-store");
   }
+}
+
+function normalizeExpectedHost(
+  rawHost: string,
+  protocol: "http:" | "https:",
+): string | null {
+  const trimmed = rawHost.trim();
+  if (
+    !trimmed ||
+    trimmed.endsWith(":") ||
+    /[\u0000-\u0020\u007f/@?#\\,]/.test(trimmed)
+  ) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`${protocol}//${trimmed}`);
+  } catch {
+    return null;
+  }
+
+  if (
+    parsed.protocol !== protocol ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    !parsed.host
+  ) {
+    return null;
+  }
+
+  return parsed.host.toLowerCase();
 }
 
 function readSingleHeader(

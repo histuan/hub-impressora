@@ -12,7 +12,17 @@ export async function registerCameraRoutes(
 ): Promise<void> {
   app.get<{ Params: { id: string } }>(
     "/api/printers/:id/camera/snapshot",
-    { preHandler: deps.requireAuth },
+    {
+      preHandler: [
+        deps.requireAuth,
+        app.rateLimit({
+          max: 120,
+          timeWindow: "1 minute",
+          keyGenerator: (req) =>
+            req.sessionUser ? `user:${req.sessionUser.id}` : req.ip,
+        }),
+      ],
+    },
     async (request, reply) => {
       const controller = new AbortController();
       const onClose = () => {
