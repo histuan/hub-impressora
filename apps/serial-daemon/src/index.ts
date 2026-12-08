@@ -104,8 +104,8 @@ export async function startSerialDaemon(
   let shutdownInProgress = false;
 
   const forceClose = async (): Promise<void> => {
-    await ipc.close();
     await manager.disposeAll();
+    await ipc.close();
   };
 
   const handleShutdownSignal = async (signal: string): Promise<boolean> => {

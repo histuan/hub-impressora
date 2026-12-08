@@ -137,6 +137,12 @@ class FakeMarlinTransport implements SerialTransport {
     }
   }
 
+  simulateLinuxErrorWithoutClose(err: Error): void {
+    for (const listener of this.errorListeners) {
+      listener(err);
+    }
+  }
+
   emitLine(line: string): void {
     for (const listener of this.lineListeners) {
       listener(line);
@@ -1856,6 +1862,195 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       );
     } finally {
       await session4.dispose();
+    }
+  });
+
+  it("Lote 7A: rejects false heaterOffConfirmed when orphan ok follows preempted M109, and waits cleanly on slow G28 without M108", async () => {
+    // Case A (P0): Stock Marlin without EMERGENCY_PARSER ignores M108, emits delayed orphan `ok`s
+    // without T:/0 B:/0 telemetry -> M105 target check MUST refuse false heaterOffConfirmed!
+    const { dir: dirA, filePath: gcodeA } = await writeTempGcode([
+      "G28",
+      "M109 S210",
+      "G1 X50 Y50 Z0.2 E1 F1500",
+      "M104 S0",
+    ]);
+    let reachedM109A = false;
+    let m105Sent = 0;
+    let orphanCount = 0;
+    const transportA = new FakeMarlinTransport(VALID_DEVICE, 115200, (frame, t) => {
+      if (frame.command === "M108") return; // Stock Marlin ignores M108
+      if (frame.command === "M109 S210") {
+        reachedM109A = true;
+        return; // stays blocked past preempt grace
+      }
+      if (frame.command === "M105") {
+        m105Sent += 1;
+        // Simulate M105 still showing S210 target (heaters NOT off yet!)
+        t.emitLine("ok T:185.0 /210.0 B:60.0 /60.0");
+        return;
+      }
+      if (reachedM109A && orphanCount < 5) {
+        orphanCount += 1;
+        t.emitLine("ok");
+        return;
+      }
+      t.emitLine("ok");
+    });
+    let failedReasonA: string | null = null;
+    const sessionA = new MarlinPrinterSession(
+      "ender-orphan-ok",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dirA, cancelMacroTimeoutMs: 1200 }),
+      () => transportA,
+      { onJobFailed: (_id, _jobId, reason) => { failedReasonA = reason; } },
+    );
+    try {
+      await sessionA.startPrint({
+        jobId: "job-orphan-ok",
+        filename: "orphan-ok.gcode",
+        filePath: gcodeA,
+        sha256: await sha256File(gcodeA),
+      });
+      await waitFor(() => reachedM109A);
+      await sessionA.cancel();
+      assert.ok(m105Sent >= 1, "Must probe M105 targets after forced cancel preemption");
+      assert.match(
+        failedReasonA ?? "",
+        /MARLIN_CANCEL_UNCONFIRMED/,
+        "Orphan ok / non-zero M105 target MUST NOT confirm heater shutdown",
+      );
+    } finally {
+      await sessionA.dispose();
+    }
+
+    // Case B: Slow G28 emitting busy: processing MUST NOT receive M108 and MUST complete cancel cleanly with Z-lift/park
+    const { dir: dirB, filePath: gcodeB } = await writeTempGcode([
+      "G28",
+      "G1 X50 Y50 Z0.2 E1 F1500",
+      "M104 S0",
+    ]);
+    let reachedG28 = false;
+    let m108SentDuringG28 = false;
+    const cancelCommandsB: string[] = [];
+    const transportB = new FakeMarlinTransport(VALID_DEVICE, 115200, (frame, t) => {
+      if (frame.command === "M108") {
+        m108SentDuringG28 = true;
+        return;
+      }
+      if (frame.command === "G28") {
+        reachedG28 = true;
+        t.emitLine("echo:busy: processing");
+        // Finish G28 after 700ms (exceeds old 500ms preempt grace, well within new motion grace)
+        setTimeout(() => t.emitLine("ok"), 700);
+        return;
+      }
+      if (reachedG28) {
+        cancelCommandsB.push(frame.command);
+      }
+      t.emitLine("ok");
+    });
+    let canceledJobIdB: string | null = null;
+    const sessionB = new MarlinPrinterSession(
+      "ender-slow-g28",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dirB, cancelMacroTimeoutMs: 3000 }),
+      () => transportB,
+      { onJobCanceled: (_id, jobId) => { canceledJobIdB = jobId; } },
+    );
+    try {
+      await sessionB.startPrint({
+        jobId: "job-slow-g28",
+        filename: "slow-g28.gcode",
+        filePath: gcodeB,
+        sha256: await sha256File(gcodeB),
+      });
+      await waitFor(() => reachedG28);
+      await sessionB.cancel();
+      assert.equal(m108SentDuringG28, false, "Must NOT inject M108 during G28 motion");
+      assert.equal(canceledJobIdB, "job-slow-g28");
+      assert.equal(sessionB.getSnapshot().status.state, "idle");
+      assert.ok(cancelCommandsB.includes("M104 S0"));
+      assert.ok(cancelCommandsB.includes("M84"));
+    } finally {
+      await sessionB.dispose();
+    }
+  });
+
+  it("Lote 7A: handles Linux EIO error without close (transitions to offline cleanly without dead-port cancel) and preserves MINTEMP boot error", async () => {
+    // 1. EIO emitted via error listener while transport.isOpen() still reports true
+    const { dir, filePath: gcode } = await writeTempGcode([
+      "G28",
+      "G1 X50 Y50 Z0.2 E1 F1500",
+      "M104 S0",
+    ]);
+    let reachedMove = false;
+    let writesAfterEio = 0;
+    let eioTriggered = false;
+    const transport = new FakeMarlinTransport(VALID_DEVICE, 115200, (frame, t) => {
+      if (eioTriggered) {
+        writesAfterEio += 1;
+        return;
+      }
+      if (frame.command.startsWith("G1 X50")) {
+        reachedMove = true;
+        return;
+      }
+      t.emitLine("ok");
+    });
+    const session = new MarlinPrinterSession(
+      "ender-eio",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir }),
+      () => transport,
+    );
+    try {
+      await session.startPrint({
+        jobId: "job-eio",
+        filename: "eio-test.gcode",
+        filePath: gcode,
+        sha256: await sha256File(gcode),
+      });
+      await waitFor(() => reachedMove);
+      eioTriggered = true;
+      // Simulate Linux serialport emitting EIO without immediate close event
+      transport.simulateLinuxErrorWithoutClose(new Error("EIO: i/o error, read"));
+      await waitFor(() => session.getSnapshot().activeJobId === null, 1500);
+      assert.equal(session.getSnapshot().status.state, "offline");
+      assert.equal(writesAfterEio, 0, "Must NOT run cancel macro on dead FD after EIO");
+      assert.equal(transport.closeCalled, true, "Must close dead transport to prevent FD leak");
+    } finally {
+      await session.dispose();
+    }
+
+    // 2. MINTEMP during boot handshake MUST fail fast with state="error" (not masked as offline timeout)
+    let m110Count = 0;
+    const transportMintemp = new FakeMarlinTransport(VALID_DEVICE, 115200, (frame, t) => {
+      if (frame.command === "M110 N0") {
+        m110Count += 1;
+        t.emitLine("Error:MINTEMP triggered, system stopped! Heater_ID: 0");
+      }
+    });
+    const sessionMintemp = new MarlinPrinterSession(
+      "ender-mintemp",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+      () => transportMintemp,
+    );
+    try {
+      await assert.rejects(() => sessionMintemp.ensureConnected(), /MINTEMP/i);
+      assert.equal(m110Count, 1, "Must NOT retry M110 N0 after fatal MINTEMP");
+      assert.equal(sessionMintemp.getSnapshot().status.state, "error");
+      assert.match(sessionMintemp.getSnapshot().status.message ?? "", /MINTEMP/i);
+    } finally {
+      await sessionMintemp.dispose();
     }
   });
 });

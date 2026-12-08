@@ -168,6 +168,11 @@ export class RealSerialPortTransport implements SerialTransport {
 
       port.on("error", (err: Error) => {
         if (this.port !== port) return;
+        this.openFlag = false;
+        this.closingFlag = true;
+        this.port = null;
+        this.splitter.reset();
+        void this.teardownPort(port, err);
         for (const listener of this.errorListeners) {
           listener(err);
         }
@@ -245,35 +250,66 @@ export class RealSerialPortTransport implements SerialTransport {
         const timeoutErr = new Error(
           `SERIAL_WRITE_TIMEOUT: serial write/drain stalled for ${effectiveTimeoutMs}ms`,
         );
-        if (this.port === port) {
+        const wasActivePort = this.port === port;
+        if (wasActivePort) {
           this.closingFlag = true;
           this.port = null;
           this.openFlag = false;
+          this.splitter.reset();
           // Call port.close() first so @serialport releases the native FD and Linux flock;
           // only fall back to port.destroy() if close() itself stalls past closeTimeoutMs.
           void this.teardownPort(port, timeoutErr);
         }
         finish(timeoutErr);
+        if (wasActivePort) {
+          for (const listener of this.errorListeners) {
+            listener(timeoutErr);
+          }
+        }
       }, effectiveTimeoutMs);
+
+      const handleWriteIoFailure = (err: Error) => {
+        const code = (err as NodeJS.ErrnoException).code;
+        const isDisconnect =
+          !port.isOpen ||
+          code === "EIO" ||
+          code === "ENODEV" ||
+          code === "ENXIO" ||
+          code === "EBADF";
+        const wasActivePort = isDisconnect && this.port === port;
+        if (wasActivePort) {
+          this.closingFlag = true;
+          this.openFlag = false;
+          this.port = null;
+          this.splitter.reset();
+          void this.teardownPort(port, err);
+        }
+        finish(err);
+        if (wasActivePort) {
+          for (const listener of this.errorListeners) {
+            listener(err);
+          }
+        }
+      };
 
       try {
         port.write(data, "utf8", (writeErr) => {
           if (settled) return;
           if (writeErr) {
-            finish(writeErr);
+            handleWriteIoFailure(writeErr);
             return;
           }
           try {
             port.drain((drainErr) => {
               if (settled) return;
               if (drainErr) {
-                finish(drainErr);
+                handleWriteIoFailure(drainErr);
                 return;
               }
               finish();
             });
           } catch (drainThrow) {
-            finish(
+            handleWriteIoFailure(
               drainThrow instanceof Error
                 ? drainThrow
                 : new Error(String(drainThrow)),
@@ -281,7 +317,7 @@ export class RealSerialPortTransport implements SerialTransport {
           }
         });
       } catch (writeThrow) {
-        finish(
+        handleWriteIoFailure(
           writeThrow instanceof Error
             ? writeThrow
             : new Error(String(writeThrow)),

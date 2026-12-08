@@ -298,6 +298,7 @@ describe("Marlin safety macros", () => {
       "G1 Z10 F600",
       "G90",
       "G1 X0 Y0 F3000",
+      "M84 S0",
     ]);
 
     // Near bedZ (Z=245 on 250mm bed): must clamp lift to 5mm and restore absolute Z245 (no collision!)
@@ -354,6 +355,7 @@ describe("Marlin safety macros", () => {
     assert.ok(resume.includes("G1 E2 F1800"));
     assert.ok(resume.includes("G90"));
     assert.ok(resume.includes("G1 F2400"));
+    assert.equal(resume[resume.length - 1], "M84 S120");
 
     // Long pause where HOTEND_IDLE_TIMEOUT cooled nozzle to 60 C: resume MUST reheat before priming
     const reheatResume = buildSafeResumeMacro(
@@ -864,6 +866,24 @@ describe("Marlin M486 long object name truncation (MAX_CMD_SIZE parity)", () => 
     assert.throws(
       () => stripAndCleanGcodeLine("M486 Aobj*ect"),
       /checksum delimiter/i,
+    );
+  });
+
+  it("Lote 7A: treats non-halting Marlin warnings (M420 S1 Bed Leveling / SD init fail) as info while keeping Thermal Runaway/MINTEMP fatal", () => {
+    assert.equal(
+      parseMarlinResponse("Error:Failed to enable Bed Leveling").kind,
+      "info",
+    );
+    assert.equal(parseMarlinResponse("Error:SD init fail").kind, "info");
+    assert.equal(parseMarlinResponse("Error:No SD card").kind, "info");
+    assert.equal(parseMarlinResponse("Error:EEPROM datasize error").kind, "info");
+    assert.equal(
+      parseMarlinResponse("Error:MINTEMP triggered, system stopped!").kind,
+      "fatal_error",
+    );
+    assert.equal(
+      parseMarlinResponse("Error:Thermal Runaway, system stopped!").kind,
+      "fatal_error",
     );
   });
 });

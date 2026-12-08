@@ -150,6 +150,12 @@ export function buildSafePauseMacro(
     commands.push("G1 X0 Y0 F3000");
   }
 
+  // Keep steppers energized during pauses > 2 min (Ender-3 V2 stock DEFAULT_STEPPER_DEACTIVE_TIME = 120s)
+  // whenever we have a homed/lifted position to preserve.
+  if (parkedXY || liftZ > 0) {
+    commands.push("M84 S0");
+  }
+
   return { commands, zLiftApplied: liftZ, retractedE, parkedXY };
 }
 
@@ -257,6 +263,11 @@ export function buildSafeResumeMacro(
 
   if (saved.lastFeedrate !== null && saved.lastFeedrate > 0) {
     commands.push(`G1 F${formatCoord(saved.lastFeedrate)}`);
+  }
+
+  // Restore standard Marlin 120s stepper inactivity timeout after resuming from a held pause.
+  if (saved.parkedXY || saved.zLiftApplied > 0) {
+    commands.push("M84 S120");
   }
 
   return commands;

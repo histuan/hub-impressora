@@ -468,6 +468,12 @@ export async function startSerialIpcServer(
     };
   }
 
+  // Keep a persistent runtime error handler so transient socket errors (e.g. EMFILE)
+  // never crash the daemon while USB prints are active.
+  server.on("error", () => {
+    // Non-fatal server error ignored to preserve active USB prints
+  });
+
   const close = (): Promise<void> => {
     if (closePromise) {
       return closePromise;
@@ -489,8 +495,13 @@ export async function startSerialIpcServer(
       }
       sseClients.clear();
       server.closeIdleConnections?.();
+      const forceCloseTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+      }, 250);
+      forceCloseTimer.unref();
 
       await serverClosed;
+      clearTimeout(forceCloseTimer);
 
       if (config.ipcPath) {
         try {

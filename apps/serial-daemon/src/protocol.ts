@@ -37,6 +37,10 @@ const FIRMWARE_RE =
   /FIRMWARE_NAME:([^\s].*?)(?:\s+SOURCE_CODE_URL:|\s+PROTOCOL_VERSION:|\s+MACHINE_TYPE:|\s+EXTRUDER_COUNT:|$)/i;
 const RECOVERABLE_ERROR_RE =
   /^Error:\s*(?:checksum mismatch|Line Number is not Last Line Number\+1|No Checksum with line number|No Line Number with checksum)/i;
+// Marlin 2.0 non-halting Error: warnings that are followed by `ok` and must NOT abort prints
+// (e.g. Cura/OrcaSlicer `M420 S1` without a saved mesh, or missing SD card on Ender-3 V2).
+const NON_FATAL_ERROR_RE =
+  /^Error:\s*(?:Failed to enable Bed Leveling|EEPROM\b|SD init fail|No SD card|Format error|cold extrusion prevented|Too long extrusion prevented)/i;
 const FATAL_ERROR_RE = /^(?:Error:\s*(.+)|!!(.*)|kill\(\)\s*called!(.*))$/i;
 const BOOT_BANNER_RE =
   /^(?:start|echo:\s*Marlin\b|echo:\s*Last Updated:|echo:\s*Compiled:|echo:\s*Free Memory:)/i;
@@ -374,6 +378,10 @@ export function parseMarlinResponse(rawLine: string): MarlinParsedLine {
       reason: line.slice(0, 160),
       raw: line,
     };
+  }
+
+  if (NON_FATAL_ERROR_RE.test(line)) {
+    return { kind: "info", raw: line };
   }
 
   const fatalMatch = FATAL_ERROR_RE.exec(line);

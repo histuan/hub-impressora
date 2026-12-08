@@ -46,11 +46,13 @@ export class DaemonHttpError extends Error {
   }
 }
 
-async function resolveCanonicalDevicePath(devicePath: string): Promise<string> {
+async function resolveCanonicalDevicePath(
+  devicePath: string,
+): Promise<string | null> {
   try {
     return await fsp.realpath(devicePath);
   } catch {
-    return devicePath;
+    return null;
   }
 }
 
@@ -124,13 +126,23 @@ export class SerialDaemonManager {
 
     const canonical = await resolveCanonicalDevicePath(params.devicePath);
 
-    // Enforce exclusive devicePath ownership across printers (including symlink aliases).
+    // Enforce exclusive devicePath ownership across printers (re-resolving existing
+    // symlinks dynamically so unplugging Printer A never leaves a stale /dev/ttyUSB0 lock).
     for (const [existingId, existingSession] of this.sessions.entries()) {
       if (existingId === params.printerId) continue;
-      const existingCanonical =
-        this.canonicalDevices.get(existingId) ?? existingSession.getDevicePath();
+      const existingPath = existingSession.getDevicePath();
+      if (existingPath === params.devicePath) {
+        throw new DaemonHttpError(409, "DEVICE_PATH_IN_USE");
+      }
+      const existingCanonical = await resolveCanonicalDevicePath(existingPath);
+      if (existingCanonical !== null) {
+        this.canonicalDevices.set(existingId, existingCanonical);
+      } else {
+        this.canonicalDevices.delete(existingId);
+      }
       if (
-        existingSession.getDevicePath() === params.devicePath ||
+        canonical !== null &&
+        existingCanonical !== null &&
         existingCanonical === canonical
       ) {
         throw new DaemonHttpError(409, "DEVICE_PATH_IN_USE");
@@ -162,10 +174,18 @@ export class SerialDaemonManager {
         },
       );
       this.sessions.set(params.printerId, session);
-      this.canonicalDevices.set(params.printerId, canonical);
+      if (canonical !== null) {
+        this.canonicalDevices.set(params.printerId, canonical);
+      } else {
+        this.canonicalDevices.delete(params.printerId);
+      }
     } else if (!session.hasActiveJob()) {
       session.updateConfig(params.devicePath, params.baudRate, params.limits);
-      this.canonicalDevices.set(params.printerId, canonical);
+      if (canonical !== null) {
+        this.canonicalDevices.set(params.printerId, canonical);
+      } else {
+        this.canonicalDevices.delete(params.printerId);
+      }
     }
 
     // Attempt connection ONLY when state is "offline" — NEVER auto-reset on "error"
