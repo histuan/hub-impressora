@@ -5,6 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import {
   SerialDaemonConfigSchema,
@@ -14,17 +15,39 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..", "..");
 
-const DEPLOY_FILES = [
+const REQUIRED_OPS_FILES = [
+  "deploy/systemd/lapin-print-hub.tmpfiles.conf",
   "deploy/systemd/lapin-hub.service",
   "deploy/systemd/lapin-serial-daemon.service",
   "deploy/systemd/lapin-ustreamer@.service",
   "deploy/udev/99-lapin-printers.rules.example",
   "scripts/deploy-pi.sh",
+  "scripts/pi-preflight.sh",
   "docs/ops/lab-bench-checklist.md",
+  "docs/ops/raspberry-setup.md",
+  "docs/ops/deploy.md",
+  "docs/HANDOFF.md",
+  ".env.example",
+  ".github/workflows/ci.yml",
 ] as const;
+
+const LF_CHECK_DIRECTORIES = ["deploy", "scripts", "docs/ops"] as const;
 
 function readRepoFile(relPath: string): string {
   return fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+}
+
+function listFilesRecursively(absDir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    const full = path.join(absDir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listFilesRecursively(full));
+    } else if (entry.isFile()) {
+      results.push(full);
+    }
+  }
+  return results;
 }
 
 function findBashExecutable(): string | null {
@@ -44,6 +67,25 @@ function findBashExecutable(): string | null {
     }
   }
   return null;
+}
+
+function runBashWithBinDir(
+  bashExe: string,
+  binDir: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const bootstrap =
+    'if command -v cygpath >/dev/null 2>&1; then b="$(cygpath -u "$1")"; else b="$1"; fi; export PATH="${b}:${PATH}"; shift; exec bash "$@"';
+  return runBashAsync(bashExe, ["-c", bootstrap, "_", binDir, ...args], env);
+}
+
+function writeExecutableScript(filePath: string, content: string): void {
+  const normalized = content.replace(/\r\n/g, "\n");
+  fs.writeFileSync(filePath, normalized, { encoding: "utf8", mode: 0o755 });
+  if (process.platform !== "win32") {
+    fs.chmodSync(filePath, 0o755);
+  }
 }
 
 function runBashAsync(
@@ -70,6 +112,126 @@ function runBashAsync(
   });
 }
 
+function runGit(cwd: string, args: string[]): string {
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "John Doe",
+      GIT_AUTHOR_EMAIL: "john.doe@example.com",
+      GIT_COMMITTER_NAME: "John Doe",
+      GIT_COMMITTER_EMAIL: "john.doe@example.com",
+    },
+  });
+  assert.equal(
+    res.status,
+    0,
+    `git ${args.join(" ")} failed (${res.status}): ${res.stderr}`,
+  );
+  return res.stdout.trim();
+}
+
+function createFakeDeployBinDir(
+  rootDir: string,
+  opts: {
+    systemctlLogFile: string;
+    systemctlStateFile: string;
+    hubActiveFile?: string;
+    npmLogFile: string;
+  },
+): string {
+  const binDir = path.join(rootDir, "fake-bin");
+  fs.mkdirSync(binDir, { recursive: true });
+
+  writeExecutableScript(
+    path.join(binDir, "sudo"),
+    `#!/usr/bin/env bash
+exec "$@"
+`,
+  );
+
+  writeExecutableScript(
+    path.join(binDir, "systemctl"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+cmd="\${1:-}"
+shift || true
+case "$cmd" in
+  show)
+    if [[ "\${FAKE_SYSTEMCTL_FAIL_SHOW:-0}" == "1" ]]; then
+      echo "System has not been booted with systemd" >&2
+      exit 1
+    fi
+    cat "${opts.systemctlStateFile.replace(/\\/g, "/")}"
+    ;;
+  is-active)
+    svc=""
+    for arg in "$@"; do
+      if [[ "$arg" != -* ]]; then
+        svc="$arg"
+      fi
+    done
+    if [[ "$svc" == "lapin-serial-daemon.service" ]]; then
+      if grep -q '^ActiveState=active$' "${opts.systemctlStateFile.replace(/\\/g, "/")}"; then
+        exit 0
+      fi
+      exit 3
+    fi
+    if [[ -n "${(opts.hubActiveFile ?? "").replace(/\\/g, "/")}" && -f "${(opts.hubActiveFile ?? "").replace(/\\/g, "/")}" ]]; then
+      if grep -q '^inactive$' "${(opts.hubActiveFile ?? "").replace(/\\/g, "/")}"; then
+        exit 3
+      fi
+    fi
+    exit 0
+    ;;
+  start|restart|stop)
+    printf '%s %s\\n' "$cmd" "$*" >> "${opts.systemctlLogFile.replace(/\\/g, "/")}"
+    if [[ "$cmd" == "start" && "$*" == *"lapin-serial-daemon.service"* ]]; then
+      printf 'ActiveState=active\\nMainPID=4242\\n' > "${opts.systemctlStateFile.replace(/\\/g, "/")}"
+    fi
+    ;;
+  *)
+    printf '%s %s\\n' "$cmd" "$*" >> "${opts.systemctlLogFile.replace(/\\/g, "/")}"
+    ;;
+esac
+`,
+  );
+
+  writeExecutableScript(
+    path.join(binDir, "npm"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${opts.npmLogFile.replace(/\\/g, "/")}"
+if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
+  out_dir=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--outDir" ]]; then
+      out_dir="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  if [[ -z "$out_dir" ]]; then
+    echo "missing --outDir" >&2
+    exit 1
+  fi
+  target_dir="apps/web/\${out_dir}"
+  mkdir -p "$target_dir"
+  version_text="unknown"
+  if [[ -f "apps/web/src/version.txt" ]]; then
+    version_text="$(cat apps/web/src/version.txt)"
+  fi
+  printf '<!doctype html><title>%s</title>\\n' "$version_text" > "\${target_dir}/index.html"
+fi
+exit 0
+`,
+  );
+
+  return binDir;
+}
+
 describe("Raspberry Pi production deploy artifacts", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -80,31 +242,80 @@ describe("Raspberry Pi production deploy artifacts", () => {
     }
   });
 
-  it("enforces LF line endings (no CRLF) across all deploy, systemd, udev, script, and checklist files", () => {
-    for (const relPath of DEPLOY_FILES) {
-      const raw = fs.readFileSync(path.join(REPO_ROOT, relPath));
+  it("enforces LF line endings (no CRLF) across all files in deploy/, scripts/, docs/ops/, and required ops artifacts", () => {
+    const checked = new Set<string>();
+    for (const relPath of REQUIRED_OPS_FILES) {
+      const absPath = path.join(REPO_ROOT, relPath);
+      assert.equal(
+        fs.existsSync(absPath),
+        true,
+        `Required ops artifact missing: ${relPath}`,
+      );
+      checked.add(absPath);
+    }
+    for (const relDir of LF_CHECK_DIRECTORIES) {
+      for (const absPath of listFilesRecursively(path.join(REPO_ROOT, relDir))) {
+        checked.add(absPath);
+      }
+    }
+
+    for (const absPath of checked) {
+      const raw = fs.readFileSync(absPath);
+      const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, "/");
       assert.equal(
         raw.includes(0x0d),
         false,
-        `File ${relPath} must use LF line endings only (found CR byte)`,
+        `File ${rel} must use LF line endings only (found CR byte)`,
       );
     }
   });
 
-  it("hardens lapin-hub.service and keeps it decoupled from lapin-serial-daemon.service lifecycle", () => {
+  it("provides systemd-tmpfiles configuration for writable data and runtime IPC directories", () => {
+    const tmpfiles = readRepoFile("deploy/systemd/lapin-print-hub.tmpfiles.conf");
+
+    assert.match(
+      tmpfiles,
+      /^d \/opt\/lapin-print-hub\/data 0750 histuan histuan -$/m,
+    );
+    assert.match(
+      tmpfiles,
+      /^d \/opt\/lapin-print-hub\/data\/gcodes 0750 histuan histuan -$/m,
+    );
+    assert.match(
+      tmpfiles,
+      /^d \/run\/lapin-serial-daemon 0750 histuan histuan -$/m,
+    );
+    assert.match(tmpfiles, /systemd-tmpfiles --create/);
+  });
+
+  it("hardens lapin-hub.service, avoids ExecStartPre=+ EROFS trap, defaults to loopback/no-mock, and stays decoupled from serial-daemon", () => {
     const unit = readRepoFile("deploy/systemd/lapin-hub.service");
 
+    assert.match(unit, /systemd-tmpfiles --create/);
     assert.match(unit, /^NoNewPrivileges=yes$/m);
     assert.match(unit, /^ProtectSystem=strict$/m);
     assert.match(unit, /^PrivateTmp=yes$/m);
     assert.match(unit, /^PrivateDevices=yes$/m);
-    assert.match(unit, /^ReadWritePaths=.*\/opt\/lapin-print-hub\/data/m);
+    assert.match(
+      unit,
+      /^ReadWritePaths=\/opt\/lapin-print-hub\/data \/run\/lapin-serial-daemon -\/var\/log\/lapin-print-hub$/m,
+    );
+    assert.doesNotMatch(unit, /^ExecStartPre=\+/m);
     assert.match(unit, /^EnvironmentFile=\/opt\/lapin-print-hub\/\.env$/m);
+    assert.match(unit, /^Environment=LAPIN_SEED_MOCK_PRINTERS=false$/m);
+    assert.match(unit, /^Environment=LAPIN_HUB_HOST=127\.0\.0\.1$/m);
     assert.match(unit, /^Restart=on-failure$/m);
     assert.match(
       unit,
       /^ExecStart=\/usr\/bin\/node \/opt\/lapin-print-hub\/apps\/hub\/dist\/index\.js$/m,
     );
+
+    // Production safe defaults must appear BEFORE EnvironmentFile so .env can override explicitly
+    const envFileIdx = unit.indexOf("EnvironmentFile=/opt/lapin-print-hub/.env");
+    const seedMockIdx = unit.indexOf("Environment=LAPIN_SEED_MOCK_PRINTERS=false");
+    const hubHostIdx = unit.indexOf("Environment=LAPIN_HUB_HOST=127.0.0.1");
+    assert.ok(seedMockIdx >= 0 && seedMockIdx < envFileIdx);
+    assert.ok(hubHostIdx >= 0 && hubHostIdx < envFileIdx);
 
     // Must never hard-bind restart/stop lifecycle to lapin-serial-daemon
     assert.doesNotMatch(unit, /^(Requires|BindsTo|PartOf)=.*lapin-serial-daemon/m);
@@ -154,6 +365,31 @@ describe("Raspberry Pi production deploy artifacts", () => {
     assert.match(unit, /^RestrictAddressFamilies=/m);
   });
 
+  it("enforces eth0 loopback isolation in .env.example, ops checklists, and ShellCheck in Linux CI", () => {
+    const envExample = readRepoFile(".env.example");
+    assert.match(envExample, /^LAPIN_HUB_HOST=127\.0\.0\.1$/m);
+    assert.doesNotMatch(envExample, /^LAPIN_HUB_HOST=0\.0\.0\.0$/m);
+    assert.doesNotMatch(envExample, /^LAPIN_SEED_MOCK_PRINTERS=true$/m);
+
+    const checklist = readRepoFile("docs/ops/lab-bench-checklist.md");
+    assert.match(checklist, /lapin-print-hub\.tmpfiles\.conf/);
+    assert.match(checklist, /systemd-tmpfiles --create/);
+    assert.match(checklist, /LAPIN_HUB_HOST=127\.0\.0\.1/);
+    assert.match(checklist, /tailscale serve --bg 3000/);
+    assert.match(checklist, /scripts\/pi-preflight\.sh/);
+
+    const piSetup = readRepoFile("docs/ops/raspberry-setup.md");
+    assert.match(piSetup, /LAPIN_HUB_HOST=127\.0\.0\.1/);
+    assert.match(piSetup, /tailscale serve --bg 3000/);
+    assert.match(piSetup, /scripts\/pi-preflight\.sh/);
+
+    const ci = readRepoFile(".github/workflows/ci.yml");
+    assert.match(
+      ci,
+      /shellcheck scripts\/deploy-pi\.sh scripts\/pi-preflight\.sh/,
+    );
+  });
+
   it("validates scripts/deploy-pi.sh syntax, safe .env parsing, and fail-closed IPC checks via bash", async () => {
     const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
     const scriptContent = readRepoFile("scripts/deploy-pi.sh");
@@ -171,6 +407,8 @@ describe("Raspberry Pi production deploy artifacts", () => {
     assert.match(scriptContent, /packages\/shared/);
     assert.match(scriptContent, /X-Lapin-Ipc-Token/);
     assert.match(scriptContent, /hasActiveJobs !== false/);
+    assert.match(scriptContent, /\.deploy-last-good/);
+    assert.match(scriptContent, /--rollback/);
 
     const bashExe = findBashExecutable();
     assert.ok(bashExe, "bash executable must be available for syntax and runtime checks");
@@ -333,6 +571,733 @@ describe("Raspberry Pi production deploy artifacts", () => {
       false,
       ".env parser must never execute shell command substitution",
     );
+  });
+
+  it("handles stopped lapin-serial-daemon.service (C2-5) safely and stays fail-closed on ambiguous states", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-deploy-stopped-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    const emptyEnvFile = path.join(tmpDir, "empty.env");
+    fs.writeFileSync(emptyEnvFile, "", "utf8");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+
+    const fakeBinDir = createFakeDeployBinDir(tmpDir, {
+      systemctlLogFile,
+      systemctlStateFile,
+      npmLogFile,
+    });
+
+    const missingSock = path.join(tmpDir, "missing.sock");
+
+    const runStoppedCheck = (stateText: string, failShow = false) => {
+      fs.writeFileSync(systemctlStateFile, stateText, "utf8");
+      return runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [scriptPath, "--check-daemon-only", "--env-file", emptyEnvFile],
+        {
+          ...process.env,
+          LAPIN_SERIAL_IPC_PATH: missingSock,
+          LAPIN_SERIAL_DAEMON_URL: "",
+          LAPIN_SERIAL_IPC_TOKEN: "",
+          FAKE_SYSTEMCTL_FAIL_SHOW: failShow ? "1" : "0",
+        },
+      );
+    };
+
+    // 1. inactive + MainPID=0 -> safe without live ipc.sock
+    let res = await runStoppedCheck("ActiveState=inactive\nMainPID=0\n");
+    assert.equal(res.status, 0, `Expected inactive/MainPID=0 pass: ${res.stderr}`);
+
+    // 2. failed + MainPID=0 -> safe without live ipc.sock
+    res = await runStoppedCheck("ActiveState=failed\nMainPID=0\n");
+    assert.equal(res.status, 0, `Expected failed/MainPID=0 pass: ${res.stderr}`);
+
+    // 3. inactive + non-zero MainPID -> fail-closed
+    res = await runStoppedCheck("ActiveState=inactive\nMainPID=4210\n");
+    assert.notEqual(res.status, 0);
+
+    // 4. active + MainPID=0 -> fail-closed
+    res = await runStoppedCheck("ActiveState=active\nMainPID=0\n");
+    assert.notEqual(res.status, 0);
+
+    // 5. deactivating + MainPID=0 -> fail-closed
+    res = await runStoppedCheck("ActiveState=deactivating\nMainPID=0\n");
+    assert.notEqual(res.status, 0);
+
+    // 6. systemctl show failure -> fail-closed
+    res = await runStoppedCheck("ActiveState=inactive\nMainPID=0\n", true);
+    assert.notEqual(res.status, 0);
+
+    // 7. Full deploy when serial-daemon is stopped: leaves it stopped unless --restart-serial-daemon is passed
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) =>
+      healthServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const healthAddr = healthServer.address();
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+
+    const originDir = path.join(tmpDir, "origin.git");
+    const workDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(originDir, { recursive: true });
+    runGit(originDir, ["init", "--bare", "-b", "main"]);
+    runGit(tmpDir, ["clone", originDir, workDir]);
+    fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "apps", "serial-daemon", "src"), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v1\n");
+    fs.writeFileSync(
+      path.join(workDir, "apps", "serial-daemon", "src", "marker.txt"),
+      "v1\n",
+    );
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v1"]);
+    runGit(workDir, ["push", "-u", "origin", "main"]);
+
+    // Advance origin with a serial-daemon change
+    const pusherDir = path.join(tmpDir, "pusher");
+    runGit(tmpDir, ["clone", originDir, pusherDir]);
+    fs.writeFileSync(
+      path.join(pusherDir, "apps", "web", "src", "version.txt"),
+      "v2\n",
+    );
+    fs.writeFileSync(
+      path.join(pusherDir, "apps", "serial-daemon", "src", "marker.txt"),
+      "v2\n",
+    );
+    runGit(pusherDir, ["add", "."]);
+    runGit(pusherDir, ["commit", "-m", "v2"]);
+    runGit(pusherDir, ["push", "origin", "main"]);
+
+    fs.writeFileSync(systemctlStateFile, "ActiveState=inactive\nMainPID=0\n", "utf8");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+
+    res = await runBashWithBinDir(
+      bashExe,
+      fakeBinDir,
+      [
+        scriptPath,
+        "--skip-npm-ci",
+        "--repo-dir",
+        workDir,
+        "--env-file",
+        emptyEnvFile,
+      ],
+      {
+        ...process.env,
+        LAPIN_SERIAL_IPC_PATH: missingSock,
+        LAPIN_SERIAL_DAEMON_URL: "",
+        LAPIN_HUB_PORT: String(healthAddr.port),
+      },
+    );
+    assert.equal(res.status, 0, `Deploy with stopped daemon failed: ${res.stderr}`);
+    let sysLog = fs.readFileSync(systemctlLogFile, "utf8");
+    assert.match(sysLog, /restart lapin-hub\.service/);
+    assert.doesNotMatch(
+      sysLog,
+      /start lapin-serial-daemon\.service/,
+      "Stopped daemon must remain stopped unless --restart-serial-daemon is requested",
+    );
+
+    // Now explicitly request --restart-serial-daemon while stopped -> starts it without /v1/shutdown
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    res = await runBashWithBinDir(
+      bashExe,
+      fakeBinDir,
+      [
+        scriptPath,
+        "--skip-git",
+        "--skip-npm-ci",
+        "--restart-serial-daemon",
+        "--repo-dir",
+        workDir,
+        "--env-file",
+        emptyEnvFile,
+      ],
+      {
+        ...process.env,
+        LAPIN_SERIAL_IPC_PATH: missingSock,
+        LAPIN_SERIAL_DAEMON_URL: "",
+        LAPIN_HUB_PORT: String(healthAddr.port),
+      },
+    );
+    assert.equal(
+      res.status,
+      0,
+      `Deploy with --restart-serial-daemon on stopped daemon failed: ${res.stderr}`,
+    );
+    sysLog = fs.readFileSync(systemctlLogFile, "utf8");
+    assert.match(sysLog, /start lapin-serial-daemon\.service/);
+    assert.match(sysLog, /restart lapin-hub\.service/);
+  });
+
+  it("keeps apps/web/dist untouched on /v1/shutdown 409 skew, backs up SQLite migrations, and rolls back via .deploy-last-good without interrupting active USB prints", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-deploy-rollback-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    fs.writeFileSync(systemctlStateFile, "ActiveState=active\nMainPID=4242\n", "utf8");
+
+    const fakeBinDir = createFakeDeployBinDir(tmpDir, {
+      systemctlLogFile,
+      systemctlStateFile,
+      npmLogFile,
+    });
+
+    // Mock serial daemon IPC + Hub health server
+    let daemonHasActiveJobs = false;
+    let shutdownStatus = 409;
+    let shutdownCalls = 0;
+    const ipcToken = "deploy-rollback-ipc-token-123456";
+
+    const daemonServer = http.createServer((req, res) => {
+      if (req.headers["x-lapin-ipc-token"] !== ipcToken) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "UNAUTHORIZED" }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/status") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            hasActiveJobs: daemonHasActiveJobs,
+            activeJobCount: daemonHasActiveJobs ? 1 : 0,
+            printers: [],
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/shutdown") {
+        shutdownCalls += 1;
+        if (shutdownStatus === 200) {
+          fs.writeFileSync(
+            systemctlStateFile,
+            "ActiveState=inactive\nMainPID=0\n",
+            "utf8",
+          );
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, shuttingDown: true }));
+          return;
+        }
+        res.writeHead(shutdownStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "ACTIVE_JOBS_IN_PROGRESS" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await Promise.all([
+      new Promise<void>((resolve) =>
+        daemonServer.listen(0, "127.0.0.1", () => resolve()),
+      ),
+      new Promise<void>((resolve) =>
+        healthServer.listen(0, "127.0.0.1", () => resolve()),
+      ),
+    ]);
+    cleanups.push(
+      () => new Promise<void>((resolve) => daemonServer.close(() => resolve())),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const daemonAddr = daemonServer.address();
+    const healthAddr = healthServer.address();
+    assert.ok(daemonAddr && typeof daemonAddr !== "string");
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+    const daemonUrl = `http://127.0.0.1:${daemonAddr.port}`;
+
+    // Build local git repo + bare origin
+    const originDir = path.join(tmpDir, "origin.git");
+    const workDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(originDir, { recursive: true });
+    runGit(originDir, ["init", "--bare", "-b", "main"]);
+    runGit(tmpDir, ["clone", originDir, workDir]);
+
+    fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "apps", "web", "dist"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "apps", "serial-daemon", "src"), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(workDir, "apps", "hub", "src", "db", "migrations"), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(workDir, ".gitignore"), "dist/\ndata/\n.env\n");
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v1-spa\n");
+    fs.writeFileSync(
+      path.join(workDir, "apps", "serial-daemon", "src", "marker.txt"),
+      "v1\n",
+    );
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v1"]);
+    runGit(workDir, ["push", "-u", "origin", "main"]);
+    const commitV1 = runGit(workDir, ["rev-parse", "HEAD"]);
+
+    // Existing built SPA dist at v1 + existing SQLite database
+    const webDistIndex = path.join(workDir, "apps", "web", "dist", "index.html");
+    fs.writeFileSync(webDistIndex, "<!doctype html><title>v1-spa</title>\n", "utf8");
+    const dataDir = path.join(workDir, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const dbPath = path.join(dataDir, "lapin-hub.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE sample (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO sample VALUES (1, 'ok');");
+    db.close();
+
+    // Push commit v2 touching web, serial-daemon, and SQLite migrations
+    const pusherDir = path.join(tmpDir, "pusher");
+    runGit(tmpDir, ["clone", originDir, pusherDir]);
+    fs.mkdirSync(
+      path.join(pusherDir, "apps", "hub", "src", "db", "migrations"),
+      { recursive: true },
+    );
+    fs.writeFileSync(
+      path.join(pusherDir, "apps", "web", "src", "version.txt"),
+      "v2-spa\n",
+    );
+    fs.writeFileSync(
+      path.join(pusherDir, "apps", "serial-daemon", "src", "marker.txt"),
+      "v2\n",
+    );
+    fs.writeFileSync(
+      path.join(
+        pusherDir,
+        "apps",
+        "hub",
+        "src",
+        "db",
+        "migrations",
+        "005_test.sql",
+      ),
+      "SELECT 1;\n",
+    );
+    runGit(pusherDir, ["add", "."]);
+    runGit(pusherDir, ["commit", "-m", "v2"]);
+    runGit(pusherDir, ["push", "origin", "main"]);
+    const commitV2 = runGit(pusherDir, ["rev-parse", "HEAD"]);
+
+    const envFile = path.join(workDir, ".env");
+    fs.writeFileSync(
+      envFile,
+      [
+        `LAPIN_HUB_PORT=${healthAddr.port}`,
+        `LAPIN_DB_PATH=./data/lapin-hub.db`,
+        `LAPIN_SERIAL_DAEMON_URL=${daemonUrl}`,
+        `LAPIN_SERIAL_IPC_TOKEN=${ipcToken}`,
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const runDeploy = (extraArgs: string[]) =>
+      runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [
+          scriptPath,
+          "--skip-npm-ci",
+          "--repo-dir",
+          workDir,
+          "--env-file",
+          envFile,
+          ...extraArgs,
+        ],
+        {
+          ...process.env,
+          LAPIN_SERIAL_IPC_PATH: "",
+          LAPIN_SERIAL_DAEMON_URL: "",
+          LAPIN_SERIAL_IPC_TOKEN: "",
+        },
+      );
+
+    // 1. Mid-deploy 409 on POST /v1/shutdown -> MUST abort WITHOUT modifying apps/web/dist or restarting hub
+    daemonHasActiveJobs = false;
+    shutdownStatus = 409;
+    let res = await runDeploy([]);
+    assert.notEqual(
+      res.status,
+      0,
+      "Deploy must abort when /v1/shutdown returns 409",
+    );
+    assert.equal(
+      fs.readFileSync(webDistIndex, "utf8"),
+      "<!doctype html><title>v1-spa</title>\n",
+      "apps/web/dist must remain on v1-spa (zero skew) when /v1/shutdown fails",
+    );
+    assert.equal(
+      fs
+        .readdirSync(path.join(workDir, "apps", "web"))
+        .filter((name) => name.startsWith(".dist-staging.")).length,
+      0,
+      "Staged web temp directory must be cleaned up on failure",
+    );
+    assert.equal(
+      fs.readFileSync(systemctlLogFile, "utf8").trim(),
+      "",
+      "Neither hub nor serial-daemon may restart when /v1/shutdown returns 409",
+    );
+    // .deploy-last-good recorded v1 before pull, and SQLite backup was created for new migration
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-last-good"), "utf8").trim(),
+      commitV1,
+    );
+    const migrationBackups = fs
+      .readdirSync(dataDir)
+      .filter((name) => name.startsWith("lapin-hub.db.bak-"));
+    assert.equal(
+      migrationBackups.length,
+      1,
+      "Expected consistent SQLite backup before migration",
+    );
+    const bakDb = new DatabaseSync(path.join(dataDir, migrationBackups[0]!), {
+      readOnly: true,
+    });
+    const row = bakDb.prepare("SELECT label FROM sample WHERE id = 1").get() as
+      | { label: string }
+      | undefined;
+    bakDb.close();
+    assert.equal(row?.label, "ok");
+
+    // 2. Retry deploy once daemon approves graceful shutdown (200) -> promotes v2 atomically
+    shutdownStatus = 200;
+    res = await runDeploy(["--restart-serial-daemon"]);
+    assert.equal(res.status, 0, `Deploy retry failed: ${res.stderr}`);
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV2);
+    assert.equal(
+      fs.readFileSync(webDistIndex, "utf8"),
+      "<!doctype html><title>v2-spa</title>\n",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-last-good"), "utf8").trim(),
+      commitV1,
+      "No-op re-deploy must preserve previous last-good commit v1",
+    );
+    let sysLog = fs.readFileSync(systemctlLogFile, "utf8");
+    assert.match(sysLog, /start lapin-serial-daemon\.service/);
+    assert.match(sysLog, /restart lapin-hub\.service/);
+
+    // 3. Active USB print in progress: --rollback --restart-serial-daemon MUST fail-closed
+    daemonHasActiveJobs = true;
+    shutdownStatus = 409;
+    shutdownCalls = 0;
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(systemctlStateFile, "ActiveState=active\nMainPID=4242\n", "utf8");
+
+    res = await runDeploy(["--rollback", "--restart-serial-daemon"]);
+    assert.notEqual(
+      res.status,
+      0,
+      "--rollback --restart-serial-daemon must abort when USB print is active",
+    );
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV2);
+    assert.equal(shutdownCalls, 0);
+
+    // 4. Default --rollback while USB print is active: rolls back hub + web to v1 WITHOUT touching serial-daemon
+    res = await runDeploy(["--rollback"]);
+    assert.equal(res.status, 0, `Safe rollback failed: ${res.stderr}`);
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV1);
+    assert.equal(
+      fs.readFileSync(webDistIndex, "utf8"),
+      "<!doctype html><title>v1-spa</title>\n",
+    );
+    assert.equal(
+      shutdownCalls,
+      0,
+      "Default --rollback must never call /v1/shutdown while USB print is active",
+    );
+    sysLog = fs.readFileSync(systemctlLogFile, "utf8");
+    assert.match(sysLog, /restart lapin-hub\.service/);
+    assert.doesNotMatch(
+      sysLog,
+      /lapin-serial-daemon\.service/,
+      "Default --rollback must never start/stop/restart lapin-serial-daemon.service",
+    );
+  });
+
+  it("validates scripts/pi-preflight.sh syntax, permissions, writable data/, groups, IPC, /api/health, and ss -tlnp eth0 exposure", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "pi-preflight.sh");
+    const scriptContent = readRepoFile("scripts/pi-preflight.sh");
+    assert.match(scriptContent, /^#!\/usr\/bin\/env bash$/m);
+    assert.match(scriptContent, /^set -euo pipefail$/m);
+    const nonCommentLines = scriptContent
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    assert.doesNotMatch(nonCommentLines, /^\s*(source|\.)\s+/m);
+    assert.doesNotMatch(nonCommentLines, /\beval\b/);
+
+    const syntaxCheck = spawnSync(bashExe, ["-n", scriptPath], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      syntaxCheck.status,
+      0,
+      `bash -n pi-preflight.sh failed: ${syntaxCheck.stderr}`,
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-preflight-test-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const repoDir = path.join(tmpDir, "repo");
+    const dataDir = path.join(repoDir, "data");
+    const gcodeDir = path.join(dataDir, "gcodes");
+    fs.mkdirSync(gcodeDir, { recursive: true });
+
+    const ipcToken = "preflight-ipc-secret-token-7890";
+    let hubHealthStatus = 200;
+
+    const daemonServer = http.createServer((req, res) => {
+      if (
+        req.url === "/v1/status" &&
+        req.headers["x-lapin-ipc-token"] === ipcToken
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            hasActiveJobs: false,
+            activeJobCount: 0,
+            printers: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(401).end();
+    });
+
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(hubHealthStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: hubHealthStatus === 200 ? "ok" : "err" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await Promise.all([
+      new Promise<void>((resolve) =>
+        daemonServer.listen(0, "127.0.0.1", () => resolve()),
+      ),
+      new Promise<void>((resolve) =>
+        healthServer.listen(0, "127.0.0.1", () => resolve()),
+      ),
+    ]);
+    cleanups.push(
+      () => new Promise<void>((resolve) => daemonServer.close(() => resolve())),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const daemonAddr = daemonServer.address();
+    const healthAddr = healthServer.address();
+    assert.ok(daemonAddr && typeof daemonAddr !== "string");
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+
+    const envFile = path.join(repoDir, ".env");
+    fs.writeFileSync(
+      envFile,
+      [
+        "LAPIN_HUB_HOST=127.0.0.1",
+        `LAPIN_HUB_PORT=${healthAddr.port}`,
+        "LAPIN_DB_PATH=./data/lapin-hub.db",
+        "LAPIN_GCODE_DIR=./data/gcodes",
+        "LAPIN_COOKIE_SECURE=true",
+        `LAPIN_SERIAL_DAEMON_URL=http://127.0.0.1:${daemonAddr.port}`,
+        `LAPIN_SERIAL_IPC_TOKEN=${ipcToken}`,
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const ssOutputFile = path.join(tmpDir, "ss.out");
+    const fakeBinDir = path.join(tmpDir, "fake-bin");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+
+    writeExecutableScript(
+      path.join(fakeBinDir, "stat"),
+      `#!/usr/bin/env bash
+printf '%s\\n' "\${FAKE_STAT_PERMS:-600}"
+`,
+    );
+    writeExecutableScript(
+      path.join(fakeBinDir, "id"),
+      `#!/usr/bin/env bash
+case "\${1:-}" in
+  -u) echo "1000" ;;
+  -un) echo "histuan" ;;
+  -nG) echo "\${FAKE_ID_GROUPS:-histuan dialout video}" ;;
+  *) echo "uid=1000(histuan)" ;;
+esac
+`,
+    );
+    writeExecutableScript(
+      path.join(fakeBinDir, "systemctl"),
+      `#!/usr/bin/env bash
+svc=""
+for arg in "$@"; do
+  if [[ "$arg" != -* ]]; then
+    svc="$arg"
+  fi
+done
+if [[ "$svc" == "lapin-hub.service" && "\${FAKE_HUB_ACTIVE:-1}" != "1" ]]; then
+  exit 3
+fi
+if [[ "$svc" == "lapin-serial-daemon.service" && "\${FAKE_SERIAL_ACTIVE:-1}" != "1" ]]; then
+  exit 3
+fi
+exit 0
+`,
+    );
+    writeExecutableScript(
+      path.join(fakeBinDir, "ss"),
+      `#!/usr/bin/env bash
+cat "${ssOutputFile.replace(/\\/g, "/")}"
+`,
+    );
+
+    const loopbackSs = [
+      "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process",
+      `LISTEN 0      511    127.0.0.1:${healthAddr.port} 0.0.0.0:* users:(("node",pid=100,fd=20))`,
+      `LISTEN 0      5      127.0.0.1:8081 0.0.0.0:* users:(("ustreamer",pid=101,fd=4))`,
+    ].join("\n") + "\n";
+
+    const runPreflight = (
+      ssContent: string,
+      overrides: Record<string, string> = {},
+      extraArgs: string[] = [],
+    ) => {
+      fs.writeFileSync(ssOutputFile, ssContent, "utf8");
+      return runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [scriptPath, "--repo-dir", repoDir, "--env-file", envFile, ...extraArgs],
+        {
+          ...process.env,
+          LAPIN_HUB_HOST: "",
+          LAPIN_HUB_PORT: "",
+          LAPIN_SERIAL_IPC_PATH: "",
+          LAPIN_SERIAL_DAEMON_URL: "",
+          LAPIN_SERIAL_IPC_TOKEN: "",
+          FAKE_STAT_PERMS: "600",
+          FAKE_ID_GROUPS: "histuan dialout video",
+          FAKE_HUB_ACTIVE: "1",
+          FAKE_SERIAL_ACTIVE: "1",
+          ...overrides,
+        },
+      );
+    };
+
+    // 1. Happy path -> exit 0
+    let res = await runPreflight(loopbackSs);
+    assert.equal(res.status, 0, `Preflight happy path failed:\n${res.stdout}\n${res.stderr}`);
+    assert.match(res.stdout, /0 failed/);
+
+    // 2. Permissive .env (644) -> exit 1
+    res = await runPreflight(loopbackSs, { FAKE_STAT_PERMS: "644" });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /expected 600/);
+
+    // 3. Hub exposed on 0.0.0.0 (eth0 leak) -> exit 1
+    const exposedHubSs = [
+      "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process",
+      `LISTEN 0      511    0.0.0.0:${healthAddr.port} 0.0.0.0:* users:(("node",pid=100,fd=20))`,
+    ].join("\n") + "\n";
+    res = await runPreflight(exposedHubSs);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /exposed on non-loopback/);
+
+    // 4. --allow-exposed-port downgrades Hub port to WARN, but uStreamer exposed on 0.0.0.0:8081 STILL fails
+    res = await runPreflight(exposedHubSs, {}, ["--allow-exposed-port"]);
+    assert.equal(res.status, 0, `Expected --allow-exposed-port pass: ${res.stderr}`);
+    assert.match(res.stdout, /WARN:/);
+
+    const exposedUstreamerSs = [
+      "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process",
+      `LISTEN 0      511    127.0.0.1:${healthAddr.port} 0.0.0.0:* users:(("node",pid=100,fd=20))`,
+      `LISTEN 0      5      0.0.0.0:8081 0.0.0.0:* users:(("ustreamer",pid=101,fd=4))`,
+    ].join("\n") + "\n";
+    res = await runPreflight(exposedUstreamerSs, {}, ["--allow-exposed-port"]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Internal webcam\/IPC service exposed/);
+
+    // 5. Missing dialout or video group -> exit 1
+    res = await runPreflight(loopbackSs, { FAKE_ID_GROUPS: "histuan video" });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /missing dialout group/);
+
+    res = await runPreflight(loopbackSs, { FAKE_ID_GROUPS: "histuan dialout" });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /missing video group/);
+
+    // 6. Inactive systemd service or unhealthy /api/health -> exit 1
+    res = await runPreflight(loopbackSs, { FAKE_HUB_ACTIVE: "0" });
+    assert.notEqual(res.status, 0);
+
+    hubHealthStatus = 500;
+    res = await runPreflight(loopbackSs);
+    assert.notEqual(res.status, 0);
+    hubHealthStatus = 200;
+
+    // 7. Missing data/gcodes directory -> exit 1
+    fs.rmSync(gcodeDir, { recursive: true, force: true });
+    res = await runPreflight(loopbackSs);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /G-code storage directory missing/);
+
+    // 8. Safe .env parser never executes command substitution
+    const pwnMarker = path.join(tmpDir, "preflight-pwned.txt");
+    const hostileEnv = path.join(tmpDir, "hostile.env");
+    fs.writeFileSync(
+      hostileEnv,
+      `LAPIN_HUB_PORT=$(touch "${pwnMarker}")\n`,
+      "utf8",
+    );
+    await runBashWithBinDir(
+      bashExe,
+      fakeBinDir,
+      [scriptPath, "--repo-dir", repoDir, "--env-file", hostileEnv],
+      {
+        ...process.env,
+        FAKE_STAT_PERMS: "600",
+      },
+    );
+    assert.equal(fs.existsSync(pwnMarker), false);
   });
 
   it("verifies scripts/deploy-pi.sh --check-daemon-only against a real lapin-serial-daemon across idle, active USB print, wrong token, and post-completion", async () => {

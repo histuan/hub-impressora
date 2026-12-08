@@ -16,12 +16,15 @@ A separação em dois serviços (`lapin-hub.service` e `lapin-serial-daemon.serv
 ```bash
 cd /opt/lapin-print-hub
 ./scripts/deploy-pi.sh
+./scripts/pi-preflight.sh
 ```
 
-- Por padrão, o script atualiza o repositório, compila e reinicia **somente** `lapin-hub.service`.
+- Por padrão, o script salva o commit anterior em `.deploy-last-good` antes do `git pull --ff-only`, compila os workspaces com `apps/web` em diretório temporário (troca atômica de `apps/web/dist` somente após todas as checagens fail-closed passarem, evitando skew caso `/v1/shutdown` retorne `409`), cria backup consistente do SQLite se houver nova migração em `apps/hub/src/db/migrations/` e reinicia **somente** `lapin-hub.service`.
+- Se `lapin-serial-daemon.service` estiver comprovadamente parado (`MainPID=0` e `ActiveState` igual a `inactive` ou `failed`), o deploy prossegue sem exigir `ipc.sock` ativo e mantém o daemon parado (a menos que `--restart-serial-daemon` seja informado).
 - Para reiniciar também `lapin-serial-daemon.service` (quando nenhuma impressão USB estiver ativa), use `./scripts/deploy-pi.sh --restart-serial-daemon`.
+- Para reverter rapidamente `lapin-hub.service` ao commit anterior registrado em `.deploy-last-good` sem interromper impressões USB ativas no `lapin-serial-daemon.service`, use `./scripts/deploy-pi.sh --rollback`.
 - Para apenas validar se o daemon serial está seguro para reinício: `./scripts/deploy-pi.sh --check-daemon-only`.
-- Units `systemd` prontas para produção ficam em `deploy/systemd/` e o roteiro completo do dia de laboratório está em [`docs/ops/lab-bench-checklist.md`](./lab-bench-checklist.md).
+- Units `systemd` e `tmpfiles.d` prontas para produção ficam em `deploy/systemd/` e o roteiro completo do dia de laboratório está em [`docs/ops/lab-bench-checklist.md`](./lab-bench-checklist.md).
 
 ## Fluxo manual de referência
 

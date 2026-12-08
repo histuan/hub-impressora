@@ -26,22 +26,28 @@ Roteiro único para levar o LAPIN Print Hub ao ar na sessão de laboratório na 
    chmod 600 .env
    ```
 5. Editar `/opt/lapin-print-hub/.env` antes do primeiro boot:
-   - `LAPIN_SEED_MOCK_PRINTERS=false`
+   - `LAPIN_HUB_HOST=127.0.0.1` (mantém a porta `3000` isolada da LAN `eth0` da UNIFOR; não usar `0.0.0.0` sem firewall)
+   - `LAPIN_SEED_MOCK_PRINTERS=false` (já é o padrão da unit `lapin-hub.service` e de `NODE_ENV=production`)
    - `LAPIN_ADMIN_PASSWORD=<senha_forte>` (remover do `.env` após o primeiro boot)
    - `LAPIN_SERIAL_IPC_PATH=/run/lapin-serial-daemon/ipc.sock`
-   - `LAPIN_COOKIE_SECURE=false` inicialmente em HTTP local (trocar para `true` antes de ativar HTTPS/Funnel)
-6. Compilar e instalar as units hardened:
+   - `LAPIN_COOKIE_SECURE=false` somente durante o teste inicial em `http://127.0.0.1:3000` (trocar para `true` ao ativar `tailscale serve --bg 3000` ou `tailscale funnel --bg 3000`)
+6. Compilar, registrar o `tmpfiles.d` (obrigatório para garantir `/opt/lapin-print-hub/data`, `/opt/lapin-print-hub/data/gcodes` e `/run/lapin-serial-daemon` antes do `ProtectSystem=strict` em todo boot) e instalar as units hardened:
    ```bash
-   mkdir -p /opt/lapin-print-hub/data/gcodes
    npm ci
    npm run build
+   sudo cp deploy/systemd/lapin-print-hub.tmpfiles.conf /etc/tmpfiles.d/lapin-print-hub.conf
+   sudo systemd-tmpfiles --create /etc/tmpfiles.d/lapin-print-hub.conf
    sudo cp deploy/systemd/lapin-hub.service /etc/systemd/system/
    sudo cp deploy/systemd/lapin-serial-daemon.service /etc/systemd/system/
    sudo cp deploy/systemd/lapin-ustreamer@.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now lapin-serial-daemon.service lapin-hub.service
    ```
-7. Conferir persistência SQLite WAL: criar um usuário ou impressora de teste, rodar `sudo systemctl restart lapin-hub.service` e confirmar que os dados continuam intactos e `curl -fsS http://127.0.0.1:3000/api/health` responde `200`.
+7. Rodar o pré-voo objetivo no Pi e conferir persistência SQLite WAL:
+   ```bash
+   ./scripts/pi-preflight.sh
+   ```
+   Confirmar que todos os checks passam (escrita real em `data/` e `data/gcodes/`, permissões `600` do `.env`, grupos `dialout`/`video`, socket IPC `600`, `/api/health` HTTP `200` e porta `3000` restrita a `127.0.0.1`). Em seguida, criar um usuário ou impressora de teste, rodar `sudo systemctl restart lapin-hub.service` e confirmar que os dados continuam intactos.
 
 ## 2. Hotspot Wi-Fi isolado (`wlan0`) e Tailscale (`eth0`)
 
@@ -55,12 +61,27 @@ Roteiro único para levar o LAPIN Print Hub ao ar na sessão de laboratório na 
    sudo nmcli connection up lapin-printers
    ```
 2. Confirmar que `wlan0` recebeu `192.168.50.1/24` e que `eth0` manteve conectividade com a tomada do LAPIN (`ip -4 addr`).
-3. Instalar o Tailscale e validar acesso externo (celular no 4G/5G fora da UNIFOR):
+3. Instalar o Tailscale, manter o Hub isolado da `eth0` (`LAPIN_HUB_HOST=127.0.0.1`) e publicar o acesso privado HTTPS na tailnet (validando em um celular no 4G/5G fora da UNIFOR):
    ```bash
    curl -fsSL https://tailscale.com/install.sh | sh
    sudo tailscale up
    tailscale status
    ```
+   - **Caminho recomendado (sem abrir porta `3000` na `eth0`):** definir `LAPIN_COOKIE_SECURE=true` em `/opt/lapin-print-hub/.env`, reiniciar `sudo systemctl restart lapin-hub.service` e publicar via Tailscale Serve privado:
+     ```bash
+     sudo tailscale serve --bg 3000
+     tailscale serve status
+     ```
+     O Hub fica acessível somente para a tailnet em `https://relay-impressora.<sua-tailnet>.ts.net`, enquanto o processo Node escuta exclusivamente em `127.0.0.1:3000`.
+   - **Alternativa (somente se precisar acesso direto sem Tailscale Serve):** manter firewall explícito bloqueando a porta `3000` na `eth0`:
+     ```bash
+     sudo apt install -y ufw
+     sudo ufw default deny incoming
+     sudo ufw default allow outgoing
+     sudo ufw allow ssh
+     sudo ufw allow in on tailscale0 to any port 3000 proto tcp
+     sudo ufw enable
+     ```
 
 ## 3. Creality K1 Max (firmware `1.3.3.5` + Moonraker)
 
@@ -110,10 +131,12 @@ Roteiro único para levar o LAPIN Print Hub ao ar na sessão de laboratório na 
 4. Auditoria de portas e exposição obrigatória:
    ```bash
    sudo ss -tlnp
+   ./scripts/pi-preflight.sh
    ```
-   Confirmar que `ustreamer` escuta apenas em `127.0.0.1:8081` (zero `0.0.0.0`) e que nenhum socket IPC interno está exposto em interfaces externas.
+   Confirmar que tanto `lapin-hub` (`127.0.0.1:3000`) quanto `ustreamer` (`127.0.0.1:8081`) escutam apenas em `127.0.0.1` (zero `0.0.0.0` ou `[::]` expostos na `eth0`) e que nenhum socket IPC interno está exposto em interfaces externas.
 5. Verificação de segurança antes de habilitar Tailscale Funnel (se for usar acesso público HTTPS):
-   - Definir `LAPIN_COOKIE_SECURE=true` no `/opt/lapin-print-hub/.env` e reiniciar `lapin-hub.service`.
+   - Confirmar `LAPIN_HUB_HOST=127.0.0.1` e `LAPIN_COOKIE_SECURE=true` no `/opt/lapin-print-hub/.env` e reiniciar `lapin-hub.service`.
+   - Confirmar que `./scripts/pi-preflight.sh` termina com `0 failed`.
    - Confirmar que `GET /api/printers`, `GET /api/jobs`, `GET /api/printers/<id>/camera/snapshot` e `/api/ws` retornam `401` sem sessão.
-   - Confirmar que `scripts/deploy-pi.sh --check-daemon-only` retorna `0` com as impressoras ociosas.
+   - Confirmar que `./scripts/deploy-pi.sh --check-daemon-only` retorna `0` com as impressoras ociosas.
    - Ativar `sudo tailscale funnel --bg 3000`, abrir no navegador externo e conferir zero erros no console e zero violações de CSP.

@@ -2,7 +2,9 @@
 # Safe, idempotent Raspberry Pi 4 deploy script for LAPIN Print Hub.
 # Default behavior updates and restarts ONLY lapin-hub.service so active USB prints continue.
 # Any requested or detected lapin-serial-daemon.service restart is strictly fail-closed:
-# the script aborts unless GET /v1/status returns HTTP 200 with ok=true and hasActiveJobs=false.
+# unless systemd confirms the daemon is stopped (MainPID=0 and ActiveState=inactive|failed),
+# the script aborts unless GET /v1/status returns HTTP 200 with ok=true and hasActiveJobs=false,
+# and shuts down atomically via POST /v1/shutdown.
 
 set -euo pipefail
 
@@ -11,22 +13,28 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE=""
 RESTART_SERIAL_DAEMON=0
 CHECK_DAEMON_ONLY=0
+ROLLBACK=0
 SKIP_GIT=0
 SKIP_NPM_CI=0
 SERIAL_DAEMON_CHANGED=0
 HUB_SERVICE="lapin-hub.service"
 SERIAL_SERVICE="lapin-serial-daemon.service"
 DEFAULT_IPC_PATH="/run/lapin-serial-daemon/ipc.sock"
+WEB_STAGING_DIR=""
+WEB_BACKUP_DIR=""
+WEB_DIST_DIR=""
 
 usage() {
   cat <<'EOF'
 Usage: scripts/deploy-pi.sh [options]
 
 Options:
-  --restart-serial-daemon   Also restart lapin-serial-daemon.service (fail-closed check required)
-  --check-daemon-only       Only query lapin-serial-daemon /v1/status and exit 0 if safe to restart
+  --restart-serial-daemon   Also start/restart lapin-serial-daemon.service (fail-closed check required)
+  --check-daemon-only       Only check whether lapin-serial-daemon is safe to restart and exit 0/1
+  --rollback                Roll back to the commit recorded in .deploy-last-good without touching
+                            lapin-serial-daemon.service while USB prints may be active
   --skip-git                Skip git clean check and git pull --ff-only
-  --skip-npm-ci             Skip npm ci (still runs npm run build)
+  --skip-npm-ci             Skip npm ci (still compiles workspaces and stages web build)
   --repo-dir <path>         Repository directory (default: parent of scripts/)
   --env-file <path>         Path to .env file (default: <repo-dir>/.env)
   -h, --help                Show this help message
@@ -48,6 +56,17 @@ require_cmd() {
   fi
 }
 
+cleanup_temp_dirs() {
+  if [[ -n "$WEB_STAGING_DIR" && -d "$WEB_STAGING_DIR" ]]; then
+    rm -rf "$WEB_STAGING_DIR"
+  fi
+  if [[ -n "$WEB_BACKUP_DIR" && -d "$WEB_BACKUP_DIR" && -n "$WEB_DIST_DIR" && -d "$WEB_DIST_DIR" ]]; then
+    rm -rf "$WEB_BACKUP_DIR"
+  fi
+}
+
+trap cleanup_temp_dirs EXIT
+
 # Read only allowlisted keys from .env without executing shell code (no source/eval).
 load_safe_env_defaults() {
   local file="$1"
@@ -60,7 +79,7 @@ load_safe_env_defaults() {
     line="${line%$'\r'}"
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
     [[ "$line" =~ ^[[:space:]]*$ ]] && continue
-    if [[ "$line" =~ ^[[:space:]]*(LAPIN_SERIAL_IPC_PATH|LAPIN_SERIAL_DAEMON_URL|LAPIN_SERIAL_IPC_TOKEN|LAPIN_HUB_PORT)=(.*)$ ]]; then
+    if [[ "$line" =~ ^[[:space:]]*(LAPIN_SERIAL_IPC_PATH|LAPIN_SERIAL_DAEMON_URL|LAPIN_SERIAL_IPC_TOKEN|LAPIN_HUB_HOST|LAPIN_HUB_PORT|LAPIN_DB_PATH)=(.*)$ ]]; then
       key="${BASH_REMATCH[1]}"
       val="${BASH_REMATCH[2]}"
       # Trim surrounding whitespace and matching single/double quotes.
@@ -69,7 +88,7 @@ load_safe_env_defaults() {
       if [[ ( "$val" == \"*\" && "$val" == *\" ) || ( "$val" == \'*\' && "$val" == *\' ) ]]; then
         val="${val:1:${#val}-2}"
       fi
-      if [[ -z "${!key+x}" || -z "${!key}" ]]; then
+      if [[ -z "${!key:-}" ]]; then
         printf -v "$key" '%s' "$val"
       fi
     fi
@@ -83,6 +102,43 @@ validate_loopback_url() {
     return 1
   fi
   return 0
+}
+
+# Returns 0 ONLY when systemd proves lapin-serial-daemon.service is completely stopped
+# (MainPID=0 and ActiveState is inactive or failed) and no explicit loopback URL was provided.
+# Any ambiguity returns 1 so callers stay fail-closed and require live IPC confirmation.
+is_serial_daemon_stopped() {
+  if [[ -n "${LAPIN_SERIAL_DAEMON_URL:-}" ]]; then
+    return 1
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 1
+  fi
+
+  local props=""
+  if ! props="$(systemctl show -p ActiveState -p MainPID "$SERIAL_SERVICE" 2>/dev/null)"; then
+    return 1
+  fi
+
+  local active_state=""
+  local main_pid=""
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ActiveState=*)
+        active_state="${line#ActiveState=}"
+        ;;
+      MainPID=*)
+        main_pid="${line#MainPID=}"
+        ;;
+    esac
+  done <<< "$props"
+
+  if [[ "$main_pid" == "0" && ( "$active_state" == "inactive" || "$active_state" == "failed" ) ]]; then
+    return 0
+  fi
+  return 1
 }
 
 # Fail-closed check against lapin-serial-daemon GET /v1/status.
@@ -191,6 +247,14 @@ check_serial_daemon_safe_to_restart() {
   return 0
 }
 
+ensure_serial_daemon_safe_to_restart() {
+  if is_serial_daemon_stopped; then
+    log "${SERIAL_SERVICE} is stopped (MainPID=0); skipping live IPC probe."
+    return 0
+  fi
+  check_serial_daemon_safe_to_restart
+}
+
 # Atomically requests graceful shutdown via POST /v1/shutdown (eliminates TOCTOU vs SIGKILL).
 # Fails closed unless HTTP 200 JSON returns ok === true and shuttingDown === true.
 request_serial_daemon_graceful_shutdown() {
@@ -274,8 +338,7 @@ request_serial_daemon_graceful_shutdown() {
   fi
 
   # Wait cleanly for the daemon service to finish exiting before starting the updated build.
-  local attempt
-  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if ! systemctl is-active --quiet "$SERIAL_SERVICE"; then
       log "${SERIAL_SERVICE} exited cleanly after atomic /v1/shutdown."
       return 0
@@ -301,11 +364,143 @@ check_env_permissions() {
   fi
 }
 
+record_last_good_commit() {
+  local commit="$1"
+  local last_good_file="${REPO_DIR}/.deploy-last-good"
+  if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+    err "Refusing to record invalid commit hash in .deploy-last-good"
+    return 1
+  fi
+  printf '%s\n' "$commit" > "${last_good_file}.tmp"
+  mv "${last_good_file}.tmp" "$last_good_file"
+  log "Recorded rollback target ${commit} in .deploy-last-good"
+}
+
+read_last_good_commit() {
+  local last_good_file="${REPO_DIR}/.deploy-last-good"
+  if [[ ! -f "$last_good_file" ]]; then
+    err "Rollback file not found: ${last_good_file}"
+    return 1
+  fi
+  local raw=""
+  IFS= read -r raw < "$last_good_file" || true
+  raw="${raw%$'\r'}"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ ! "$raw" =~ ^[0-9a-f]{40}$ ]]; then
+    err "Invalid commit hash in ${last_good_file}"
+    return 1
+  fi
+  if ! git cat-file -e "${raw}^{commit}" 2>/dev/null; then
+    err "Rollback commit ${raw} does not exist in local git history"
+    return 1
+  fi
+  printf '%s\n' "$raw"
+}
+
+backup_sqlite_before_migration() {
+  local raw_db_path="${LAPIN_DB_PATH:-./data/lapin-hub.db}"
+  local db_path="$raw_db_path"
+  if [[ "$db_path" != /* ]]; then
+    db_path="${REPO_DIR}/${db_path#./}"
+  fi
+  if [[ ! -f "$db_path" ]]; then
+    return 0
+  fi
+  require_cmd node
+  local timestamp backup_path
+  timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  backup_path="${db_path}.bak-${timestamp}"
+  log "Detected SQLite migration changes; creating consistent backup at ${backup_path}..."
+  LAPIN_BACKUP_SRC="$db_path" LAPIN_BACKUP_DST="$backup_path" node -e '
+    const { DatabaseSync } = require("node:sqlite");
+    const src = process.env.LAPIN_BACKUP_SRC;
+    const dst = process.env.LAPIN_BACKUP_DST;
+    const db = new DatabaseSync(src);
+    try {
+      db.exec("VACUUM INTO " + "\x27" + dst.replace(/\x27/g, "\x27\x27") + "\x27");
+    } finally {
+      db.close();
+    }
+  '
+  chmod 600 "$backup_path" 2>/dev/null || true
+  log "SQLite backup created: ${backup_path}"
+}
+
+# Build TypeScript workspaces and stage @lapin/web into a sibling temporary directory
+# so apps/web/dist stays untouched until all fail-closed checks pass.
+build_workspaces_with_staged_web() {
+  local web_dir="${REPO_DIR}/apps/web"
+  WEB_DIST_DIR="${web_dir}/dist"
+  mkdir -p "$web_dir"
+
+  log "Compiling TypeScript workspaces..."
+  npm exec --no -- tsc -b
+
+  WEB_STAGING_DIR="$(mktemp -d "${web_dir}/.dist-staging.XXXXXX")"
+  local web_staging_rel
+  web_staging_rel="$(basename "$WEB_STAGING_DIR")"
+
+  log "Building @lapin/web into staging directory ${web_staging_rel}..."
+  npm run build --workspace @lapin/web -- --outDir "$web_staging_rel" --emptyOutDir
+
+  if [[ ! -f "${WEB_STAGING_DIR}/index.html" ]]; then
+    err "Staged web build missing index.html at ${WEB_STAGING_DIR}; keeping existing ${WEB_DIST_DIR} untouched"
+    return 1
+  fi
+}
+
+# Atomically swaps the staged web build into apps/web/dist on the same filesystem.
+promote_staged_web_dist() {
+  local web_dir="${REPO_DIR}/apps/web"
+  WEB_DIST_DIR="${web_dir}/dist"
+  if [[ -z "$WEB_STAGING_DIR" || ! -f "${WEB_STAGING_DIR}/index.html" ]]; then
+    err "No valid staged web build available to promote"
+    return 1
+  fi
+
+  WEB_BACKUP_DIR="${web_dir}/.dist-prev.$$"
+  rm -rf "$WEB_BACKUP_DIR"
+
+  if [[ -e "$WEB_DIST_DIR" || -L "$WEB_DIST_DIR" ]]; then
+    mv "$WEB_DIST_DIR" "$WEB_BACKUP_DIR"
+  fi
+
+  if ! mv "$WEB_STAGING_DIR" "$WEB_DIST_DIR"; then
+    if [[ -e "$WEB_BACKUP_DIR" || -L "$WEB_BACKUP_DIR" ]]; then
+      mv "$WEB_BACKUP_DIR" "$WEB_DIST_DIR" || true
+      WEB_BACKUP_DIR=""
+    fi
+    err "Failed to swap staged web build into ${WEB_DIST_DIR}"
+    return 1
+  fi
+
+  WEB_STAGING_DIR=""
+  log "Atomically promoted staged web build to ${WEB_DIST_DIR}"
+}
+
+resolve_health_host() {
+  local host="${LAPIN_HUB_HOST:-127.0.0.1}"
+  case "$host" in
+    ""|"0.0.0.0"|"::"|"[::]"|"localhost"|"127.0.0.1"|"::1"|"[::1]")
+      printf '127.0.0.1\n'
+      ;;
+    *)
+      if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s\n' "$host"
+      else
+        printf '127.0.0.1\n'
+      fi
+      ;;
+  esac
+}
+
 wait_for_hub_health() {
   local port="${LAPIN_HUB_PORT:-3000}"
-  local url="http://127.0.0.1:${port}/api/health"
-  local attempt
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  local host
+  host="$(resolve_health_host)"
+  local url="http://${host}:${port}/api/health"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     if curl --silent --fail --max-time 2 "$url" >/dev/null 2>&1; then
       log "Health check passed: ${url}"
       return 0
@@ -314,6 +509,36 @@ wait_for_hub_health() {
   done
   err "lapin-hub did not pass health check at ${url} within 10s"
   return 1
+}
+
+reconcile_serial_daemon_after_build() {
+  if [[ "$ROLLBACK" -eq 1 && "$RESTART_SERIAL_DAEMON" -eq 0 ]]; then
+    if [[ "$SERIAL_DAEMON_CHANGED" -eq 1 ]]; then
+      log "WARNING: Rollback differs in serial-daemon/shared files, but keeping ${SERIAL_SERVICE} untouched to protect active USB prints. Run --restart-serial-daemon --skip-git --skip-npm-ci after USB jobs finish if needed."
+    else
+      log "Keeping ${SERIAL_SERVICE} untouched during rollback."
+    fi
+    return 0
+  fi
+
+  if [[ "$RESTART_SERIAL_DAEMON" -eq 1 || "$SERIAL_DAEMON_CHANGED" -eq 1 ]]; then
+    if is_serial_daemon_stopped; then
+      if [[ "$RESTART_SERIAL_DAEMON" -eq 1 ]]; then
+        log "${SERIAL_SERVICE} is stopped; starting it as requested..."
+        sudo systemctl start "$SERIAL_SERVICE"
+      else
+        log "${SERIAL_SERVICE} is stopped (MainPID=0); leaving it stopped (pass --restart-serial-daemon to start it)."
+      fi
+    else
+      # Atomically lock out new jobs and shut down cleanly via POST /v1/shutdown (no TOCTOU / no SIGKILL).
+      log "Requesting atomic graceful shutdown of ${SERIAL_SERVICE} via POST /v1/shutdown..."
+      request_serial_daemon_graceful_shutdown
+      log "Starting updated ${SERIAL_SERVICE}..."
+      sudo systemctl start "$SERIAL_SERVICE"
+    fi
+  else
+    log "Keeping ${SERIAL_SERVICE} untouched (active USB prints stay uninterrupted)"
+  fi
 }
 
 main() {
@@ -325,6 +550,10 @@ main() {
         ;;
       --check-daemon-only)
         CHECK_DAEMON_ONLY=1
+        shift
+        ;;
+      --rollback)
+        ROLLBACK=1
         shift
         ;;
       --skip-git)
@@ -363,6 +592,15 @@ main() {
     esac
   done
 
+  if [[ "$ROLLBACK" -eq 1 && "$CHECK_DAEMON_ONLY" -eq 1 ]]; then
+    err "--rollback cannot be combined with --check-daemon-only"
+    exit 2
+  fi
+  if [[ "$ROLLBACK" -eq 1 && "$SKIP_GIT" -eq 1 ]]; then
+    err "--rollback cannot be combined with --skip-git"
+    exit 2
+  fi
+
   if [[ -z "$ENV_FILE" ]]; then
     ENV_FILE="${REPO_DIR}/.env"
   fi
@@ -370,8 +608,10 @@ main() {
   load_safe_env_defaults "$ENV_FILE"
 
   if [[ "$CHECK_DAEMON_ONLY" -eq 1 ]]; then
-    check_serial_daemon_safe_to_restart
-    exit $?
+    if ensure_serial_daemon_safe_to_restart; then
+      exit 0
+    fi
+    exit 1
   fi
 
   if [[ ! -d "$REPO_DIR" ]]; then
@@ -379,45 +619,86 @@ main() {
     exit 1
   fi
 
-  cd "$REPO_DIR"
+  cd "$REPO_DIR" || exit 1
   check_env_permissions "$ENV_FILE"
 
   # Fail fast before modifying the repository if serial-daemon restart was explicitly requested.
   if [[ "$RESTART_SERIAL_DAEMON" -eq 1 ]]; then
     log "Pre-checking ${SERIAL_SERVICE} before deploy..."
-    check_serial_daemon_safe_to_restart
+    ensure_serial_daemon_safe_to_restart
   fi
 
-  if [[ "$SKIP_GIT" -eq 0 ]]; then
+  if [[ "$ROLLBACK" -eq 1 ]]; then
     require_cmd git
-    if [[ -n "$(git status --porcelain)" ]]; then
+    if [[ -n "$(git status --porcelain -- ':(exclude).deploy-last-good' ':(exclude).deploy-last-good.tmp')" ]]; then
+      err "Working tree has uncommitted changes; aborting rollback"
+      exit 1
+    fi
+
+    local current_head target_commit
+    current_head="$(git rev-parse HEAD)"
+    target_commit="$(read_last_good_commit)"
+
+    if [[ -n "$(git diff --name-only "$current_head" "$target_commit" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then
+      SERIAL_DAEMON_CHANGED=1
+    fi
+
+    log "Rolling back working tree from ${current_head} to ${target_commit} (detached HEAD)..."
+    git checkout --detach --quiet "$target_commit"
+  elif [[ "$SKIP_GIT" -eq 0 ]]; then
+    require_cmd git
+    if [[ -n "$(git status --porcelain -- ':(exclude).deploy-last-good' ':(exclude).deploy-last-good.tmp')" ]]; then
       err "Working tree has uncommitted changes; aborting deploy"
       exit 1
     fi
 
-    local prev_head new_head upstream_ref
+    local current_branch
+    current_branch="$(git rev-parse --abbrev-ref HEAD)"
+    if [[ "$current_branch" == "HEAD" ]]; then
+      err "Repository is in detached HEAD state (possibly after --rollback). Run 'git checkout main' before deploying again."
+      exit 1
+    fi
+
+    local prev_head new_head upstream_ref remote_head
+    local recorded_last_good=0
     prev_head="$(git rev-parse HEAD)"
 
     # Inspect incoming daemon/shared/lockfile changes BEFORE pulling or modifying node_modules.
     if upstream_ref="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
       log "Fetching latest commits from ${upstream_ref}..."
       git fetch --quiet
+      remote_head="$(git rev-parse "$upstream_ref")"
       if [[ -n "$(git diff --name-only "$prev_head" "$upstream_ref" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then
         SERIAL_DAEMON_CHANGED=1
         log "Incoming changes affect serial-daemon/shared/dependencies; checking ${SERIAL_SERVICE} safety before pull..."
-        check_serial_daemon_safe_to_restart
+        ensure_serial_daemon_safe_to_restart
       fi
+      if [[ "$prev_head" != "$remote_head" || ! -f "${REPO_DIR}/.deploy-last-good" ]]; then
+        record_last_good_commit "$prev_head"
+        recorded_last_good=1
+      fi
+    elif [[ ! -f "${REPO_DIR}/.deploy-last-good" ]]; then
+      record_last_good_commit "$prev_head"
+      recorded_last_good=1
     fi
 
     log "Pulling latest commits (fast-forward only)..."
     git pull --ff-only
     new_head="$(git rev-parse HEAD)"
 
-    if [[ "$prev_head" != "$new_head" && "$SERIAL_DAEMON_CHANGED" -eq 0 ]]; then
-      if [[ -n "$(git diff --name-only "$prev_head" "$new_head" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then
-        SERIAL_DAEMON_CHANGED=1
-        log "Detected changes under apps/serial-daemon/packages/shared; checking ${SERIAL_SERVICE} safety..."
-        check_serial_daemon_safe_to_restart
+    if [[ "$prev_head" != "$new_head" ]]; then
+      if [[ "$recorded_last_good" -eq 0 ]]; then
+        record_last_good_commit "$prev_head"
+      fi
+      if [[ "$SERIAL_DAEMON_CHANGED" -eq 0 ]]; then
+        if [[ -n "$(git diff --name-only "$prev_head" "$new_head" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then
+          SERIAL_DAEMON_CHANGED=1
+          log "Detected changes under apps/serial-daemon/packages/shared; checking ${SERIAL_SERVICE} safety..."
+          ensure_serial_daemon_safe_to_restart
+        fi
+      fi
+      if [[ -n "$(git diff --name-only "$prev_head" "$new_head" -- apps/hub/src/db/migrations)" ]]; then
+        backup_sqlite_before_migration
       fi
     fi
   fi
@@ -428,26 +709,34 @@ main() {
     npm ci --no-audit --no-fund
   fi
 
-  log "Building workspaces..."
-  npm run build
+  build_workspaces_with_staged_web
 
   require_cmd systemctl
+  reconcile_serial_daemon_after_build
 
-  if [[ "$RESTART_SERIAL_DAEMON" -eq 1 || "$SERIAL_DAEMON_CHANGED" -eq 1 ]]; then
-    # Atomically lock out new jobs and shut down cleanly via POST /v1/shutdown (no TOCTOU / no SIGKILL).
-    log "Requesting atomic graceful shutdown of ${SERIAL_SERVICE} via POST /v1/shutdown..."
-    request_serial_daemon_graceful_shutdown
-    log "Starting updated ${SERIAL_SERVICE}..."
-    sudo systemctl start "$SERIAL_SERVICE"
-  else
-    log "Keeping ${SERIAL_SERVICE} untouched (active USB prints stay uninterrupted)"
-  fi
+  # Promote staged web build only after serial-daemon checks/shutdown succeed (prevents SPA/API skew).
+  promote_staged_web_dist
 
   log "Restarting ${HUB_SERVICE}..."
   sudo systemctl restart "$HUB_SERVICE"
 
-  wait_for_hub_health
-  log "Deploy finished cleanly."
+  if ! wait_for_hub_health; then
+    if [[ "$ROLLBACK" -eq 0 && -f "${REPO_DIR}/.deploy-last-good" ]]; then
+      err "Health check failed after restart. Roll back without touching active USB prints via: ./scripts/deploy-pi.sh --rollback"
+    fi
+    exit 1
+  fi
+
+  if [[ -n "$WEB_BACKUP_DIR" && -d "$WEB_BACKUP_DIR" ]]; then
+    rm -rf "$WEB_BACKUP_DIR"
+    WEB_BACKUP_DIR=""
+  fi
+
+  if [[ "$ROLLBACK" -eq 1 ]]; then
+    log "Rollback finished cleanly. After fixing main, switch back with: git checkout main && ./scripts/deploy-pi.sh"
+  else
+    log "Deploy finished cleanly."
+  fi
 }
 
 main "$@"

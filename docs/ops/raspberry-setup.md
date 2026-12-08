@@ -67,19 +67,35 @@ Depois, conecte a **Creality K1 Max** na rede Wi-Fi `LAPIN-Printers`.
 
 ---
 
-## 4. Acesso remoto via Tailscale (e opção Tailscale Funnel)
+## 4. Acesso remoto via Tailscale (isolando `eth0`) e opção Tailscale Funnel
+
+Para nunca expor a porta `3000` na rede da universidade (`eth0`), mantenha `LAPIN_HUB_HOST=127.0.0.1` no `/opt/lapin-print-hub/.env` (padrão de produção da unit `lapin-hub.service` e do `.env.example`).
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
 ```
 
-- **Modo privado (inicial, até 6 usuários grátis):** quem tiver o app Tailscale instalado acessa o Hub pelo endereço da rede privada.
-- **Modo site público gratuito (opcional após Fase 8 — hardening concluído):**
+- **Modo privado recomendado (HTTPS na tailnet, até 6 usuários grátis):** defina `LAPIN_COOKIE_SECURE=true` no `.env`, reinicie `lapin-hub.service` e ative o Tailscale Serve apontando para `127.0.0.1:3000`:
+  ```bash
+  sudo tailscale serve --bg 3000
+  ```
+  Quem estiver autenticado na tailnet acessa `https://relay-impressora.<sua-tailnet>.ts.net` com TLS automático, sem abrir porta na `eth0`.
+- **Alternativa sem Tailscale Serve (acesso direto pela interface `tailscale0`):** aplique regra explícita de firewall bloqueando a `eth0` antes de trocar `LAPIN_HUB_HOST`:
+  ```bash
+  sudo apt install -y ufw
+  sudo ufw default deny incoming
+  sudo ufw default allow outgoing
+  sudo ufw allow ssh
+  sudo ufw allow in on tailscale0 to any port 3000 proto tcp
+  sudo ufw enable
+  ```
+- **Modo site público gratuito (opcional após Fase 8, com hardening concluído e `LAPIN_COOKIE_SECURE=true`):**
   ```bash
   sudo tailscale funnel --bg 3000
   ```
   Gera um endereço HTTPS fixo `https://relay-impressora.<sua-tailnet>.ts.net` acessível em qualquer navegador sem instalar o Tailscale.
+- Após subir os serviços e configurar o acesso, execute `./scripts/pi-preflight.sh` para validar permissões, escrita em `data/`, socket IPC, `/api/health` e isolamento de portas em `ss -tlnp`.
 
 ---
 

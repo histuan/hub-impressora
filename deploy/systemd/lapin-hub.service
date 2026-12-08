@@ -1,5 +1,7 @@
 # LAPIN Print Hub - systemd service for Web UI and API
 # Install on Raspberry Pi 4:
+#   sudo cp /opt/lapin-print-hub/deploy/systemd/lapin-print-hub.tmpfiles.conf /etc/tmpfiles.d/lapin-print-hub.conf
+#   sudo systemd-tmpfiles --create /etc/tmpfiles.d/lapin-print-hub.conf
 #   sudo cp /opt/lapin-print-hub/deploy/systemd/lapin-hub.service /etc/systemd/system/
 #   sudo chmod 600 /opt/lapin-print-hub/.env && sudo chown histuan:histuan /opt/lapin-print-hub/.env
 #   sudo systemctl daemon-reload
@@ -7,7 +9,7 @@
 
 [Unit]
 Description=LAPIN Print Hub (Web UI and API)
-After=network-online.target lapin-serial-daemon.service
+After=network-online.target systemd-tmpfiles-setup.service lapin-serial-daemon.service
 Wants=network-online.target
 
 [Service]
@@ -16,6 +18,8 @@ User=histuan
 Group=histuan
 WorkingDirectory=/opt/lapin-print-hub
 Environment=NODE_ENV=production
+Environment=LAPIN_HUB_HOST=127.0.0.1
+Environment=LAPIN_SEED_MOCK_PRINTERS=false
 Environment=LAPIN_SERIAL_IPC_PATH=/run/lapin-serial-daemon/ipc.sock
 EnvironmentFile=/opt/lapin-print-hub/.env
 ExecStart=/usr/bin/node /opt/lapin-print-hub/apps/hub/dist/index.js
@@ -37,7 +41,7 @@ LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 UMask=0027
-ReadWritePaths=-/opt/lapin-print-hub/data -/var/log/lapin-print-hub -/run/lapin-serial-daemon
+ReadWritePaths=/opt/lapin-print-hub/data /run/lapin-serial-daemon -/var/log/lapin-print-hub
 
 [Install]
 WantedBy=multi-user.target

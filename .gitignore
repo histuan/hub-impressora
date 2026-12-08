@@ -12,10 +12,15 @@ out/
 .env
 .env.*
 !.env.example
+.deploy-last-good
+.deploy-last-good.tmp
+.dist-staging.*
+.dist-prev.*
 data/
 *.db
 *.db-wal
 *.db-shm
+*.db.bak-*
 
 # Logs & coverage
 *.log
