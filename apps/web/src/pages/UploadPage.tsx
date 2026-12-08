@@ -109,6 +109,15 @@ export function UploadPage({
       ? validationEntry.data
       : null;
 
+  // Treat the single render frame between switching targetPrinter/pickedFile and the
+  // validation useEffect starting as pending (prevents flashing INTERNAL_ERROR).
+  const isValidationPending =
+    validating ||
+    (Boolean(pickedFile) &&
+      Boolean(selectedPrinterId) &&
+      validationResult === null &&
+      validationRequestError === null);
+
   const targetLimitsFingerprint = targetPrinter
     ? `${targetPrinter.profile.model}|${targetPrinter.profile.bedX}|${targetPrinter.profile.bedY}|${targetPrinter.profile.bedZ}|${targetPrinter.profile.maxNozzleTemp}|${targetPrinter.profile.maxBedTemp}`
     : "";
@@ -294,7 +303,7 @@ export function UploadPage({
         <div className="card report-card">
           <ValidationReportCard
             pickedFile={pickedFile}
-            validating={validating}
+            validating={isValidationPending}
             printersCount={printers.length}
             initialDataLoaded={initialDataLoaded}
             dataError={dataError}

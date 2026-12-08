@@ -93,6 +93,11 @@ export function buildSafeCancelMacro(
     commands.push("G90");
     commands.push(`G1 X0 Y${formatCoord(parkY)} F3000`);
   }
+  // If canceling from a pause that disabled stepper timeout via M84 S0, restore standard 120s timeout
+  // before powering off steppers with bare M84.
+  if (motion?.parkedXY || alreadyLifted > 0) {
+    commands.push("M84 S120");
+  }
   commands.push("M84");
   return commands;
 }

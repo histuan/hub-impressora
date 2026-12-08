@@ -515,6 +515,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         if (
           snapshot.status.state === "offline" &&
           snapshot.activeJobId === null &&
+          this.ensurePromise === null &&
           Date.now() - this.lastOfflineEnsureAttemptMs >= cooldownMs
         ) {
           this.lastOfflineEnsureAttemptMs = Date.now();
@@ -556,6 +557,8 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         return parseSnapshotEnvelope(body);
       })
       .finally(() => {
+        // Stamp cooldown at completion so a slow ~13s failing handshake never expires its own 5s cooldown.
+        this.lastOfflineEnsureAttemptMs = Date.now();
         this.ensurePromise = null;
       });
     return this.ensurePromise;

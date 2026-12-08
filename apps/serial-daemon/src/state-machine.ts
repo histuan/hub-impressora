@@ -103,6 +103,7 @@ export class MarlinPrinterSession {
   private readonly callbacks: MarlinSessionCallbacks;
 
   private transport: SerialTransport | null = null;
+  private pendingTransportClose: Promise<void> | null = null;
   private unbindTransport: Array<() => void> = [];
   private connectPromise: Promise<void> | null = null;
   private bootWaitResolve: (() => void) | null = null;
@@ -496,7 +497,11 @@ export class MarlinPrinterSession {
       // If the transport died during cancel/failsafe (e.g. internal write timeout), wait for
       // clean FD/flock teardown and unbind listeners BEFORE finalizing so late close/error
       // events can never overwrite MARLIN_CANCEL_UNCONFIRMED.
-      if (!this.disposed && this.transport && !this.transport.isOpen()) {
+      if (
+        !this.disposed &&
+        ((this.transport && !this.transport.isOpen()) ||
+          this.pendingTransportClose !== null)
+      ) {
         await this.closeTransportQuietly();
       }
 
@@ -600,6 +605,9 @@ export class MarlinPrinterSession {
       } catch {
         // Non-fatal: fallback M105 polling handles stock firmware without AUTO_REPORT_TEMPERATURES.
       }
+      if (this.fatalErrorReason !== null) {
+        throw new Error(this.fatalErrorReason);
+      }
 
       if (!this.disposed && this.transport === transport && transport.isOpen()) {
         this.lastTempReportMs = Date.now();
@@ -678,7 +686,13 @@ export class MarlinPrinterSession {
           ? Math.min(600, Math.floor(this.config.dtrSettleMs / 3))
           : 0;
       this.bootWaitResolve = () => {
-        if (settled || this.disposed || this.fatalErrorReason !== null || postBootSettleMs <= 0) {
+        if (
+          settled ||
+          this.disposed ||
+          this.fatalErrorReason !== null ||
+          !this.transport?.isOpen() ||
+          postBootSettleMs <= 0
+        ) {
           done();
           return;
         }
@@ -856,7 +870,11 @@ export class MarlinPrinterSession {
       if (this.transport?.isOpen()) {
         await this.executeSafeCancelMacro();
       }
-      if (!this.disposed && this.transport && !this.transport.isOpen()) {
+      if (
+        !this.disposed &&
+        ((this.transport && !this.transport.isOpen()) ||
+          this.pendingTransportClose !== null)
+      ) {
         await this.closeTransportQuietly();
       }
 
@@ -902,8 +920,9 @@ export class MarlinPrinterSession {
       ) {
         return;
       }
-      // Record active Z-lift while paused so a subsequent cancel() clamps remaining Z travel cleanly.
+      // Record active pause state so a subsequent cancel() clamps Z travel and restores M84 S120.
       this.motionState.zLiftApplied = pausePlan.zLiftApplied;
+      this.motionState.parkedXY = pausePlan.parkedXY;
       this.state = "paused";
       this.message = "paused";
       this.emitStatus(true);
@@ -1504,9 +1523,7 @@ export class MarlinPrinterSession {
     const deadTransport = this.transport;
     this.transport = null;
     if (deadTransport) {
-      void Promise.resolve()
-        .then(() => deadTransport.close())
-        .catch(() => {});
+      this.trackTransportClose(deadTransport);
     }
     if (this.bootWaitResolve) {
       this.bootWaitResolve();
@@ -1891,6 +1908,9 @@ export class MarlinPrinterSession {
           } catch {
             // Ignore on stock Marlin builds without M155
           }
+          if (this.fatalErrorReason !== null) {
+            throw new Error(this.fatalErrorReason);
+          }
         }
         const lineNo = this.allocateLineNumber();
         await this.sendSingleCommand(lineNo, "M105", {
@@ -1900,6 +1920,16 @@ export class MarlinPrinterSession {
         });
       })()
         .catch((err) => {
+          if (
+            this.fatalErrorReason !== null &&
+            !this.hasActiveJob() &&
+            !this.disposed
+          ) {
+            this.state = "error";
+            this.message = this.fatalErrorReason;
+            this.emitStatus(true);
+            return;
+          }
           if (
             err instanceof Error &&
             err.message.startsWith("MARLIN_PROTOCOL_REJECTED")
@@ -1995,21 +2025,9 @@ export class MarlinPrinterSession {
     }
   }
 
-  private async closeTransportQuietly(): Promise<void> {
-    this.stopIdleTempPollTimer();
-    if (this.bootWaitResolve) {
-      this.bootWaitResolve();
-    }
-    if (this.inFlight) {
-      this.abortInFlight(new Error("TRANSPORT_CLOSED"));
-    }
-    for (const unbind of this.unbindTransport.splice(0)) {
-      unbind();
-    }
-    const transport = this.transport;
-    this.transport = null;
-    if (transport) {
-      let closeTimer: ReturnType<typeof setTimeout> | null = null;
+  private trackTransportClose(transport: SerialTransport): Promise<void> {
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+    const p = (async () => {
       try {
         let closePromise: Promise<void>;
         try {
@@ -2019,7 +2037,7 @@ export class MarlinPrinterSession {
         }
         closePromise.catch(() => {});
         // Exceed RealSerialPortTransport's 2000ms closeTimeoutMs so its port.destroy()
-        // fallback always finishes before closeTransportQuietly() returns.
+        // fallback always finishes before releasing the pending close promise.
         await Promise.race([
           closePromise,
           new Promise<void>((resolve) => {
@@ -2034,6 +2052,32 @@ export class MarlinPrinterSession {
           clearTimeout(closeTimer);
         }
       }
+    })().finally(() => {
+      if (this.pendingTransportClose === p) {
+        this.pendingTransportClose = null;
+      }
+    });
+    this.pendingTransportClose = p;
+    return p;
+  }
+
+  private async closeTransportQuietly(): Promise<void> {
+    this.stopIdleTempPollTimer();
+    if (this.bootWaitResolve) {
+      this.bootWaitResolve();
+    }
+    if (this.inFlight) {
+      this.abortInFlight(new Error("TRANSPORT_CLOSED"));
+    }
+    for (const unbind of this.unbindTransport.splice(0)) {
+      unbind();
+    }
+    const transport = this.transport;
+    this.transport = null;
+    if (transport) {
+      await this.trackTransportClose(transport);
+    } else if (this.pendingTransportClose) {
+      await this.pendingTransportClose;
     }
   }
 
