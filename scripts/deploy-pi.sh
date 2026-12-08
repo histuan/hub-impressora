@@ -116,16 +116,20 @@ is_serial_daemon_stopped() {
   fi
 
   local props=""
-  if ! props="$(systemctl show -p ActiveState -p MainPID "$SERIAL_SERVICE" 2>/dev/null)"; then
+  if ! props="$(systemctl show -p LoadState -p ActiveState -p MainPID "$SERIAL_SERVICE" 2>/dev/null)"; then
     return 1
   fi
 
+  local load_state=""
   local active_state=""
   local main_pid=""
   local line
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     case "$line" in
+      LoadState=*)
+        load_state="${line#LoadState=}"
+        ;;
       ActiveState=*)
         active_state="${line#ActiveState=}"
         ;;
@@ -135,7 +139,9 @@ is_serial_daemon_stopped() {
     esac
   done <<< "$props"
 
-  if [[ "$main_pid" == "0" && ( "$active_state" == "inactive" || "$active_state" == "failed" ) ]]; then
+  # Require LoadState=loaded so uninstalled/non-systemd units (`LoadState=not-found`,
+  # which systemd still reports as ActiveState=inactive, MainPID=0) stay fail-closed.
+  if [[ "$load_state" == "loaded" && "$main_pid" == "0" && ( "$active_state" == "inactive" || "$active_state" == "failed" ) ]]; then
     return 0
   fi
   return 1

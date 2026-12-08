@@ -188,7 +188,7 @@ case "$cmd" in
   start|restart|stop)
     printf '%s %s\\n' "$cmd" "$*" >> "${opts.systemctlLogFile.replace(/\\/g, "/")}"
     if [[ "$cmd" == "start" && "$*" == *"lapin-serial-daemon.service"* ]]; then
-      printf 'ActiveState=active\\nMainPID=4242\\n' > "${opts.systemctlStateFile.replace(/\\/g, "/")}"
+      printf 'LoadState=loaded\\nActiveState=active\\nMainPID=4242\\n' > "${opts.systemctlStateFile.replace(/\\/g, "/")}"
     fi
     ;;
   *)
@@ -613,28 +613,32 @@ describe("Raspberry Pi production deploy artifacts", () => {
       );
     };
 
-    // 1. inactive + MainPID=0 -> safe without live ipc.sock
-    let res = await runStoppedCheck("ActiveState=inactive\nMainPID=0\n");
+    // 1. loaded + inactive + MainPID=0 -> safe without live ipc.sock
+    let res = await runStoppedCheck("LoadState=loaded\nActiveState=inactive\nMainPID=0\n");
     assert.equal(res.status, 0, `Expected inactive/MainPID=0 pass: ${res.stderr}`);
 
-    // 2. failed + MainPID=0 -> safe without live ipc.sock
-    res = await runStoppedCheck("ActiveState=failed\nMainPID=0\n");
+    // 2. loaded + failed + MainPID=0 -> safe without live ipc.sock
+    res = await runStoppedCheck("LoadState=loaded\nActiveState=failed\nMainPID=0\n");
     assert.equal(res.status, 0, `Expected failed/MainPID=0 pass: ${res.stderr}`);
 
-    // 3. inactive + non-zero MainPID -> fail-closed
-    res = await runStoppedCheck("ActiveState=inactive\nMainPID=4210\n");
+    // 2b. not-found + inactive + MainPID=0 (uninstalled unit on Linux/CI) -> MUST stay fail-closed!
+    res = await runStoppedCheck("LoadState=not-found\nActiveState=inactive\nMainPID=0\n");
     assert.notEqual(res.status, 0);
 
-    // 4. active + MainPID=0 -> fail-closed
-    res = await runStoppedCheck("ActiveState=active\nMainPID=0\n");
+    // 3. loaded + inactive + non-zero MainPID -> fail-closed
+    res = await runStoppedCheck("LoadState=loaded\nActiveState=inactive\nMainPID=4210\n");
     assert.notEqual(res.status, 0);
 
-    // 5. deactivating + MainPID=0 -> fail-closed
-    res = await runStoppedCheck("ActiveState=deactivating\nMainPID=0\n");
+    // 4. loaded + active + MainPID=0 -> fail-closed
+    res = await runStoppedCheck("LoadState=loaded\nActiveState=active\nMainPID=0\n");
+    assert.notEqual(res.status, 0);
+
+    // 5. loaded + deactivating + MainPID=0 -> fail-closed
+    res = await runStoppedCheck("LoadState=loaded\nActiveState=deactivating\nMainPID=0\n");
     assert.notEqual(res.status, 0);
 
     // 6. systemctl show failure -> fail-closed
-    res = await runStoppedCheck("ActiveState=inactive\nMainPID=0\n", true);
+    res = await runStoppedCheck("LoadState=loaded\nActiveState=inactive\nMainPID=0\n", true);
     assert.notEqual(res.status, 0);
 
     // 7. Full deploy when serial-daemon is stopped: leaves it stopped unless --restart-serial-daemon is passed
@@ -688,7 +692,11 @@ describe("Raspberry Pi production deploy artifacts", () => {
     runGit(pusherDir, ["commit", "-m", "v2"]);
     runGit(pusherDir, ["push", "origin", "main"]);
 
-    fs.writeFileSync(systemctlStateFile, "ActiveState=inactive\nMainPID=0\n", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+      "utf8",
+    );
     fs.writeFileSync(systemctlLogFile, "", "utf8");
 
     res = await runBashWithBinDir(
@@ -763,7 +771,11 @@ describe("Raspberry Pi production deploy artifacts", () => {
     const npmLogFile = path.join(tmpDir, "npm.log");
     fs.writeFileSync(systemctlLogFile, "", "utf8");
     fs.writeFileSync(npmLogFile, "", "utf8");
-    fs.writeFileSync(systemctlStateFile, "ActiveState=active\nMainPID=4242\n", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=active\nMainPID=4242\n",
+      "utf8",
+    );
 
     const fakeBinDir = createFakeDeployBinDir(tmpDir, {
       systemctlLogFile,
@@ -800,7 +812,7 @@ describe("Raspberry Pi production deploy artifacts", () => {
         if (shutdownStatus === 200) {
           fs.writeFileSync(
             systemctlStateFile,
-            "ActiveState=inactive\nMainPID=0\n",
+            "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
             "utf8",
           );
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -1015,7 +1027,11 @@ describe("Raspberry Pi production deploy artifacts", () => {
     shutdownStatus = 409;
     shutdownCalls = 0;
     fs.writeFileSync(systemctlLogFile, "", "utf8");
-    fs.writeFileSync(systemctlStateFile, "ActiveState=active\nMainPID=4242\n", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=active\nMainPID=4242\n",
+      "utf8",
+    );
 
     res = await runDeploy(["--rollback", "--restart-serial-daemon"]);
     assert.notEqual(
