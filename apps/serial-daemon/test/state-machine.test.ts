@@ -19,8 +19,12 @@ async function sha256File(filePath: string): Promise<string> {
   return crypto.createHash("sha256").update(data).digest("hex");
 }
 
+const MARLIN_MAX_LINE_BYTES = 95; // Marlin MAX_CMD_SIZE = 96 (95 bytes + NUL terminator)
+
 interface FakeFrame {
   raw: string;
+  rawByteLength: number;
+  truncated: boolean;
   lineNumber: number | null;
   command: string;
   checksumValid: boolean;
@@ -28,7 +32,10 @@ interface FakeFrame {
 
 class FakeMarlinTransport implements SerialTransport {
   public readonly sentFrames: FakeFrame[] = [];
+  public closeCalled = false;
+  public stallWriteOn: ((data: string) => boolean) | null = null;
   private openFlag = false;
+  private lastAcceptedLine = 0;
   private readonly lineListeners = new Set<(line: string) => void>();
   private readonly errorListeners = new Set<(err: Error) => void>();
   private readonly closeListeners = new Set<() => void>();
@@ -46,6 +53,21 @@ class FakeMarlinTransport implements SerialTransport {
     this.onWriteBehavior =
       onWriteBehavior ??
       ((frame, transport) => {
+        if (frame.truncated || !frame.checksumValid) {
+          const errLine = frame.truncated
+            ? `Error:No Checksum with line number, Last Line: ${transport.lastAcceptedLine}`
+            : `Error:checksum mismatch, Last Line: ${transport.lastAcceptedLine}`;
+          transport.emitLine(errLine);
+          transport.emitLine(`Resend: ${transport.lastAcceptedLine + 1}`);
+          transport.emitLine("ok");
+          return;
+        }
+        if (frame.command.startsWith("M110")) {
+          const nMatch = /\bN(\d+)/i.exec(frame.command);
+          transport.lastAcceptedLine = nMatch ? Number.parseInt(nMatch[1]!, 10) : 0;
+        } else if (frame.lineNumber !== null) {
+          transport.lastAcceptedLine = frame.lineNumber;
+        }
         if (frame.command === "M115") {
           transport.emitLine(
             "FIRMWARE_NAME:Marlin 2.1.2 (Fake Ender-3 V2) PROTOCOL_VERSION:1.0",
@@ -76,6 +98,10 @@ class FakeMarlinTransport implements SerialTransport {
     const trimmed = data.replace(/\r?\n$/, "");
     const parsed = parseSentFrame(trimmed);
     this.sentFrames.push(parsed);
+    if (this.stallWriteOn?.(data)) {
+      // Simulate stalled USB TTY write/drain that never completes on its own
+      return new Promise<void>(() => {});
+    }
     queueMicrotask(() => {
       if (this.openFlag) {
         this.onWriteBehavior(parsed, this);
@@ -84,11 +110,19 @@ class FakeMarlinTransport implements SerialTransport {
   }
 
   async close(): Promise<void> {
+    this.closeCalled = true;
     if (!this.openFlag) return;
     this.openFlag = false;
     for (const listener of this.closeListeners) {
       listener();
     }
+  }
+
+  simulateHotendIdleTimeout(nozzleCurrent = 45, bedCurrent = 32): void {
+    this.emitLine("echo:Hotend Idle Timeout");
+    this.emitLine(
+      `T:${nozzleCurrent.toFixed(2)} /0.00 B:${bedCurrent.toFixed(2)} /0.00 @:0 B@:0`,
+    );
   }
 
   simulateUsbUnplug(err?: Error): void {
@@ -126,26 +160,52 @@ class FakeMarlinTransport implements SerialTransport {
 }
 
 function parseSentFrame(trimmed: string): FakeFrame {
-  const starIdx = trimmed.lastIndexOf("*");
-  if (starIdx > 0 && trimmed.startsWith("N")) {
-    const payload = trimmed.slice(0, starIdx);
-    const csStr = trimmed.slice(starIdx + 1);
+  const rawBuf = Buffer.from(trimmed, "utf8");
+  const rawByteLength = rawBuf.length;
+  const truncated = rawByteLength > MARLIN_MAX_LINE_BYTES;
+  // Emulate real Marlin 2.x serial_line_buffer[MAX_CMD_SIZE] truncation at 95 bytes
+  const effective = truncated
+    ? rawBuf.subarray(0, MARLIN_MAX_LINE_BYTES).toString("utf8")
+    : trimmed;
+
+  const starIdx = effective.lastIndexOf("*");
+  if (starIdx > 0 && effective.startsWith("N")) {
+    const payload = effective.slice(0, starIdx);
+    const csStr = effective.slice(starIdx + 1);
     const expectedCs = computeMarlinChecksum(payload);
     const spaceIdx = payload.indexOf(" ");
     const lineNum = Number.parseInt(payload.slice(1, spaceIdx), 10);
     const command = payload.slice(spaceIdx + 1);
     return {
-      raw: trimmed,
+      raw: effective,
+      rawByteLength,
+      truncated,
       lineNumber: Number.isInteger(lineNum) ? lineNum : null,
       command,
-      checksumValid: Number.parseInt(csStr, 10) === expectedCs,
+      checksumValid: !truncated && Number.parseInt(csStr, 10) === expectedCs,
+    };
+  }
+  if (effective.startsWith("N")) {
+    const spaceIdx = effective.indexOf(" ");
+    const lineNum =
+      spaceIdx > 1 ? Number.parseInt(effective.slice(1, spaceIdx), 10) : null;
+    const command = spaceIdx > 0 ? effective.slice(spaceIdx + 1) : effective;
+    return {
+      raw: effective,
+      rawByteLength,
+      truncated,
+      lineNumber: lineNum !== null && Number.isInteger(lineNum) ? lineNum : null,
+      command,
+      checksumValid: false,
     };
   }
   return {
-    raw: trimmed,
+    raw: effective,
+    rawByteLength,
+    truncated,
     lineNumber: null,
-    command: trimmed,
-    checksumValid: true,
+    command: effective,
+    checksumValid: !truncated,
   };
 }
 
@@ -261,7 +321,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
     }
   });
 
-  it("recovers from checksum corruption via Resend: N (with and without trailing ok)", async () => {
+  it("recovers from checksum corruption via Resend: N (with immediate and delayed trailing ok)", async () => {
     const { dir, filePath } = await writeTempGcode([
       "G28",
       "G1 X10 Y10 F1200",
@@ -270,16 +330,17 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
     ]);
 
     let injectedLine2Once = false;
-    let injectedLine3NoOkOnce = false;
+    let injectedLine3LateOkOnce = false;
     let completedJobId: string | null = null;
     let transport!: FakeMarlinTransport;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
 
     const session = new MarlinPrinterSession(
       "ender-resend",
       VALID_DEVICE,
       115200,
       { bedX: 220, bedY: 220, bedZ: 250 },
-      makeTestConfig({ gcodeBaseDir: dir }),
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 600, resendFlushGraceMs: 40 }),
       (dev, baud) => {
         transport = new FakeMarlinTransport(dev, baud, (frame, t) => {
           assert.equal(frame.checksumValid, true);
@@ -291,10 +352,14 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
             t.emitLine("ok");
             return;
           }
-          if (frame.command === "G1 X20 Y20 F1200" && !injectedLine3NoOkOnce) {
-            injectedLine3NoOkOnce = true;
-            // Variant without trailing ok (must recover via resendFlushGraceMs)
+          if (frame.command === "G1 X20 Y20 F1200" && !injectedLine3LateOkOnce) {
+            injectedLine3LateOkOnce = true;
+            // Delayed trailing ok arriving well after legacy 40ms resendFlushGraceMs
+            t.emitLine("Error:checksum mismatch, Last Line: 2");
             t.emitLine(`Resend: ${frame.lineNumber}`);
+            timers.push(setTimeout(() => {
+              if (t.isOpen()) t.emitLine("ok");
+            }, 90));
             return;
           }
           t.emitLine("ok");
@@ -329,6 +394,7 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       assert.equal(line2Transmits[0]!.lineNumber, line2Transmits[1]!.lineNumber);
       assert.equal(line3Transmits[0]!.lineNumber, line3Transmits[1]!.lineNumber);
     } finally {
+      for (const timer of timers) clearTimeout(timer);
       await session.dispose();
     }
   });
@@ -740,15 +806,14 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       const cmds = transport.sentFrames.map((f) => f.command);
       assert.ok(cmds.includes("M108"));
       assert.equal(cmds.includes("G1 X50 Y50 E5"), false);
-      // Axes were NOT homed yet (preheat before G28): MUST skip X0 Y200 park to prevent endstop crash!
+      // Axes were NOT homed yet (preheat before G28): MUST skip BOTH XY park AND Z-lift!
       assert.equal(cmds.includes("G1 X0 Y200 F3000"), false);
-      const cancelTail = cmds.slice(-6);
+      assert.equal(cmds.some((c) => /^G1\s+Z/i.test(c)), false);
+      const cancelTail = cmds.slice(-4);
       assert.deepEqual(cancelTail, [
         "M104 S0",
         "M140 S0",
         "M106 S0",
-        "G91",
-        "G1 Z10 F600",
         "M84",
       ]);
     } finally {
@@ -1234,6 +1299,563 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       assert.equal(session.getSnapshot().status.state, "idle");
     } finally {
       await session.dispose();
+    }
+  });
+
+  it("streams OrcaSlicer job with EXCLUDE_OBJECT_DEFINE + long UTF-8 M117 under 95B Marlin cap with pause/resume", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "; generated by OrcaSlicer 2.3.0",
+      "EXCLUDE_OBJECT_DEFINE NAME=Clip_v2e1 CENTER=110.000,110.000 POLYGON=[[60.000,60.000],[160.000,60.000],[160.000,160.000],[60.000,160.000]]",
+      "M117 Printing very_long_orcaslicer_project_peça_nº_42_unifor_lapin_final_v2e1_rev3.gcode (1/2)",
+      "M190 S60",
+      "M109 S205",
+      "G28",
+      "G90",
+      "M83",
+      "EXCLUDE_OBJECT_START NAME=Clip_v2e1",
+      "G1 X40 Y40 Z0.2 F1800",
+      "G1 X80 Y80 E2.5 F1800",
+      "EXCLUDE_OBJECT_END NAME=Clip_v2e1",
+      "M104 S0",
+      "M140 S0",
+    ]);
+
+    let releaseFirstMove: (() => void) | null = null;
+    let completedJobId: string | null = null;
+    let transport!: FakeMarlinTransport;
+
+    const session = new MarlinPrinterSession(
+      "ender-orca-95b",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+      (dev, baud) => {
+        let lastN = 0;
+        transport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          // Strict Marlin MAX_CMD_SIZE = 96 (95B) enforcement
+          if (frame.truncated || !frame.checksumValid) {
+            t.emitLine(`Error:No Checksum with line number, Last Line: ${lastN}`);
+            t.emitLine(`Resend: ${lastN + 1}`);
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command.startsWith("M110")) {
+            lastN = 0;
+          } else if (frame.lineNumber !== null) {
+            lastN = frame.lineNumber;
+          }
+          if (frame.command === "G28") {
+            t.emitLine("T:205.00 /205.00 B:60.00 /60.00");
+          }
+          if (frame.command === "G1 X40 Y40 Z0.2 F1800") {
+            releaseFirstMove = () => t.emitLine("ok");
+            return;
+          }
+          t.emitLine("ok");
+        });
+        return transport;
+      },
+      {
+        onJobCompleted: (_p, jobId) => {
+          completedJobId = jobId;
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-orca-95b",
+        filename: "orca.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+
+      await waitFor(() => releaseFirstMove !== null);
+      const pauseP = session.pause();
+      releaseFirstMove!();
+      await pauseP;
+      assert.equal(session.getSnapshot().status.state, "paused");
+
+      await session.resume();
+      await waitFor(() => completedJobId === "job-orca-95b");
+
+      assert.equal(
+        transport.sentFrames.some((f) => f.truncated),
+        false,
+        "No transmitted frame may exceed Marlin 95-byte MAX_CMD_SIZE",
+      );
+      assert.equal(
+        transport.sentFrames.some((f) => f.command.startsWith("EXCLUDE_OBJECT_")),
+        false,
+        "EXCLUDE_OBJECT_* must be stripped before transmission",
+      );
+      const m117Frame = transport.sentFrames.find((f) =>
+        f.command.startsWith("M117 "),
+      );
+      assert.ok(m117Frame !== undefined);
+      assert.ok(m117Frame.rawByteLength <= MARLIN_MAX_LINE_BYTES);
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("restores BOTH bedTarget (M190) and nozzleTarget (M109) on resume() after HOTEND_IDLE_TIMEOUT", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "M190 S60",
+      "M109 S210",
+      "G28",
+      "G90",
+      "M82",
+      "G1 X40 Y60 Z1.2 F1800",
+      "G1 X80 Y80 F1800",
+    ]);
+
+    let releaseFirstMove: (() => void) | null = null;
+    let completedJobId: string | null = null;
+    let transport!: FakeMarlinTransport;
+
+    const session = new MarlinPrinterSession(
+      "ender-idle-timeout",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+      (dev, baud) => {
+        transport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28") {
+            t.emitLine("T:210.00 /210.00 B:60.00 /60.00");
+          }
+          if (frame.command === "G1 X40 Y60 Z1.2 F1800") {
+            releaseFirstMove = () => t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "M190 S60") {
+            t.emitLine("T:45.00 /0.00 B:60.00 /60.00");
+          }
+          if (frame.command === "M109 S210") {
+            t.emitLine("T:210.00 /210.00 B:60.00 /60.00");
+          }
+          t.emitLine("ok");
+        });
+        return transport;
+      },
+      {
+        onJobCompleted: (_p, jobId) => {
+          completedJobId = jobId;
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-idle-timeout",
+        filename: "sample.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+
+      await waitFor(() => releaseFirstMove !== null);
+      const pauseP = session.pause();
+      releaseFirstMove!();
+      await pauseP;
+      assert.equal(session.getSnapshot().status.state, "paused");
+
+      // Simulate Marlin HOTEND_IDLE_TIMEOUT zeroing BOTH nozzle and bed targets during long pause
+      transport.simulateHotendIdleTimeout(45, 32);
+      assert.equal(session.getSnapshot().status.temperatures.nozzleTarget, 0);
+      assert.equal(session.getSnapshot().status.temperatures.bedTarget, 0);
+
+      const countBeforeResume = transport.sentFrames.length;
+      await session.resume();
+      await waitFor(() => completedJobId === "job-idle-timeout");
+
+      const resumeCmds = transport.sentFrames
+        .slice(countBeforeResume)
+        .map((f) => f.command);
+      const m190Idx = resumeCmds.indexOf("M190 S60");
+      const m109Idx = resumeCmds.indexOf("M109 S210");
+      const xyIdx = resumeCmds.indexOf("G1 X40 Y60 F3000");
+      assert.ok(m190Idx >= 0, "resume must restore bedTarget via M190 S60");
+      assert.ok(m109Idx >= 0, "resume must restore nozzleTarget via M109 S210");
+      assert.ok(m190Idx < m109Idx, "bed must reheat before nozzle to prevent oozing");
+      assert.ok(m109Idx < xyIdx, "heaters must finish before returning XY/Z and priming");
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("prevents +1 lockstep desync when trailing ok after Resend arrives late (past resendFlushGraceMs) and fails closed if trailing ok never arrives", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "G1 X10 Y10 F1200",
+      "G1 X20 Y20 F1200",
+      "G1 X30 Y30 F1200",
+    ]);
+
+    let line2Attempts = 0;
+    let line2RealOkSent = false;
+    let line3SentBeforeLine2Done = false;
+    let completedJobId: string | null = null;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const session = new MarlinPrinterSession(
+      "ender-late-ok",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir,
+        commandTimeoutMs: 600,
+        resendFlushGraceMs: 40,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X10 Y10 F1200") {
+            line2Attempts += 1;
+            if (line2Attempts === 1) {
+              t.emitLine("Error:checksum mismatch, Last Line: 1");
+              t.emitLine(`Resend: ${frame.lineNumber}`);
+              // Late trailing ok arrives at 90ms (> 40ms resendFlushGraceMs)
+              timers.push(setTimeout(() => {
+                if (t.isOpen()) t.emitLine("ok");
+              }, 90));
+              return;
+            }
+            // Second attempt (retransmit): execute for 80ms before emitting real ok
+            timers.push(setTimeout(() => {
+              line2RealOkSent = true;
+              if (t.isOpen()) t.emitLine("ok");
+            }, 80));
+            return;
+          }
+          if (frame.command === "G1 X20 Y20 F1200" && !line2RealOkSent) {
+            line3SentBeforeLine2Done = true;
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobCompleted: (_p, jobId) => {
+          completedJobId = jobId;
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-late-ok",
+        filename: "sample.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+
+      await waitFor(() => completedJobId === "job-late-ok", 3000);
+      assert.equal(line2Attempts, 2);
+      assert.equal(
+        line3SentBeforeLine2Done,
+        false,
+        "Line 3 must NEVER be transmitted before retransmitted line 2 receives its real ok (+1 lockstep shift)",
+      );
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      await session.dispose();
+    }
+
+    // Fail-closed check: if trailing ok after Resend NEVER arrives, abort via watchdog instead of drifting lockstep
+    let missingOkFailedReason: string | null = null;
+    let missingOkAttempts = 0;
+    const session2 = new MarlinPrinterSession(
+      "ender-missing-resend-ok",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir,
+        commandTimeoutMs: 180,
+        resendFlushGraceMs: 40,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X10 Y10 F1200") {
+            missingOkAttempts += 1;
+            t.emitLine(`Resend: ${frame.lineNumber}`);
+            // Never emit trailing ok
+            return;
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobFailed: (_p, _j, reason) => {
+          missingOkFailedReason = reason;
+        },
+      },
+    );
+
+    try {
+      await session2.startPrint({
+        jobId: "job-missing-ok",
+        filename: "sample.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => missingOkFailedReason !== null, 2000);
+      assert.match(missingOkFailedReason!, /MARLIN_WATCHDOG_TIMEOUT/);
+      assert.equal(
+        missingOkAttempts,
+        1,
+        "Must not prematurely retransmit before trailing ok arrives",
+      );
+    } finally {
+      await session2.dispose();
+    }
+  });
+
+  it("times out stalled raw writes in cancel() (M108 and unnumbered failsafe) and closes transport cleanly", async () => {
+    const { dir, filePath } = await writeTempGcode(["M109 S210", "G1 X10 Y10"]);
+
+    // Case 1: transport.write("M108\n") stalls indefinitely during cancel()
+    let reachedM109 = false;
+    let transport1!: FakeMarlinTransport;
+    let failedReason1: string | null = null;
+
+    const session1 = new MarlinPrinterSession(
+      "ender-stall-m108",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir,
+        commandTimeoutMs: 5000,
+        cancelMacroTimeoutMs: 600,
+      }),
+      (dev, baud) => {
+        transport1 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M109 S210") {
+            reachedM109 = true;
+            return;
+          }
+          t.emitLine("ok");
+        });
+        transport1.stallWriteOn = (data) => data === "M108\n";
+        return transport1;
+      },
+      {
+        onJobFailed: (_p, _j, reason) => {
+          failedReason1 = reason;
+        },
+      },
+    );
+
+    try {
+      await session1.startPrint({
+        jobId: "job-stall-m108",
+        filename: "sample.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => reachedM109);
+
+      const cancelStart = Date.now();
+      await Promise.race([
+        session1.cancel(),
+        new Promise<never>((_r, reject) =>
+          setTimeout(() => reject(new Error("cancel() hung on stalled M108 write")), 1500),
+        ),
+      ]);
+      const elapsed = Date.now() - cancelStart;
+      assert.ok(elapsed < 1400, `cancel() took too long (${elapsed}ms)`);
+      assert.equal(transport1.closeCalled, true, "Stalled transport must be closed");
+      assert.equal(session1.hasActiveJob(), false);
+      assert.equal(session1.getSnapshot().status.state, "offline");
+      assert.match(failedReason1 ?? "", /MARLIN_CANCEL_UNCONFIRMED/);
+    } finally {
+      await session1.dispose();
+    }
+
+    // Case 2: transport.write("M104 S0\n") failsafe stalls indefinitely after M110 N0 rejection
+    const { dir: dir2, filePath: filePath2 } = await writeTempGcode([
+      "G28",
+      "G1 X10 Y10",
+    ]);
+    let inCancel2 = false;
+    let releaseMove2: (() => void) | null = null;
+    let transport2!: FakeMarlinTransport;
+    let failedReason2: string | null = null;
+
+    const session2 = new MarlinPrinterSession(
+      "ender-stall-failsafe",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir2,
+        commandTimeoutMs: 2000,
+        cancelMacroTimeoutMs: 800,
+      }),
+      (dev, baud) => {
+        transport2 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X10 Y10") {
+            releaseMove2 = () => t.emitLine("ok");
+            return;
+          }
+          if (inCancel2 && frame.command === "M110 N0") {
+            t.emitLine("Error:checksum mismatch, Last Line: 9");
+            t.emitLine("Resend: 10");
+            t.emitLine("ok");
+            return;
+          }
+          t.emitLine("ok");
+        });
+        transport2.stallWriteOn = (data) => data === "M104 S0\n";
+        return transport2;
+      },
+      {
+        onJobFailed: (_p, _j, reason) => {
+          failedReason2 = reason;
+        },
+      },
+    );
+
+    try {
+      await session2.startPrint({
+        jobId: "job-stall-failsafe",
+        filename: "sample.gcode",
+        filePath: filePath2,
+        sha256: await sha256File(filePath2),
+      });
+      await waitFor(() => releaseMove2 !== null);
+      inCancel2 = true;
+      const cancelStart = Date.now();
+      const cancelP = session2.cancel();
+      releaseMove2!();
+      await Promise.race([
+        cancelP,
+        new Promise<never>((_r, reject) =>
+          setTimeout(
+            () => reject(new Error("cancel() hung on stalled M104 S0 failsafe write")),
+            1800,
+          ),
+        ),
+      ]);
+      const elapsed = Date.now() - cancelStart;
+      assert.ok(elapsed < 1700, `failsafe cancel() took too long (${elapsed}ms)`);
+      assert.equal(transport2.closeCalled, true, "Stalled failsafe transport must be closed");
+      assert.equal(session2.hasActiveJob(), false);
+      assert.equal(session2.getSnapshot().status.state, "offline");
+      assert.match(failedReason2 ?? "", /MARLIN_CANCEL_UNCONFIRMED/);
+    } finally {
+      await session2.dispose();
+    }
+
+    // Case 3: Relative Z move (G91 G1 Z2) before G28 must NOT fabricate known lastZ -> cancel stays liftZ = 0
+    const { dir: dir3, filePath: filePath3 } = await writeTempGcode([
+      "G91",
+      "G1 Z2 F600",
+      "M109 S210",
+      "G28",
+    ]);
+    let reachedM109Case3 = false;
+    let transport3!: FakeMarlinTransport;
+    const session3 = new MarlinPrinterSession(
+      "ender-g91-unhomed",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir3, commandTimeoutMs: 3000 }),
+      (dev, baud) => {
+        transport3 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M109 S210") {
+            reachedM109Case3 = true;
+            return;
+          }
+          t.emitLine("ok");
+        });
+        return transport3;
+      },
+    );
+    try {
+      await session3.startPrint({
+        jobId: "job-g91-unhomed",
+        filename: "sample.gcode",
+        filePath: filePath3,
+        sha256: await sha256File(filePath3),
+      });
+      await waitFor(() => reachedM109Case3);
+      const countBeforeCancel = transport3.sentFrames.length;
+      await session3.cancel();
+      const cancelCmds = transport3.sentFrames
+        .slice(countBeforeCancel)
+        .map((f) => f.command);
+      assert.equal(
+        cancelCmds.some((c) => /^G1\s+Z/i.test(c)),
+        false,
+        "Relative G1 Z2 before G28 must not bypass unhomed Z-lift guard",
+      );
+    } finally {
+      await session3.dispose();
+    }
+
+    // Case 4: Internal transport write timeout closing port early must still run closeTransportQuietly()
+    // and preserve MARLIN_CANCEL_UNCONFIRMED even if late close/error fires afterward
+    const { dir: dir4, filePath: filePath4 } = await writeTempGcode([
+      "M109 S210",
+      "G1 X10 Y10",
+    ]);
+    let reachedM109Case4 = false;
+    let transport4!: FakeMarlinTransport;
+    const session4 = new MarlinPrinterSession(
+      "ender-internal-write-to",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir4,
+        commandTimeoutMs: 5000,
+        cancelMacroTimeoutMs: 800,
+      }),
+      (dev, baud) => {
+        transport4 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M109 S210") {
+            reachedM109Case4 = true;
+            return;
+          }
+          t.emitLine("ok");
+        });
+        const origWrite = transport4.write.bind(transport4);
+        transport4.write = async (data: string) => {
+          if (data === "M108\n") {
+            // Simulate RealSerialPortTransport internal timeout winning before writeRawWithTimeout's timer:
+            // transport becomes !isOpen() and emits late close/error asynchronously afterward.
+            transport4.simulateUsbUnplug();
+            setTimeout(() => {
+              transport4.simulateUsbUnplug(new Error("LATE_DESTROY_ERR"));
+            }, 30);
+            throw new Error("SERIAL_WRITE_TIMEOUT: internal timeout");
+          }
+          return origWrite(data);
+        };
+        return transport4;
+      },
+    );
+    try {
+      await session4.startPrint({
+        jobId: "job-internal-write-to",
+        filename: "sample.gcode",
+        filePath: filePath4,
+        sha256: await sha256File(filePath4),
+      });
+      await waitFor(() => reachedM109Case4);
+      await session4.cancel();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(transport4.closeCalled, true, "closeTransportQuietly must still tear down transport");
+      assert.equal(session4.getSnapshot().status.state, "offline");
+      assert.match(
+        session4.getSnapshot().status.message ?? "",
+        /MARLIN_CANCEL_UNCONFIRMED/,
+        "Late close/error must NEVER overwrite MARLIN_CANCEL_UNCONFIRMED safety alert",
+      );
+    } finally {
+      await session4.dispose();
     }
   });
 });

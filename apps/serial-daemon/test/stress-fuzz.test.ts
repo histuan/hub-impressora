@@ -267,8 +267,11 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
           }
           if (frame.lineNumber === 110 && !rewoundAt110) {
             rewoundAt110 = true;
-            // Multi-line rewind WITHOUT trailing ok (tests resendFlushGraceMs + queue drain)
+            // Multi-line rewind with delayed trailing ok (past legacy 40ms resendFlushGraceMs)
             t.pushRawChunked("Resend: 108\n", 2);
+            setTimeout(() => {
+              if (t.isOpen()) t.pushRawChunked("ok\r\n", 1);
+            }, 80);
             return;
           }
           if (frame.lineNumber !== null && frame.lineNumber >= 1) {

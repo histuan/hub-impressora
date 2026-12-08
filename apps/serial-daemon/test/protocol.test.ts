@@ -8,8 +8,10 @@ import {
   computeMarlinChecksum,
   formatMarlinFrame,
   parseMarlinResponse,
+  RealSerialPortTransport,
   SerialDaemonConfigSchema,
   stripAndCleanGcodeLine,
+  type SerialPortLike,
 } from "../dist/index.js";
 
 describe("Marlin protocol engine", () => {
@@ -37,6 +39,87 @@ describe("Marlin protocol engine", () => {
     assert.throws(() => stripAndCleanGcodeLine("N-1 M104 S500"), /malformed line-number/);
     assert.throws(() => stripAndCleanGcodeLine("N1 N2 M118 ok"), /malformed line-number/);
     assert.equal(stripAndCleanGcodeLine("M117 *Layer 1*"), "M117 Layer 1");
+  });
+
+  it("rejects scientific notation and hex floats in numeric args while allowing M117/M486 names, ignores EXCLUDE_OBJECT_*, truncates long M117, and enforces Marlin 95B frame cap", () => {
+    // Defense-in-depth against Marlin C++ strtof scientific/hex float parsing (C1-2)
+    assert.throws(() => stripAndCleanGcodeLine("M109 S4e2"), /scientific|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("G1 X3e2 Y10"), /scientific|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("G1 X1.5E+2"), /scientific|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("G1 X1e-2"), /scientific|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("M104 S.5e3"), /scientific|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("M109 S0x1f4"), /hex|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("G1 X10E5"), /scientific|number/i);
+    assert.throws(() => stripAndCleanGcodeLine("M486 S1e2"), /scientific|number/i);
+
+    // Legitimate slicer lines must NOT be falsely rejected
+    assert.equal(
+      stripAndCleanGcodeLine("G1 X10.0 Y20.0 E2.5 F1800"),
+      "G1 X10.0 Y20.0 E2.5 F1800",
+    );
+    assert.equal(
+      stripAndCleanGcodeLine("M117 Printing Clip_v2e1 (1/2)"),
+      "M117 Printing Clip_v2e1 (1/2)",
+    );
+    assert.equal(
+      stripAndCleanGcodeLine("M486 AClip_v2e1.stl"),
+      "M486 AClip_v2e1.stl",
+    );
+
+    // OrcaSlicer/Klipper EXCLUDE_OBJECT_* lines are unsupported by Marlin and often > 95B: ignore cleanly
+    assert.equal(
+      stripAndCleanGcodeLine(
+        "EXCLUDE_OBJECT_DEFINE NAME=Clip_v2e1 CENTER=110.000,110.000 POLYGON=[[60.0,60.0],[160.0,60.0],[160.0,160.0],[60.0,160.0]]",
+      ),
+      null,
+    );
+    assert.equal(stripAndCleanGcodeLine("EXCLUDE_OBJECT_START NAME=Clip_v2e1"), null);
+    assert.equal(stripAndCleanGcodeLine("EXCLUDE_OBJECT_END NAME=Clip_v2e1"), null);
+    assert.equal(stripAndCleanGcodeLine("EXCLUDE_OBJECT_END"), null);
+    assert.throws(
+      () => stripAndCleanGcodeLine("EXCLUDE_OBJECT_DEFINE NAME=bad\x07"),
+      /control/,
+    );
+
+    // Long M117 text must be truncated to <= 70 UTF-8 bytes on codepoint boundaries so frames fit MAX_CMD_SIZE=96
+    const longAsciiM117 = stripAndCleanGcodeLine(`M117 ${"A".repeat(120)}`);
+    assert.ok(longAsciiM117 !== null);
+    assert.equal(longAsciiM117, `M117 ${"A".repeat(70)}`);
+    assert.ok(Buffer.byteLength(longAsciiM117, "utf8") <= 82);
+
+    const longUtf8M117 = stripAndCleanGcodeLine(`M117 ${"é".repeat(45)}`);
+    assert.ok(longUtf8M117 !== null);
+    assert.equal(longUtf8M117.includes("\uFFFD"), false);
+    assert.ok(Buffer.byteLength(longUtf8M117.slice(5), "utf8") <= 70);
+    assert.ok(Buffer.byteLength(longUtf8M117, "utf8") <= 82);
+
+    const longEmojiM117 = stripAndCleanGcodeLine(`M117 ${"🔥".repeat(25)}`);
+    assert.ok(longEmojiM117 !== null);
+    assert.equal(longEmojiM117.includes("\uFFFD"), false);
+    assert.ok(Buffer.byteLength(longEmojiM117.slice(5), "utf8") <= 70);
+    assert.equal(longEmojiM117, `M117 ${"🔥".repeat(17)}`);
+
+    // Non-M117 commands exceeding 82 UTF-8 bytes must be rejected fail-closed
+    assert.throws(
+      () => stripAndCleanGcodeLine(`G1 ${"X10 ".repeat(21).trim()}`),
+      /length|82/i,
+    );
+    const exact82Cmd = `G1 X10 ${"Y".repeat(75)}`;
+    assert.equal(Buffer.byteLength(exact82Cmd, "utf8"), 82);
+    assert.equal(stripAndCleanGcodeLine(exact82Cmd), exact82Cmd);
+
+    // formatMarlinFrame must enforce total line bytes (before '\n') <= 95 (Marlin MAX_CMD_SIZE = 96)
+    const okFrame = formatMarlinFrame(1234567, exact82Cmd);
+    assert.ok(Buffer.byteLength(okFrame.replace(/\n$/, ""), "utf8") <= 95);
+    assert.throws(
+      () => formatMarlinFrame(1, `G1 ${"X".repeat(90)}`),
+      /MAX_CMD_SIZE|95|length/i,
+    );
+    // 10-digit line number + 82B command + *<cs> is always >= 96 bytes (> 95B cap)
+    assert.throws(
+      () => formatMarlinFrame(1_000_000_000, exact82Cmd),
+      /MAX_CMD_SIZE|95|length/i,
+    );
   });
 
   it("computes deterministic Marlin XOR checksums and numbered frames", () => {
@@ -162,15 +245,33 @@ describe("Marlin safety macros", () => {
     assert.equal(smallBedMacro[6], "G1 X0 Y140 F3000");
     assert.equal(smallBedMacro[7], "M84");
 
-    // Unhomed cancel (e.g. during initial preheat before G28): MUST skip X/Y parking!
+    // Unhomed cancel (e.g. during initial preheat before G28): MUST skip BOTH X/Y parking AND Z-lift!
     const unhomedCancel = buildSafeCancelMacro(
       { bedX: 220, bedY: 220, bedZ: 250 },
       { homedX: false, homedY: false, homedZ: false, lastZ: null, zLiftApplied: 0 },
     );
-    assert.equal(unhomedCancel[0], "M104 S0");
-    assert.equal(unhomedCancel[1], "M140 S0");
-    assert.equal(unhomedCancel[2], "M106 S0");
-    assert.equal(unhomedCancel.some((c) => c.includes("X0 Y")), false);
+    assert.deepEqual(unhomedCancel, ["M104 S0", "M140 S0", "M106 S0", "M84"]);
+
+    // Unhomed cancel with omitted lastZ (Partial<SavedMotionState>) must also fail-closed with liftZ=0
+    const unhomedOmittedZCancel = buildSafeCancelMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { homedX: false, homedY: false, homedZ: false },
+    );
+    assert.deepEqual(unhomedOmittedZCancel, ["M104 S0", "M140 S0", "M106 S0", "M84"]);
+
+    // Reboot mid-print (homedZ invalidated, but lastZ known = 12.4): safe to lift Z clear of part while skipping XY park
+    const rebootKnownZCancel = buildSafeCancelMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { homedX: false, homedY: false, homedZ: false, lastZ: 12.4, zLiftApplied: 0 },
+    );
+    assert.deepEqual(rebootKnownZCancel, [
+      "M104 S0",
+      "M140 S0",
+      "M106 S0",
+      "G91",
+      "G1 Z10 F600",
+      "M84",
+    ]);
 
     // Tall part already lifted during pause (lastZ=242 + zLiftApplied=6 -> only 2mm left to bedZ=250)
     const pausedHighCancel = buildSafeCancelMacro(
@@ -208,16 +309,27 @@ describe("Marlin safety macros", () => {
     assert.equal(nearTop.zLiftApplied, 5);
     assert.ok(nearTop.commands.includes("G1 Z5 F600"));
 
-    // Cold nozzle + unhomed axes: skip retract and XY park
+    // Cold nozzle + unhomed axes: skip retract, Z-lift, and XY park
     const coldUnhomed = buildSafePauseMacro(
       { bedX: 220, bedY: 220, bedZ: 250 },
       { homedX: false, homedY: false, homedZ: false, lastZ: null },
       25,
     );
     assert.equal(coldUnhomed.retractedE, 0);
+    assert.equal(coldUnhomed.zLiftApplied, 0);
     assert.equal(coldUnhomed.parkedXY, false);
-    assert.equal(coldUnhomed.commands.some((c) => c.includes("E-")), false);
-    assert.equal(coldUnhomed.commands.includes("G1 X0 Y0 F3000"), false);
+    assert.deepEqual(coldUnhomed.commands, []);
+
+    // Hot nozzle + unhomed Z (lastZ === null): retract is allowed, but Z-lift and XY park MUST be skipped
+    const hotUnhomed = buildSafePauseMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { homedX: false, homedY: false, homedZ: false, lastZ: null },
+      205,
+    );
+    assert.equal(hotUnhomed.retractedE, 2);
+    assert.equal(hotUnhomed.zLiftApplied, 0);
+    assert.equal(hotUnhomed.parkedXY, false);
+    assert.deepEqual(hotUnhomed.commands, ["M83", "G1 E-2 F1800"]);
 
     const resume = buildSafeResumeMacro(
       {
@@ -284,6 +396,367 @@ describe("Marlin safety macros", () => {
       { currentNozzleTemp: 185, currentNozzleTarget: 0, targetNozzleTemp: 210 },
     );
     assert.equal(targetDroppedResume[0], "M109 S210");
+
+    // HOTEND_IDLE_TIMEOUT zeroed BOTH bed and nozzle -> MUST restore bed (M190) BEFORE nozzle (M109)
+    const bedAndNozzleResume = buildSafeResumeMacro(
+      {
+        absolutePositioning: true,
+        relativeExtrusion: false,
+        homedX: true,
+        homedY: true,
+        homedZ: true,
+        lastX: 50,
+        lastY: 50,
+        lastZ: 10,
+        lastFeedrate: 1800,
+        zLiftApplied: 10,
+        retractedE: 2,
+        parkedXY: true,
+      },
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      {
+        currentNozzleTemp: 45,
+        currentNozzleTarget: 0,
+        targetNozzleTemp: 210,
+        currentBedTemp: 32,
+        currentBedTarget: 0,
+        targetBedTemp: 60,
+      },
+    );
+    assert.equal(bedAndNozzleResume[0], "M190 S60");
+    assert.equal(bedAndNozzleResume[1], "M109 S210");
+
+    // Short pause where bed and nozzle are still at target -> skip M190/M109
+    const warmResume = buildSafeResumeMacro(
+      {
+        absolutePositioning: true,
+        relativeExtrusion: false,
+        homedX: true,
+        homedY: true,
+        homedZ: true,
+        lastX: 50,
+        lastY: 50,
+        lastZ: 10,
+        lastFeedrate: 1800,
+        zLiftApplied: 10,
+        retractedE: 2,
+        parkedXY: true,
+      },
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      {
+        currentNozzleTemp: 209,
+        currentNozzleTarget: 210,
+        targetNozzleTemp: 210,
+        currentBedTemp: 59,
+        currentBedTarget: 60,
+        targetBedTemp: 60,
+      },
+    );
+    assert.equal(warmResume.some((c) => c.startsWith("M190") || c.startsWith("M109")), false);
+  });
+});
+
+describe("RealSerialPortTransport write/drain/close deadlines", () => {
+  function createStubPort(options: {
+    stallWrite?: boolean;
+    stallDrain?: boolean;
+    stallClose?: boolean;
+  }): {
+    port: SerialPortLike;
+    closed: () => boolean;
+    destroyed: () => boolean;
+  } {
+    let open = false;
+    let wasClosed = false;
+    let wasDestroyed = false;
+    const port: SerialPortLike = {
+      get isOpen() {
+        return open;
+      },
+      on() {
+        return port;
+      },
+      open(cb) {
+        open = true;
+        cb(null);
+      },
+      write(_data, _enc, cb) {
+        if (options.stallWrite) {
+          return false; // Callback intentionally never invoked
+        }
+        cb(null);
+        return true;
+      },
+      drain(cb) {
+        if (options.stallDrain) {
+          return; // Callback intentionally never invoked
+        }
+        cb(null);
+      },
+      close(cb) {
+        wasClosed = true;
+        if (options.stallClose) {
+          return; // Callback intentionally never invoked
+        }
+        open = false;
+        cb(null);
+      },
+      destroy() {
+        wasDestroyed = true;
+        open = false;
+        return port;
+      },
+    };
+    return {
+      port,
+      closed: () => wasClosed,
+      destroyed: () => wasDestroyed,
+    };
+  }
+
+  it("calls port.close() first (releasing native FD/flock) on write/drain timeout and falls back to destroy() only if close() stalls", async () => {
+    // 1. Stalled write() with responsive close() -> MUST invoke port.close() and NOT leak FD/flock via destroy-only
+    const writeStall = createStubPort({ stallWrite: true });
+    const t1 = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      writeTimeoutMs: 60,
+      closeTimeoutMs: 80,
+      portFactory: () => writeStall.port,
+    });
+    await t1.open();
+    await assert.rejects(() => t1.write("M108\n"), /SERIAL_WRITE_TIMEOUT/);
+    await t1.close();
+    assert.equal(writeStall.closed(), true, "port.close() must be called to release Linux flock/FD");
+    assert.equal(writeStall.destroyed(), false, "port.destroy() fallback should not run when close() succeeded");
+    assert.equal(t1.isOpen(), false);
+
+    // 2. Stalled drain() + stalled close() -> calls close() first, then falls back to destroy() after closeTimeoutMs
+    const drainAndCloseStall = createStubPort({ stallDrain: true, stallClose: true });
+    const t2 = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      writeTimeoutMs: 60,
+      closeTimeoutMs: 60,
+      portFactory: () => drainAndCloseStall.port,
+    });
+    await t2.open();
+    await assert.rejects(() => t2.write("M104 S0\n", 50), /SERIAL_WRITE_TIMEOUT/);
+    await t2.close();
+    assert.equal(drainAndCloseStall.closed(), true);
+    assert.equal(drainAndCloseStall.destroyed(), true);
+    assert.equal(t2.isOpen(), false);
+
+    // 3. Direct close() when TTY close stalls -> bounded by closeTimeoutMs with destroy() fallback
+    const closeStall = createStubPort({ stallClose: true });
+    const t3 = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      closeTimeoutMs: 60,
+      portFactory: () => closeStall.port,
+    });
+    await t3.open();
+    const startMs = Date.now();
+    await t3.close();
+    assert.ok(Date.now() - startMs < 500, "close() must not hang when TTY close stalls");
+    assert.equal(closeStall.closed(), true);
+    assert.equal(closeStall.destroyed(), true);
+  });
+
+  it("handles sync write/drain throws, close(err) destroy fallback, close-during-pending-teardown open, and stale port close/error isolation", async () => {
+    // 1. Synchronous throws in port.write() and port.drain() must reject cleanly (no uncaughtException / timer leak)
+    const makeThrowPort = (where: "write" | "drain"): SerialPortLike => {
+      let open = false;
+      const p: SerialPortLike = {
+        get isOpen() {
+          return open;
+        },
+        on() {
+          return p;
+        },
+        open(cb) {
+          open = true;
+          cb(null);
+        },
+        write(_d, _e, cb) {
+          if (where === "write") throw new Error("SYNC_WRITE_BOOM");
+          cb(null);
+          return true;
+        },
+        drain() {
+          if (where === "drain") throw new Error("SYNC_DRAIN_BOOM");
+        },
+        close(cb) {
+          open = false;
+          cb(null);
+        },
+        destroy() {
+          open = false;
+          return p;
+        },
+      };
+      return p;
+    };
+
+    const tSyncWrite = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      writeTimeoutMs: 50,
+      portFactory: () => makeThrowPort("write"),
+    });
+    await tSyncWrite.open();
+    await assert.rejects(() => tSyncWrite.write("G28\n"), /SYNC_WRITE_BOOM/);
+    await tSyncWrite.close();
+
+    const tSyncDrain = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      writeTimeoutMs: 50,
+      portFactory: () => makeThrowPort("drain"),
+    });
+    await tSyncDrain.open();
+    await assert.rejects(() => tSyncDrain.write("G28\n"), /SYNC_DRAIN_BOOM/);
+    await tSyncDrain.close();
+
+    // 2. port.close(err) leaving port.isOpen=true must trigger port.destroy() fallback
+    let fallbackDestroyed = false;
+    const closeErrPort: SerialPortLike = {
+      isOpen: true,
+      on() {
+        return closeErrPort;
+      },
+      open(cb) {
+        cb(null);
+      },
+      write(_d, _e, cb) {
+        cb(null);
+        return true;
+      },
+      drain(cb) {
+        cb(null);
+      },
+      close(cb) {
+        cb(new Error("EBUSY"));
+      },
+      destroy() {
+        fallbackDestroyed = true;
+        return closeErrPort;
+      },
+    };
+    const tCloseErr = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      closeTimeoutMs: 80,
+      portFactory: () => closeErrPort,
+    });
+    await tCloseErr.open();
+    await tCloseErr.close();
+    assert.equal(fallbackDestroyed, true);
+
+    // 3. Stale close/error emitted by old port after reopen must NOT affect the new active port
+    const handlersByPort: Array<{ close?: () => void; error?: (err: Error) => void }> = [];
+    let reopenCount = 0;
+    const tReopen = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      closeTimeoutMs: 40,
+      portFactory: () => {
+        const idx = reopenCount;
+        reopenCount += 1;
+        const listeners: { close?: () => void; error?: (err: Error) => void } = {};
+        handlersByPort.push(listeners);
+        let open = false;
+        const p: SerialPortLike = {
+          get isOpen() {
+            return open;
+          },
+          on(ev: string, fn: unknown) {
+            if (ev === "close") listeners.close = fn as () => void;
+            if (ev === "error") listeners.error = fn as (err: Error) => void;
+            return p;
+          },
+          open(cb) {
+            open = true;
+            cb(null);
+          },
+          write(_d, _e, cb) {
+            cb(null);
+            return true;
+          },
+          drain(cb) {
+            cb(null);
+          },
+          close(cb) {
+            if (idx === 0) {
+              // First port stalls close; destroy fallback ends it and emits late close/error later
+              return;
+            }
+            open = false;
+            cb(null);
+          },
+          destroy() {
+            open = false;
+            return p;
+          },
+        };
+        return p;
+      },
+    });
+    let closeEvents = 0;
+    let errorEvents = 0;
+    tReopen.onClose(() => {
+      closeEvents += 1;
+    });
+    tReopen.onError(() => {
+      errorEvents += 1;
+    });
+
+    await tReopen.open();
+    await tReopen.close();
+    await tReopen.open();
+    assert.equal(tReopen.isOpen(), true);
+    // Fire stale events from port #0 while port #1 is active
+    handlersByPort[0]!.error?.(new Error("STALE_ERR"));
+    handlersByPort[0]!.close?.();
+    assert.equal(tReopen.isOpen(), true);
+    assert.equal(closeEvents, 0);
+    assert.equal(errorEvents, 0);
+    await tReopen.close();
+
+    // 4. close() arriving while open() awaits pendingTeardown must abort open()
+    let finishFirstClose!: () => void;
+    let openCalls = 0;
+    const tRace = new RealSerialPortTransport("/dev/lapin-ender-1", 115200, {
+      closeTimeoutMs: 500,
+      portFactory: () => {
+        openCalls += 1;
+        let open = false;
+        const p: SerialPortLike = {
+          get isOpen() {
+            return open;
+          },
+          on() {
+            return p;
+          },
+          open(cb) {
+            open = true;
+            cb(null);
+          },
+          write(_d, _e, cb) {
+            cb(null);
+            return true;
+          },
+          drain(cb) {
+            cb(null);
+          },
+          close(cb) {
+            finishFirstClose = () => {
+              open = false;
+              cb(null);
+            };
+          },
+          destroy() {
+            open = false;
+            return p;
+          },
+        };
+        return p;
+      },
+    });
+    await tRace.open();
+    const close1 = tRace.close();
+    const open2 = tRace.open();
+    const close2 = tRace.close();
+    finishFirstClose();
+    await Promise.all([close1, close2]);
+    await assert.rejects(() => open2, /closed during open/);
+    assert.equal(openCalls, 1);
   });
 });
 

@@ -26,6 +26,10 @@ export {
 export {
   computeMarlinChecksum,
   formatMarlinFrame,
+  MARLIN_MAX_CMD_SIZE,
+  MARLIN_MAX_FRAME_LINE_BYTES,
+  MAX_CLEAN_COMMAND_BYTES,
+  MAX_M117_MESSAGE_BYTES,
   parseMarlinResponse,
   parseTemperatures,
   stripAndCleanGcodeLine,
@@ -42,6 +46,8 @@ export {
   BoundedLineSplitter,
   defaultSerialTransportFactory,
   RealSerialPortTransport,
+  type RealSerialPortTransportOptions,
+  type SerialPortLike,
   type SerialTransport,
   type SerialTransportFactory,
 } from "./serial-transport.js";

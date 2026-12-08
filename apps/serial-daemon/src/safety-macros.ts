@@ -61,14 +61,19 @@ export function buildSafeCancelMacro(
     motion.zLiftApplied > 0
       ? motion.zLiftApplied
       : 0;
-  const remainingZ =
+  const hasKnownZ =
     motion?.lastZ !== undefined &&
     motion.lastZ !== null &&
-    Number.isFinite(motion.lastZ)
-      ? Math.max(0, bedZ - (motion.lastZ + alreadyLifted))
-      : Math.max(0, bedZ - alreadyLifted);
+    Number.isFinite(motion.lastZ);
+  const remainingZ = hasKnownZ
+    ? Math.max(0, bedZ - (motion!.lastZ! + alreadyLifted))
+    : Math.max(0, bedZ - alreadyLifted);
 
-  const liftZ = clampNumber(10, 0, Math.floor(remainingZ));
+  // Never blind-lift Z when motion context shows Z is unhomed and position is unknown
+  // (prevents crashing gantry into top frame on cancel during preheat before G28).
+  const canLiftZ =
+    motion === undefined ? true : Boolean(motion.homedZ || hasKnownZ);
+  const liftZ = canLiftZ ? clampNumber(10, 0, Math.floor(remainingZ)) : 0;
   // Present bed forward safely: 200 mm on 220+ mm beds, or bedY - 10 mm on smaller beds.
   const parkY = clampNumber(
     bedY >= 210 ? 200 : Math.max(0, Math.floor(bedY - 10)),
@@ -113,11 +118,14 @@ export function buildSafePauseMacro(
       ? limits.bedZ
       : DEFAULT_LIMITS.bedZ;
 
-  const remainingZ =
-    motion?.lastZ !== undefined && motion.lastZ !== null && Number.isFinite(motion.lastZ)
-      ? Math.max(0, bedZ - motion.lastZ)
-      : bedZ;
-  const liftZ = clampNumber(10, 0, Math.floor(remainingZ));
+  const hasKnownZ =
+    motion?.lastZ !== undefined &&
+    motion.lastZ !== null &&
+    Number.isFinite(motion.lastZ);
+  const remainingZ = hasKnownZ ? Math.max(0, bedZ - motion!.lastZ!) : bedZ;
+  const canLiftZ =
+    motion === undefined ? true : Boolean(motion.homedZ || hasKnownZ);
+  const liftZ = canLiftZ ? clampNumber(10, 0, Math.floor(remainingZ)) : 0;
 
   const canRetract = Number.isFinite(nozzleCurrent) && nozzleCurrent >= MIN_EXTRUSION_TEMP_C;
   const retractedE = canRetract ? 2 : 0;
@@ -158,6 +166,9 @@ export function buildSafeResumeMacro(
     currentNozzleTemp?: number;
     currentNozzleTarget?: number;
     targetNozzleTemp?: number;
+    currentBedTemp?: number;
+    currentBedTarget?: number;
+    targetBedTemp?: number;
   },
 ): string[] {
   const bedX =
@@ -174,6 +185,27 @@ export function buildSafeResumeMacro(
       : DEFAULT_LIMITS.bedZ;
 
   const commands: string[] = [];
+
+  // If Marlin HOTEND_IDLE_TIMEOUT cooled or zeroed the bed during a long pause,
+  // restore bed temperature BEFORE reheating the nozzle (prevents filament oozing and part detachment).
+  const savedBedTarget = thermal?.targetBedTemp;
+  if (
+    savedBedTarget !== undefined &&
+    Number.isFinite(savedBedTarget) &&
+    savedBedTarget > 0
+  ) {
+    const bedTempTooLow =
+      thermal?.currentBedTemp !== undefined &&
+      Number.isFinite(thermal.currentBedTemp) &&
+      thermal.currentBedTemp < savedBedTarget - 5;
+    const bedTargetDropped =
+      thermal?.currentBedTarget !== undefined &&
+      Number.isFinite(thermal.currentBedTarget) &&
+      thermal.currentBedTarget < savedBedTarget;
+    if (bedTempTooLow || bedTargetDropped) {
+      commands.push(`M190 S${Math.round(savedBedTarget)}`);
+    }
+  }
 
   // If Marlin HOTEND_IDLE_TIMEOUT dropped the target or cooled the nozzle during a long pause,
   // reheat BEFORE lowering Z/priming to prevent cold-extrusion skips or nozzle collisions.

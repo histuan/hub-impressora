@@ -5,10 +5,21 @@ const ANY_N_PREFIX_RE = /^N(?![A-Z_])/i;
 const VALID_N_PREFIX_RE = /^N\d+(?:$|\s+|[A-Z_])/i;
 const TRAILING_CHECKSUM_RE = /\s*\*\d+\s*$/;
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
-const MAX_CLEAN_COMMAND_LENGTH = 256;
+// Marlin 2.x serial_line_buffer[MAX_CMD_SIZE] holds 96 bytes including the NUL terminator (95 bytes before '\n').
+export const MARLIN_MAX_CMD_SIZE = 96;
+export const MARLIN_MAX_FRAME_LINE_BYTES = MARLIN_MAX_CMD_SIZE - 1;
+// Leaves room for `N<up to 7-digit line> <cmd>*<3-digit cs>` <= 95 bytes.
+export const MAX_CLEAN_COMMAND_BYTES = 82;
+// `"M117 "` (5 bytes) + <= 70 UTF-8 bytes <= 75 bytes (always fits MAX_CMD_SIZE even at huge line numbers).
+export const MAX_M117_MESSAGE_BYTES = 70;
 // Matches Marlin's integer codenum parser: leading zeros, optional spaces, decimal subcodes, and spaceless args.
 const BLOCKED_USER_PROTOCOL_CMD_RE = /^M\s*0*(?:110|118|155)(?![0-9])/i;
-const M117_CMD_RE = /^M117\b/i;
+const EXCLUDE_OBJECT_CMD_RE = /^EXCLUDE_OBJECT_(?:DEFINE|START|END)(?:\s|$)/i;
+const M117_CMD_RE = /^M117(?:\s|$)/i;
+const STANDARD_GCODE_CMD_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
+// Defense-in-depth aligned with @lapin/gcode against C++ strtof scientific/hex float parsing (`M109 S4e2`, `G1 X10E5`, `M109 S0x1f4`).
+const SCIENTIFIC_NOTATION_RE = /[0-9.][eE][+-]?\d/;
+const HEX_FLOAT_PARAM_RE = /(?:[A-Z]\s*|[\s=])[+-]?0[xX][0-9a-fA-F.]/i;
 
 // Match both `T:205.12 /210.00` (M155/M105) and `T:180.50 E:0 W:?` (M109/M190 without `/target`).
 const TEMP_NOZZLE_RE =
@@ -121,18 +132,86 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
     throw new Error("G-code line contains blocked serial-control command");
   }
 
-  // Legitimate slicers occasionally put '*' in M117 LCD messages; strip '*' only in M117.
+  // Klipper/OrcaSlicer EXCLUDE_OBJECT_* commands are unsupported on Marlin and routinely exceed MAX_CMD_SIZE (96B).
+  if (EXCLUDE_OBJECT_CMD_RE.test(cleaned)) {
+    return null;
+  }
+
+  // Legitimate slicers occasionally put '*' in M117 LCD messages; strip '*' and truncate text
+  // safely to <= 70 UTF-8 bytes on a Unicode codepoint boundary so the frame fits MAX_CMD_SIZE.
   if (M117_CMD_RE.test(cleaned)) {
-    cleaned = cleaned.replace(/\*/g, "").trim();
+    const stripped = cleaned.replace(/\*/g, "").trim();
+    const spaceIdx = stripped.search(/\s/);
+    if (spaceIdx >= 0) {
+      const prefix = stripped.slice(0, spaceIdx);
+      const message = truncateUtf8Bytes(
+        stripped.slice(spaceIdx + 1).trim(),
+        MAX_M117_MESSAGE_BYTES,
+      );
+      cleaned = message.length > 0 ? `${prefix} ${message}` : prefix;
+    } else {
+      cleaned = stripped;
+    }
   } else if (cleaned.includes("*")) {
     throw new Error("G-code command contains reserved checksum delimiter '*'");
   }
 
-  if (cleaned.length > MAX_CLEAN_COMMAND_LENGTH) {
-    throw new Error("G-code command exceeds maximum safe length");
+  const numericArgs = extractNumericArgsForFormatCheck(cleaned);
+  if (SCIENTIFIC_NOTATION_RE.test(numericArgs)) {
+    throw new Error(
+      "G-code command contains disallowed scientific-notation number",
+    );
+  }
+  if (HEX_FLOAT_PARAM_RE.test(numericArgs)) {
+    throw new Error("G-code command contains disallowed hex-float number");
+  }
+
+  if (Buffer.byteLength(cleaned, "utf8") > MAX_CLEAN_COMMAND_BYTES) {
+    throw new Error(
+      `G-code command exceeds maximum safe length (${MAX_CLEAN_COMMAND_BYTES} bytes)`,
+    );
   }
 
   return cleaned;
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (Buffer.byteLength(input, "utf8") <= maxBytes) {
+    return input;
+  }
+  let out = "";
+  let usedBytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (usedBytes + chBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out.trimEnd();
+}
+
+function extractNumericArgsForFormatCheck(cleaned: string): string {
+  const stdMatch = STANDARD_GCODE_CMD_RE.exec(cleaned);
+  if (stdMatch) {
+    const letter = stdMatch[1]!.toUpperCase();
+    const numPart = stdMatch[2]!;
+    const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
+    const baseCmd = `${letter}${intPart}`;
+    const rawArgs = stdMatch[3] ?? "";
+    if (baseCmd === "M117") {
+      return "";
+    }
+    if (baseCmd === "M486") {
+      // M486 A<name> carries a free-text object name after `A`; still check args before `A`.
+      const aIdx = rawArgs.search(/(?:^|\s)A/i);
+      return aIdx >= 0 ? rawArgs.slice(0, aIdx) : rawArgs;
+    }
+    return rawArgs;
+  }
+  const spaceIdx = cleaned.search(/\s/);
+  return spaceIdx >= 0 ? cleaned.slice(spaceIdx) : "";
 }
 
 /**
@@ -170,7 +249,13 @@ export function formatMarlinFrame(lineNumber: number, command: string): string {
 
   const payload = `N${lineNumber} ${normalized}`;
   const cs = computeMarlinChecksum(payload);
-  return `${payload}*${cs}\n`;
+  const line = `${payload}*${cs}`;
+  if (Buffer.byteLength(line, "utf8") > MARLIN_MAX_FRAME_LINE_BYTES) {
+    throw new Error(
+      `Marlin command frame exceeds MAX_CMD_SIZE (${MARLIN_MAX_FRAME_LINE_BYTES} bytes)`,
+    );
+  }
+  return `${line}\n`;
 }
 
 /**

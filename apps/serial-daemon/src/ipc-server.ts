@@ -400,15 +400,18 @@ export async function startSerialIpcServer(
       }
 
       if (segments.length === 4 && method === "POST" && action === "pause") {
+        // Pause waits for the current in-flight command (e.g. G28/G29/long move) before parking.
+        req.setTimeout(240_000);
+        res.setTimeout(240_000);
         const snapshot = await manager.pausePrint(printerId);
         sendJson(res, 200, { ok: true, snapshot });
         return;
       }
 
       if (segments.length === 4 && method === "POST" && action === "resume") {
-        // Post-pause M109 reheat after HOTEND_IDLE_TIMEOUT can take up to ~3 minutes.
-        req.setTimeout(240_000);
-        res.setTimeout(240_000);
+        // Post-pause M190 (cold bed) + M109 (nozzle) reheat after HOTEND_IDLE_TIMEOUT can exceed 4 minutes.
+        req.setTimeout(600_000);
+        res.setTimeout(600_000);
         const snapshot = await manager.resumePrint(printerId);
         sendJson(res, 200, { ok: true, snapshot });
         return;

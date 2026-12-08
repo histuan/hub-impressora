@@ -72,7 +72,6 @@ interface InFlightCommand {
   pendingResendLine: number | null;
   rejectedByProtocol: string | null;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
-  resendFlushTimer: ReturnType<typeof setTimeout> | null;
   resolve: (outcome: InFlightOutcome) => void;
   reject: (err: Error) => void;
 }
@@ -446,11 +445,15 @@ export class MarlinPrinterSession {
           Boolean(this.message?.startsWith("busy:"));
 
         if (shouldSendM108) {
-          try {
-            await this.transport.write("M108\n");
-          } catch {
-            // Best-effort break; safe cancel macro handles transport error below.
-          }
+          const m108WriteTimeoutMs = Math.min(
+            2_000,
+            Math.max(100, Math.floor(this.config.cancelMacroTimeoutMs / 4)),
+          );
+          await this.writeRawWithTimeout(
+            this.transport,
+            "M108\n",
+            m108WriteTimeoutMs,
+          );
         }
 
         const abortGraceMs = Math.min(
@@ -468,6 +471,13 @@ export class MarlinPrinterSession {
       if (!this.disposed && this.activeJobId === cancelingJobId) {
         const res = await this.executeSafeCancelMacro();
         heaterOffConfirmed = res.heaterOffConfirmed;
+      }
+
+      // If the transport died during cancel/failsafe (e.g. internal write timeout), wait for
+      // clean FD/flock teardown and unbind listeners BEFORE finalizing so late close/error
+      // events can never overwrite MARLIN_CANCEL_UNCONFIRMED.
+      if (!this.disposed && this.transport && !this.transport.isOpen()) {
+        await this.closeTransportQuietly();
       }
 
       if (!this.disposed && this.activeJobId === cancelingJobId) {
@@ -789,6 +799,9 @@ export class MarlinPrinterSession {
       if (this.transport?.isOpen()) {
         await this.executeSafeCancelMacro();
       }
+      if (!this.disposed && this.transport && !this.transport.isOpen()) {
+        await this.closeTransportQuietly();
+      }
 
       if (!this.disposed && this.activeJobId === jobId) {
         this.finalizeTerminalJob(jobId, "failed", reason);
@@ -798,6 +811,7 @@ export class MarlinPrinterSession {
 
   private async handlePauseBoundary(jobId: string): Promise<void> {
     const savedNozzleTarget = this.temperatures.nozzleTarget;
+    const savedBedTarget = this.temperatures.bedTarget;
     const pausePlan = buildSafePauseMacro(
       this.limits,
       this.motionState,
@@ -899,6 +913,9 @@ export class MarlinPrinterSession {
         currentNozzleTemp: this.temperatures.nozzleCurrent,
         currentNozzleTarget: this.temperatures.nozzleTarget,
         targetNozzleTemp: savedNozzleTarget,
+        currentBedTemp: this.temperatures.bedCurrent,
+        currentBedTarget: this.temperatures.bedTarget,
+        targetBedTemp: savedBedTarget,
       });
       for (const cmd of resumeCommands) {
         if (this.fatalErrorReason !== null) {
@@ -913,6 +930,7 @@ export class MarlinPrinterSession {
           return;
         }
         if (HEAT_WAIT_CMD_RE.test(cmd)) {
+          this.updatePreCommandTargets(cmd);
           this.state = "heating";
           this.emitStatus(true);
         }
@@ -1048,10 +1066,13 @@ export class MarlinPrinterSession {
     // send raw unnumbered heater-off commands which Marlin executes regardless of LastN.
     if (heaterOffFailure && transport.isOpen()) {
       for (const safeCmd of ["M104 S0\n", "M140 S0\n", "M106 S0\n"]) {
-        if (!transport.isOpen()) break;
-        try {
-          await transport.write(safeCmd);
-        } catch {
+        if (!transport.isOpen() || this.transport !== transport) break;
+        const wrote = await this.writeRawWithTimeout(
+          transport,
+          safeCmd,
+          perCommandTimeoutMs,
+        );
+        if (!wrote) {
           break;
         }
       }
@@ -1236,8 +1257,9 @@ export class MarlinPrinterSession {
     if (!current.allowResend) {
       // Never allow a rejected non-resendable command (e.g. M110 N0 / cancel macro)
       // to resolve as "ok" when Marlin emits the trailing `ok` after `Resend:`.
+      // Wait for Marlin's trailing `ok` (bounded by existing watchdogTimer) so no late `ok`
+      // can shift lockstep into the next retry command.
       current.rejectedByProtocol = `MARLIN_PROTOCOL_REJECTED: ${reason}`;
-      this.scheduleProtocolRejectionFlush(current);
       return;
     }
     this.resetInFlightWatchdog(this.config.commandTimeoutMs);
@@ -1258,7 +1280,6 @@ export class MarlinPrinterSession {
     }
     if (!current.allowResend) {
       current.rejectedByProtocol = `MARLIN_PROTOCOL_REJECTED: Resend ${requestedLine}`;
-      this.scheduleProtocolRejectionFlush(current);
       return;
     }
 
@@ -1303,33 +1324,9 @@ export class MarlinPrinterSession {
 
     this.resendQueue = rewound;
     current.pendingResendLine = requestedLine;
+    // Wait strictly for Marlin's trailing `ok` up to commandTimeoutMs (no premature short timer)
+    // so a delayed trailing `ok` can never shift lockstep by +1 command.
     this.resetInFlightWatchdog(this.config.commandTimeoutMs);
-
-    if (current.resendFlushTimer) {
-      clearTimeout(current.resendFlushTimer);
-    }
-    current.resendFlushTimer = setTimeout(() => {
-      if (this.inFlight === current) {
-        this.clearInFlightTimers(current);
-        this.inFlight = null;
-        current.resolve("resend_triggered");
-      }
-    }, this.config.resendFlushGraceMs);
-  }
-
-  private scheduleProtocolRejectionFlush(current: InFlightCommand): void {
-    if (current.resendFlushTimer) {
-      clearTimeout(current.resendFlushTimer);
-    }
-    current.resendFlushTimer = setTimeout(() => {
-      if (this.inFlight === current) {
-        this.clearInFlightTimers(current);
-        this.inFlight = null;
-        current.reject(
-          new Error(current.rejectedByProtocol ?? "MARLIN_PROTOCOL_REJECTED"),
-        );
-      }
-    }, this.config.resendFlushGraceMs);
   }
 
   private handleFatalFirmwareError(
@@ -1385,7 +1382,8 @@ export class MarlinPrinterSession {
     if (
       !this.activeJobId &&
       this.state === "offline" &&
-      this.message?.startsWith("SERIAL_IO_ERROR:")
+      (this.message?.startsWith("SERIAL_IO_ERROR:") ||
+        this.message?.startsWith("MARLIN_CANCEL_UNCONFIRMED:"))
     ) {
       return;
     }
@@ -1415,7 +1413,10 @@ export class MarlinPrinterSession {
       this.finalizeTerminalJob(this.activeJobId, "failed", reason);
     } else if (!this.activeJobId) {
       this.state = "offline";
-      this.message = reason;
+      // Never let a late transport disconnect/error mask an unconfirmed heater-off safety alert.
+      if (!this.message?.startsWith("MARLIN_CANCEL_UNCONFIRMED:")) {
+        this.message = reason;
+      }
       this.emitStatus(true);
     }
   }
@@ -1466,7 +1467,6 @@ export class MarlinPrinterSession {
         pendingResendLine: null,
         rejectedByProtocol: null,
         watchdogTimer: null,
-        resendFlushTimer: null,
         resolve,
         reject,
       };
@@ -1474,7 +1474,8 @@ export class MarlinPrinterSession {
       this.inFlight = cmd;
       this.resetInFlightWatchdog(options.timeoutMs);
 
-      transport.write(entry.frame).catch((writeErr: unknown) => {
+      const writeTimeoutMs = Math.min(options.timeoutMs, 5_000);
+      transport.write(entry.frame, writeTimeoutMs).catch((writeErr: unknown) => {
         if (this.inFlight === cmd) {
           this.clearInFlightTimers(cmd);
           this.inFlight = null;
@@ -1511,10 +1512,6 @@ export class MarlinPrinterSession {
     if (cmd.watchdogTimer) {
       clearTimeout(cmd.watchdogTimer);
       cmd.watchdogTimer = null;
-    }
-    if (cmd.resendFlushTimer) {
-      clearTimeout(cmd.resendFlushTimer);
-      cmd.resendFlushTimer = null;
     }
   }
 
@@ -1662,25 +1659,33 @@ export class MarlinPrinterSession {
       if (xm) {
         const val = Number(xm[1]);
         if (Number.isFinite(val)) {
-          this.motionState.lastX = this.motionState.absolutePositioning
-            ? val
-            : (this.motionState.lastX ?? 0) + val;
+          if (this.motionState.absolutePositioning) {
+            this.motionState.lastX = val;
+          } else if (this.motionState.lastX !== null) {
+            this.motionState.lastX += val;
+          }
         }
       }
       if (ym) {
         const val = Number(ym[1]);
         if (Number.isFinite(val)) {
-          this.motionState.lastY = this.motionState.absolutePositioning
-            ? val
-            : (this.motionState.lastY ?? 0) + val;
+          if (this.motionState.absolutePositioning) {
+            this.motionState.lastY = val;
+          } else if (this.motionState.lastY !== null) {
+            this.motionState.lastY += val;
+          }
         }
       }
       if (zm) {
         const val = Number(zm[1]);
         if (Number.isFinite(val)) {
-          this.motionState.lastZ = this.motionState.absolutePositioning
-            ? val
-            : (this.motionState.lastZ ?? 0) + val;
+          // Never fabricate a known Z coordinate from a relative move (G91 G1 Z...) before G28:
+          // keep lastZ = null so unhomed Z-lift protection stays fail-closed (liftZ = 0).
+          if (this.motionState.absolutePositioning) {
+            this.motionState.lastZ = val;
+          } else if (this.motionState.lastZ !== null) {
+            this.motionState.lastZ += val;
+          }
         }
       }
       if (fm) {
@@ -1797,6 +1802,56 @@ export class MarlinPrinterSession {
     }
   }
 
+  private async writeRawWithTimeout(
+    transport: SerialTransport,
+    data: string,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    if (!transport.isOpen()) {
+      return false;
+    }
+    const effectiveTimeoutMs = Math.max(50, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    try {
+      let writePromise: Promise<void>;
+      try {
+        writePromise = transport.write(data, effectiveTimeoutMs);
+      } catch (syncErr) {
+        writePromise = Promise.reject(syncErr);
+      }
+      // Guard against late rejections if timeout wins the race and tears down the transport.
+      writePromise.catch(() => {});
+
+      await Promise.race([
+        writePromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(
+              new Error(
+                `SERIAL_WRITE_TIMEOUT: raw write stalled after ${effectiveTimeoutMs}ms`,
+              ),
+            );
+          }, effectiveTimeoutMs);
+        }),
+      ]);
+      return true;
+    } catch {
+      if (
+        this.transport === transport &&
+        (timedOut || !transport.isOpen())
+      ) {
+        await this.closeTransportQuietly();
+      }
+      return false;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   private async closeTransportQuietly(): Promise<void> {
     this.stopIdleTempPollTimer();
     if (this.bootWaitResolve) {
@@ -1811,10 +1866,30 @@ export class MarlinPrinterSession {
     const transport = this.transport;
     this.transport = null;
     if (transport) {
+      let closeTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        await transport.close();
+        let closePromise: Promise<void>;
+        try {
+          closePromise = transport.close();
+        } catch (syncErr) {
+          closePromise = Promise.reject(syncErr);
+        }
+        closePromise.catch(() => {});
+        // Exceed RealSerialPortTransport's 2000ms closeTimeoutMs so its port.destroy()
+        // fallback always finishes before closeTransportQuietly() returns.
+        await Promise.race([
+          closePromise,
+          new Promise<void>((resolve) => {
+            closeTimer = setTimeout(resolve, 2_500);
+            closeTimer.unref();
+          }),
+        ]);
       } catch {
         // Ignore close errors during teardown
+      } finally {
+        if (closeTimer !== null) {
+          clearTimeout(closeTimer);
+        }
       }
     }
   }

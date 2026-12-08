@@ -559,4 +559,77 @@ describe("Serial daemon IPC server security & lifecycle", () => {
     await Promise.all([daemon.ipc.close(), daemon.ipc.close()]);
     assert.ok(Date.now() - startMs < 2000, "ipc.close() deadlocked on active SSE");
   });
+
+  it("extends request/response timeout to 240s on POST /pause to match long G28/G29 moves", async () => {
+    const gcodeDir = await fsp.mkdtemp(path.join(os.tmpdir(), "lapin-ipc-pause-to-"));
+    tempDirs.push(gcodeDir);
+    const gcodeFile = path.join(gcodeDir, "pause.gcode");
+    await fsp.writeFile(gcodeFile, "G28\nG1 X15 Y15\nG1 X30 Y30\n", "utf8");
+
+    let transport!: ControllableFakeTransport;
+    const cfg = SerialDaemonConfigSchema.parse({
+      ipcHost: "127.0.0.1",
+      ipcPort: 0,
+      ipcToken: VALID_TOKEN,
+      gcodeBaseDir: gcodeDir,
+      dtrSettleMs: 30,
+      commandTimeoutMs: 5000,
+    });
+
+    const daemon = await startSerialDaemon(
+      cfg,
+      (dev, baud) => {
+        transport = new ControllableFakeTransport(dev, baud);
+        transport.holdOnCommand = "G28";
+        return transport;
+      },
+      { log: () => {} },
+    );
+    daemons.push(daemon);
+    assert.ok("url" in daemon.ipc.address);
+    const baseUrl = daemon.ipc.address.url;
+
+    await httpRequest(baseUrl, "POST", "/v1/printers/ender-pause-to/ensure", {
+      body: JSON.stringify({
+        devicePath: VALID_DEVICE,
+        baudRate: 115200,
+        limits: { bedX: 220, bedY: 220, bedZ: 250 },
+      }),
+    });
+
+    await httpRequest(baseUrl, "POST", "/v1/printers/ender-pause-to/print", {
+      body: JSON.stringify({
+        jobId: "job-pause-to",
+        filename: "pause.gcode",
+        filePath: gcodeFile,
+        sha256: await sha256File(gcodeFile),
+      }),
+    });
+    await waitFor(() => transport.isHolding());
+
+    // Capture the server socket timeout applied when POST /pause enters its handler
+    let observedPauseSocketTimeout: number | undefined;
+    daemon.ipc.server.once("request", (req) => {
+      // Check on next tick after handleRequest runs req.setTimeout(240_000)
+      setImmediate(() => {
+        observedPauseSocketTimeout = req.socket.timeout;
+      });
+    });
+
+    const pauseReqP = httpRequest(
+      baseUrl,
+      "POST",
+      "/v1/printers/ender-pause-to/pause",
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    transport.releaseHeldCommand();
+
+    const pauseRes = await pauseReqP;
+    assert.equal(pauseRes.statusCode, 200);
+    assert.equal(
+      observedPauseSocketTimeout,
+      240_000,
+      "POST /pause must set 240_000 ms socket timeout for slow G28/G29/moves",
+    );
+  });
 });

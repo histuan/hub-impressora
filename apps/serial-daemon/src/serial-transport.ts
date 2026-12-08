@@ -2,6 +2,30 @@ import { SerialPort } from "serialport";
 import { assertValidMarlinDevicePath } from "./config.js";
 
 const MAX_INCOMING_LINE_BYTES = 8192;
+const DEFAULT_SERIAL_WRITE_TIMEOUT_MS = 5_000;
+const DEFAULT_SERIAL_CLOSE_TIMEOUT_MS = 2_000;
+
+export interface SerialPortLike {
+  readonly isOpen: boolean;
+  on(event: "data", listener: (chunk: Buffer) => void): unknown;
+  on(event: "error", listener: (err: Error) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  open(callback: (err?: Error | null) => void): void;
+  write(
+    data: string,
+    encoding: BufferEncoding,
+    callback: (err?: Error | null) => void,
+  ): unknown;
+  drain(callback: (err?: Error | null) => void): void;
+  close(callback: (err?: Error | null) => void): void;
+  destroy(error?: Error): unknown;
+}
+
+export interface RealSerialPortTransportOptions {
+  writeTimeoutMs?: number;
+  closeTimeoutMs?: number;
+  portFactory?: (devicePath: string, baudRate: number) => SerialPortLike;
+}
 
 /**
  * Bounded UTF-8 line splitter for serial streams.
@@ -46,7 +70,7 @@ export interface SerialTransport {
   readonly devicePath: string;
   readonly baudRate: number;
   open(): Promise<void>;
-  write(data: string): Promise<void>;
+  write(data: string, timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
   isOpen(): boolean;
   onLine(listener: (line: string) => void): () => void;
@@ -65,9 +89,17 @@ export type SerialTransportFactory = (
  * and handles concurrent close() during pending open() without leaking the serial FD.
  */
 export class RealSerialPortTransport implements SerialTransport {
-  private port: SerialPort | null = null;
+  private port: SerialPortLike | null = null;
+  private pendingTeardown: Promise<void> | null = null;
+  private closeGeneration = 0;
   private openFlag = false;
   private closingFlag = false;
+  private readonly writeTimeoutMs: number;
+  private readonly closeTimeoutMs: number;
+  private readonly portFactory: (
+    devicePath: string,
+    baudRate: number,
+  ) => SerialPortLike;
   private readonly splitter = new BoundedLineSplitter(MAX_INCOMING_LINE_BYTES);
   private readonly lineListeners = new Set<(line: string) => void>();
   private readonly errorListeners = new Set<(err: Error) => void>();
@@ -76,46 +108,73 @@ export class RealSerialPortTransport implements SerialTransport {
   constructor(
     public readonly devicePath: string,
     public readonly baudRate: number,
+    options: RealSerialPortTransportOptions = {},
   ) {
     assertValidMarlinDevicePath(devicePath);
     if (!Number.isInteger(baudRate) || baudRate <= 0) {
       throw new Error("baudRate must be a positive integer");
     }
+    this.writeTimeoutMs =
+      options.writeTimeoutMs !== undefined &&
+      Number.isFinite(options.writeTimeoutMs) &&
+      options.writeTimeoutMs > 0
+        ? options.writeTimeoutMs
+        : DEFAULT_SERIAL_WRITE_TIMEOUT_MS;
+    this.closeTimeoutMs =
+      options.closeTimeoutMs !== undefined &&
+      Number.isFinite(options.closeTimeoutMs) &&
+      options.closeTimeoutMs > 0
+        ? options.closeTimeoutMs
+        : DEFAULT_SERIAL_CLOSE_TIMEOUT_MS;
+    this.portFactory =
+      options.portFactory ??
+      ((path, baud) =>
+        new SerialPort({
+          path,
+          baudRate: baud,
+          autoOpen: false,
+        }));
   }
 
   isOpen(): boolean {
     return this.openFlag && !this.closingFlag && this.port !== null && this.port.isOpen;
   }
 
-  open(): Promise<void> {
+  async open(): Promise<void> {
     if (this.isOpen()) {
-      return Promise.resolve();
+      return;
+    }
+    const openGeneration = this.closeGeneration;
+    if (this.pendingTeardown) {
+      await this.pendingTeardown;
+    }
+    if (this.closeGeneration !== openGeneration) {
+      throw new Error("Serial transport closed during open");
     }
 
     assertValidMarlinDevicePath(this.devicePath);
     this.closingFlag = false;
 
     return new Promise<void>((resolve, reject) => {
-      const port = new SerialPort({
-        path: this.devicePath,
-        baudRate: this.baudRate,
-        autoOpen: false,
-      });
+      const port = this.portFactory(this.devicePath, this.baudRate);
 
       this.port = port;
       this.splitter.reset();
 
       port.on("data", (chunk: Buffer) => {
+        if (this.port !== port) return;
         this.handleChunk(chunk);
       });
 
       port.on("error", (err: Error) => {
+        if (this.port !== port) return;
         for (const listener of this.errorListeners) {
           listener(err);
         }
       });
 
       port.on("close", () => {
+        if (this.port !== port) return;
         this.openFlag = false;
         this.splitter.reset();
         for (const listener of this.closeListeners) {
@@ -132,10 +191,17 @@ export class RealSerialPortTransport implements SerialTransport {
           reject(err);
           return;
         }
-        // If close() was called while open() was in-flight, close immediately to avoid FD leak.
-        if (this.closingFlag || this.port !== port) {
+        // If close() was called while open() was in-flight, close via teardownPort to avoid FD/flock leak.
+        if (
+          this.closingFlag ||
+          this.port !== port ||
+          this.closeGeneration !== openGeneration
+        ) {
+          if (this.port === port) {
+            this.port = null;
+          }
           this.openFlag = false;
-          port.close(() => {
+          void this.teardownPort(port).then(() => {
             reject(new Error("Serial transport closed during open"));
           });
           return;
@@ -146,43 +212,147 @@ export class RealSerialPortTransport implements SerialTransport {
     });
   }
 
-  write(data: string): Promise<void> {
+  write(data: string, timeoutMs = this.writeTimeoutMs): Promise<void> {
     const port = this.port;
     if (!port || !this.isOpen()) {
       return Promise.reject(new Error("Serial transport is not open"));
     }
 
+    const effectiveTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : this.writeTimeoutMs;
+
     return new Promise<void>((resolve, reject) => {
-      port.write(data, "utf8", (writeErr) => {
-        if (writeErr) {
-          reject(writeErr);
-          return;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
         }
-        port.drain((drainErr) => {
-          if (drainErr) {
-            reject(drainErr);
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
+      timer = setTimeout(() => {
+        const timeoutErr = new Error(
+          `SERIAL_WRITE_TIMEOUT: serial write/drain stalled for ${effectiveTimeoutMs}ms`,
+        );
+        if (this.port === port) {
+          this.closingFlag = true;
+          this.port = null;
+          this.openFlag = false;
+          // Call port.close() first so @serialport releases the native FD and Linux flock;
+          // only fall back to port.destroy() if close() itself stalls past closeTimeoutMs.
+          void this.teardownPort(port, timeoutErr);
+        }
+        finish(timeoutErr);
+      }, effectiveTimeoutMs);
+
+      try {
+        port.write(data, "utf8", (writeErr) => {
+          if (settled) return;
+          if (writeErr) {
+            finish(writeErr);
             return;
           }
-          resolve();
+          try {
+            port.drain((drainErr) => {
+              if (settled) return;
+              if (drainErr) {
+                finish(drainErr);
+                return;
+              }
+              finish();
+            });
+          } catch (drainThrow) {
+            finish(
+              drainThrow instanceof Error
+                ? drainThrow
+                : new Error(String(drainThrow)),
+            );
+          }
         });
-      });
+      } catch (writeThrow) {
+        finish(
+          writeThrow instanceof Error
+            ? writeThrow
+            : new Error(String(writeThrow)),
+        );
+      }
     });
   }
 
   close(): Promise<void> {
+    this.closeGeneration += 1;
     this.closingFlag = true;
     const port = this.port;
     this.port = null;
     this.openFlag = false;
-    if (!port || !port.isOpen) {
+    if (port && port.isOpen) {
+      return this.teardownPort(port);
+    }
+    return this.pendingTeardown ?? Promise.resolve();
+  }
+
+  private teardownPort(port: SerialPortLike, destroyErr?: Error): Promise<void> {
+    if (!port.isOpen) {
       return Promise.resolve();
     }
-
-    return new Promise<void>((resolve) => {
-      port.close(() => {
+    const teardown = new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         resolve();
-      });
+      };
+      const timer = setTimeout(() => {
+        try {
+          port.destroy(destroyErr);
+        } catch {
+          // Ignore destroy errors during forced close
+        }
+        done();
+      }, this.closeTimeoutMs);
+      timer.unref();
+      try {
+        port.close((closeErr) => {
+          if (closeErr && port.isOpen) {
+            try {
+              port.destroy(destroyErr ?? closeErr);
+            } catch {
+              // Ignore destroy errors during forced close
+            }
+          }
+          done();
+        });
+      } catch (closeThrow) {
+        const err =
+          closeThrow instanceof Error
+            ? closeThrow
+            : new Error(String(closeThrow));
+        try {
+          port.destroy(destroyErr ?? err);
+        } catch {
+          // Ignore destroy errors during forced close
+        }
+        done();
+      }
+    }).finally(() => {
+      if (this.pendingTeardown === teardown) {
+        this.pendingTeardown = null;
+      }
     });
+    this.pendingTeardown = teardown;
+    return teardown;
   }
 
   onLine(listener: (line: string) => void): () => void {
