@@ -73,15 +73,18 @@ Roteiro único para levar o LAPIN Print Hub ao ar na sessão de laboratório na 
      tailscale serve status
      ```
      O Hub fica acessível somente para a tailnet em `https://relay-impressora.<sua-tailnet>.ts.net`, enquanto o processo Node escuta exclusivamente em `127.0.0.1:3000`.
-   - **Alternativa (somente se precisar acesso direto sem Tailscale Serve):** manter firewall explícito bloqueando a porta `3000` na `eth0`:
+   - **Alternativa (somente se precisar acesso direto sem Tailscale Serve):** manter firewall explícito bloqueando a porta `3000` na `eth0` e **liberando DHCP/DNS na `wlan0`** (senão a K1 Max não recebe IP no hotspot `LAPIN-Printers`):
      ```bash
      sudo apt install -y ufw
      sudo ufw default deny incoming
      sudo ufw default allow outgoing
      sudo ufw allow ssh
+     sudo ufw allow in on wlan0 to any port 67 proto udp
+     sudo ufw allow in on wlan0 to any port 53
      sudo ufw allow in on tailscale0 to any port 3000 proto tcp
      sudo ufw enable
      ```
+     Nesse modo HTTP direto pela `tailscale0`, configure `LAPIN_HUB_HOST=<IP_TAILSCALE>` (ou `0.0.0.0` somente com o `ufw` acima ativo) e `LAPIN_COOKIE_SECURE=false` em `/opt/lapin-print-hub/.env`, reinicie `lapin-hub.service` e rode `./scripts/pi-preflight.sh --allow-exposed-port`.
 
 ## 3. Creality K1 Max (firmware `1.3.3.5` + Moonraker)
 

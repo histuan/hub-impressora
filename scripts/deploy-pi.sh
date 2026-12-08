@@ -418,6 +418,7 @@ backup_sqlite_before_migration() {
     const dst = process.env.LAPIN_BACKUP_DST;
     const db = new DatabaseSync(src);
     try {
+      db.exec("PRAGMA busy_timeout = 5000;");
       db.exec("VACUUM INTO " + "\x27" + dst.replace(/\x27/g, "\x27\x27") + "\x27");
     } finally {
       db.close();

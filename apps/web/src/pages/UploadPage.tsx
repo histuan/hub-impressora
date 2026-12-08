@@ -38,8 +38,12 @@ export function UploadPage({
   );
   const [pickedFile, setPickedFile] = useState<File | null>(null);
   const [validating, setValidating] = useState(false);
-  const [validationResult, setValidationResult] =
-    useState<ValidateUploadResponse | null>(null);
+  const [validationEntry, setValidationEntry] = useState<{
+    printerId: string;
+    file: File;
+    data: ValidateUploadResponse;
+  } | null>(null);
+  const [validationRevision, setValidationRevision] = useState(0);
   const [validationRequestError, setValidationRequestError] = useState<
     string | null
   >(null);
@@ -53,12 +57,16 @@ export function UploadPage({
 
   const appliedPreselectRef = useRef<string | undefined>(undefined);
   const startingRef = useRef(false);
+  const startAbortRef = useRef<AbortController | null>(null);
+  const bedExpiredAtRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      startAbortRef.current?.abort();
+      startAbortRef.current = null;
     };
   }, []);
 
@@ -91,17 +99,50 @@ export function UploadPage({
     targetIndex >= 0 ? printers[targetIndex] : undefined;
   const targetBay = String(Math.max(1, targetIndex + 1)).padStart(2, "0");
 
-  // Re-validate on server whenever picked file or target printer changes
+  // Bind validation result strictly to the active (printerId, file) pair so switching
+  // printers never flashes a stale verdict from the previous machine.
+  const validationResult: ValidateUploadResponse | null =
+    validationEntry &&
+    pickedFile &&
+    validationEntry.printerId === selectedPrinterId &&
+    validationEntry.file === pickedFile
+      ? validationEntry.data
+      : null;
+
+  const targetLimitsFingerprint = targetPrinter
+    ? `${targetPrinter.profile.model}|${targetPrinter.profile.bedX}|${targetPrinter.profile.bedY}|${targetPrinter.profile.bedZ}|${targetPrinter.profile.maxNozzleTemp}|${targetPrinter.profile.maxBedTemp}`
+    : "";
+
+  // Clear bedExpired automatically if another tab/operator confirms the bed via WebSocket.
+  useEffect(() => {
+    if (
+      bedExpired &&
+      targetPrinter?.profile.bedState === "clear_confirmed" &&
+      targetPrinter.profile.bedConfirmedAt !== null &&
+      targetPrinter.profile.bedConfirmedAt !== bedExpiredAtRef.current
+    ) {
+      setBedExpired(false);
+      setStartError(null);
+    }
+  }, [
+    bedExpired,
+    targetPrinter?.profile.bedState,
+    targetPrinter?.profile.bedConfirmedAt,
+  ]);
+
+  // Re-validate on server whenever picked file, target printer, or printer physical limits change
   useEffect(() => {
     if (!pickedFile || !selectedPrinterId) {
-      setValidationResult(null);
+      setValidationEntry(null);
       setValidationRequestError(null);
       setValidating(false);
       return;
     }
 
     const controller = new AbortController();
-    setValidationResult(null);
+    const validatingPrinterId = selectedPrinterId;
+    const validatingFile = pickedFile;
+    setValidationEntry(null);
     setValidating(true);
     setValidationRequestError(null);
     setConfirmWarnings(false);
@@ -111,10 +152,14 @@ export function UploadPage({
     setStartError(null);
 
     hubApi
-      .validateGcode(selectedPrinterId, pickedFile, controller.signal)
+      .validateGcode(validatingPrinterId, validatingFile, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        setValidationResult(res);
+        setValidationEntry({
+          printerId: validatingPrinterId,
+          file: validatingFile,
+          data: res,
+        });
       })
       .catch((err) => {
         if (
@@ -123,7 +168,7 @@ export function UploadPage({
         ) {
           return;
         }
-        setValidationResult(null);
+        setValidationEntry(null);
         setValidationRequestError(
           err instanceof HubApiError
             ? err.userMessage
@@ -137,7 +182,7 @@ export function UploadPage({
       });
 
     return () => controller.abort();
-  }, [pickedFile, selectedPrinterId]);
+  }, [pickedFile, selectedPrinterId, targetLimitsFingerprint, validationRevision]);
 
   const handleFilePicked = (file: File | undefined) => {
     if (!file || startingRef.current) return;
@@ -156,6 +201,8 @@ export function UploadPage({
   const handleStartPrint = async () => {
     if (!pickedFile || !targetPrinter || startingRef.current) return;
     startingRef.current = true;
+    const controller = new AbortController();
+    startAbortRef.current = controller;
     setStarting(true);
     setStartError(null);
     try {
@@ -165,16 +212,23 @@ export function UploadPage({
         {
           confirmWarnings,
           allowDuplicate,
+          signal: controller.signal,
         },
       );
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted) return;
       upsertJob(result.job);
       showToast(
         STRINGS.upload.startedToast(result.job.filename, targetPrinter.profile.name),
       );
       navigate({ name: "printer-detail", printerId: targetPrinter.profile.id });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       if (err instanceof HubApiError) {
         if (err.code === "GCODE_DUPLICATE_RECENT") {
           setDuplicateConflict(true);
@@ -183,13 +237,21 @@ export function UploadPage({
           err.code === "BED_CONFIRMATION_EXPIRED" ||
           err.code === "BED_NOT_CONFIRMED"
         ) {
+          bedExpiredAtRef.current = targetPrinter.profile.bedConfirmedAt;
           setBedExpired(true);
+        }
+        if (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN") {
+          // Printer limits or model changed concurrently: refresh validation report.
+          setValidationRevision((r) => r + 1);
         }
         setStartError(err.userMessage);
       } else {
         setStartError(STRINGS.errors.NETWORK_ERROR);
       }
     } finally {
+      if (startAbortRef.current === controller) {
+        startAbortRef.current = null;
+      }
       startingRef.current = false;
       if (mountedRef.current) {
         setStarting(false);
@@ -216,7 +278,7 @@ export function UploadPage({
             onFilePicked={handleFilePicked}
             onClearFile={() => {
               setPickedFile(null);
-              setValidationResult(null);
+              setValidationEntry(null);
             }}
           />
 

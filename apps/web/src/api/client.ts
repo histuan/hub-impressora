@@ -346,7 +346,11 @@ export const hubApi = {
   startPrint: async (
     printerId: string,
     file: File,
-    options: { confirmWarnings?: boolean; allowDuplicate?: boolean } = {},
+    options: {
+      confirmWarnings?: boolean;
+      allowDuplicate?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<StartPrintResponse> => {
     const formData = new FormData();
     if (options.confirmWarnings) formData.append("confirmWarnings", "true");
@@ -361,6 +365,7 @@ export const hubApi = {
       {
         method: "POST",
         formData,
+        signal: options.signal,
       },
     );
   },

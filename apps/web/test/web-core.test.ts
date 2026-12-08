@@ -592,5 +592,14 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     assert.ok(STRINGS.printerDetail.resetErrorModalNote.includes("mesa"));
     assert.ok(STRINGS.admin.fields.marlinDaemonUrlHint.includes("UNIX"));
     assert.match(STRINGS.toasts.errorReset("Ender-3 V2"), /Ender-3 V2/);
+
+    const hubDiskMsg = formatErrorCodeMessage("PRINTER_STORAGE_LOW", {
+      target: "hub",
+    });
+    assert.match(hubDiskMsg, /Raspberry Pi/i);
+    assert.equal(
+      formatErrorCodeMessage("PRINTER_STORAGE_LOW"),
+      STRINGS.errors.PRINTER_STORAGE_LOW,
+    );
   });
 });

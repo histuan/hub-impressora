@@ -2053,4 +2053,101 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       await sessionMintemp.dispose();
     }
   });
+
+  it("Lote 7C: streams a heavy 'crazy' realistic Ender-3 V2 G-code (M420 S1 non-fatal warning, long UTF-8/paren M486, M117 '*', arcs, G90/G91, pause/resume M84 S0/S120) with zero frame truncations", async () => {
+    const crazyLines: string[] = [
+      "%",
+      ";FLAVOR:Marlin",
+      "M140 S60",
+      "M104 S205",
+      "G90",
+      "M82",
+      "G28",
+      "M420 S1",
+      "EXCLUDE_OBJECT_DEFINE NAME=Peça_Gigante_(1).stl POLYGON=[[10,10],[100,10],[100,100],[10,100]]",
+      "M486 APeça_Sensor_Ultrassônico_LAPIN_UNIFOR_Laboratorio_v3_(final).stl_id_0_copy_0",
+      "M117 Imprimindo * Peça_ação_LAPIN_UNIFOR_muito_longa_com_acentos_e_asterisco",
+      "G92 E0",
+    ];
+    for (let i = 0; i < 300; i += 1) {
+      const x = (40 + (i % 100)).toFixed(2);
+      const y = (40 + ((i * 3) % 100)).toFixed(2);
+      const z = (0.2 + Math.floor(i / 60) * 0.2).toFixed(2);
+      crazyLines.push(`G1 X${x} Y${y} Z${z} E${(i * 0.1).toFixed(2)} F2400`);
+      if (i % 50 === 0) {
+        crazyLines.push("G2 X90 Y90 I5 J0 E0.2 F1800");
+        crazyLines.push("G91", "G1 Z0.4 F600", "G1 Z-0.4 F600", "G90", "M82");
+      }
+    }
+    crazyLines.push("M104 S0", "M140 S0", "M106 S0", "M84", "%");
+
+    const { dir, filePath } = await writeTempGcode(crazyLines);
+    let m420Seen = false;
+    let m486Seen = false;
+    let m117Seen = false;
+    let excludeSeen = false;
+    let pausedAtLine = false;
+    const pauseGate: { release: (() => void) | null } = { release: null };
+    let completedJobId: string | null = null;
+    const transport = new FakeMarlinTransport(VALID_DEVICE, 115200, (frame, t) => {
+      if (frame.command === "M420 S1") {
+        m420Seen = true;
+        // Real stock Ender-3 V2 warning when EEPROM has no bed mesh saved
+        t.emitLine("Error:Failed to enable Bed Leveling");
+        t.emitLine("ok");
+        return;
+      }
+      if (frame.command.startsWith("M486")) m486Seen = true;
+      if (frame.command.startsWith("M117")) m117Seen = true;
+      if (frame.command.startsWith("EXCLUDE_OBJECT")) excludeSeen = true;
+      if (frame.command.startsWith("G1 X") && t.sentFrames.length > 80 && !pausedAtLine) {
+        pausedAtLine = true;
+        // Hold this command's ok briefly until test invokes session.pause()
+        pauseGate.release = () => t.emitLine("ok");
+        return;
+      }
+      t.emitLine("ok");
+    });
+
+    const session = new MarlinPrinterSession(
+      "ender-crazy-gcode",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir }),
+      () => transport,
+      { onJobCompleted: (_id, jobId) => { completedJobId = jobId; } },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-crazy-ender",
+        filename: "crazy-ender.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => pausedAtLine, 3000);
+      const pausePromise = session.pause();
+      pauseGate.release?.();
+      await pausePromise;
+      assert.equal(session.getSnapshot().status.state, "paused");
+      await session.resume();
+      await waitFor(() => completedJobId === "job-crazy-ender", 5000);
+
+      assert.equal(m420Seen, true, "M420 S1 must execute without fatal abort");
+      assert.equal(m486Seen, true, "Long M486 must be truncated and streamed cleanly");
+      assert.equal(m117Seen, true, "M117 with '*' must be sanitized and streamed cleanly");
+      assert.equal(excludeSeen, false, "Klipper EXCLUDE_OBJECT_* must be stripped for Marlin");
+      assert.equal(
+        transport.sentFrames.some((f) => f.truncated),
+        false,
+        "Zero frames may exceed Marlin 95B MAX_CMD_SIZE buffer",
+      );
+      const cmds = transport.sentFrames.map((f) => f.command);
+      assert.ok(cmds.includes("M84 S0"), "Pause macro must disable stepper timeout (M84 S0)");
+      assert.ok(cmds.includes("M84 S120"), "Resume macro must restore stepper timeout (M84 S120)");
+    } finally {
+      await session.dispose();
+    }
+  });
 });

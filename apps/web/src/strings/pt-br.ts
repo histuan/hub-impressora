@@ -781,6 +781,13 @@ export function formatErrorCodeMessage(
     }
   }
   if (
+    code === "PRINTER_STORAGE_LOW" &&
+    params &&
+    params["target"] === "hub"
+  ) {
+    return "Espaço livre insuficiente no armazenamento local do servidor (Raspberry Pi).";
+  }
+  if (
     code === "ADAPTER_ERROR" &&
     params &&
     typeof params["reason"] === "string" &&

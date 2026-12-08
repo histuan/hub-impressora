@@ -81,15 +81,18 @@ sudo tailscale up
   sudo tailscale serve --bg 3000
   ```
   Quem estiver autenticado na tailnet acessa `https://relay-impressora.<sua-tailnet>.ts.net` com TLS automático, sem abrir porta na `eth0`.
-- **Alternativa sem Tailscale Serve (acesso direto pela interface `tailscale0`):** aplique regra explícita de firewall bloqueando a `eth0` antes de trocar `LAPIN_HUB_HOST`:
+- **Alternativa sem Tailscale Serve (acesso direto pela interface `tailscale0`):** aplique regra explícita de firewall bloqueando a `eth0` e **liberando DHCP/DNS na `wlan0`** (para a K1 Max pegar IP no hotspot `LAPIN-Printers`) antes de trocar `LAPIN_HUB_HOST`:
   ```bash
   sudo apt install -y ufw
   sudo ufw default deny incoming
   sudo ufw default allow outgoing
   sudo ufw allow ssh
+  sudo ufw allow in on wlan0 to any port 67 proto udp
+  sudo ufw allow in on wlan0 to any port 53
   sudo ufw allow in on tailscale0 to any port 3000 proto tcp
   sudo ufw enable
   ```
+  Em acesso HTTP direto pela `tailscale0`, defina `LAPIN_HUB_HOST=<IP_TAILSCALE>` (ou `0.0.0.0` com o `ufw` acima ativo) e `LAPIN_COOKIE_SECURE=false` no `.env`, reinicie `lapin-hub.service` e valide com `./scripts/pi-preflight.sh --allow-exposed-port`.
 - **Modo site público gratuito (opcional após Fase 8, com hardening concluído e `LAPIN_COOKIE_SECURE=true`):**
   ```bash
   sudo tailscale funnel --bg 3000
