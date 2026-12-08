@@ -155,7 +155,7 @@ export function PrinterCard({
               <button
                 type="button"
                 className="btn sec"
-                disabled={controls.actionPending}
+                disabled={controls.pauseResumePending || controls.cancelPending}
                 onClick={() => void controls.handlePauseResume()}
               >
                 <Icon name={isPaused ? "play" : "pause"} />
@@ -168,7 +168,7 @@ export function PrinterCard({
               <button
                 type="button"
                 className="btn dan"
-                disabled={controls.actionPending}
+                disabled={controls.cancelPending}
                 onClick={controls.openCancelModal}
               >
                 <Icon name="stop" />
@@ -239,7 +239,7 @@ export function PrinterCard({
         printer={controls.cancelModalOpen ? printer : null}
         bayIndex={bayIndex}
         activeJob={activeJob}
-        pending={controls.actionPending}
+        pending={controls.cancelPending}
         errorMsg={controls.cancelError}
         onClose={controls.closeCancelModal}
         onConfirm={controls.handleConfirmCancel}

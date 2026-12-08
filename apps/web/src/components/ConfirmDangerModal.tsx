@@ -1,5 +1,5 @@
 import { STRINGS } from "../strings/pt-br.js";
-import { Icon } from "./Icon.js";
+import { Icon, type IconName } from "./Icon.js";
 import { ModalDialog } from "./ModalDialog.js";
 
 export interface ConfirmDangerModalProps {
@@ -7,15 +7,19 @@ export interface ConfirmDangerModalProps {
   titleId: string;
   title: string;
   message: string;
+  note?: string | null;
   errorMsg?: string | null;
   pending?: boolean;
   confirmLabel?: string;
+  pendingLabel?: string;
+  confirmIcon?: IconName;
+  confirmVariant?: "dan" | "acc" | "pri";
   onClose: () => void;
   onConfirm: () => void;
 }
 
 /**
- * Reusable accessible modal for destructive admin actions.
+ * Reusable accessible modal for destructive or safety-sensitive actions.
  * Always defaults initial keyboard focus to the safe Cancel action.
  */
 export function ConfirmDangerModal({
@@ -23,12 +27,19 @@ export function ConfirmDangerModal({
   titleId,
   title,
   message,
+  note = null,
   errorMsg = null,
   pending = false,
   confirmLabel = STRINGS.admin.actions.delete,
+  pendingLabel = STRINGS.admin.actions.saving,
+  confirmIcon = "trash",
+  confirmVariant = "dan",
   onClose,
   onConfirm,
 }: ConfirmDangerModalProps) {
+  const confirmClass =
+    confirmVariant === "dan" ? "btn dan arm" : `btn ${confirmVariant}`;
+
   return (
     <ModalDialog
       open={open}
@@ -56,6 +67,12 @@ export function ConfirmDangerModal({
           </div>
           <div className="dlg-b">
             <p>{message}</p>
+            {note && (
+              <div className="alert-box warn">
+                <Icon name="alert" size="sm" />
+                <span>{note}</span>
+              </div>
+            )}
             {errorMsg && (
               <div className="alert-box err" role="alert">
                 <Icon name="alert" size="sm" />
@@ -75,12 +92,12 @@ export function ConfirmDangerModal({
             </button>
             <button
               type="button"
-              className="btn dan arm"
+              className={confirmClass}
               disabled={pending}
               onClick={onConfirm}
             >
-              <Icon name="trash" size="sm" />
-              {pending ? STRINGS.admin.actions.saving : confirmLabel}
+              <Icon name={confirmIcon} size="sm" />
+              {pending ? pendingLabel : confirmLabel}
             </button>
           </div>
         </>

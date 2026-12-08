@@ -289,6 +289,14 @@ export const hubApi = {
     );
   },
 
+  resetPrinterError: async (id: string): Promise<PrinterWithStatus> => {
+    const data = await requestJson<{ printer: PrinterWithStatus }>(
+      `/api/printers/${encodeURIComponent(id)}/reset`,
+      { method: "POST" },
+    );
+    return data.printer;
+  },
+
   getPrinterAudit: async (
     id: string,
     limit = 40,

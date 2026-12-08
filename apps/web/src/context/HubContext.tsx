@@ -56,6 +56,7 @@ interface HubContextValue {
   pausePrinter: (printerId: string) => Promise<void>;
   resumePrinter: (printerId: string) => Promise<void>;
   cancelPrinter: (printerId: string) => Promise<void>;
+  resetPrinterError: (printerId: string) => Promise<void>;
   upsertJob: (job: PrintJob) => void;
 }
 
@@ -391,7 +392,9 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const confirmBedClear = useCallback(
     async (printerId: string, input: ConfirmBedInput) => {
+      const epoch = authEpochRef.current;
       const updatedProfile = await hubApi.confirmBedClear(printerId, input);
+      if (epoch !== authEpochRef.current) return;
       setPrinters((prev) =>
         prev.map((item) =>
           item.profile.id === printerId
@@ -406,8 +409,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const pausePrinter = useCallback(
     async (printerId: string) => {
+      const epoch = authEpochRef.current;
       const target = printers.find((p) => p.profile.id === printerId);
       await hubApi.pausePrinter(printerId);
+      if (epoch !== authEpochRef.current) return;
       if (target) showToast(STRINGS.toasts.paused(target.profile.name));
     },
     [printers, showToast],
@@ -415,8 +420,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const resumePrinter = useCallback(
     async (printerId: string) => {
+      const epoch = authEpochRef.current;
       const target = printers.find((p) => p.profile.id === printerId);
       await hubApi.resumePrinter(printerId);
+      if (epoch !== authEpochRef.current) return;
       if (target) showToast(STRINGS.toasts.resumed(target.profile.name));
     },
     [printers, showToast],
@@ -424,11 +431,28 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const cancelPrinter = useCallback(
     async (printerId: string) => {
+      const epoch = authEpochRef.current;
       const target = printers.find((p) => p.profile.id === printerId);
       await hubApi.cancelPrinter(printerId);
+      if (epoch !== authEpochRef.current) return;
       if (target) showToast(STRINGS.toasts.canceled(target.profile.name));
     },
     [printers, showToast],
+  );
+
+  const resetPrinterError = useCallback(
+    async (printerId: string) => {
+      const epoch = authEpochRef.current;
+      const updated = await hubApi.resetPrinterError(printerId);
+      if (epoch !== authEpochRef.current) return;
+      setPrinters((prev) =>
+        prev.map((item) =>
+          item.profile.id === printerId ? updated : item,
+        ),
+      );
+      showToast(STRINGS.toasts.errorReset(updated.profile.name));
+    },
+    [showToast],
   );
 
   const value = useMemo<HubContextValue>(
@@ -456,6 +480,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       pausePrinter,
       resumePrinter,
       cancelPrinter,
+      resetPrinterError,
       upsertJob,
     }),
     [
@@ -482,6 +507,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       pausePrinter,
       resumePrinter,
       cancelPrinter,
+      resetPrinterError,
       upsertJob,
     ],
   );

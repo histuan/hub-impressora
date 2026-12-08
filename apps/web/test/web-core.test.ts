@@ -574,4 +574,23 @@ describe("@lapin/web pure core and pt-BR strings", () => {
       { text: "<script>alert(1)</script>", match: false },
     ]);
   });
+
+  it("surfaces explicit heater-safety guidance for MARLIN_CANCEL_UNCONFIRMED and exposes error-reset strings", () => {
+    const unconfirmed = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: "MARLIN_CANCEL_UNCONFIRMED: serial write failed",
+    });
+    assert.match(unconfirmed, /ATENÇÃO/);
+    assert.match(unconfirmed, /aquecedores/i);
+    assert.match(unconfirmed, /desligue/i);
+
+    const genericAdapterErr = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: "timeout",
+    });
+    assert.equal(genericAdapterErr, STRINGS.errors.ADAPTER_ERROR);
+
+    assert.ok(STRINGS.printerDetail.resetErrorBtn.length > 5);
+    assert.ok(STRINGS.printerDetail.resetErrorModalNote.includes("mesa"));
+    assert.ok(STRINGS.admin.fields.marlinDaemonUrlHint.includes("UNIX"));
+    assert.match(STRINGS.toasts.errorReset("Ender-3 V2"), /Ender-3 V2/);
+  });
 });

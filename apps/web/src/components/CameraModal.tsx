@@ -69,6 +69,7 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
 
           <div className="dlg-b">
             <CameraView
+              key={printer.profile.id}
               printer={printer}
               autoRefreshMs={2500}
               externalTick={tick}

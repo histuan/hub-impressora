@@ -4,6 +4,7 @@ import { HubApiError, type AuditEntry } from "../api/types.js";
 import { BedConfirmModal } from "../components/BedConfirmModal.js";
 import { CameraView, printerHasCamera } from "../components/CameraView.js";
 import { CancelPrintModal } from "../components/CancelPrintModal.js";
+import { ConfirmDangerModal } from "../components/ConfirmDangerModal.js";
 import { Icon } from "../components/Icon.js";
 import { PrinterStateCallout } from "../components/PrinterStateCallout.js";
 import { PrinterStatusBadge } from "../components/PrinterStatusBadge.js";
@@ -28,15 +29,21 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
     initialDataLoaded,
     dataError,
     refreshAll,
+    resetPrinterError,
     showToast,
   } = useHub();
 
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [bedModalOpen, setBedModalOpen] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetPending, setResetPending] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
+  const resetPendingRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const printerIndex = printers.findIndex((p) => p.profile.id === printerId);
   const printer = printerIndex >= 0 ? printers[printerIndex] : undefined;
@@ -92,12 +99,21 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
     setAuditEntries([]);
     setAuditError(null);
     setBedModalOpen(false);
+    setResetModalOpen(false);
+    setResetError(null);
     setCopied(false);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
   }, [printerId]);
+
+  useEffect(() => {
+    if (printer?.status.state !== "error" && resetModalOpen && !resetPending) {
+      setResetModalOpen(false);
+      setResetError(null);
+    }
+  }, [printer?.status.state, resetModalOpen, resetPending]);
 
   useEffect(() => {
     void loadAudit();
@@ -107,7 +123,9 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
   }, [loadAudit, printer?.profile.bedState, printer?.status.state]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       auditAbortRef.current?.abort();
     };
@@ -181,6 +199,31 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
     }
   };
 
+  const handleConfirmResetError = async () => {
+    if (resetPendingRef.current) return;
+    resetPendingRef.current = true;
+    setResetPending(true);
+    setResetError(null);
+    try {
+      await resetPrinterError(profile.id);
+      if (mountedRef.current) {
+        setResetModalOpen(false);
+        void loadAudit();
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setResetError(
+          err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR,
+        );
+      }
+    } finally {
+      resetPendingRef.current = false;
+      if (mountedRef.current) {
+        setResetPending(false);
+      }
+    }
+  };
+
   return (
     <div className="panel-inner">
       <Link className="back-link" to={{ name: "dashboard" }}>
@@ -206,6 +249,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
       <div className="detail-grid">
         <div className="card detail-cam-card">
           <CameraView
+            key={profile.id}
             printer={printer}
             autoRefreshMs={isActive ? 2500 : 8000}
             showRefreshButton
@@ -236,7 +280,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
                   <button
                     type="button"
                     className="btn sec"
-                    disabled={controls.actionPending}
+                    disabled={controls.pauseResumePending || controls.cancelPending}
                     onClick={() => void controls.handlePauseResume()}
                   >
                     <Icon name={isPaused ? "play" : "pause"} />
@@ -249,7 +293,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
                   <button
                     type="button"
                     className="btn dan"
-                    disabled={controls.actionPending}
+                    disabled={controls.cancelPending}
                     onClick={controls.openCancelModal}
                   >
                     <Icon name="stop" />
@@ -258,6 +302,20 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
                 </>
               ) : (
                 <>
+                  {status.state === "error" && (
+                    <button
+                      type="button"
+                      className="btn acc"
+                      disabled={resetPending}
+                      onClick={() => {
+                        setResetError(null);
+                        setResetModalOpen(true);
+                      }}
+                    >
+                      <Icon name="refresh" />
+                      {STRINGS.printerDetail.resetErrorBtn}
+                    </button>
+                  )}
                   {status.state === "idle" && !profile.maintenanceMode && (
                     <button
                       type="button"
@@ -373,10 +431,29 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
             j.state === "paused" ||
             j.state === "starting",
         )}
-        pending={controls.actionPending}
+        pending={controls.cancelPending}
         errorMsg={controls.cancelError}
         onClose={controls.closeCancelModal}
         onConfirm={controls.handleConfirmCancel}
+      />
+
+      <ConfirmDangerModal
+        open={resetModalOpen}
+        titleId="reset-printer-error-title"
+        title={STRINGS.printerDetail.resetErrorModalTitle}
+        message={STRINGS.printerDetail.resetErrorModalDesc(profile.name)}
+        note={STRINGS.printerDetail.resetErrorModalNote}
+        errorMsg={resetError}
+        pending={resetPending}
+        confirmLabel={STRINGS.printerDetail.resetErrorModalConfirm}
+        pendingLabel={STRINGS.printerDetail.resetErrorModalPending}
+        confirmIcon="refresh"
+        confirmVariant="acc"
+        onClose={() => {
+          setResetModalOpen(false);
+          setResetError(null);
+        }}
+        onConfirm={() => void handleConfirmResetError()}
       />
     </div>
   );

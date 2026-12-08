@@ -271,11 +271,15 @@ export function PrinterFormModal({
                     id="pf-daemon"
                     type="url"
                     placeholder="http://127.0.0.1:3001"
+                    aria-describedby="pf-daemon-hint"
                     value={form.marlinDaemonUrl}
                     onChange={(e) =>
                       setForm((f) => ({ ...f, marlinDaemonUrl: e.target.value }))
                     }
                   />
+                  <span id="pf-daemon-hint" className="field-hint">
+                    {STRINGS.admin.fields.marlinDaemonUrlHint}
+                  </span>
                 </div>
               </>
             )}

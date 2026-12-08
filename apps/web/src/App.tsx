@@ -168,7 +168,7 @@ function AppShell() {
       <main id="conteudo" ref={mainRef} tabIndex={-1}>
         {route.name === "dashboard" && <DashboardPage />}
         {route.name === "printer-detail" && (
-          <PrinterDetailPage printerId={route.printerId} />
+          <PrinterDetailPage key={route.printerId} printerId={route.printerId} />
         )}
         {route.name === "upload" && (
           <UploadPage preselectPrinterId={route.preselectPrinterId} />

@@ -12,6 +12,8 @@ export interface UsePrinterJobControlsOptions {
 
 export interface PrinterJobControls {
   actionPending: boolean;
+  pauseResumePending: boolean;
+  cancelPending: boolean;
   cancelModalOpen: boolean;
   cancelError: string | null;
   handlePauseResume: () => Promise<void>;
@@ -21,8 +23,10 @@ export interface PrinterJobControls {
 }
 
 /**
- * Shared pause/resume/cancel state machine with synchronous double-submit lock
- * and automatic modal teardown if the active job finishes in the background.
+ * Shared pause/resume/cancel state machine with synchronous double-submit locks.
+ * Cancel uses an independent lock so an emergency cancel can always preempt a slow
+ * pause or resume (e.g. Marlin M190/M109 reheat), and critical cancel failures always
+ * surface a persistent toast even if live telemetry closes the modal.
  */
 export function usePrinterJobControls({
   printerId,
@@ -31,10 +35,14 @@ export function usePrinterJobControls({
   onAfterAction,
 }: UsePrinterJobControlsOptions): PrinterJobControls {
   const { pausePrinter, resumePrinter, cancelPrinter, showToast } = useHub();
-  const [actionPending, setActionPending] = useState(false);
+  const [pauseResumePending, setPauseResumePending] = useState(false);
+  const [cancelPending, setCancelPending] = useState(false);
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
-  const actionPendingRef = useRef(false);
+  const pauseResumePendingRef = useRef(false);
+  const cancelPendingRef = useRef(false);
+  const currentPrinterIdRef = useRef(printerId);
+  currentPrinterIdRef.current = printerId;
 
   useEffect(() => {
     setCancelModalOpen(false);
@@ -49,24 +57,27 @@ export function usePrinterJobControls({
   }, [busy, cancelModalOpen]);
 
   const handlePauseResume = async () => {
-    if (!printerId || actionPendingRef.current) return;
-    actionPendingRef.current = true;
-    setActionPending(true);
+    const targetId = printerId;
+    if (!targetId || pauseResumePendingRef.current || cancelPendingRef.current) return;
+    pauseResumePendingRef.current = true;
+    setPauseResumePending(true);
     try {
       if (isPaused) {
-        await resumePrinter(printerId);
+        await resumePrinter(targetId);
       } else {
-        await pausePrinter(printerId);
+        await pausePrinter(targetId);
       }
-      onAfterAction?.();
+      if (currentPrinterIdRef.current === targetId) {
+        onAfterAction?.();
+      }
     } catch (err) {
       showToast(
         err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR,
         "err",
       );
     } finally {
-      actionPendingRef.current = false;
-      setActionPending(false);
+      pauseResumePendingRef.current = false;
+      setPauseResumePending(false);
     }
   };
 
@@ -81,26 +92,41 @@ export function usePrinterJobControls({
   };
 
   const handleConfirmCancel = async () => {
-    if (!printerId || actionPendingRef.current) return;
-    actionPendingRef.current = true;
-    setActionPending(true);
+    const targetId = printerId;
+    if (!targetId || cancelPendingRef.current) return;
+    cancelPendingRef.current = true;
+    setCancelPending(true);
     setCancelError(null);
     try {
-      await cancelPrinter(printerId);
-      setCancelModalOpen(false);
-      onAfterAction?.();
+      await cancelPrinter(targetId);
+      if (currentPrinterIdRef.current === targetId) {
+        setCancelModalOpen(false);
+        onAfterAction?.();
+      }
     } catch (err) {
-      setCancelError(
-        err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR,
-      );
+      const msg =
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR;
+      const isUnconfirmedCancel =
+        err instanceof HubApiError &&
+        err.code === "ADAPTER_ERROR" &&
+        typeof err.details?.["reason"] === "string" &&
+        err.details["reason"].includes("MARLIN_CANCEL_UNCONFIRMED");
+      if (currentPrinterIdRef.current === targetId) {
+        setCancelError(msg);
+      }
+      // Always surface a toast because a live `state: "error"` WS event can close
+      // CancelPrintModal (busy -> false) while the 502 response is arriving.
+      showToast(msg, "err", isUnconfirmedCancel ? 12000 : 7500);
     } finally {
-      actionPendingRef.current = false;
-      setActionPending(false);
+      cancelPendingRef.current = false;
+      setCancelPending(false);
     }
   };
 
   return {
-    actionPending,
+    actionPending: pauseResumePending || cancelPending,
+    pauseResumePending,
+    cancelPending,
     cancelModalOpen,
     cancelError,
     handlePauseResume,

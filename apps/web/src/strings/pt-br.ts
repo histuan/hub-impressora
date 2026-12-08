@@ -322,6 +322,14 @@ export const STRINGS = {
     maintenanceOn: "Ativada",
     maintenanceOff: "Operação normal",
     reconfirmBed: "Reconfirmar mesa livre",
+    resetErrorBtn: "Limpar erro e reconectar",
+    resetErrorModalTitle: "Limpar estado de erro da impressora?",
+    resetErrorModalDesc: (name: string) =>
+      `Enviar comando de limpeza de erro/reinicialização de firmware para "${name}"?`,
+    resetErrorModalNote:
+      "Confirme antes que a impressora foi inspecionada fisicamente (aquecedores desligados e causa da falha resolvida). Limpar o erro não libera a mesa: será necessário confirmar a mesa livre novamente antes de imprimir.",
+    resetErrorModalConfirm: "Limpar erro",
+    resetErrorModalPending: "Limpando erro…",
   },
   upload: {
     title: "Enviar arquivo",
@@ -528,6 +536,8 @@ export const STRINGS = {
       marlinDevicePathHint: "Use /dev/serial/by-path/... ou /dev/lapin-...",
       marlinBaudRate: "Baud rate",
       marlinDaemonUrl: "URL do serial-daemon",
+      marlinDaemonUrlHint:
+        "Opcional. Deixe em branco no Raspberry Pi (usa o socket UNIX automático).",
       username: "Usuário (login)",
       displayName: "Nome de exibição",
       password: "Senha",
@@ -618,6 +628,8 @@ export const STRINGS = {
     resumed: (name: string) => `Impressão retomada em ${name}`,
     canceled: (name: string) =>
       `Impressão cancelada em ${name} com resfriamento seguro; mesa marcada como ocupada`,
+    errorReset: (name: string) =>
+      `Estado de erro de ${name} limpo. Confirme a mesa livre antes de imprimir.`,
     refreshed: "Dados atualizados",
   },
   labels: {
@@ -767,6 +779,14 @@ export function formatErrorCodeMessage(
     if (gcodeModel !== undefined && printerModel !== undefined) {
       return `Arquivo fatiado para "${gcodeModel}", mas o destino selecionado é "${printerModel}".`;
     }
+  }
+  if (
+    code === "ADAPTER_ERROR" &&
+    params &&
+    typeof params["reason"] === "string" &&
+    params["reason"].includes("MARLIN_CANCEL_UNCONFIRMED")
+  ) {
+    return "ATENÇÃO: A impressora USB não confirmou o desligamento dos aquecedores durante o cancelamento. Verifique e desligue a impressora fisicamente na bancada antes de tocar no bico ou na mesa.";
   }
   return STRINGS.errors[code] ?? STRINGS.errors.INTERNAL_ERROR;
 }
