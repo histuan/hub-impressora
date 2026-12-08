@@ -699,7 +699,7 @@ describe("@lapin/gcode validator", () => {
       "M306 T",
       "M28 evil.g",
       "G18",
-      "M141 S65",
+      "M141 S75",
       "SET_HEATER_TEMPERATURE HEATER=chamber_heater TARGET=75",
       "TUNING_TOWER COMMAND=M104 PARAMETER=S START=200 STEP_DELTA=50 STEP_HEIGHT=1",
       "SAVE_GCODE_STATE NAME=s",

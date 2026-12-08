@@ -15,19 +15,34 @@ const DANGEROUS_STANDARD_COMMANDS = new Set([
   "G18", // ZX arc plane (bypasses XY arc bounds validation)
   "G19", // YZ arc plane (bypasses XY arc bounds validation)
   "G20", // Inch mode (scales all coordinates 25.4x)
+  "G53", // Machine-coordinate move (bypasses workspace/G92 offsets)
+  "G54", // Select workspace coordinate system 1
+  "G55", // Select workspace coordinate system 2
+  "G56", // Select workspace coordinate system 3
+  "G57", // Select workspace coordinate system 4
+  "G58", // Select workspace coordinate system 5
+  "G59", // Select workspace coordinate system 6 (also covers G59.1..G59.3 via baseCmd)
+  "M0", // Unconditional stop waiting for physical LCD interaction
+  "M1", // Conditional stop/sleep waiting for physical LCD interaction
+  "M25", // Pause SD print (desyncs hub state machine)
   "M28", // Write arbitrary file to printer SD card
   "M92", // Mutate axis steps/mm (scales physical travel arbitrarily)
   "M110", // Line-number reset (can desync Marlin serial protocol)
   "M112", // Emergency halt
   "M118", // Raw serial echo (can spoof ok/temps/errors on Marlin serial link)
+  "M125", // Park head and wait for user interaction
+  "M149", // Set temperature units (C/F/K — alters meaning of all subsequent thermal targets)
   "M155", // Temperature auto-report override (can blind telemetry)
   "M211", // Software endstops disable
   "M206", // Persistent home offset shift
   "M290", // Babystepping (shifts physical Z without logical coordinates)
+  "M301", // Hotend PID tuning mutation
   "M302", // Cold extrusion safety override
   "M303", // PID autotune (arbitrary thermal override)
+  "M304", // Bed PID tuning mutation
   "M306", // MPC thermal model tuning/mutation
   "M428", // Set home offset to current position
+  "M600", // Filament change (parks and blocks waiting for physical LCD interaction)
   "M851", // Z-probe offset mutation
   "M500", // Save EEPROM settings
   "M502", // Factory reset EEPROM settings
@@ -54,12 +69,21 @@ const DANGEROUS_MACRO_COMMANDS = new Set([
   "MANUAL_STEPPER",
   "STEPPER_BUZZ",
 ]);
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const VALID_LINE_NUMBER_PREFIX_RE = /^N\d+(?:$|\s+|[A-Z_])/i;
+const VALID_STRIP_N_PREFIX_RE = /^N\d+\s*/i;
 const KLIPPER_ANY_N_PREFIX_RE = /^N(?![A-Z_])/i;
 const KLIPPER_STRIP_N_PREFIX_RE = /^N[^A-Z_*]*\s*/i;
 const CHECKSUM_SUFFIX_RE = /\*\d+\s*$/;
+const COMMAND_START_RE = /^[A-Za-z_/]/;
+const VALID_COMMAND_LETTER_START_RE = /^[A-Za-z_]/;
+const VALID_KLIPPER_MACRO_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]+$/;
 const STANDARD_GCODE_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
 const PARAM_RE = /([A-Z])\s*([+-]?(?:\d+\.?\d*|\.\d+))/gi;
+const SCIENTIFIC_NOTATION_RE = /[0-9.][eE][+-]?\d/;
+const HEX_FLOAT_PARAM_RE = /[A-Z]\s*[+-]?0[xX][0-9a-fA-F.]/i;
+const MACRO_HEX_FLOAT_RE = /^[+-]?0[xX][0-9a-fA-F.]/;
+const MAX_SAFE_CHAMBER_TEMP_C = 70;
 const MAX_PARK_MOVES_AFTER_COOLDOWN = 6;
 
 interface ParsedParam {
@@ -152,6 +176,13 @@ export class MetadataAccumulator {
 
   feedLine(rawLine: string): void {
     this.totalLines += 1;
+    const commentIndex = rawLine.indexOf(";");
+    const rawBeforeComment =
+      commentIndex >= 0 ? rawLine.slice(0, commentIndex) : rawLine;
+    if (CONTROL_CHARS_RE.test(rawBeforeComment)) {
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+    }
+
     const trimmed = rawLine.trim();
     if (trimmed.length === 0) {
       return;
@@ -162,20 +193,20 @@ export class MetadataAccumulator {
       return;
     }
 
-    const commentIndex = trimmed.indexOf(";");
-    const rawCommandPart = (
-      commentIndex >= 0 ? trimmed.slice(0, commentIndex) : trimmed
-    ).trim();
+    const rawCommandPart = rawBeforeComment.trim();
     if (commentIndex >= 0) {
-      this.parseComment(trimmed.slice(commentIndex).trim());
+      this.parseComment(rawLine.slice(commentIndex).trim());
+    }
+
+    if (rawCommandPart.length === 0) {
+      return;
     }
 
     if (!rawCommandPart.includes("(") && !rawCommandPart.includes(")")) {
-      if (rawCommandPart.length > 0) {
-        this.parseCommand(rawCommandPart);
-        if (this.altAccumulator) {
-          this.altAccumulator.parseCommand(rawCommandPart);
-        }
+      const existingAlt = this.altAccumulator;
+      this.parseCommand(rawCommandPart);
+      if (existingAlt) {
+        existingAlt.parseCommand(rawCommandPart);
       }
       return;
     }
@@ -186,6 +217,14 @@ export class MetadataAccumulator {
       this.addDangerousCommand("UNBALANCED_PAREN");
     }
 
+    const stripped = stripParenComments(rawCommandPart).trim();
+    const compact = stripParenCommentsCompact(rawCommandPart).trim();
+    if (normalizeWhitespace(compact) !== normalizeWhitespace(stripped)) {
+      // Marlin PAREN_COMMENTS deletes `(...)` without inserting spaces, so mid-token
+      // comments (e.g. `M10(x)9 S450`, `M109 S4(x)50`, `M109 S4(x)e2`) glue tokens.
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+    }
+
     // Lazily fork full kinematic state before evaluating the first parenthesized command so
     // BOTH Marlin PAREN_COMMENTS (stripped) AND Klipper/stock-Marlin (flattened) paths track
     // G90/G91/G92/G28/arcs/temps/macros with complete parity.
@@ -193,14 +232,22 @@ export class MetadataAccumulator {
       this.altAccumulator = this.cloneKinematicState();
     }
 
-    const stripped = stripParenComments(rawCommandPart).trim();
     const flattened = rawCommandPart.replace(/[()]/g, " ").trim();
 
     if (stripped.length > 0) {
       this.parseCommand(stripped);
     }
-    if (this.altAccumulator && flattened.length > 0) {
-      this.altAccumulator.parseCommand(flattened);
+    if (this.altAccumulator) {
+      if (flattened.length > 0) {
+        this.altAccumulator.parseCommand(flattened);
+      }
+      if (
+        stripped.length > 0 &&
+        stripped !== flattened &&
+        stripAndValidateLineNumber(stripped).rest.startsWith("/")
+      ) {
+        this.altAccumulator.parseCommand(stripped);
+      }
     }
   }
 
@@ -420,7 +467,7 @@ export class MetadataAccumulator {
     if (maxY > 0) this.declaredBedY = maxY;
   }
 
-  private parseCommand(rawCommandLine: string): void {
+  private parseCommand(rawCommandLine: string, allowBlockDelete = true): void {
     // Strip optional Marlin/Klipper line-number prefix (N12) and checksum suffix (*34).
     // Reject malformed Klipper-exploitable N prefixes (e.g. `N 1 M104 S500`, `N-1 ...`, `N ...`)
     // while still parsing the underlying command so all violations are reported.
@@ -434,6 +481,39 @@ export class MetadataAccumulator {
       return;
     }
 
+    // Fail-closed command prefix grammar: after a valid `N<digits>` prefix, non-comment
+    // lines MUST start with `[A-Za-z_]` or `/` (block-delete). Blocks Klipper `args_r`
+    // leading-junk bypasses like `.M109 S500`, `#G1 X999`, and `1 M112`.
+    if (!COMMAND_START_RE.test(stripped)) {
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+      return;
+    }
+
+    if (stripped.startsWith("/")) {
+      if (!allowBlockDelete) {
+        this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+        return;
+      }
+      const afterSlash = stripped.slice(1).trim();
+      if (afterSlash.length === 0) {
+        return;
+      }
+      if (!VALID_COMMAND_LETTER_START_RE.test(afterSlash)) {
+        this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+        return;
+      }
+      // Dual-path block-delete: primary skips (block-delete ON), alternate validates &
+      // executes (block-delete OFF) so `/M109 S500`, `/G1 X999`, `/M112`, `/G28`, `/G91`
+      // cannot bypass thermal, bounds, dangerous-command, or kinematic checks.
+      if (this.isAlternate) {
+        this.parseCommand(afterSlash, false);
+      } else if (this.altAccumulator === null) {
+        this.altAccumulator = this.cloneKinematicState();
+        this.altAccumulator.parseCommand(afterSlash, false);
+      }
+      return;
+    }
+
     this.commandLines += 1;
 
     // 1. Standard G/M/T commands (works with or without spaces and leading zeros: "G01X100", "M0104S220")
@@ -441,6 +521,8 @@ export class MetadataAccumulator {
     if (stdMatch !== null) {
       const letter = (stdMatch[1] ?? "").toUpperCase();
       const numPart = stdMatch[2] ?? "";
+      const rawArgs = stdMatch[3] ?? "";
+      const hasDecimalSubcode = numPart.includes(".");
       const parsedNum = Number(numPart);
       const normalizedNum = Number.isFinite(parsedNum)
         ? String(parsedNum)
@@ -448,7 +530,6 @@ export class MetadataAccumulator {
       const cmd = `${letter}${normalizedNum}`;
       const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
       const baseCmd = `${letter}${intPart}`;
-      const params = parseGcodeParams(stdMatch[3] ?? "");
 
       if (
         DANGEROUS_STANDARD_COMMANDS.has(cmd) ||
@@ -458,36 +539,75 @@ export class MetadataAccumulator {
         return;
       }
 
-      if (END_COMMAND_NAMES.has(baseCmd)) {
+      const hasInvalidSuffix =
+        rawArgs.length > 0 && !/^(?:\s|[A-Za-z])/.test(rawArgs);
+      const hasGluedNonParamSuffix =
+        (baseCmd === "G90" ||
+          baseCmd === "G91" ||
+          baseCmd === "M82" ||
+          baseCmd === "M83") &&
+        rawArgs.length > 0 &&
+        !/^\s/.test(rawArgs);
+      const hasInvalidG28Suffix =
+        baseCmd === "G28" &&
+        rawArgs.length > 0 &&
+        !/^(?:\s|[XYZxyz](?:$|\s|[XYZxyz]))/.test(rawArgs);
+      const isMalformedCommandSyntax =
+        hasDecimalSubcode ||
+        hasInvalidSuffix ||
+        hasGluedNonParamSuffix ||
+        hasInvalidG28Suffix;
+
+      if (isMalformedCommandSyntax) {
+        this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+      }
+
+      const numericArgsToCheck = extractNumericArgsForFormatCheck(
+        baseCmd,
+        rawArgs,
+      );
+      if (hasMalformedGcodeNumber(numericArgsToCheck)) {
+        this.addDangerousCommand("MALFORMED_GCODE_NUMBER");
+      }
+
+      const params = parseGcodeParams(rawArgs);
+
+      if (!isMalformedCommandSyntax && END_COMMAND_NAMES.has(baseCmd)) {
         this.markEndIfAfterMovement();
         this.inPrintLayers = false;
       }
 
       switch (baseCmd) {
         case "G90":
+          if (isMalformedCommandSyntax) return;
           this.positioningMode = "absolute";
           if (!this.explicitExtrusionMode) {
             this.extrusionMode = "absolute";
           }
           return;
         case "G91":
+          if (isMalformedCommandSyntax) return;
           this.positioningMode = "relative";
           if (!this.explicitExtrusionMode) {
             this.extrusionMode = "relative";
           }
           return;
         case "M82":
+          if (isMalformedCommandSyntax) return;
           this.extrusionMode = "absolute";
           this.explicitExtrusionMode = true;
           return;
         case "M83":
+          if (isMalformedCommandSyntax) return;
           this.extrusionMode = "relative";
           this.explicitExtrusionMode = true;
           return;
         case "G28":
-          this.handleHome(stdMatch[3] ?? "");
+          if (isMalformedCommandSyntax) return;
+          this.handleHome(rawArgs);
           return;
         case "G92":
+          if (isMalformedCommandSyntax) return;
           this.handleSetPosition(params);
           return;
         case "G0":
@@ -502,11 +622,11 @@ export class MetadataAccumulator {
           return;
         case "M104":
         case "M109":
-          this.handleTempParams(params, "nozzle");
+          this.handleTempParams(params, "nozzle", !isMalformedCommandSyntax);
           return;
         case "M140":
         case "M190":
-          this.handleTempParams(params, "bed");
+          this.handleTempParams(params, "bed", !isMalformedCommandSyntax);
           return;
         case "M141":
         case "M191":
@@ -535,6 +655,7 @@ export class MetadataAccumulator {
       this.addDangerousCommand("MALFORMED_MACRO_QUOTING");
     }
     const tokens = shlex.tokens;
+    const rawFirstToken = line.split(/\s+/, 1)[0] ?? "";
     const rawMacroName = (tokens[0] ?? "").toUpperCase();
     // Klipper args_r splits command names on `*`, so `RESTART*abc` executes `RESTART`.
     const macroName = rawMacroName.split("*", 1)[0] ?? "";
@@ -542,6 +663,16 @@ export class MetadataAccumulator {
 
     if (DANGEROUS_MACRO_COMMANDS.has(macroName)) {
       this.addDangerousCommand(macroName);
+      return;
+    }
+
+    // Fail-closed extended command grammar (matches Klipper extended_r `[A-Za-z_][A-Za-z0-9_]+`).
+    // Blocks Marlin strtoul sign/punctuation command bypasses like `M+104`, `G+1`, `G-0`, `M.109`, `M +104`.
+    if (
+      !VALID_KLIPPER_MACRO_NAME_RE.test(rawFirstToken) ||
+      !VALID_KLIPPER_MACRO_NAME_RE.test(rawMacroName)
+    ) {
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
       return;
     }
 
@@ -843,6 +974,7 @@ export class MetadataAccumulator {
   private handleTempParams(
     params: ParsedParam[],
     target: "nozzle" | "bed",
+    allowEndMark = true,
   ): void {
     let sawZero = false;
     let sawPositive = false;
@@ -867,14 +999,22 @@ export class MetadataAccumulator {
       this.recordTemp(target, param.value);
     }
 
-    if (sawZero && !sawPositive) {
+    if (allowEndMark && sawZero && !sawPositive) {
       this.markEndIfAfterMovement();
     }
   }
 
   private handleChamberTempCommand(cmd: string, params: ParsedParam[]): void {
     for (const param of params) {
-      if ((param.letter === "S" || param.letter === "R") && param.value > 0) {
+      if (param.letter !== "S" && param.letter !== "R") {
+        continue;
+      }
+      if (cmd === "M141") {
+        if (param.value < 0 || param.value > MAX_SAFE_CHAMBER_TEMP_C) {
+          this.addDangerousCommand(cmd);
+          return;
+        }
+      } else if (param.value !== 0) {
         this.addDangerousCommand(cmd);
         return;
       }
@@ -884,24 +1024,28 @@ export class MetadataAccumulator {
   private handleStartPrintMacro(args: string[]): void {
     const kv = parseMacroKeyValues(args);
     for (const [key, rawVal] of kv) {
-      const temp = Number.parseFloat(rawVal);
-      if (!Number.isFinite(temp) || temp <= 0) continue;
-
-      if (
+      const isNozzleKey =
         key === "EXTRUDER_TEMP" ||
         key === "EXTRUDER_TEMPERATURE" ||
         key === "HOTEND_TEMP" ||
         key === "HOTEND" ||
         key === "NOZZLE_TEMP" ||
         key === "NOZZLE" ||
-        key === "EXTRUDER"
-      ) {
+        key === "EXTRUDER";
+      const isBedKey =
+        key === "BED_TEMP" || key === "BED_TEMPERATURE" || key === "BED";
+      if (!isNozzleKey && !isBedKey) {
+        continue;
+      }
+      if (hasMalformedMacroNumber(rawVal)) {
+        this.addDangerousCommand("MALFORMED_GCODE_NUMBER");
+      }
+      const temp = Number.parseFloat(rawVal);
+      if (!Number.isFinite(temp) || temp <= 0) continue;
+
+      if (isNozzleKey) {
         this.recordTemp("nozzle", temp);
-      } else if (
-        key === "BED_TEMP" ||
-        key === "BED_TEMPERATURE" ||
-        key === "BED"
-      ) {
+      } else {
         this.recordTemp("bed", temp);
       }
     }
@@ -921,6 +1065,9 @@ export class MetadataAccumulator {
     if (targets.length === 0) return;
 
     for (const targetRaw of targets) {
+      if (hasMalformedMacroNumber(targetRaw)) {
+        this.addDangerousCommand("MALFORMED_GCODE_NUMBER");
+      }
       const temp = Number.parseFloat(targetRaw);
       if (!Number.isFinite(temp)) {
         this.addDangerousCommand("SET_HEATER_TEMPERATURE");
@@ -965,6 +1112,9 @@ export class MetadataAccumulator {
           targets.add("nozzle");
         }
       } else if (key === "MINIMUM" || key === "MAXIMUM") {
+        if (hasMalformedMacroNumber(raw)) {
+          this.addDangerousCommand("MALFORMED_GCODE_NUMBER");
+        }
         const temp = Number.parseFloat(raw);
         if (Number.isFinite(temp) && temp > 0) {
           temps.push(temp);
@@ -1025,6 +1175,56 @@ function stripParenComments(line: string): string {
   return result;
 }
 
+function stripParenCommentsCompact(line: string): string {
+  if (!line.includes("(")) {
+    return line;
+  }
+  let result = "";
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")" && depth > 0) {
+      depth -= 1;
+    } else if (depth === 0) {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function normalizeWhitespace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function extractNumericArgsForFormatCheck(
+  baseCmd: string,
+  rawArgs: string,
+): string {
+  if (baseCmd === "M117") {
+    // M117 displays free-text LCD messages (may contain arbitrary filenames like `v2e1`).
+    return "";
+  }
+  if (baseCmd === "M486") {
+    // M486 A<name> carries a free-text object name after `A`; still check any args before `A`.
+    const aIdx = rawArgs.search(/(?:^|\s)A/i);
+    return aIdx >= 0 ? rawArgs.slice(0, aIdx) : rawArgs;
+  }
+  return rawArgs;
+}
+
+function hasMalformedGcodeNumber(args: string): boolean {
+  return SCIENTIFIC_NOTATION_RE.test(args) || HEX_FLOAT_PARAM_RE.test(args);
+}
+
+function hasMalformedMacroNumber(rawVal: string): boolean {
+  const trimmed = rawVal.trim();
+  return (
+    SCIENTIFIC_NOTATION_RE.test(trimmed) || MACRO_HEX_FLOAT_RE.test(trimmed)
+  );
+}
+
 function parseGcodeParams(rest: string): ParsedParam[] {
   const params: ParsedParam[] = [];
   PARAM_RE.lastIndex = 0;
@@ -1060,10 +1260,16 @@ function stripAndValidateLineNumber(rawCommandLine: string): {
   let count = 0;
 
   while (count < 4 && KLIPPER_ANY_N_PREFIX_RE.test(cur)) {
-    if (count > 0 || !VALID_LINE_NUMBER_PREFIX_RE.test(cur)) {
+    const isValid = count === 0 && VALID_LINE_NUMBER_PREFIX_RE.test(cur);
+    if (!isValid) {
       malformedLineNumber = true;
     }
-    const next = cur.replace(KLIPPER_STRIP_N_PREFIX_RE, "").trim();
+    const next = cur
+      .replace(
+        isValid ? VALID_STRIP_N_PREFIX_RE : KLIPPER_STRIP_N_PREFIX_RE,
+        "",
+      )
+      .trim();
     if (next === cur) {
       break;
     }
