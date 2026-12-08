@@ -17,14 +17,18 @@ Para iniciar qualquer rodada sem escrever prompt longo, abra uma sessão limpa d
 | ID | Trilha / Agente | Alvo principal | Risco coberto | Status | Bugs P0/P1 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **R0** | Manual no PC (zero cota) | `.gcode` reais + `npm run check` + lacunas já conhecidas | Bloqueio indevido em fatiador real e exposição em `eth0` | Pendente | - |
-| **C1** | **Gemini 4 Carbon** | `@lapin/gcode` + `@lapin/serial-daemon` | Dano físico/térmico na Ender-3 V2 e bypass de parser | Pendente | - |
-| **C2** | **Gemini 4 Carbon** | Superfície Tailscale Funnel: Auth, WS, SSRF, Proxy, Deploy | Invasão remota, SSRF, CSRF/CSWSH, escalonamento | Pendente | - |
-| **C3** | **Gemini 4 Carbon** | `MoonrakerAdapter` + `PrintService` + `bed-state` + SQLite | Race conditions, bypass de trava da mesa, K1 Max 8 GB | Pendente | - |
-| **O1** | **Claude Opus (caça cega)** | `@lapin/gcode` + `@lapin/serial-daemon` (independente da `C1`) | Quebrar pontos cegos da família Gemini no risco físico máximo | Pendente | - |
-| **O2** | **Claude Opus (caça cega)** | Superfície Tailscale Funnel: Auth, WS, SSRF, Proxy, Deploy (independente da `C2`) | Quebrar pontos cegos da família Gemini na exposição internet | Pendente | - |
-| **O3** | **Claude Opus (complementar)** | Coerência fim a fim (`Hub <-> Daemon <-> Moonraker <-> Hardware`) + `bed-state`/`PrintService` | Descasamento entre camadas, trava da mesa e firmware real | Pendente | - |
-| **O4** | **Claude Opus (frontend)** | Frontend SPA (`apps/web`), fluxos críticos de UI e `PrinterFormModal` | Double-submit, estado stale na UI, cadastro real de K1/Ender | Pendente | - |
-| **O5** | **Claude Opus (fechamento)** | Consolidação/triagem dos achados de Carbon + Opus e revisão do diff dos fixes | Evitar falsos positivos e regressões antes do dia do Pi | Pendente | - |
+| **C1** | **Gemini 4 Carbon** | `@lapin/gcode` + `@lapin/serial-daemon` | Dano físico/térmico na Ender-3 V2 e bypass de parser | Concluída (9/9 validados) | 2 P0, 5 P1 (+2 P2) |
+| **C2** | **Gemini 4 Carbon** | Superfície Tailscale Funnel: Auth, WS, SSRF, Proxy, Deploy | Invasão remota, SSRF, CSRF/CSWSH, escalonamento | Concluída (6/6 validados) | 0 P0, 2 P1 (+4 P2) |
+| **C3** | **Gemini 4 Carbon** | `MoonrakerAdapter` + `PrintService` + `bed-state` + SQLite | Race conditions, bypass de trava da mesa, K1 Max 8 GB | Concluída (9/9 validados) | 1 P0, 6 P1 (+2 P2) |
+| **O1** | **Claude Opus (caça cega)** | `@lapin/gcode` + `@lapin/serial-daemon` (independente da `C1`) | Quebrar pontos cegos da família Gemini no risco físico máximo | Adiada (sem cota Opus) | - |
+| **O2** | **Claude Opus (caça cega)** | Superfície Tailscale Funnel: Auth, WS, SSRF, Proxy, Deploy (independente da `C2`) | Quebrar pontos cegos da família Gemini na exposição internet | Adiada (sem cota Opus) | - |
+| **O3** | **Revisão complementar (Opus ou Carbon/Neon)** | Coerência fim a fim (`Hub <-> Daemon <-> Moonraker <-> Hardware`) + `bed-state`/`PrintService` | Descasamento entre camadas, trava da mesa e firmware real | Pendente | - |
+| **O4** | **Auditoria funcional SPA (Opus ou Carbon/Neon)** | Frontend SPA (`apps/web`), fluxos críticos de UI e `PrinterFormModal` | Double-submit, estado stale na UI, cadastro real de K1/Ender | Pendente | - |
+| **O5** | **Fechamento (Opus quando disponível, ou Carbon)** | Consolidação/triagem e revisão do diff dos lotes de correção | Evitar falsos positivos e regressões antes do dia do Pi | Pendente | - |
+
+Documentos complementares gerados após `C1`..`C3`:
+- Prevenção estrutural por classes de falha e rollback: [`docs/ops/prevencao-de-falhas.md`](./prevencao-de-falhas.md)
+- Plano fatiado de correção em 6 lotes atômicos: [`docs/ops/plano-correcao-pre-pi.md`](./plano-correcao-pre-pi.md)
 
 **Ordem recomendada:**
 1. `R0` (manual no PC).
