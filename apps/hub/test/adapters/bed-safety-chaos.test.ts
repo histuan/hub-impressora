@@ -17,7 +17,11 @@ import {
   type PrinterProfile,
   type PrinterStatus,
 } from "@lapin/shared";
-import { MarlinIpcAdapter } from "../../dist/adapters/marlin-ipc.adapter.js";
+import {
+  MARLIN_PAUSE_REQUEST_TIMEOUT_MS,
+  MARLIN_RESUME_REQUEST_TIMEOUT_MS,
+  MarlinIpcAdapter,
+} from "../../dist/adapters/marlin-ipc.adapter.js";
 import {
   DEFAULT_MOONRAKER_PAUSE_CANCEL_TIMEOUT_MS,
   DEFAULT_MOONRAKER_RESUME_TIMEOUT_MS,
@@ -63,6 +67,7 @@ interface AdversarialMoonrakerControls {
   ) => void;
   setControlDelayMs: (action: "pause" | "resume" | "cancel", delayMs: number) => void;
   setServerInfo: (info: Record<string, unknown>) => void;
+  setSubscribeError: (err: { code: number; message: string } | null) => void;
   broadcastStatusUpdate: (patch: Record<string, unknown>) => void;
   broadcastRawWs: (text: string) => void;
   dropAllWsClients: () => void;
@@ -104,6 +109,7 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     klippy_connected: true,
     klippy_state: "ready",
   };
+  let subscribeError: { code: number; message: string } | null = null;
 
   const wsClients = new Set<WsClientLike>();
   let subscribeCount = 0;
@@ -229,6 +235,16 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
 
       if (parsed["method"] === "printer.objects.subscribe") {
         subscribeCount += 1;
+        if (subscribeError) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsed["id"],
+              error: subscribeError,
+            }),
+          );
+          return;
+        }
         ws.send(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -285,6 +301,9 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     },
     setServerInfo: (info) => {
       serverInfo = info;
+    },
+    setSubscribeError: (err) => {
+      subscribeError = err;
     },
     broadcastStatusUpdate: (patch) => {
       for (const [key, value] of Object.entries(patch)) {
@@ -1732,6 +1751,196 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       daemon.deletedPrinterIds.includes(printerId),
       "Changing Marlin baudRate MUST unregister printer from serial daemon",
     );
+  });
+
+  it("Lote 6B: allows emergency cancelPrint to preempt an in-flight resumePrint/pausePrint without 409, while blocking concurrent double-cancel and admin edits", async () => {
+    const mr = await startAdversarialMoonrakerServer();
+    disposables.push(() => mr.close());
+
+    const { hub, cookie } = await createTestHub();
+    const createRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 Emergency Cancel",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: mr.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const printerId = (createRes.json() as { printer: { id: string } }).printer.id;
+
+    // Confirm bed and start print
+    const confirmRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+
+    const mp = makeMultipart("emergency-test.gcode", SAMPLE_K1_GCODE);
+    const startRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": mp.contentType },
+      payload: mp.body,
+    });
+    assert.equal(startRes.statusCode, 201);
+    const jobId = (startRes.json() as { job: { id: string } }).job.id;
+
+    // Pause print cleanly first
+    const pauseRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/pause`,
+      headers: { cookie },
+    });
+    assert.equal(pauseRes.statusCode, 200);
+
+    // Make Moonraker /printer/print/resume slow (simulating M190/M109 reheat after idle pause)
+    mr.setControlDelayMs("resume", 400);
+    mr.setControlDelayMs("cancel", 80);
+
+    const inFlightResume = hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/resume`,
+      headers: { cookie },
+    });
+
+    // Wait briefly so resumePrint holds pauseResumeLocks + printerLocks
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Concurrent second pause/resume and hardware edit MUST still be blocked with 409
+    const dupResume = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/resume`,
+      headers: { cookie },
+    });
+    assert.equal(dupResume.statusCode, 409);
+
+    const editDuringResume = await hub.app.inject({
+      method: "PATCH",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+      payload: { bedX: 250 },
+    });
+    assert.equal(editDuringResume.statusCode, 409);
+
+    // Emergency cancel MUST NOT be blocked by in-flight resumePrint!
+    const cancel1Promise = hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/cancel`,
+      headers: { cookie },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    // Simultaneous double-cancel MUST still serialize with 409
+    const cancel2Res = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/cancel`,
+      headers: { cookie },
+    });
+    assert.equal(cancel2Res.statusCode, 409);
+
+    const [cancel1Res, resumeRes] = await Promise.all([
+      cancel1Promise,
+      inFlightResume,
+    ]);
+    assert.equal(cancel1Res.statusCode, 200);
+    assert.equal(resumeRes.statusCode, 200);
+
+    // Job MUST remain terminal "canceled" (never overwritten back to "printing" when slow resume returns)
+    // and bedState MUST be "occupied", with printerLocks cleanly released.
+    const jobsRes = await hub.app.inject({
+      method: "GET",
+      url: `/api/jobs?printerId=${printerId}`,
+      headers: { cookie },
+    });
+    const jobs = (jobsRes.json() as { jobs: Array<{ id: string; state: string }> }).jobs;
+    const targetJob = jobs.find((j) => j.id === jobId);
+    assert.equal(targetJob?.state, "canceled");
+
+    const printerRes = await hub.app.inject({
+      method: "GET",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+    });
+    const body = printerRes.json() as { printer: { profile: { bedState: string } } };
+    assert.equal(body.printer.profile.bedState, "occupied");
+
+    // Verify lock is fully released after both operations complete (bed confirm succeeds)
+    const reconfirm = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(reconfirm.statusCode, 200);
+  });
+
+  it("Lote 6B: aligns MarlinIpcAdapter default pause/resume timeouts with serial-daemon ipc-server (240s pause, 600s resume)", () => {
+    assert.ok(
+      MARLIN_PAUSE_REQUEST_TIMEOUT_MS >= 240_000,
+      `expected MARLIN_PAUSE_REQUEST_TIMEOUT_MS >= 240000, got ${MARLIN_PAUSE_REQUEST_TIMEOUT_MS}`,
+    );
+    assert.ok(
+      MARLIN_RESUME_REQUEST_TIMEOUT_MS >= 600_000,
+      `expected MARLIN_RESUME_REQUEST_TIMEOUT_MS >= 600000, got ${MARLIN_RESUME_REQUEST_TIMEOUT_MS}`,
+    );
+  });
+
+  it("Lote 6B: preserves Moonraker state='error' (instead of 'offline') when reconnecting or polling while Klippy is already in shutdown", async () => {
+    const mr = await startAdversarialMoonrakerServer();
+    disposables.push(() => mr.close());
+
+    mr.setServerInfo({ klippy_connected: false, klippy_state: "shutdown" });
+    mr.setSubscribeError({ code: 503, message: "Klippy Host not ready" });
+    mr.setQueryHandler((_req, reply) => {
+      const r = reply as { code: (n: number) => { send: (v: unknown) => unknown } };
+      return r.code(503).send({ error: { code: 503, message: "Klippy Host not ready" } });
+    });
+
+    const statuses: PrinterStatus[] = [];
+    const adapter = new MoonrakerAdapter(
+      "k1-shutdown-reconnect",
+      {
+        type: "moonraker",
+        baseUrl: mr.baseUrl,
+        minFreeStorageMb: 500,
+      },
+      { onStatusChange: (s: PrinterStatus) => statuses.push(s) },
+      {
+        autoConnect: true,
+        reconnectDelaysMs: [50, 100],
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(
+      () => statuses.some((s) => s.state === "error" && s.message === "Klippy shutdown"),
+      2000,
+    );
+    const polled = await adapter.getStatus();
+    assert.equal(polled.state, "error");
+    assert.equal(polled.message, "Klippy shutdown");
+
+    // Reset via firmware_restart recovers cleanly
+    mr.setSubscribeError(null);
+    mr.setQueryHandler(null);
+    await adapter.resetError();
+    assert.equal(mr.getState().firmwareRestarts, 1);
+    const afterReset = await adapter.getStatus();
+    assert.equal(afterReset.state, "idle");
   });
 });
 

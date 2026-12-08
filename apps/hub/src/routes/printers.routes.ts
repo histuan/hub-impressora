@@ -99,7 +99,9 @@ export async function registerPrinterRoutes(
   app.post<{ Params: { id: string } }>(
     "/api/printers/:id/pause",
     { preHandler: deps.requireAuth },
-    async (request) => {
+    async (request, reply) => {
+      // Allow long G28/G29/PAUSE macros before the HTTP socket times out.
+      setRouteSocketTimeout(request, reply, 250_000);
       await deps.printService.pausePrint(
         request.sessionUser!,
         request.params.id,
@@ -111,7 +113,9 @@ export async function registerPrinterRoutes(
   app.post<{ Params: { id: string } }>(
     "/api/printers/:id/resume",
     { preHandler: deps.requireAuth },
-    async (request) => {
+    async (request, reply) => {
+      // Post-pause M190 (cold bed) + M109 (nozzle) reheat after HOTEND_IDLE_TIMEOUT can exceed Node's 300s default.
+      setRouteSocketTimeout(request, reply, 610_000);
       await deps.printService.resumePrint(
         request.sessionUser!,
         request.params.id,
@@ -123,7 +127,8 @@ export async function registerPrinterRoutes(
   app.post<{ Params: { id: string } }>(
     "/api/printers/:id/cancel",
     { preHandler: deps.requireAuth },
-    async (request) => {
+    async (request, reply) => {
+      setRouteSocketTimeout(request, reply, 70_000);
       await deps.printService.cancelPrint(
         request.sessionUser!,
         request.params.id,
@@ -162,4 +167,25 @@ export async function registerPrinterRoutes(
       };
     },
   );
+}
+
+function setRouteSocketTimeout(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  timeoutMs: number,
+): void {
+  if (
+    request.raw.socket &&
+    typeof request.raw.socket.setTimeout === "function" &&
+    typeof request.raw.setTimeout === "function"
+  ) {
+    request.raw.setTimeout(timeoutMs);
+  }
+  if (
+    reply.raw.socket &&
+    typeof reply.raw.socket.setTimeout === "function" &&
+    typeof reply.raw.setTimeout === "function"
+  ) {
+    reply.raw.setTimeout(timeoutMs);
+  }
 }

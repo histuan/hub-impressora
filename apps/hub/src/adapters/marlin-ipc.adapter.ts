@@ -15,7 +15,9 @@ import type { MockAdapterCallbacks } from "./mock.adapter.js";
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS = 45_000;
 const CANCEL_REQUEST_TIMEOUT_MS = 35_000;
-const RESUME_REQUEST_TIMEOUT_MS = 210_000;
+// Aligned with lapin-serial-daemon ipc-server.ts (240s /pause waiting for G28/G29, 600s /resume for M190+M109).
+export const MARLIN_PAUSE_REQUEST_TIMEOUT_MS = 245_000;
+export const MARLIN_RESUME_REQUEST_TIMEOUT_MS = 605_000;
 const DEFAULT_SSE_INACTIVITY_TIMEOUT_MS = 45_000;
 const MAX_IPC_RESPONSE_BYTES = 256 * 1024;
 const MAX_SSE_BUFFER_BYTES = 128 * 1024;
@@ -27,6 +29,7 @@ export interface SerialDaemonClientConfig {
   daemonUrl?: string;
   ipcToken?: string;
   requestTimeoutMs?: number;
+  pauseTimeoutMs?: number;
   cancelTimeoutMs?: number;
   resumeTimeoutMs?: number;
   sseInactivityTimeoutMs?: number;
@@ -173,6 +176,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   private lastStatus: PrinterStatus;
   private knownActiveJobId: string | null = null;
+  private controlGeneration = 0;
   private registered = false;
   private ensurePromise: Promise<DaemonSnapshotPayload> | null = null;
   private sseStarted = false;
@@ -253,6 +257,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
     this.assertNotDisposed();
+    this.controlGeneration += 1;
     await this.ensureRegisteredOnDaemon();
     this.assertNotDisposed();
     this.ensureSseConnected();
@@ -282,15 +287,25 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   async pause(): Promise<void> {
     this.assertNotDisposed();
+    const generation = this.controlGeneration;
+    const jobId = this.knownActiveJobId;
     await this.ensureRegisteredOnDaemon();
     this.assertNotDisposed();
     const body = await this.requestJson(
       "POST",
       `/v1/printers/${encodeURIComponent(this.printerId)}/pause`,
       undefined,
-      this.clientConfig.cancelTimeoutMs ?? CANCEL_REQUEST_TIMEOUT_MS,
+      this.clientConfig.pauseTimeoutMs ??
+        this.clientConfig.cancelTimeoutMs ??
+        MARLIN_PAUSE_REQUEST_TIMEOUT_MS,
     );
     this.assertNotDisposed();
+    if (
+      this.controlGeneration !== generation ||
+      (jobId !== null && this.knownActiveJobId !== jobId)
+    ) {
+      return;
+    }
     const snapshot = parseSnapshotEnvelope(body);
     this.updateCachedStatus(snapshot.status);
     this.callbacks.onStatusChange?.(this.lastStatus);
@@ -298,6 +313,8 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   async resume(): Promise<void> {
     this.assertNotDisposed();
+    const generation = this.controlGeneration;
+    const jobId = this.knownActiveJobId;
     await this.ensureRegisteredOnDaemon();
     this.assertNotDisposed();
     const body = await this.requestJson(
@@ -306,9 +323,15 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       undefined,
       this.clientConfig.resumeTimeoutMs ??
         this.clientConfig.cancelTimeoutMs ??
-        RESUME_REQUEST_TIMEOUT_MS,
+        MARLIN_RESUME_REQUEST_TIMEOUT_MS,
     );
     this.assertNotDisposed();
+    if (
+      this.controlGeneration !== generation ||
+      (jobId !== null && this.knownActiveJobId !== jobId)
+    ) {
+      return;
+    }
     const snapshot = parseSnapshotEnvelope(body);
     this.updateCachedStatus(snapshot.status);
     this.callbacks.onStatusChange?.(this.lastStatus);
@@ -316,6 +339,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   async cancel(): Promise<void> {
     this.assertNotDisposed();
+    this.controlGeneration += 1;
     await this.ensureRegisteredOnDaemon();
     this.assertNotDisposed();
     const body = await this.requestJson(
@@ -348,6 +372,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   async resetError(): Promise<void> {
     this.assertNotDisposed();
+    this.controlGeneration += 1;
     await this.ensureRegisteredOnDaemon();
     this.assertNotDisposed();
     const body = await this.requestJson(
@@ -880,6 +905,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         record["printerId"] === this.printerId &&
         typeof record["jobId"] === "string"
       ) {
+        this.controlGeneration += 1;
         if (this.knownActiveJobId === record["jobId"]) {
           this.knownActiveJobId = null;
         }
@@ -895,6 +921,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         record["printerId"] === this.printerId &&
         typeof record["jobId"] === "string"
       ) {
+        this.controlGeneration += 1;
         if (this.knownActiveJobId === record["jobId"]) {
           this.knownActiveJobId = null;
         }
@@ -914,6 +941,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         record["printerId"] === this.printerId &&
         typeof record["jobId"] === "string"
       ) {
+        this.controlGeneration += 1;
         if (this.knownActiveJobId === record["jobId"]) {
           this.knownActiveJobId = null;
         }

@@ -41,6 +41,9 @@ export interface StartPrintOptions {
 
 export class PrintService {
   private activePersistUploads = 0;
+  private readonly pauseResumeLocks = new Set<string>();
+  private readonly cancelingPrinters = new Set<string>();
+  private readonly cancelEpochs = new Map<string, number>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -548,10 +551,16 @@ export class PrintService {
   }
 
   async pausePrint(actor: SessionUser, printerId: string): Promise<void> {
-    if (this.printerLocks.has(printerId)) {
+    if (
+      this.cancelingPrinters.has(printerId) ||
+      this.pauseResumeLocks.has(printerId) ||
+      this.printerLocks.has(printerId)
+    ) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
+    this.pauseResumeLocks.add(printerId);
     this.printerLocks.add(printerId);
+    const cancelEpoch = this.cancelEpochs.get(printerId) ?? 0;
     try {
       const profile = this.printerService.requirePrinter(printerId);
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
@@ -559,30 +568,47 @@ export class PrintService {
       await adapter.pause();
 
       const updated = withImmediateTransaction(this.db, () => {
+        if (
+          this.cancelingPrinters.has(printerId) ||
+          (this.cancelEpochs.get(printerId) ?? 0) !== cancelEpoch
+        ) {
+          return null;
+        }
         const nextJob = capturedJob
           ? this.jobsRepo.updateStateIfActive(capturedJob.id, "paused")
           : null;
-        this.auditRepo.record({
-          userId: actor.id,
-          printerId,
-          action: "print.paused",
-          details: { jobId: capturedJob?.id ?? null },
-        });
+        if (!capturedJob || nextJob) {
+          this.auditRepo.record({
+            userId: actor.id,
+            printerId,
+            action: "print.paused",
+            details: { jobId: capturedJob?.id ?? null },
+          });
+        }
         return nextJob;
       });
       if (updated) {
         this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
       }
     } finally {
-      this.printerLocks.delete(printerId);
+      this.pauseResumeLocks.delete(printerId);
+      if (!this.cancelingPrinters.has(printerId)) {
+        this.printerLocks.delete(printerId);
+      }
     }
   }
 
   async resumePrint(actor: SessionUser, printerId: string): Promise<void> {
-    if (this.printerLocks.has(printerId)) {
+    if (
+      this.cancelingPrinters.has(printerId) ||
+      this.pauseResumeLocks.has(printerId) ||
+      this.printerLocks.has(printerId)
+    ) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
+    this.pauseResumeLocks.add(printerId);
     this.printerLocks.add(printerId);
+    const cancelEpoch = this.cancelEpochs.get(printerId) ?? 0;
     try {
       const profile = this.printerService.requirePrinter(printerId);
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
@@ -590,29 +616,48 @@ export class PrintService {
       await adapter.resume();
 
       const updated = withImmediateTransaction(this.db, () => {
+        if (
+          this.cancelingPrinters.has(printerId) ||
+          (this.cancelEpochs.get(printerId) ?? 0) !== cancelEpoch
+        ) {
+          return null;
+        }
         const nextJob = capturedJob
           ? this.jobsRepo.updateStateIfActive(capturedJob.id, "printing")
           : null;
-        this.auditRepo.record({
-          userId: actor.id,
-          printerId,
-          action: "print.resumed",
-          details: { jobId: capturedJob?.id ?? null },
-        });
+        if (!capturedJob || nextJob) {
+          this.auditRepo.record({
+            userId: actor.id,
+            printerId,
+            action: "print.resumed",
+            details: { jobId: capturedJob?.id ?? null },
+          });
+        }
         return nextJob;
       });
       if (updated) {
         this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
       }
     } finally {
-      this.printerLocks.delete(printerId);
+      this.pauseResumeLocks.delete(printerId);
+      if (!this.cancelingPrinters.has(printerId)) {
+        this.printerLocks.delete(printerId);
+      }
     }
   }
 
   async cancelPrint(actor: SessionUser, printerId: string): Promise<void> {
-    if (this.printerLocks.has(printerId)) {
+    // Allow emergency cancel to preempt an in-flight pause/resume (which may block for
+    // minutes during M190/M109 reheat or G28/G29), while still rejecting double-cancel
+    // and conflicting start/admin mutations.
+    if (
+      this.cancelingPrinters.has(printerId) ||
+      (this.printerLocks.has(printerId) && !this.pauseResumeLocks.has(printerId))
+    ) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
+    this.cancelingPrinters.add(printerId);
+    this.cancelEpochs.set(printerId, (this.cancelEpochs.get(printerId) ?? 0) + 1);
     this.printerLocks.add(printerId);
     try {
       const profile = this.printerService.requirePrinter(printerId);
@@ -661,7 +706,10 @@ export class PrintService {
       }
       void this.pruneStoredGcodeFiles();
     } finally {
-      this.printerLocks.delete(printerId);
+      this.cancelingPrinters.delete(printerId);
+      if (!this.pauseResumeLocks.has(printerId)) {
+        this.printerLocks.delete(printerId);
+      }
     }
   }
 

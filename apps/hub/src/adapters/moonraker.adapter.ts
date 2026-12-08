@@ -157,6 +157,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private cancelRequested = false;
   private externalPrintActive = false;
   private klippyShutdown = false;
+  private controlGeneration = 0;
 
   // WebSocket lifecycle state
   private ws: MoonrakerWebSocketLike | null = null;
@@ -282,6 +283,16 @@ export class MoonrakerAdapter implements PrinterAdapter {
       }
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (response.statusCode === 503 || response.statusCode === 400) {
+          const klippyState = await this.probeKlippyState();
+          if (this.disposed || this.wsSubscribed || this.klippyShutdown) {
+            return;
+          }
+          if (klippyState === "shutdown") {
+            this.enterKlippyShutdownState(true);
+            return;
+          }
+        }
         this.lastPollFailureMs = Date.now();
         this.markOffline("Moonraker unavailable");
         return;
@@ -406,6 +417,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
     // Reserve active Hub job BEFORE uploading so a rapid WebSocket `printing` event
     // during upload completion is never misclassified as an external print.
+    this.controlGeneration += 1;
     this.startingHubJob = true;
     this.activeHubJobId = request.jobId;
     this.activeHubFilename = safeFilename;
@@ -497,7 +509,18 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
   async pause(): Promise<void> {
     this.assertNotDisposed();
+    const generation = this.controlGeneration;
+    const jobId = this.activeHubJobId;
     await this.sendPrintControlCommand("/printer/print/pause", "pause");
+    if (
+      this.disposed ||
+      this.controlGeneration !== generation ||
+      this.cancelRequested ||
+      this.klippyShutdown ||
+      (jobId !== null && this.activeHubJobId !== jobId)
+    ) {
+      return;
+    }
     this.rawPrintState = "paused";
     this.state = "paused";
     this.message = "Paused";
@@ -507,7 +530,18 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
   async resume(): Promise<void> {
     this.assertNotDisposed();
+    const generation = this.controlGeneration;
+    const jobId = this.activeHubJobId;
     await this.sendPrintControlCommand("/printer/print/resume", "resume");
+    if (
+      this.disposed ||
+      this.controlGeneration !== generation ||
+      this.cancelRequested ||
+      this.klippyShutdown ||
+      (jobId !== null && this.activeHubJobId !== jobId)
+    ) {
+      return;
+    }
     this.rawPrintState = "printing";
     this.state = "printing";
     this.message = "Printing";
@@ -517,6 +551,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
   async cancel(): Promise<void> {
     this.assertNotDisposed();
+    this.controlGeneration += 1;
     this.cancelRequested = true;
     try {
       await this.sendPrintControlCommand("/printer/print/cancel", "cancel");
@@ -581,6 +616,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     if (this.klippyShutdown) {
+      this.controlGeneration += 1;
       await this.sendResetCommand("/printer/firmware_restart");
       this.klippyShutdown = false;
       this.rawPrintState = "standby";
@@ -595,6 +631,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     if (this.rawPrintState === "error" || this.state === "error") {
+      this.controlGeneration += 1;
       await this.sendResetCommand("/printer/gcode/script", {
         script: "SDCARD_RESET_FILE",
       });
@@ -1004,7 +1041,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
           // Klippy is still in shutdown; keep WS + keepalive alive until notify_klippy_ready.
           return;
         }
-        this.handleWebSocketDisconnected(generation);
+        void this.handleSubscribeError(generation);
         return;
       }
 
@@ -1075,28 +1112,52 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     if (method === "notify_klippy_shutdown") {
-      this.wsSubscribed = false;
-      this.klippyShutdown = true;
-      const failedJobId = this.activeHubJobId;
-      this.activeHubJobId = null;
-      this.activeHubFilename = null;
-      this.startingHubJob = false;
-      this.hubJobConfirmedPrinting = false;
-      this.hubJobFilenameObserved = false;
-      this.externalPrintActive = false;
-      this.rawPrintState = "error";
-      this.state = "error";
-      this.message = "Klippy shutdown";
-      this.updatedAt = new Date().toISOString();
-      this.emitStatus();
-      if (failedJobId) {
-        this.callbacks.onJobFailed?.(
-          this.printerId,
-          failedJobId,
-          "Klippy shutdown",
-        );
-      }
+      this.enterKlippyShutdownState(true);
     }
+  }
+
+  private enterKlippyShutdownState(emitChange: boolean): void {
+    this.controlGeneration += 1;
+    this.wsSubscribed = false;
+    this.klippyShutdown = true;
+    const failedJobId = this.activeHubJobId;
+    this.activeHubJobId = null;
+    this.activeHubFilename = null;
+    this.startingHubJob = false;
+    this.hubJobConfirmedPrinting = false;
+    this.hubJobFilenameObserved = false;
+    this.externalPrintActive = false;
+    this.rawPrintState = "error";
+    this.state = "error";
+    this.message = "Klippy shutdown";
+    this.updatedAt = new Date().toISOString();
+    if (emitChange) {
+      this.emitStatus();
+    }
+    if (failedJobId) {
+      this.callbacks.onJobFailed?.(
+        this.printerId,
+        failedJobId,
+        "Klippy shutdown",
+      );
+    }
+  }
+
+  private async handleSubscribeError(generation: number): Promise<void> {
+    const klippyState = await this.probeKlippyState();
+    if (
+      this.disposed ||
+      generation !== this.wsGeneration ||
+      this.wsSubscribed
+    ) {
+      return;
+    }
+    if (klippyState === "shutdown") {
+      // Preserve explicit error state and keep WS + keepalive open until notify_klippy_ready or resetError().
+      this.enterKlippyShutdownState(true);
+      return;
+    }
+    this.handleWebSocketDisconnected(generation);
   }
 
   private applyStatusPatch(
@@ -1189,6 +1250,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.hubJobFilenameObserved;
 
     const clearActiveHubJob = (): void => {
+      this.controlGeneration += 1;
       this.activeHubJobId = null;
       this.activeHubFilename = null;
       this.hubJobConfirmedPrinting = false;
