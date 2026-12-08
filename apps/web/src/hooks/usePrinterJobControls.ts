@@ -41,8 +41,17 @@ export function usePrinterJobControls({
   const [cancelError, setCancelError] = useState<string | null>(null);
   const pauseResumePendingRef = useRef(false);
   const cancelPendingRef = useRef(false);
+  const cancelGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const currentPrinterIdRef = useRef(printerId);
   currentPrinterIdRef.current = printerId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setCancelModalOpen(false);
@@ -60,6 +69,7 @@ export function usePrinterJobControls({
     const targetId = printerId;
     if (!targetId || pauseResumePendingRef.current || cancelPendingRef.current) return;
     pauseResumePendingRef.current = true;
+    const cancelGen = cancelGenRef.current;
     setPauseResumePending(true);
     try {
       if (isPaused) {
@@ -67,17 +77,28 @@ export function usePrinterJobControls({
       } else {
         await pausePrinter(targetId);
       }
-      if (currentPrinterIdRef.current === targetId) {
+      if (
+        mountedRef.current &&
+        currentPrinterIdRef.current === targetId &&
+        cancelGen === cancelGenRef.current
+      ) {
         onAfterAction?.();
       }
     } catch (err) {
-      showToast(
-        err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR,
-        "err",
-      );
+      if (
+        cancelGen === cancelGenRef.current &&
+        !(err instanceof HubApiError && err.statusCode === 401)
+      ) {
+        showToast(
+          err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR,
+          "err",
+        );
+      }
     } finally {
       pauseResumePendingRef.current = false;
-      setPauseResumePending(false);
+      if (mountedRef.current) {
+        setPauseResumePending(false);
+      }
     }
   };
 
@@ -95,11 +116,12 @@ export function usePrinterJobControls({
     const targetId = printerId;
     if (!targetId || cancelPendingRef.current) return;
     cancelPendingRef.current = true;
+    cancelGenRef.current += 1;
     setCancelPending(true);
     setCancelError(null);
     try {
       await cancelPrinter(targetId);
-      if (currentPrinterIdRef.current === targetId) {
+      if (mountedRef.current && currentPrinterIdRef.current === targetId) {
         setCancelModalOpen(false);
         onAfterAction?.();
       }
@@ -111,15 +133,19 @@ export function usePrinterJobControls({
         err.code === "ADAPTER_ERROR" &&
         typeof err.details?.["reason"] === "string" &&
         err.details["reason"].includes("MARLIN_CANCEL_UNCONFIRMED");
-      if (currentPrinterIdRef.current === targetId) {
+      if (mountedRef.current && currentPrinterIdRef.current === targetId) {
         setCancelError(msg);
       }
-      // Always surface a toast because a live `state: "error"` WS event can close
-      // CancelPrintModal (busy -> false) while the 502 response is arriving.
-      showToast(msg, "err", isUnconfirmedCancel ? 12000 : 7500);
+      // Always surface a toast (unless session expired) because a live `state: "error"`
+      // WS event can close CancelPrintModal (busy -> false) while the 502 arrives.
+      if (!(err instanceof HubApiError && err.statusCode === 401)) {
+        showToast(msg, "err", isUnconfirmedCancel ? 12000 : 7500);
+      }
     } finally {
       cancelPendingRef.current = false;
-      setCancelPending(false);
+      if (mountedRef.current) {
+        setCancelPending(false);
+      }
     }
   };
 

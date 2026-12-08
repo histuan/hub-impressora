@@ -109,11 +109,16 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
   }, [printerId]);
 
   useEffect(() => {
-    if (printer?.status.state !== "error" && resetModalOpen && !resetPending) {
+    if (
+      printer?.status.state !== "error" &&
+      resetModalOpen &&
+      !resetPending &&
+      !resetError
+    ) {
       setResetModalOpen(false);
       setResetError(null);
     }
-  }, [printer?.status.state, resetModalOpen, resetPending]);
+  }, [printer?.status.state, resetModalOpen, resetPending, resetError]);
 
   useEffect(() => {
     void loadAudit();
@@ -211,10 +216,13 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
         void loadAudit();
       }
     } catch (err) {
+      const msg =
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR;
       if (mountedRef.current) {
-        setResetError(
-          err instanceof HubApiError ? err.userMessage : STRINGS.errors.ADAPTER_ERROR,
-        );
+        setResetError(msg);
+      }
+      if (!(err instanceof HubApiError && err.statusCode === 401)) {
+        showToast(msg, "err", 7500);
       }
     } finally {
       resetPendingRef.current = false;

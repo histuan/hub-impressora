@@ -81,6 +81,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
   const authEpochRef = useRef(0);
+  const cancelGenByPrinterRef = useRef(new Map<string, number>());
   const refreshAbortRef = useRef<AbortController | null>(null);
   const loggingOutRef = useRef(false);
 
@@ -120,6 +121,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const clearAuthenticatedState = useCallback(
     (expired: boolean) => {
       authEpochRef.current += 1;
+      cancelGenByPrinterRef.current.clear();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
       hideToast();
@@ -393,16 +395,21 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const confirmBedClear = useCallback(
     async (printerId: string, input: ConfirmBedInput) => {
       const epoch = authEpochRef.current;
-      const updatedProfile = await hubApi.confirmBedClear(printerId, input);
-      if (epoch !== authEpochRef.current) return;
-      setPrinters((prev) =>
-        prev.map((item) =>
-          item.profile.id === printerId
-            ? { ...item, profile: updatedProfile }
-            : item,
-        ),
-      );
-      showToast(STRINGS.bedModal.successToast(updatedProfile.name));
+      try {
+        const updatedProfile = await hubApi.confirmBedClear(printerId, input);
+        if (epoch !== authEpochRef.current) return;
+        setPrinters((prev) =>
+          prev.map((item) =>
+            item.profile.id === printerId
+              ? { ...item, profile: updatedProfile }
+              : item,
+          ),
+        );
+        showToast(STRINGS.bedModal.successToast(updatedProfile.name));
+      } catch (err) {
+        if (epoch !== authEpochRef.current) return;
+        throw err;
+      }
     },
     [showToast],
   );
@@ -410,10 +417,26 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const pausePrinter = useCallback(
     async (printerId: string) => {
       const epoch = authEpochRef.current;
+      const cancelGen = cancelGenByPrinterRef.current.get(printerId) ?? 0;
       const target = printers.find((p) => p.profile.id === printerId);
-      await hubApi.pausePrinter(printerId);
-      if (epoch !== authEpochRef.current) return;
-      if (target) showToast(STRINGS.toasts.paused(target.profile.name));
+      try {
+        await hubApi.pausePrinter(printerId);
+        if (
+          epoch !== authEpochRef.current ||
+          cancelGen !== (cancelGenByPrinterRef.current.get(printerId) ?? 0)
+        ) {
+          return;
+        }
+        if (target) showToast(STRINGS.toasts.paused(target.profile.name));
+      } catch (err) {
+        if (
+          epoch !== authEpochRef.current ||
+          cancelGen !== (cancelGenByPrinterRef.current.get(printerId) ?? 0)
+        ) {
+          return;
+        }
+        throw err;
+      }
     },
     [printers, showToast],
   );
@@ -421,10 +444,26 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const resumePrinter = useCallback(
     async (printerId: string) => {
       const epoch = authEpochRef.current;
+      const cancelGen = cancelGenByPrinterRef.current.get(printerId) ?? 0;
       const target = printers.find((p) => p.profile.id === printerId);
-      await hubApi.resumePrinter(printerId);
-      if (epoch !== authEpochRef.current) return;
-      if (target) showToast(STRINGS.toasts.resumed(target.profile.name));
+      try {
+        await hubApi.resumePrinter(printerId);
+        if (
+          epoch !== authEpochRef.current ||
+          cancelGen !== (cancelGenByPrinterRef.current.get(printerId) ?? 0)
+        ) {
+          return;
+        }
+        if (target) showToast(STRINGS.toasts.resumed(target.profile.name));
+      } catch (err) {
+        if (
+          epoch !== authEpochRef.current ||
+          cancelGen !== (cancelGenByPrinterRef.current.get(printerId) ?? 0)
+        ) {
+          return;
+        }
+        throw err;
+      }
     },
     [printers, showToast],
   );
@@ -432,10 +471,19 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const cancelPrinter = useCallback(
     async (printerId: string) => {
       const epoch = authEpochRef.current;
+      cancelGenByPrinterRef.current.set(
+        printerId,
+        (cancelGenByPrinterRef.current.get(printerId) ?? 0) + 1,
+      );
       const target = printers.find((p) => p.profile.id === printerId);
-      await hubApi.cancelPrinter(printerId);
-      if (epoch !== authEpochRef.current) return;
-      if (target) showToast(STRINGS.toasts.canceled(target.profile.name));
+      try {
+        await hubApi.cancelPrinter(printerId);
+        if (epoch !== authEpochRef.current) return;
+        if (target) showToast(STRINGS.toasts.canceled(target.profile.name));
+      } catch (err) {
+        if (epoch !== authEpochRef.current) return;
+        throw err;
+      }
     },
     [printers, showToast],
   );
@@ -443,14 +491,23 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const resetPrinterError = useCallback(
     async (printerId: string) => {
       const epoch = authEpochRef.current;
-      const updated = await hubApi.resetPrinterError(printerId);
-      if (epoch !== authEpochRef.current) return;
-      setPrinters((prev) =>
-        prev.map((item) =>
-          item.profile.id === printerId ? updated : item,
-        ),
+      cancelGenByPrinterRef.current.set(
+        printerId,
+        (cancelGenByPrinterRef.current.get(printerId) ?? 0) + 1,
       );
-      showToast(STRINGS.toasts.errorReset(updated.profile.name));
+      try {
+        const updated = await hubApi.resetPrinterError(printerId);
+        if (epoch !== authEpochRef.current) return;
+        setPrinters((prev) =>
+          prev.map((item) =>
+            item.profile.id === printerId ? updated : item,
+          ),
+        );
+        showToast(STRINGS.toasts.errorReset(updated.profile.name));
+      } catch (err) {
+        if (epoch !== authEpochRef.current) return;
+        throw err;
+      }
     },
     [showToast],
   );
