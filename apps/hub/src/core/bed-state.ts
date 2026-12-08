@@ -10,6 +10,8 @@ export type BedCheckResult =
   | { ok: true }
   | { ok: false; code: Extract<ErrorCode, "BED_NOT_CONFIRMED" | "BED_CONFIRMATION_EXPIRED"> };
 
+const MAX_CLOCK_ROLLBACK_MS = 60_000;
+
 export function evaluateBedForPrint(
   snapshot: BedStateSnapshot,
   nowMs: number,
@@ -25,7 +27,10 @@ export function evaluateBedForPrint(
   }
 
   const maxAgeMs = confirmTtlHours * 3600 * 1000;
-  if (nowMs - confirmedAtMs > maxAgeMs) {
+  if (
+    nowMs - confirmedAtMs > maxAgeMs ||
+    confirmedAtMs - nowMs > MAX_CLOCK_ROLLBACK_MS
+  ) {
     return { ok: false, code: "BED_CONFIRMATION_EXPIRED" };
   }
 

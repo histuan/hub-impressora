@@ -77,6 +77,12 @@ export async function createHubApp(
       onStatusChange: (status) => {
         eventBus.emit({ type: "printer.status", status });
       },
+      onJobPaused: (printerId, jobId) => {
+        printService.handleAdapterJobPaused(printerId, jobId);
+      },
+      onJobResumed: (printerId, jobId) => {
+        printService.handleAdapterJobResumed(printerId, jobId);
+      },
       onJobCompleted: (printerId, jobId) => {
         printService.handleAdapterJobCompleted(printerId, jobId);
       },

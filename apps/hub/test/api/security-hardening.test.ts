@@ -1494,14 +1494,49 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         "Moonraker apiKey leaked to new baseUrl!",
       );
 
-      // 1b. POST /api/printers/:id/reset on Moonraker (no resetError) MUST return 400 and NOT audit error_cleared
+      // 1b. POST /api/printers/:id/reset on an adapter without resetError MUST return 400
+      // and NOT audit error_cleared; MoonrakerAdapter now implements resetError() and succeeds.
+      const cachedMoonraker = ctx.registry.get(printerId) as
+        | { resetError?: () => Promise<void> }
+        | undefined;
+      assert.ok(cachedMoonraker && typeof cachedMoonraker.resetError === "function");
+      const savedReset = cachedMoonraker.resetError;
+      Object.defineProperty(cachedMoonraker, "resetError", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      try {
+        const unsupportedResetRes = await ctx.app.inject({
+          method: "POST",
+          url: `/api/printers/${printerId}/reset`,
+          headers: { cookie },
+        });
+        assert.equal(unsupportedResetRes.statusCode, 400);
+        assert.equal(unsupportedResetRes.json().error.code, "VALIDATION_ERROR");
+        const auditAfterUnsupported = ctx.services.printers.getAuditLog(
+          printerId,
+          20,
+          "master_admin",
+        );
+        assert.equal(
+          auditAfterUnsupported.some((e) => e.action === "printer.error_cleared"),
+          false,
+        );
+      } finally {
+        Object.defineProperty(cachedMoonraker, "resetError", {
+          value: savedReset,
+          configurable: true,
+          writable: true,
+        });
+      }
+
       const moonrakerResetRes = await ctx.app.inject({
         method: "POST",
         url: `/api/printers/${printerId}/reset`,
         headers: { cookie },
       });
-      assert.equal(moonrakerResetRes.statusCode, 400);
-      assert.equal(moonrakerResetRes.json().error.code, "VALIDATION_ERROR");
+      assert.equal(moonrakerResetRes.statusCode, 200);
       const moonrakerAudit = ctx.services.printers.getAuditLog(
         printerId,
         20,
@@ -1509,7 +1544,7 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       );
       assert.equal(
         moonrakerAudit.some((e) => e.action === "printer.error_cleared"),
-        false,
+        true,
       );
 
       // 2. Camera proxy MUST destroy upstream socket immediately on unsupported MJPEG stream

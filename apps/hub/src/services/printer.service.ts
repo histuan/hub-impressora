@@ -5,6 +5,7 @@ import {
   isMasterAdminRole,
   type ConfirmBedInput,
   type CreatePrinterInput,
+  type PrinterConnectionConfig,
   type PrinterProfile,
   type PrinterStatus,
   type SessionUser,
@@ -18,6 +19,7 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   transitionToClearConfirmed,
   transitionToOccupied,
+  transitionToUnknown,
 } from "../core/bed-state.js";
 import type { AuditEntry, AuditRepository } from "../db/audit.repo.js";
 import {
@@ -66,6 +68,10 @@ export function sanitizePrinterProfile(
 }
 
 export class PrinterService {
+  private readonly externalEventVersions = new Map<string, number>();
+  private readonly activeTransitionVersions = new Map<string, number>();
+  private readonly offlineTransitionVersions = new Map<string, number>();
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly printersRepo: PrintersRepository,
@@ -75,7 +81,25 @@ export class PrinterService {
     private readonly eventBus: HubEventBus,
     private readonly printerLocks: Set<string>,
     private readonly usersRepo?: UsersRepository,
-  ) {}
+  ) {
+    this.eventBus.subscribe((event) => {
+      if (event.type !== "printer.status") {
+        return;
+      }
+      const { printerId, state } = event.status;
+      if (state === "printing" || state === "heating" || state === "paused") {
+        this.activeTransitionVersions.set(
+          printerId,
+          (this.activeTransitionVersions.get(printerId) ?? 0) + 1,
+        );
+      } else if (state === "offline") {
+        this.offlineTransitionVersions.set(
+          printerId,
+          (this.offlineTransitionVersions.get(printerId) ?? 0) + 1,
+        );
+      }
+    });
+  }
 
   seedDefaultMockPrintersIfEmpty(): void {
     if (this.printersRepo.listAll().length > 0) {
@@ -217,7 +241,7 @@ export class PrinterService {
         await this.assertNotPrintingOrBusy(existingPre);
       }
 
-      const updated = withImmediateTransaction(this.db, () => {
+      const { updated, bedResetToUnknown } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor, "admin");
         const existing = this.requirePrinter(printerId);
         if (
@@ -263,13 +287,41 @@ export class PrinterService {
           throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
         }
 
+        // Fail-closed: changing the physical hardware destination revokes any prior bed confirmation.
+        const destinationChanged =
+          patch.connectionConfig !== undefined &&
+          hasPhysicalDestinationChanged(
+            existing.connectionConfig,
+            next.connectionConfig,
+          );
+        let finalProfile = next;
+        let resetBed = false;
+        if (
+          destinationChanged &&
+          (next.bedState !== "unknown" ||
+            next.bedConfirmedBy !== null ||
+            next.bedConfirmedAt !== null)
+        ) {
+          const unknown = transitionToUnknown();
+          const savedBed = this.printersRepo.updateBedState(
+            printerId,
+            unknown.bedState,
+            unknown.bedConfirmedBy,
+            unknown.bedConfirmedAt,
+          );
+          if (savedBed) {
+            finalProfile = savedBed;
+            resetBed = true;
+          }
+        }
+
         this.auditRepo.record({
           userId: actor.id,
           printerId,
           action: "printer.updated",
-          details: { maintenanceMode: next.maintenanceMode },
+          details: { maintenanceMode: finalProfile.maintenanceMode },
         });
-        return next;
+        return { updated: finalProfile, bedResetToUnknown: resetBed };
       });
 
       const adapterNeedsReset =
@@ -279,13 +331,17 @@ export class PrinterService {
         patch.bedY !== undefined ||
         patch.bedZ !== undefined;
 
-      const marlinDaemonChanged =
+      const marlinRegistrationChanged =
         existingPre.connectionConfig.type === "marlin-serial" &&
         patch.connectionConfig !== undefined &&
         (patch.connectionConfig.type !== "marlin-serial" ||
           patch.connectionConfig.daemonUrl !==
-            existingPre.connectionConfig.daemonUrl);
-      if (marlinDaemonChanged) {
+            existingPre.connectionConfig.daemonUrl ||
+          patch.connectionConfig.devicePath !==
+            existingPre.connectionConfig.devicePath ||
+          patch.connectionConfig.baudRate !==
+            existingPre.connectionConfig.baudRate);
+      if (marlinRegistrationChanged) {
         await this.unregisterMarlinPrinterBestEffort(existingPre);
       }
 
@@ -298,6 +354,16 @@ export class PrinterService {
         } else if (existingAdapter instanceof MarlinIpcAdapter) {
           existingAdapter.setCameraUrl(updated.cameraUrl);
         }
+      }
+
+      if (bedResetToUnknown) {
+        this.eventBus.emit({
+          type: "printer.bed_state",
+          printerId,
+          bedState: updated.bedState,
+          bedConfirmedBy: updated.bedConfirmedBy,
+          bedConfirmedAt: updated.bedConfirmedAt,
+        });
       }
 
       this.eventBus.emit({
@@ -350,6 +416,9 @@ export class PrinterService {
         await this.unregisterMarlinPrinterBestEffort(existing);
       }
       await this.registry.remove(printerId);
+      this.externalEventVersions.delete(printerId);
+      this.activeTransitionVersions.delete(printerId);
+      this.offlineTransitionVersions.delete(printerId);
       this.eventBus.emit({
         type: "printer.changed",
         printerId,
@@ -371,16 +440,41 @@ export class PrinterService {
     }
     this.printerLocks.add(printerId);
     try {
-      await this.assertNotPrintingOrBusy(profile);
+      const externalVersionBefore = this.externalEventVersions.get(printerId) ?? 0;
+      const activeVersionBefore = this.activeTransitionVersions.get(printerId) ?? 0;
+      const offlineVersionBefore = this.offlineTransitionVersions.get(printerId) ?? 0;
+
+      const status = await this.assertNotPrintingOrBusy(profile);
+      if (input.mode === "remote_camera" && status.state === "offline") {
+        throw new AppError("PRINTER_OFFLINE", 503, {
+          printerId,
+          reason: "Cannot confirm bed remotely while printer is offline",
+        });
+      }
 
       const updated = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor);
         const fresh = this.requirePrinter(printerId);
+        const externalChanged =
+          (this.externalEventVersions.get(printerId) ?? 0) !== externalVersionBefore;
+        const activeTransitioned =
+          (this.activeTransitionVersions.get(printerId) ?? 0) !== activeVersionBefore;
+        const offlineTransitioned =
+          (this.offlineTransitionVersions.get(printerId) ?? 0) !== offlineVersionBefore;
+
         if (
           fresh.bedState === "printing" ||
-          this.jobsRepo.findActiveForPrinter(printerId) !== null
+          this.jobsRepo.findActiveForPrinter(printerId) !== null ||
+          externalChanged ||
+          activeTransitioned
         ) {
           throw new AppError("PRINTER_BUSY", 409, { printerId });
+        }
+        if (input.mode === "remote_camera" && offlineTransitioned) {
+          throw new AppError("PRINTER_OFFLINE", 503, {
+            printerId,
+            reason: "Cannot confirm bed remotely while printer is offline",
+          });
         }
 
         const nowIso = new Date().toISOString();
@@ -461,6 +555,10 @@ export class PrinterService {
   }
 
   handleExternalPrintDetected(printerId: string, filename: string): void {
+    this.externalEventVersions.set(
+      printerId,
+      (this.externalEventVersions.get(printerId) ?? 0) + 1,
+    );
     const next = transitionToOccupied();
     const updated = this.printersRepo.updateBedState(
       printerId,
@@ -497,7 +595,9 @@ export class PrinterService {
     return this.auditRepo.listRecent(limit, printerId);
   }
 
-  private async assertNotPrintingOrBusy(profile: PrinterProfile): Promise<void> {
+  private async assertNotPrintingOrBusy(
+    profile: PrinterProfile,
+  ): Promise<PrinterStatus> {
     if (this.jobsRepo.findActiveForPrinter(profile.id) !== null) {
       throw new AppError("PRINTER_BUSY", 409, { printerId: profile.id });
     }
@@ -509,6 +609,7 @@ export class PrinterService {
     ) {
       throw new AppError("PRINTER_BUSY", 409, { state: status.state });
     }
+    return status;
   }
 
   private assertFreshActor(
@@ -545,13 +646,29 @@ export class PrinterService {
   private async unregisterMarlinPrinterBestEffort(
     profile: PrinterProfile,
   ): Promise<void> {
+    if (profile.connectionConfig.type !== "marlin-serial") {
+      return;
+    }
+    let detached: MarlinIpcAdapter | null = null;
     try {
-      const adapter = this.registry.getOrCreate(profile);
-      if (adapter instanceof MarlinIpcAdapter) {
-        await adapter.unregisterFromDaemon();
+      const cached = this.registry.get(profile.id);
+      if (cached instanceof MarlinIpcAdapter) {
+        await cached.unregisterFromDaemon();
+        return;
+      }
+      const created = this.registry.createDetachedAdapter(profile);
+      if (created instanceof MarlinIpcAdapter) {
+        detached = created;
+        await detached.unregisterFromDaemon();
+      } else {
+        await created.dispose();
       }
     } catch {
       // Best-effort cleanup; never fail admin delete/update if daemon is temporarily offline.
+    } finally {
+      if (detached) {
+        await detached.dispose();
+      }
     }
   }
 
@@ -588,4 +705,35 @@ function sameMoonrakerBaseUrl(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+function sameOptionalUrl(a: string | undefined, b: string | undefined): boolean {
+  const normA = a?.trim() ?? "";
+  const normB = b?.trim() ?? "";
+  if (normA === normB) return true;
+  if (!normA || !normB) return false;
+  try {
+    return new URL(normA).href === new URL(normB).href;
+  } catch {
+    return normA === normB;
+  }
+}
+
+function hasPhysicalDestinationChanged(
+  prev: PrinterConnectionConfig,
+  next: PrinterConnectionConfig,
+): boolean {
+  if (prev.type !== next.type) {
+    return true;
+  }
+  if (prev.type === "moonraker" && next.type === "moonraker") {
+    return !sameMoonrakerBaseUrl(prev.baseUrl, next.baseUrl);
+  }
+  if (prev.type === "marlin-serial" && next.type === "marlin-serial") {
+    return (
+      prev.devicePath !== next.devicePath ||
+      !sameOptionalUrl(prev.daemonUrl, next.daemonUrl)
+    );
+  }
+  return false;
 }

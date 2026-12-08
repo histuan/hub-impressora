@@ -8,7 +8,7 @@ import {
   type SessionUser,
 } from "@lapin/shared";
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
-import { sanitizeUploadFilename } from "../adapters/moonraker-protocol.js";
+import { matchesMoonrakerLapinFilename } from "../adapters/moonraker-protocol.js";
 import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
@@ -69,6 +69,7 @@ export class PrintService {
       let adapterActive = false;
       let reconciledOutcome: "completed" | "canceled" | "failed" | null = null;
       let reconciledViaCallback = false;
+      let externalPrintFilenameOnBoot: string | null = null;
 
       if (profile) {
         let adapter: ReturnType<AdapterRegistry["getOrCreate"]> | null = null;
@@ -80,14 +81,20 @@ export class PrintService {
             );
             if (snap.activeJobId === job.id) {
               adapterActive = true;
+              const targetState =
+                snap.status.state === "paused" ? "paused" : "printing";
               if (job.state === "starting") {
-                const targetState =
-                  snap.status.state === "paused" ? "paused" : "printing";
                 this.jobsRepo.updateStateIfCurrent(
                   job.id,
                   "starting",
                   targetState,
                   { startedAt: new Date().toISOString() },
+                );
+              } else if (job.state !== targetState) {
+                this.jobsRepo.updateStateIfCurrent(
+                  job.id,
+                  job.state,
+                  targetState,
                 );
               }
             } else if (snap.lastTerminalJob?.jobId === job.id) {
@@ -95,25 +102,44 @@ export class PrintService {
             }
           } else if (adapter instanceof MoonrakerAdapter) {
             if (job.state !== "starting") {
-              // Re-attach synchronously BEFORE polling so live WS/HTTP updates
-              // never misclassify an active Hub print as an external print and keep tracking completion.
+              // Re-attach synchronously BEFORE polling (without pre-confirming printing)
+              // so matching live telemetry tracks completion while swapped/non-lapin files are rejected.
               adapter.attachActiveJob(job.id, job.filename);
               const status = await retryMoonrakerStatusOnBoot(adapter);
               const freshJob = this.jobsRepo.findById(job.id);
               if (!freshJob || !ACTIVE_JOB_STATES.has(freshJob.state)) {
                 reconciledViaCallback = true;
               } else {
-                adapterActive =
+                const isActivelyPrinting =
                   status.state === "printing" ||
                   status.state === "heating" ||
                   status.state === "paused";
-                if (!adapterActive) {
+                const matchesFile = matchesMoonrakerLapinFilename(
+                  status.currentFilename,
+                  job.filename,
+                );
+                if (isActivelyPrinting && matchesFile) {
+                  adapterActive = true;
+                  const targetState =
+                    status.state === "paused" ? "paused" : "printing";
+                  if (freshJob.state !== targetState) {
+                    this.jobsRepo.updateStateIfCurrent(
+                      job.id,
+                      freshJob.state,
+                      targetState,
+                    );
+                  }
+                } else {
                   adapter.detachActiveJob(job.id);
+                  if (isActivelyPrinting) {
+                    externalPrintFilenameOnBoot =
+                      status.currentFilename ?? "external.gcode";
+                  }
                 }
               }
             } else {
               // For `starting` jobs (crash mid-upload), only re-attach when Moonraker is
-              // actively printing this uploaded file; never mistake an older `complete` print.
+              // actively printing this exact `lapin/<safeFilename>` upload.
               const status = await retryMoonrakerStatusOnBoot(adapter);
               const isActivelyPrinting =
                 status.state === "printing" ||
@@ -121,12 +147,14 @@ export class PrintService {
                 status.state === "paused";
               if (
                 isActivelyPrinting &&
-                matchesMoonrakerUploadFilename(
+                matchesMoonrakerLapinFilename(
                   status.currentFilename,
                   job.filename,
                 )
               ) {
-                adapter.attachActiveJob(job.id, job.filename);
+                adapter.attachActiveJob(job.id, job.filename, {
+                  confirmedPrinting: true,
+                });
                 adapterActive = true;
                 const targetState =
                   status.state === "paused" ? "paused" : "printing";
@@ -142,6 +170,9 @@ export class PrintService {
                   profile.bedConfirmedBy,
                   profile.bedConfirmedAt,
                 );
+              } else if (isActivelyPrinting) {
+                externalPrintFilenameOnBoot =
+                  status.currentFilename ?? "external.gcode";
               }
             }
           } else if (job.state !== "starting") {
@@ -195,16 +226,26 @@ export class PrintService {
           action: "print.failed",
           details: { jobId: job.id, reason: "hub_restarted_reconciled" },
         });
-        reconciledPrinters.add(job.printerId);
+        if (externalPrintFilenameOnBoot !== null) {
+          this.printerService.handleExternalPrintDetected(
+            job.printerId,
+            externalPrintFilenameOnBoot,
+          );
+        } else {
+          reconciledPrinters.add(job.printerId);
+        }
       }
     }
 
-    // Any printer stuck in `bed_state = 'printing'` with no active job moves fail-safe to `unknown`.
+    // Fail-closed on Hub boot: any printer without an active job that was `printing`,
+    // `clear_confirmed`, or failed reconciliation moves to `unknown`.
     for (const profile of this.printersRepo.listAll()) {
       const hasActive = this.jobsRepo.findActiveForPrinter(profile.id) !== null;
       if (
         !hasActive &&
-        (profile.bedState === "printing" || reconciledPrinters.has(profile.id))
+        (profile.bedState === "printing" ||
+          profile.bedState === "clear_confirmed" ||
+          reconciledPrinters.has(profile.id))
       ) {
         const unknown = transitionToUnknown();
         this.printersRepo.updateBedState(
@@ -653,6 +694,77 @@ export class PrintService {
     return this.jobsRepo.listRecent(limit, printerId);
   }
 
+  handleAdapterJobPaused(printerId: string, jobId: string): void {
+    const updatedJob = withImmediateTransaction(this.db, () => {
+      const existing = this.jobsRepo.findById(jobId);
+      if (
+        !existing ||
+        existing.printerId !== printerId ||
+        (existing.state !== "printing" && existing.state !== "starting")
+      ) {
+        return null;
+      }
+      const next = this.jobsRepo.updateStateIfCurrent(
+        jobId,
+        existing.state,
+        "paused",
+        existing.state === "starting" && !existing.startedAt
+          ? { startedAt: new Date().toISOString() }
+          : undefined,
+      );
+      if (!next) {
+        return null;
+      }
+      this.auditRepo.record({
+        userId: null,
+        printerId,
+        action: "print.paused",
+        details: { jobId, source: "printer_or_daemon" },
+      });
+      return next;
+    });
+
+    if (!updatedJob) return;
+    this.eventBus.emit({
+      type: "job.updated",
+      job: toPublicJob(updatedJob),
+    });
+  }
+
+  handleAdapterJobResumed(printerId: string, jobId: string): void {
+    const updatedJob = withImmediateTransaction(this.db, () => {
+      const existing = this.jobsRepo.findById(jobId);
+      if (
+        !existing ||
+        existing.printerId !== printerId ||
+        existing.state !== "paused"
+      ) {
+        return null;
+      }
+      const next = this.jobsRepo.updateStateIfCurrent(
+        jobId,
+        "paused",
+        "printing",
+      );
+      if (!next) {
+        return null;
+      }
+      this.auditRepo.record({
+        userId: null,
+        printerId,
+        action: "print.resumed",
+        details: { jobId, source: "printer_or_daemon" },
+      });
+      return next;
+    });
+
+    if (!updatedJob) return;
+    this.eventBus.emit({
+      type: "job.updated",
+      job: toPublicJob(updatedJob),
+    });
+  }
+
   handleAdapterJobCompleted(printerId: string, jobId: string): void {
     const result = withImmediateTransaction(this.db, () => {
       const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "completed", {
@@ -835,20 +947,6 @@ export class PrintService {
 }
 
 const ACTIVE_JOB_STATES = new Set(["queued", "starting", "printing", "paused"]);
-
-function matchesMoonrakerUploadFilename(
-  reportedFilename: string | null,
-  expectedFilename: string,
-): boolean {
-  if (!reportedFilename) return false;
-  const safeExpected = sanitizeUploadFilename(expectedFilename).toLowerCase();
-  const normalizedReported = reportedFilename.replaceAll("\\", "/").toLowerCase();
-  return (
-    normalizedReported === safeExpected ||
-    normalizedReported === `lapin/${safeExpected}` ||
-    normalizedReported.endsWith(`/${safeExpected}`)
-  );
-}
 
 async function retryOnTransientBootError<T>(
   fn: () => Promise<T>,

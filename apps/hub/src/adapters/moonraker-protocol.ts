@@ -131,6 +131,26 @@ export function sanitizeUploadFilename(rawFilename: string): string {
   return trimmed.toLowerCase().endsWith(".gcode") ? trimmed : `${trimmed}.gcode`;
 }
 
+export function buildMoonrakerLapinPath(rawFilename: string): string {
+  return `lapin/${sanitizeUploadFilename(rawFilename)}`;
+}
+
+export function matchesMoonrakerLapinFilename(
+  reportedFilename: string | null | undefined,
+  expectedFilename: string | null | undefined,
+): boolean {
+  if (!reportedFilename || !expectedFilename) {
+    return false;
+  }
+  const normalizedReported = reportedFilename
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "")
+    .trim()
+    .toLowerCase();
+  const expectedPath = buildMoonrakerLapinPath(expectedFilename).toLowerCase();
+  return normalizedReported === expectedPath;
+}
+
 export function assertValidSha256(sha256: string): string {
   const clean = sha256.trim().toLowerCase();
   if (!SHA256_HEX_RE.test(clean)) {

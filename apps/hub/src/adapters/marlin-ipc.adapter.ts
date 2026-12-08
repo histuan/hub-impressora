@@ -627,7 +627,26 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       this.registered = false;
       this.sseResponse = null;
       this.sseRequest = null;
-      this.scheduleSseReconnect();
+      if (!this.disposed) {
+        const offlineMessage = "Serial daemon disconnected";
+        const alreadyOffline =
+          this.lastStatus.state === "offline" &&
+          this.lastStatus.message === offlineMessage;
+        this.lastStatus = {
+          ...this.lastStatus,
+          state: "offline",
+          temperatures: { ...this.lastStatus.temperatures },
+          message: offlineMessage,
+          updatedAt: new Date().toISOString(),
+        };
+        if (!alreadyOffline) {
+          this.callbacks.onStatusChange?.({
+            ...this.lastStatus,
+            temperatures: { ...this.lastStatus.temperatures },
+          });
+        }
+        this.scheduleSseReconnect();
+      }
     };
 
     const req = http.request(reqOptions, (res) => {
@@ -835,8 +854,23 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       }
       const parsed = PrinterStatusSchema.safeParse(snapshot["status"]);
       if (parsed.success) {
+        const prevState = this.lastStatus.state;
         this.updateCachedStatus(parsed.data);
         this.callbacks.onStatusChange?.(this.lastStatus);
+        const activeJobId =
+          typeof snapshot["activeJobId"] === "string"
+            ? snapshot["activeJobId"]
+            : this.knownActiveJobId;
+        if (activeJobId) {
+          if (parsed.data.state === "paused" && prevState !== "paused") {
+            this.callbacks.onJobPaused?.(this.printerId, activeJobId);
+          } else if (
+            (parsed.data.state === "printing" || parsed.data.state === "heating") &&
+            prevState === "paused"
+          ) {
+            this.callbacks.onJobResumed?.(this.printerId, activeJobId);
+          }
+        }
       }
       return;
     }

@@ -9,6 +9,8 @@ import {
 } from "../core/upstream-network.js";
 
 export const DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS = 5_000;
+export const DEFAULT_MOONRAKER_PAUSE_CANCEL_TIMEOUT_MS = 60_000; // Klipper PAUSE/CANCEL_PRINT macros & gcode_mutex
+export const DEFAULT_MOONRAKER_RESUME_TIMEOUT_MS = 210_000; // Klipper RESUME macro may reheat nozzle/bed after idle pause
 export const DEFAULT_MOONRAKER_UPLOAD_TIMEOUT_MS = 300_000; // 5 min for 150-200 MB files over Pi Wi-Fi
 export const DEFAULT_MOONRAKER_UPLOAD_IDLE_TIMEOUT_MS = 120_000; // 120 s for K1 Max X2000E SHA-256 verification
 export const DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES = 256 * 1024; // 256 KiB cap for JSON responses

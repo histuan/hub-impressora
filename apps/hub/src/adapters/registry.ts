@@ -71,6 +71,15 @@ export class AdapterRegistry {
     await Promise.all(all.map((adapter) => adapter.dispose()));
   }
 
+  /**
+   * Instantiates an untracked adapter for one-off cleanup (e.g. unregistering a
+   * deleted or reconfigured Marlin printer from the serial daemon) without
+   * mutating the live registry map. Caller MUST call `dispose()`.
+   */
+  createDetachedAdapter(profile: PrinterProfile): PrinterAdapter {
+    return this.instantiate(profile);
+  }
+
   private instantiate(profile: PrinterProfile): PrinterAdapter {
     switch (profile.connectionConfig.type) {
       case "mock":

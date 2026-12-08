@@ -87,6 +87,46 @@ describe("hub core guards & password hashing", () => {
       ),
       { ok: false, code: "BED_CONFIRMATION_EXPIRED" },
     );
+
+    // Tolerate minor clock jitter up to 60s, but fail closed on negative NTP jumps (> 60s)
+    assert.deepEqual(
+      evaluateBedForPrint(
+        {
+          bedState: "clear_confirmed",
+          bedConfirmedBy: "John Doe",
+          bedConfirmedAt: "2026-12-03T18:00:00.000Z",
+        },
+        confirmedAtMs - 60_000,
+        24,
+      ),
+      { ok: true },
+    );
+
+    assert.deepEqual(
+      evaluateBedForPrint(
+        {
+          bedState: "clear_confirmed",
+          bedConfirmedBy: "John Doe",
+          bedConfirmedAt: "2026-12-03T18:00:00.000Z",
+        },
+        confirmedAtMs - 60_001,
+        24,
+      ),
+      { ok: false, code: "BED_CONFIRMATION_EXPIRED" },
+    );
+
+    assert.deepEqual(
+      evaluateBedForPrint(
+        {
+          bedState: "clear_confirmed",
+          bedConfirmedBy: "John Doe",
+          bedConfirmedAt: "2026-12-03T18:00:00.000Z",
+        },
+        confirmedAtMs - 3_600_000,
+        24,
+      ),
+      { ok: false, code: "BED_CONFIRMATION_EXPIRED" },
+    );
   });
 
   it("blocks start when maintenance mode, busy, unconfirmed bed, or unconfirmed warnings apply", () => {

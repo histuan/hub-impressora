@@ -11,6 +11,8 @@ import {
 
 export interface MockAdapterCallbacks {
   onStatusChange?: (status: PrinterStatus) => void;
+  onJobPaused?: (printerId: string, jobId: string) => void;
+  onJobResumed?: (printerId: string, jobId: string) => void;
   onJobCompleted?: (printerId: string, jobId: string) => void;
   onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
   onJobCanceled?: (printerId: string, jobId: string) => void;
