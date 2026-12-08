@@ -39,23 +39,23 @@ Como as rodadas `C1`, `C2` e `C3` já cobriram profundamente backend, parser, se
 
 ---
 
-### Lote 2: `fix(serial-daemon): fix M83 resume, Marlin 96B line cap, unhomed Z-lift, and write timeouts`
+### Lote 2: `fix(serial-daemon): enforce Marlin 96B line cap, unhomed Z-lift, write timeouts, and bedTarget resume`
 
-**Itens fechados:** `C1-2` defesa em profundidade (P0), `C1-3` (P1), `C1-5` (P1), `C1-6` (P1), `C1-7` (P1), `C1-8` (P2), `C1-9` parte daemon (P2).
+**Itens fechados:** `C1-2` defesa em profundidade (P0), `C1-5` (P1), `C1-6` (P1), `C1-7` (P1), `C1-8` (P2), `C1-9` parte daemon (P2).
+*(Nota: `C1-3` foi removido após verificação em `Marlin/src/gcode/gcode.h`, onde `G90` executa `set_relative_mode(false)` -> `axis_relative = 0`; manter `G90` zerando `relativeExtrusion` e validar no teste a frio da Ender-3 V2.)*
 
 **Escopo:** `apps/serial-daemon/src/*` e `apps/serial-daemon/test/*`.
 
 **Mudanças:**
 1. Em `protocol.ts`: rejeitar expoente científico colado nos argumentos (defesa em profundidade), ignorar `EXCLUDE_OBJECT_(DEFINE|START|END)` (`return null`), truncar texto de `M117` em ~70 bytes UTF-8 e limitar comandos Marlin numerados a `<= 82` bytes (garantindo que o frame completo `N<line> <cmd>*<cs>` caiba no `MAX_CMD_SIZE = 96` do Marlin 2.x).
-2. Em `state-machine.ts`: adicionar `explicitExtrusionMode` (espelhando `@lapin/gcode`) para que `G90`/`G91` não desfaçam `M82`/`M83` explícitos antes de `resume()`.
-3. Em `safety-macros.ts`: quando `motion !== undefined && !motion.homedZ && motion.lastZ === null`, definir `liftZ = 0` em `buildSafeCancelMacro` e `buildSafePauseMacro`.
-4. Em `serial-transport.ts` e `state-machine.ts`: aplicar timeout explícito aos writes/drains brutos de `cancel()` (`M108\n`) e failsafe (`M104 S0`/`M140 S0`/`M106 S0`), fechando o transporte via `closeTransportQuietly()` se expirar.
-5. Em `state-machine.ts`: adicionar `ignoreNextBareOkCount` quando `resendFlushTimer` expirar sem `ok` trailing (limpo em `M110`/reset), evitando deslocamento de lockstep em +1 comando.
-6. Em `state-machine.ts` / `safety-macros.ts` / `ipc-server.ts`: salvar e restaurar `bedTarget` após `HOTEND_IDLE_TIMEOUT` no `resume()`, e aplicar `req.setTimeout(240_000)` / `res.setTimeout(240_000)` na rota `POST /pause`.
-7. **Defesa estrutural:** endurecer o `FakeMarlin` nos testes para truncar comandos > 95 bytes como o Marlin 2.x real, simular stall de `write/drain` e simular `HOTEND_IDLE_TIMEOUT` zerando mesa e bico.
+2. Em `safety-macros.ts`: quando `motion !== undefined && !motion.homedZ && motion.lastZ === null`, definir `liftZ = 0` em `buildSafeCancelMacro` e `buildSafePauseMacro`.
+3. Em `serial-transport.ts` e `state-machine.ts`: aplicar timeout explícito aos writes/drains brutos de `cancel()` (`M108\n`) e failsafe (`M104 S0`/`M140 S0`/`M106 S0`), fechando o transporte via `closeTransportQuietly()` se expirar.
+4. Em `state-machine.ts`: adicionar `ignoreNextBareOkCount` quando `resendFlushTimer` expirar sem `ok` trailing (limpo em `M110`/reset), evitando deslocamento de lockstep em +1 comando.
+5. Em `state-machine.ts` / `safety-macros.ts` / `ipc-server.ts`: salvar e restaurar `bedTarget` após `HOTEND_IDLE_TIMEOUT` no `resume()`, e aplicar `req.setTimeout(240_000)` / `res.setTimeout(240_000)` na rota `POST /pause`.
+6. **Defesa estrutural:** endurecer o `FakeMarlin` nos testes para truncar comandos > 95 bytes como o Marlin 2.x real, simular stall de `write/drain` e simular `HOTEND_IDLE_TIMEOUT` zerando mesa e bico.
 
 **Critério de pronto:**
-- Testes novos provam todos os 7 cenários (incluindo job OrcaSlicer com `M83` + `G91`/`G90` + `EXCLUDE_OBJECT_DEFINE` + pause/resume e stall de `transport.write()` em `cancel()`).
+- Testes novos provam todos os 6 cenários (incluindo job OrcaSlicer com `EXCLUDE_OBJECT_DEFINE` + pause/resume, `HOTEND_IDLE_TIMEOUT` zerando mesa+bico, unhomed Z-lift, ok tardio após Resend e stall de `transport.write()` em `cancel()`).
 - `npm test --workspace @lapin/serial-daemon` 100% verde.
 
 ---
