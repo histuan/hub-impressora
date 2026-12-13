@@ -1,5 +1,5 @@
 import type { PrinterProfile, PrinterStatus } from "@lapin/shared";
-import { formatRelativeDateTime } from "../core/formatters.js";
+import { resolvePrinterCallout } from "../core/printer-view-model.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { Icon } from "./Icon.js";
 
@@ -9,6 +9,7 @@ export interface PrinterStateCalloutProps {
     "maintenanceMode" | "bedState" | "bedConfirmedBy" | "bedConfirmedAt"
   >;
   status: Pick<PrinterStatus, "state" | "message">;
+  hasCamera: boolean;
 }
 
 /**
@@ -18,71 +19,23 @@ export interface PrinterStateCalloutProps {
 export function PrinterStateCallout({
   profile,
   status,
+  hasCamera,
 }: PrinterStateCalloutProps) {
-  if (status.state === "offline") {
-    return (
-      <div className="state-callout err">
-        <h3>
-          <Icon name="alert" />
-          {STRINGS.printerCard.callouts.offlineTitle}
-        </h3>
-        <p>{status.message ?? STRINGS.printerCard.callouts.offlineDesc}</p>
-      </div>
-    );
-  }
-  if (status.state === "error") {
-    return (
-      <div className="state-callout err">
-        <h3>
-          <Icon name="alert" />
-          {STRINGS.printerCard.callouts.errorTitle}
-        </h3>
-        <p>{status.message ?? STRINGS.printerCard.callouts.errorDesc}</p>
-      </div>
-    );
-  }
-  if (profile.maintenanceMode) {
-    return (
-      <div className="state-callout warn">
-        <h3>
-          <Icon name="wrench" />
-          {STRINGS.printerCard.callouts.maintenanceTitle}
-        </h3>
-        <p>{STRINGS.printerCard.callouts.maintenanceDesc}</p>
-      </div>
-    );
-  }
-  if (profile.bedState === "clear_confirmed") {
-    return (
-      <div className="state-callout ok">
-        <h3>
-          <Icon name="check" />
-          {STRINGS.printerCard.callouts.readyTitle}
-        </h3>
-        <p>
-          {profile.bedConfirmedBy && profile.bedConfirmedAt
-            ? STRINGS.printerCard.bedReleasedBy(
-                profile.bedConfirmedBy,
-                formatRelativeDateTime(profile.bedConfirmedAt),
-              )
-            : STRINGS.printerCard.callouts.readyDescFallback}
-        </p>
-      </div>
-    );
-  }
+  const callout = resolvePrinterCallout(profile, status, hasCamera);
+
   return (
-    <div className="state-callout warn">
+    <div className={`state-callout ${callout.tone}`}>
       <h3>
-        <Icon name="lock" />
-        {profile.bedState === "occupied"
-          ? STRINGS.printerCard.callouts.occupiedTitle
-          : STRINGS.printerCard.callouts.unknownTitle}
+        <Icon name={callout.icon} />
+        {callout.title}
       </h3>
-      <p>
-        {profile.bedState === "occupied"
-          ? STRINGS.printerCard.callouts.occupiedDesc
-          : STRINGS.printerCard.callouts.unknownDesc}
-      </p>
+      <p>{callout.description}</p>
+      {callout.technicalDetails && (
+        <details className="callout-tech">
+          <summary>{STRINGS.printerCard.callouts.technicalDetailsLabel}</summary>
+          <p className="mono">{callout.technicalDetails}</p>
+        </details>
+      )}
     </div>
   );
 }

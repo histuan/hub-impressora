@@ -16,7 +16,11 @@ import type {
   PrintJob,
   SessionUser,
 } from "@lapin/shared";
-import { hubApi, setUnauthorizedHandler } from "../api/client.js";
+import {
+  advanceSessionEpoch,
+  hubApi,
+  setUnauthorizedHandler,
+} from "../api/client.js";
 import {
   HubApiError,
   type HealthResponse,
@@ -24,6 +28,12 @@ import {
   type WsConnectionState,
 } from "../api/types.js";
 import { HubSocketClient } from "../api/ws.js";
+import {
+  createAuthSyncBus,
+  mergeCurrentUser,
+  type AuthSyncBus,
+  type CurrentUserPatch,
+} from "../core/auth-sync.js";
 import {
   applyLivePrinterStatus,
   clearWsRefreshOverlay,
@@ -63,7 +73,8 @@ interface HubContextValue {
   login: (input: LoginInput) => Promise<void>;
   logout: () => Promise<void>;
   invalidateSession: (expired?: boolean) => void;
-  updateCurrentUser: (user: SessionUser) => void;
+  updateCurrentUser: (patch: CurrentUserPatch) => void;
+  notifyPasswordChanged: (userId: string) => void;
   refreshAll: () => Promise<void>;
   confirmBedClear: (printerId: string, input: ConfirmBedInput) => Promise<void>;
   pausePrinter: (printerId: string) => Promise<void>;
@@ -107,6 +118,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const pendingHelloCursorRef = useRef<EventCursor | null>(null);
   const reconciledHelloKeyRef = useRef<string | null>(null);
   const loggingOutRef = useRef(false);
+  const authSyncBusRef = useRef<AuthSyncBus | null>(null);
+  const revalidateAbortRef = useRef<AbortController | null>(null);
+  const revalidateDebounceTimerRef = useRef<number | null>(null);
+  const lastFocusRevalidateAtRef = useRef(0);
 
   const clearWsOverlay = useCallback(() => {
     wsOverlayActiveRef.current = false;
@@ -136,6 +151,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       }
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      revalidateAbortRef.current?.abort();
+      revalidateAbortRef.current = null;
+      if (revalidateDebounceTimerRef.current !== null) {
+        window.clearTimeout(revalidateDebounceTimerRef.current);
+        revalidateDebounceTimerRef.current = null;
+      }
       clearWsOverlay();
       resetSyncCursors();
     };
@@ -158,11 +179,18 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const clearAuthenticatedState = useCallback(
     (expired: boolean) => {
+      advanceSessionEpoch();
       authEpochRef.current += 1;
       currentUserIdRef.current = null;
       cancelGenByPrinterRef.current.clear();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      revalidateAbortRef.current?.abort();
+      revalidateAbortRef.current = null;
+      if (revalidateDebounceTimerRef.current !== null) {
+        window.clearTimeout(revalidateDebounceTimerRef.current);
+        revalidateDebounceTimerRef.current = null;
+      }
       clearWsOverlay();
       resetSyncCursors();
       hideToast();
@@ -179,11 +207,18 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const switchAuthenticatedUser = useCallback(
     (nextUser: SessionUser) => {
+      advanceSessionEpoch();
       authEpochRef.current += 1;
       currentUserIdRef.current = nextUser.id;
       cancelGenByPrinterRef.current.clear();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      revalidateAbortRef.current?.abort();
+      revalidateAbortRef.current = null;
+      if (revalidateDebounceTimerRef.current !== null) {
+        window.clearTimeout(revalidateDebounceTimerRef.current);
+        revalidateDebounceTimerRef.current = null;
+      }
       clearWsOverlay();
       resetSyncCursors();
       setPrinters([]);
@@ -193,6 +228,65 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setUser(nextUser);
     },
     [clearWsOverlay, resetSyncCursors],
+  );
+
+  const revalidateSession = useCallback(
+    async (source: "broadcast" | "focus") => {
+      if (loggingOutRef.current) return;
+      if (source === "focus") {
+        if (currentUserIdRef.current === null) return;
+        const now = Date.now();
+        if (now - lastFocusRevalidateAtRef.current < 1500) {
+          return;
+        }
+        lastFocusRevalidateAtRef.current = now;
+      } else {
+        if (revalidateDebounceTimerRef.current !== null) {
+          window.clearTimeout(revalidateDebounceTimerRef.current);
+          revalidateDebounceTimerRef.current = null;
+        }
+        lastFocusRevalidateAtRef.current = Date.now();
+      }
+
+      const epoch = authEpochRef.current;
+      revalidateAbortRef.current?.abort();
+      const controller = new AbortController();
+      revalidateAbortRef.current = controller;
+      try {
+        const me = await hubApi.getMe(controller.signal, {
+          preserveCookieOn401: source === "focus",
+        });
+        if (
+          controller.signal.aborted ||
+          epoch !== authEpochRef.current ||
+          loggingOutRef.current
+        ) {
+          return;
+        }
+        if (me === null) {
+          if (currentUserIdRef.current !== null) {
+            clearAuthenticatedState(true);
+          }
+          return;
+        }
+        if (currentUserIdRef.current !== me.id) {
+          hideToast();
+          setBootstrapError(null);
+          setSessionExpiredNotice(false);
+          switchAuthenticatedUser(me);
+          return;
+        }
+        currentUserIdRef.current = me.id;
+        setUser((prev) => (prev && prev.id === me.id ? me : prev));
+      } catch {
+        // Transient network / 5xx error during background revalidation must not log out
+      } finally {
+        if (revalidateAbortRef.current === controller) {
+          revalidateAbortRef.current = null;
+        }
+      }
+    },
+    [clearAuthenticatedState, hideToast, switchAuthenticatedUser],
   );
 
   const refreshAll = useCallback(async () => {
@@ -211,7 +305,9 @@ export function HubProvider({ children }: { children: ReactNode }) {
         hubApi.listPrintersWithCursor(controller.signal),
         hubApi.listJobsWithCursor({ limit: 100 }, controller.signal),
         hubApi.getHealth(controller.signal).catch(() => null),
-        hubApi.getMe(controller.signal).catch(() => undefined),
+        hubApi
+          .getMe(controller.signal, { preserveCookieOn401: true })
+          .catch(() => undefined),
       ]);
       if (epoch !== authEpochRef.current || controller.signal.aborted) {
         return;
@@ -373,6 +469,82 @@ export function HubProvider({ children }: { children: ReactNode }) {
     return () => setUnauthorizedHandler(null);
   }, [clearAuthenticatedState]);
 
+  // Synchronize login / logout / account switch across tabs and revalidate on focus/visibility
+  useEffect(() => {
+    const bus = createAuthSyncBus({
+      onMessage: (msg) => {
+        if (loggingOutRef.current) return;
+        if (msg.type === "logout") {
+          if (currentUserIdRef.current !== null) {
+            clearAuthenticatedState(false);
+          } else {
+            advanceSessionEpoch();
+            authEpochRef.current += 1;
+            revalidateAbortRef.current?.abort();
+            revalidateAbortRef.current = null;
+            if (revalidateDebounceTimerRef.current !== null) {
+              window.clearTimeout(revalidateDebounceTimerRef.current);
+              revalidateDebounceTimerRef.current = null;
+            }
+            setSessionExpiredNotice(false);
+          }
+          return;
+        }
+        if (msg.type === "password_changed") {
+          advanceSessionEpoch();
+          if (currentUserIdRef.current !== null) {
+            void revalidateSession("broadcast");
+          }
+          return;
+        }
+        if (msg.type === "login") {
+          advanceSessionEpoch();
+          void revalidateSession("broadcast");
+        }
+      },
+    });
+    authSyncBusRef.current = bus;
+
+    const scheduleFocusRevalidate = () => {
+      if (
+        document.visibilityState === "hidden" ||
+        currentUserIdRef.current === null ||
+        loggingOutRef.current
+      ) {
+        return;
+      }
+      if (revalidateDebounceTimerRef.current !== null) {
+        window.clearTimeout(revalidateDebounceTimerRef.current);
+      }
+      revalidateDebounceTimerRef.current = window.setTimeout(() => {
+        revalidateDebounceTimerRef.current = null;
+        void revalidateSession("focus");
+      }, 250);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        scheduleFocusRevalidate();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", scheduleFocusRevalidate);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", scheduleFocusRevalidate);
+      if (revalidateDebounceTimerRef.current !== null) {
+        window.clearTimeout(revalidateDebounceTimerRef.current);
+        revalidateDebounceTimerRef.current = null;
+      }
+      bus.dispose();
+      if (authSyncBusRef.current === bus) {
+        authSyncBusRef.current = null;
+      }
+    };
+  }, [clearAuthenticatedState, revalidateSession]);
+
   const retryBootstrap = useCallback(() => {
     setBootstrapError(null);
     setAuthChecked(false);
@@ -382,6 +554,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   // Bootstrap session + health on mount (distinguishes 401 from network/5xx outage)
   useEffect(() => {
     const controller = new AbortController();
+    const bootEpoch = authEpochRef.current;
     let active = true;
 
     Promise.all([
@@ -391,13 +564,19 @@ export function HubProvider({ children }: { children: ReactNode }) {
       .then(([h, me]) => {
         if (!active) return;
         if (h) setHealth(h);
-        currentUserIdRef.current = me?.id ?? null;
-        setUser(me);
+        if (bootEpoch === authEpochRef.current) {
+          currentUserIdRef.current = me?.id ?? null;
+          setUser(me);
+        }
         setBootstrapError(null);
         setAuthChecked(true);
       })
       .catch((err) => {
         if (!active || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        if (bootEpoch !== authEpochRef.current) {
+          setAuthChecked(true);
           return;
         }
         setBootstrapError(
@@ -436,17 +615,22 @@ export function HubProvider({ children }: { children: ReactNode }) {
       onReconnect: () => {
         void refreshAll().catch(() => undefined);
       },
-      onAuthProbe: async () => {
+      onAuthProbe: async (probeContext) => {
         const probeEpoch = authEpochRef.current;
         if (loggingOutRef.current) {
           return false;
         }
         try {
-          const me = await hubApi.getMe();
+          const me = await hubApi.getMe(undefined, {
+            preserveCookieOn401: Boolean(probeContext?.allowRetry),
+          });
           if (loggingOutRef.current || probeEpoch !== authEpochRef.current) {
             return false;
           }
           if (!me) {
+            if (probeContext?.allowRetry) {
+              return "retry";
+            }
             clearAuthenticatedState(true);
             return false;
           }
@@ -485,6 +669,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setBootstrapError(null);
       setSessionExpiredNotice(false);
       switchAuthenticatedUser(loggedInUser);
+      authSyncBusRef.current?.publish("login", loggedInUser.id);
     },
     [hideToast, switchAuthenticatedUser],
   );
@@ -496,9 +681,11 @@ export function HubProvider({ children }: { children: ReactNode }) {
     try {
       await hubApi.logout();
       clearAuthenticatedState(false);
+      authSyncBusRef.current?.publish("logout", null);
     } catch (err) {
       if (err instanceof HubApiError && err.statusCode === 401) {
         clearAuthenticatedState(false);
+        authSyncBusRef.current?.publish("logout", null);
         return;
       }
       // Do NOT fake logout if server could not confirm cookie/session revocation
@@ -512,12 +699,19 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const invalidateSession = useCallback(
     (expired = false) => {
       clearAuthenticatedState(expired);
+      if (!expired) {
+        authSyncBusRef.current?.publish("logout", null);
+      }
     },
     [clearAuthenticatedState],
   );
 
-  const updateCurrentUser = useCallback((updated: SessionUser) => {
-    setUser((prev) => (prev && prev.id === updated.id ? updated : prev));
+  const updateCurrentUser = useCallback((patch: CurrentUserPatch) => {
+    setUser((prev) => mergeCurrentUser(prev, patch));
+  }, []);
+
+  const notifyPasswordChanged = useCallback((changedUserId: string) => {
+    authSyncBusRef.current?.publish("password_changed", changedUserId);
   }, []);
 
   const confirmBedClear = useCallback(
@@ -660,6 +854,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       logout,
       invalidateSession,
       updateCurrentUser,
+      notifyPasswordChanged,
       refreshAll,
       confirmBedClear,
       pausePrinter,
@@ -687,6 +882,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       logout,
       invalidateSession,
       updateCurrentUser,
+      notifyPasswordChanged,
       refreshAll,
       confirmBedClear,
       pausePrinter,

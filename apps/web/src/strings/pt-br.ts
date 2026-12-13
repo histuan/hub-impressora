@@ -218,6 +218,12 @@ export const STRINGS = {
       occupiedDesc: "Novas partidas remotas ficam bloqueadas até a confirmação de mesa livre.",
       unknownTitle: "Estado da mesa não verificado",
       unknownDesc: "Confira pela câmera ou na bancada se o vidro está livre antes de iniciar.",
+      unknownDescNoCamera:
+        "Confira presencialmente na bancada se o vidro está livre antes de iniciar.",
+      thermalAlertTitle: "Atenção: desligamento dos aquecedores não confirmado",
+      thermalAlertDesc:
+        "A impressora não confirmou o desligamento do bico e da mesa. Verifique e desligue a máquina fisicamente na bancada antes de tocar nos aquecedores ou reiniciar.",
+      technicalDetailsLabel: "Detalhes técnicos",
       readyTitle: "Mesa livre confirmada",
       readyDescFallback: "Liberada para receber um novo arquivo .gcode validado.",
     },
@@ -359,6 +365,7 @@ export const STRINGS = {
       "Cadastre ao menos uma impressora no painel Admin antes de validar ou enviar um arquivo .gcode.",
     validatingTitle: "Validando arquivo no servidor…",
     validatingDesc: "Calculando SHA-256, lendo cabeçalho do fatiador e checando limites físicos.",
+    retryValidationBtn: "Tentar novamente",
     specDims: "Dimensões",
     specTime: "Tempo est.",
     specMaterial: "Material",
@@ -462,6 +469,7 @@ export const STRINGS = {
     allPrintersOption: "Todas as impressoras",
     loadingHistory: "Carregando histórico…",
     searchPlaceholder: "Arquivo, impressora ou usuário…",
+    searchShortcutHint: "Ctrl+K",
     searchAria: "Buscar no histórico por arquivo, impressora ou usuário",
     columns: {
       file: "Arquivo",
@@ -793,7 +801,8 @@ export function formatErrorCodeMessage(
     code === "ADAPTER_ERROR" &&
     params &&
     typeof params["reason"] === "string" &&
-    params["reason"].includes("MARLIN_CANCEL_UNCONFIRMED")
+    (params["reason"].includes("MARLIN_CANCEL_UNCONFIRMED") ||
+      params["reason"].includes("HEATERS_MAY_BE_ON"))
   ) {
     return "ATENÇÃO: A impressora USB não confirmou o desligamento dos aquecedores durante o cancelamento. Verifique e desligue a impressora fisicamente na bancada antes de tocar no bico ou na mesa.";
   }

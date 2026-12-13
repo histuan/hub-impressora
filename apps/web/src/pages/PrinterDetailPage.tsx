@@ -279,7 +279,11 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
                 showFilename
               />
             ) : (
-              <PrinterStateCallout profile={profile} status={status} />
+              <PrinterStateCallout
+                profile={profile}
+                status={status}
+                hasCamera={hasCamera}
+              />
             )}
 
             <div className="acts">

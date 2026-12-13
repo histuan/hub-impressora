@@ -2,24 +2,63 @@ import { HubEventSchema, type HubEvent } from "@lapin/shared";
 import type { WsConnectionState } from "./types.js";
 
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
+const DEFAULT_SESSION_REPLACED_DELAY_MS = 500;
+const DEFAULT_SESSION_REPLACED_RETRY_DELAY_MS = 1000;
+
+export type AuthProbeResult = boolean | "retry";
+
+export interface AuthProbeContext {
+  sessionReplaced?: boolean;
+  allowRetry?: boolean;
+}
+
+export interface WebSocketLike {
+  close(code?: number, reason?: string): void;
+  addEventListener(type: "open", listener: () => void): void;
+  addEventListener(type: "message", listener: (ev: { data: unknown }) => void): void;
+  addEventListener(
+    type: "close",
+    listener: (ev: { code: number; reason: string }) => void,
+  ): void;
+  addEventListener(type: "error", listener: () => void): void;
+}
 
 export interface HubSocketCallbacks {
   onEvent: (event: HubEvent) => void;
   onStateChange: (state: WsConnectionState) => void;
   onReconnect?: () => void;
-  onAuthProbe?: () => Promise<boolean>;
+  onAuthProbe?: (context?: AuthProbeContext) => Promise<AuthProbeResult>;
+}
+
+export interface HubSocketOptions {
+  url?: string;
+  createWebSocket?: (url: string) => WebSocketLike;
+  sessionReplacedInitialDelayMs?: number;
+  sessionReplacedRetryDelayMs?: number;
+}
+
+function resolveDefaultWsUrl(): string {
+  const loc = (
+    globalThis as { window?: { location?: { protocol: string; host: string } } }
+  ).window?.location;
+  const protocol = loc?.protocol === "https:" ? "wss:" : "ws:";
+  const host = loc?.host ?? "localhost";
+  return `${protocol}//${host}/api/ws`;
 }
 
 export class HubSocketClient {
-  private ws: WebSocket | null = null;
-  private reconnectTimer: number | null = null;
+  private ws: WebSocketLike | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
   private hasConnectedOnce = false;
   private openedCurrent = false;
   private acceptedCurrent = false;
   private disposed = false;
 
-  constructor(private readonly callbacks: HubSocketCallbacks) {}
+  constructor(
+    private readonly callbacks: HubSocketCallbacks,
+    private readonly options: HubSocketOptions = {},
+  ) {}
 
   connect(): void {
     if (this.disposed) return;
@@ -30,9 +69,10 @@ export class HubSocketClient {
       this.hasConnectedOnce ? "reconnecting" : "connecting",
     );
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${protocol}//${window.location.host}/api/ws`;
-    const ws = new WebSocket(url);
+    const url = this.options.url ?? resolveDefaultWsUrl();
+    const ws: WebSocketLike = this.options.createWebSocket
+      ? this.options.createWebSocket(url)
+      : new WebSocket(url);
     this.ws = ws;
 
     ws.addEventListener("open", () => {
@@ -70,16 +110,39 @@ export class HubSocketClient {
         this.scheduleReconnect();
         return;
       }
-      // Policy violation or auth error: probe auth immediately; reconnect if a fresh valid cookie exists
+      // Policy violation or auth error: probe auth; if replaced by another tab's login,
+      // wait before probing (and allow one retry) so slow-RTT Set-Cookie / BroadcastChannel settle first.
       if (ev.code === 1008 || ev.code === 4401) {
         this.callbacks.onStateChange("disconnected");
         if (this.callbacks.onAuthProbe) {
-          void this.callbacks.onAuthProbe().then((stillAuthenticated) => {
-            if (this.disposed) return;
-            if (stillAuthenticated) {
-              this.scheduleReconnect();
-            }
-          });
+          const runProbe = (context?: AuthProbeContext) => {
+            if (this.disposed || !this.callbacks.onAuthProbe) return;
+            void this.callbacks.onAuthProbe(context).then((outcome) => {
+              if (this.disposed) return;
+              if (outcome === true) {
+                this.scheduleReconnect();
+              } else if (outcome === "retry" && context?.allowRetry) {
+                const retryDelayMs =
+                  this.options.sessionReplacedRetryDelayMs ??
+                  DEFAULT_SESSION_REPLACED_RETRY_DELAY_MS;
+                this.reconnectTimer = globalThis.setTimeout(() => {
+                  this.reconnectTimer = null;
+                  runProbe({ sessionReplaced: true, allowRetry: false });
+                }, retryDelayMs);
+              }
+            });
+          };
+          if (ev.code === 4401 && ev.reason === "Session replaced") {
+            const initialDelayMs =
+              this.options.sessionReplacedInitialDelayMs ??
+              DEFAULT_SESSION_REPLACED_DELAY_MS;
+            this.reconnectTimer = globalThis.setTimeout(() => {
+              this.reconnectTimer = null;
+              runProbe({ sessionReplaced: true, allowRetry: true });
+            }, initialDelayMs);
+          } else {
+            runProbe();
+          }
         }
         return;
       }
@@ -91,7 +154,7 @@ export class HubSocketClient {
       if (!this.openedCurrent && this.callbacks.onAuthProbe) {
         void this.callbacks.onAuthProbe().then((stillAuthenticated) => {
           if (this.disposed) return;
-          if (!stillAuthenticated) {
+          if (stillAuthenticated !== true) {
             this.callbacks.onStateChange("disconnected");
             return;
           }
@@ -125,7 +188,7 @@ export class HubSocketClient {
       ] ?? 15000;
     this.attempt += 1;
     this.callbacks.onStateChange("reconnecting");
-    this.reconnectTimer = window.setTimeout(() => {
+    this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
@@ -133,7 +196,7 @@ export class HubSocketClient {
 
   private clearTimer(): void {
     if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
+      globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
   }

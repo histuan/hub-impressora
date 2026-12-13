@@ -143,7 +143,11 @@ export function PrinterCard({
           {busy ? (
             <PrintProgressBlock printerName={profile.name} status={status} />
           ) : (
-            <PrinterStateCallout profile={profile} status={status} />
+            <PrinterStateCallout
+              profile={profile}
+              status={status}
+              hasCamera={hasCamera}
+            />
           )}
         </div>
 

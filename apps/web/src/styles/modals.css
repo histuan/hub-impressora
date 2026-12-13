@@ -177,6 +177,11 @@ dialog.dlg > form {
 .dlg-b .cam {
   margin: 0;
   aspect-ratio: 16 / 9;
+  background: var(--cam-bg);
+}
+.dlg-b .cam .cam-img {
+  object-fit: contain;
+  background: var(--cam-bg);
 }
 .dlg-cam-hint {
   margin: 0;

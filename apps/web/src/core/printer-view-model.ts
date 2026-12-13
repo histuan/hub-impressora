@@ -1,6 +1,10 @@
 import type { PrintJob, PrinterProfile, PrinterStatus } from "@lapin/shared";
 import { STRINGS } from "../strings/pt-br.js";
-import { formatClock, formatDuration } from "./formatters.js";
+import {
+  formatClock,
+  formatDuration,
+  formatRelativeDateTime,
+} from "./formatters.js";
 
 export type CardVisualState =
   | "printing"
@@ -368,5 +372,97 @@ export function formatEtaSummary(
   return {
     main: STRINGS.printerCard.etaEstimating,
     sub: STRINGS.printerCard.etaElapsed(formatDuration(status.printDurationSec)),
+  };
+}
+
+export interface PrinterCalloutModel {
+  tone: "err" | "warn" | "ok";
+  icon: "alert" | "wrench" | "check" | "lock";
+  title: string;
+  description: string;
+  technicalDetails?: string;
+}
+
+export function hasThermalUnconfirmedAlert(
+  message: string | null | undefined,
+): message is string {
+  return (
+    typeof message === "string" &&
+    (message.includes("MARLIN_CANCEL_UNCONFIRMED") ||
+      message.includes("HEATERS_MAY_BE_ON"))
+  );
+}
+
+export function resolvePrinterCallout(
+  profile: Pick<
+    PrinterProfile,
+    "maintenanceMode" | "bedState" | "bedConfirmedBy" | "bedConfirmedAt"
+  >,
+  status: Pick<PrinterStatus, "state" | "message">,
+  hasCamera: boolean,
+  nowMs: number = Date.now(),
+): PrinterCalloutModel {
+  if (hasThermalUnconfirmedAlert(status.message)) {
+    return {
+      tone: "err",
+      icon: "alert",
+      title: STRINGS.printerCard.callouts.thermalAlertTitle,
+      description: STRINGS.printerCard.callouts.thermalAlertDesc,
+      technicalDetails: status.message,
+    };
+  }
+  if (status.state === "offline") {
+    return {
+      tone: "err",
+      icon: "alert",
+      title: STRINGS.printerCard.callouts.offlineTitle,
+      description: status.message ?? STRINGS.printerCard.callouts.offlineDesc,
+    };
+  }
+  if (status.state === "error") {
+    return {
+      tone: "err",
+      icon: "alert",
+      title: STRINGS.printerCard.callouts.errorTitle,
+      description: status.message ?? STRINGS.printerCard.callouts.errorDesc,
+    };
+  }
+  if (profile.maintenanceMode) {
+    return {
+      tone: "warn",
+      icon: "wrench",
+      title: STRINGS.printerCard.callouts.maintenanceTitle,
+      description: STRINGS.printerCard.callouts.maintenanceDesc,
+    };
+  }
+  if (profile.bedState === "clear_confirmed") {
+    return {
+      tone: "ok",
+      icon: "check",
+      title: STRINGS.printerCard.callouts.readyTitle,
+      description:
+        profile.bedConfirmedBy && profile.bedConfirmedAt
+          ? STRINGS.printerCard.bedReleasedBy(
+              profile.bedConfirmedBy,
+              formatRelativeDateTime(profile.bedConfirmedAt, nowMs),
+            )
+          : STRINGS.printerCard.callouts.readyDescFallback,
+    };
+  }
+  if (profile.bedState === "occupied") {
+    return {
+      tone: "warn",
+      icon: "lock",
+      title: STRINGS.printerCard.callouts.occupiedTitle,
+      description: STRINGS.printerCard.callouts.occupiedDesc,
+    };
+  }
+  return {
+    tone: "warn",
+    icon: "lock",
+    title: STRINGS.printerCard.callouts.unknownTitle,
+    description: hasCamera
+      ? STRINGS.printerCard.callouts.unknownDesc
+      : STRINGS.printerCard.callouts.unknownDescNoCamera,
   };
 }

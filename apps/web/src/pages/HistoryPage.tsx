@@ -245,16 +245,22 @@ export function HistoryPage() {
             </select>
           )}
 
-          <div className="search-box">
+          <div className="search-box search-box-shortcut">
             <Icon name="search" size="sm" />
             <input
               ref={searchRef}
               type="search"
               placeholder={STRINGS.history.searchPlaceholder}
               aria-label={STRINGS.history.searchAria}
+              aria-keyshortcuts="Control+K Meta+K Alt+/"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            {!query && (
+              <kbd className="search-kbd" aria-hidden="true">
+                {STRINGS.history.searchShortcutHint}
+              </kbd>
+            )}
           </div>
         </div>
       </div>

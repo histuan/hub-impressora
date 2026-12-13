@@ -18,7 +18,14 @@ import { prepareAvatarUpload } from "../lib/avatar-upload.js";
 import { STRINGS } from "../strings/pt-br.js";
 
 export function ProfilePage() {
-  const { user, loggingOut, logout, updateCurrentUser, showToast } = useHub();
+  const {
+    user,
+    loggingOut,
+    logout,
+    updateCurrentUser,
+    notifyPasswordChanged,
+    showToast,
+  } = useHub();
 
   const [displayName, setDisplayName] = useState(user?.displayName ?? "");
   const lastSyncedNameRef = useRef(user?.displayName ?? "");
@@ -89,7 +96,10 @@ export function ProfilePage() {
       if (!mountedRef.current) return;
       lastSyncedNameRef.current = updated.displayName;
       setDisplayName(updated.displayName);
-      updateCurrentUser(updated);
+      updateCurrentUser({
+        id: updated.id,
+        displayName: updated.displayName,
+      });
       showToast(STRINGS.profile.profileSavedToast);
     } catch (err) {
       if (
@@ -130,7 +140,10 @@ export function ProfilePage() {
         abortRef.current?.signal,
       );
       if (!mountedRef.current) return;
-      updateCurrentUser(updated);
+      updateCurrentUser({
+        id: updated.id,
+        avatarUpdatedAt: updated.avatarUpdatedAt,
+      });
       showToast(STRINGS.profile.avatarUpdatedToast);
     } catch (err) {
       if (
@@ -174,7 +187,10 @@ export function ProfilePage() {
     try {
       const updated = await hubApi.deleteMyAvatar(abortRef.current?.signal);
       if (!mountedRef.current) return;
-      updateCurrentUser(updated);
+      updateCurrentUser({
+        id: updated.id,
+        avatarUpdatedAt: updated.avatarUpdatedAt,
+      });
       showToast(STRINGS.profile.avatarRemovedToast);
       // Keep keyboard focus from dropping to document.body when Remove button unmounts
       window.requestAnimationFrame(() => chooseAvatarBtnRef.current?.focus());
@@ -228,7 +244,7 @@ export function ProfilePage() {
         abortRef.current?.signal,
       );
       if (!mountedRef.current) return;
-      updateCurrentUser(updated);
+      notifyPasswordChanged(updated.id);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");

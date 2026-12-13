@@ -104,7 +104,13 @@ export class AuthService {
 
   async login(
     input: LoginInput,
-  ): Promise<{ user: SessionUser; token: string; maxAgeSec: number }> {
+    previousTokenHash?: string,
+  ): Promise<{
+    user: SessionUser;
+    token: string;
+    maxAgeSec: number;
+    notifyReplacedSockets: () => void;
+  }> {
     const normalizedUser = input.username.trim().toLowerCase();
     const stored = this.usersRepo.findByUsername(input.username);
     const tracker = stored
@@ -141,6 +147,10 @@ export class AuthService {
     const tokenHash = hashSessionToken(token);
     const maxAgeSec = Math.round(this.config.sessionTtlHours * 3600);
     const expiresAt = new Date(Date.now() + maxAgeSec * 1000).toISOString();
+    const replacedTokenHash =
+      previousTokenHash && previousTokenHash !== tokenHash
+        ? previousTokenHash
+        : undefined;
 
     const user = withImmediateTransaction(this.db, () => {
       const fresh = this.usersRepo.findById(stored.id);
@@ -148,7 +158,11 @@ export class AuthService {
         throw new AppError("INVALID_CREDENTIALS", 401);
       }
 
-      this.sessionsRepo.deleteExpired(new Date().toISOString());
+      const nowIso = new Date().toISOString();
+      this.sessionsRepo.deleteExpired(nowIso);
+      if (replacedTokenHash) {
+        this.sessionsRepo.deleteByTokenHash(replacedTokenHash);
+      }
       this.sessionsRepo.create(tokenHash, fresh.id, expiresAt);
       this.auditRepo.record({
         userId: fresh.id,
@@ -157,8 +171,18 @@ export class AuthService {
       return toPublicUser(fresh);
     });
 
+    const notifyReplacedSockets = () => {
+      if (replacedTokenHash) {
+        this.onSessionsRevoked?.({
+          tokenHash: replacedTokenHash,
+          closeCode: 4401,
+          closeReason: "Session replaced",
+        });
+      }
+    };
+
     this.failedLoginAttemptsByUser.delete(normalizedUser);
-    return { user, token, maxAgeSec };
+    return { user, token, maxAgeSec, notifyReplacedSockets };
   }
 
   logout(tokenHash: string | undefined, userId: string | undefined): void {

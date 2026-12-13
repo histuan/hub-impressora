@@ -309,6 +309,7 @@ export function UploadPage({
             dataError={dataError}
             onRetryData={() => void refreshAll().catch(() => undefined)}
             validationRequestError={validationRequestError}
+            onRetryValidation={() => setValidationRevision((r) => r + 1)}
             validationResult={validationResult}
             targetPrinter={targetPrinter}
             alternativePrinter={alternativePrinter}

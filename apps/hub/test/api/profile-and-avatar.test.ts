@@ -746,4 +746,193 @@ describe("Profile, password rotation, and avatar API", () => {
       rmSync(wsTempDir, { recursive: true, force: true });
     }
   });
+
+  it("I06: revokes previous session cookie and closes its WebSocket with 4401 on login without touching failed logins or other browsers", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-login-revoke-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_HUB_HOST: "127.0.0.1",
+        LAPIN_HUB_PORT: "0",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "admin-login-password-1",
+      }),
+    );
+
+    try {
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const parsed = new URL(address);
+      const origin = `${parsed.protocol}//${parsed.host}`;
+      const wsUrl = `ws://${parsed.host}/api/ws`;
+
+      // 1. Login as admin (Browser 1) and create member account B
+      const loginAdminRes = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({
+          username: "admin",
+          password: "admin-login-password-1",
+        }),
+      });
+      assert.equal(loginAdminRes.status, 200);
+      const cookieA = extractSessionCookie(
+        loginAdminRes.headers.get("set-cookie") ?? undefined,
+      );
+
+      const createB = await fetch(`${address}/api/users`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookieA,
+          origin,
+          "x-requested-with": "fetch",
+        },
+        body: JSON.stringify({
+          username: "member_b",
+          displayName: "Member B",
+          password: "member-b-password-1",
+          role: "member",
+        }),
+      });
+      assert.equal(createB.status, 201);
+
+      // 2. Also open a separate independent session for admin (Browser 2, no previous cookie sent)
+      const loginOtherBrowser = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({
+          username: "admin",
+          password: "admin-login-password-1",
+        }),
+      });
+      assert.equal(loginOtherBrowser.status, 200);
+      const cookieOtherBrowser = extractSessionCookie(
+        loginOtherBrowser.headers.get("set-cookie") ?? undefined,
+      );
+
+      const WsCtor = WebSocket as unknown as new (
+        url: string,
+        opts: { headers: Record<string, string> },
+      ) => WebSocket;
+
+      const wsA = new WsCtor(wsUrl, { headers: { cookie: cookieA, origin } });
+      const wsOther = new WsCtor(wsUrl, {
+        headers: { cookie: cookieOtherBrowser, origin },
+      });
+
+      await Promise.all([
+        new Promise<void>((resolve, reject) => {
+          wsA.addEventListener("message", () => resolve(), { once: true });
+          wsA.addEventListener("error", () => reject(new Error("wsA failed")), {
+            once: true,
+          });
+        }),
+        new Promise<void>((resolve, reject) => {
+          wsOther.addEventListener("message", () => resolve(), { once: true });
+          wsOther.addEventListener(
+            "error",
+            () => reject(new Error("wsOther failed")),
+            { once: true },
+          );
+        }),
+      ]);
+
+      // 3. Adversarial: failed login carrying cookieA MUST NOT revoke cookieA or close wsA
+      let wsAClosedEarly = false;
+      wsA.addEventListener("close", () => {
+        wsAClosedEarly = true;
+      });
+      const failedLogin = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieA, origin },
+        body: JSON.stringify({
+          username: "member_b",
+          password: "wrong-password-123",
+        }),
+      });
+      assert.equal(failedLogin.status, 401);
+      const meAfterFailed = await fetch(`${address}/api/auth/me`, {
+        headers: { cookie: cookieA, origin },
+      });
+      assert.equal(meAfterFailed.status, 200);
+      assert.equal(wsAClosedEarly, false);
+
+      // 4. Successful login as member_b from Browser 1 (sending cookieA) MUST revoke cookieA
+      //    and close wsA with 4401 ("Session replaced"), while leaving wsOther untouched
+      const closeAPromise = new Promise<{ code: number; reason: string }>(
+        (resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("wsA close timeout")),
+            3000,
+          );
+          wsA.addEventListener(
+            "close",
+            (ev) => {
+              clearTimeout(timer);
+              resolve({ code: ev.code, reason: ev.reason });
+            },
+            { once: true },
+          );
+        },
+      );
+
+      let wsOtherClosed = false;
+      wsOther.addEventListener("close", () => {
+        wsOtherClosed = true;
+      });
+
+      const loginBRes = await fetch(`${address}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieA, origin },
+        body: JSON.stringify({
+          username: "member_b",
+          password: "member-b-password-1",
+        }),
+      });
+      assert.equal(loginBRes.status, 200);
+      const cookieB = extractSessionCookie(
+        loginBRes.headers.get("set-cookie") ?? undefined,
+      );
+      assert.notEqual(cookieB, cookieA);
+
+      const closeA = await closeAPromise;
+      assert.equal(closeA.code, 4401);
+      assert.equal(closeA.reason, "Session replaced");
+
+      // Speculative probe (?probe=1) with revoked cookieA returns 401 WITHOUT clearing
+      // the browser's cookie jar (prevents wiping a peer tab's freshly rotated cookie)
+      const probeOld = await fetch(`${address}/api/auth/me?probe=1`, {
+        headers: { cookie: cookieA, origin },
+      });
+      assert.equal(probeOld.status, 401);
+      assert.equal(probeOld.headers.get("set-cookie"), null);
+
+      // Ordinary /api/auth/me (without probe=1) with revoked cookieA returns 401 and clears stale cookie
+      const meOld = await fetch(`${address}/api/auth/me`, {
+        headers: { cookie: cookieA, origin },
+      });
+      assert.equal(meOld.status, 401);
+      assert.match(String(meOld.headers.get("set-cookie")), /Max-Age=0/i);
+
+      // New cookieB resolves to member_b
+      const meNew = await fetch(`${address}/api/auth/me`, {
+        headers: { cookie: cookieB, origin },
+      });
+      assert.equal(meNew.status, 200);
+      const meNewJson = (await meNew.json()) as { user: { username: string } };
+      assert.equal(meNewJson.user.username, "member_b");
+
+      // Independent browser session (cookieOtherBrowser / wsOther) stays alive
+      const meOther = await fetch(`${address}/api/auth/me`, {
+        headers: { cookie: cookieOtherBrowser, origin },
+      });
+      assert.equal(meOther.status, 200);
+      assert.equal(wsOtherClosed, false);
+      wsOther.close();
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

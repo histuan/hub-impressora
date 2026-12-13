@@ -22,7 +22,7 @@ export function JobThumbnail({
       : undefined;
 
   const content = src ? (
-    <img src={src} alt="" aria-hidden="true" />
+    <img src={src} alt="" aria-hidden="true" loading="lazy" />
   ) : (
     <Icon name={fallbackIcon} size="sm" />
   );

@@ -86,10 +86,16 @@ export function createAuthHooks(
   ): Promise<void> {
     const resolved = resolveSessionFromRequest(request, sessionsRepo);
     if (!resolved) {
-      // Clear stale/revoked cookie only on /api/auth/me so concurrent in-flight requests
-      // from another tab carrying a just-rotated token never wipe the new cookie.
-      const pathname = request.url.split("?")[0] ?? "/";
-      if (pathname === "/api/auth/me" && request.cookies[SESSION_COOKIE_NAME]) {
+      // Clear stale/revoked cookie only on non-probe /api/auth/me so speculative
+      // background probes (?probe=1) or concurrent API calls carrying a just-rotated
+      // token never wipe a newer cookie issued by another tab.
+      const [pathname = "/", query = ""] = request.url.split("?");
+      const isProbe = new URLSearchParams(query).get("probe") === "1";
+      if (
+        pathname === "/api/auth/me" &&
+        !isProbe &&
+        request.cookies[SESSION_COOKIE_NAME]
+      ) {
         clearSessionCookie(reply, isSecureCookieContext(request, config));
       }
       throw new AppError("UNAUTHORIZED", 401);

@@ -25,9 +25,19 @@ import {
 } from "./types.js";
 
 let unauthorizedHandler: (() => void) | null = null;
+let sessionEpoch = 0;
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
+}
+
+export function getSessionEpoch(): number {
+  return sessionEpoch;
+}
+
+export function advanceSessionEpoch(): number {
+  sessionEpoch += 1;
+  return sessionEpoch;
 }
 
 interface RequestOptions {
@@ -43,9 +53,10 @@ async function requestJsonWithCursor<T>(
   url: string,
   options: RequestOptions = {},
 ): Promise<{ data: T; cursor: EventCursor | null }> {
+  const requestEpoch = sessionEpoch;
   const method = options.method ?? "GET";
   const headers: Record<string, string> = {};
-  let body: BodyInit | undefined;
+  let body: FormData | string | undefined;
 
   if (method !== "GET") {
     headers["x-requested-with"] = "fetch";
@@ -94,7 +105,11 @@ async function requestJsonWithCursor<T>(
   }
 
   if (!response.ok) {
-    if (response.status === 401 && options.notifyUnauthorized !== false) {
+    if (
+      response.status === 401 &&
+      options.notifyUnauthorized !== false &&
+      requestEpoch === sessionEpoch
+    ) {
       unauthorizedHandler?.();
     }
     const parsedErr = ApiErrorBodySchema.safeParse(parsedJson);
@@ -134,9 +149,15 @@ export const hubApi = {
       signal,
     }),
 
-  getMe: async (signal?: AbortSignal): Promise<SessionUser | null> => {
+  getMe: async (
+    signal?: AbortSignal,
+    options?: { preserveCookieOn401?: boolean },
+  ): Promise<SessionUser | null> => {
     try {
-      const data = await requestJson<{ user: SessionUser }>("/api/auth/me", {
+      const url = options?.preserveCookieOn401
+        ? "/api/auth/me?probe=1"
+        : "/api/auth/me";
+      const data = await requestJson<{ user: SessionUser }>(url, {
         notifyUnauthorized: false,
         signal,
       });
@@ -155,6 +176,7 @@ export const hubApi = {
       body: input,
       notifyUnauthorized: false,
     });
+    advanceSessionEpoch();
     return data.user;
   },
 
@@ -189,6 +211,7 @@ export const hubApi = {
         signal,
       },
     );
+    advanceSessionEpoch();
     return data.user;
   },
 

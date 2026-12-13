@@ -9,7 +9,9 @@ import {
 } from "@lapin/shared";
 import {
   clearSessionCookie,
+  hashSessionToken,
   isSecureCookieContext,
+  SESSION_COOKIE_NAME,
   setSessionCookie,
 } from "../auth/session.js";
 import type { HubConfig } from "../config.js";
@@ -46,11 +48,19 @@ export async function registerAuthRoutes(
     },
     async (request, reply) => {
       const input = LoginInputSchema.parse(request.body);
-      const { user, token, maxAgeSec } = await deps.authService.login(input);
+      const rawPrevToken = request.cookies[SESSION_COOKIE_NAME];
+      const previousTokenHash =
+        rawPrevToken && rawPrevToken.length >= 32
+          ? hashSessionToken(rawPrevToken)
+          : undefined;
+      const { user, token, maxAgeSec, notifyReplacedSockets } =
+        await deps.authService.login(input, previousTokenHash);
       setSessionCookie(reply, token, {
         maxAgeSec,
         secure: isSecureCookieContext(request, deps.config),
       });
+      // Close any WebSockets bound to the replaced browser session cookie with 4401
+      notifyReplacedSockets();
       return { user };
     },
   );

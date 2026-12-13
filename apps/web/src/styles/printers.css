@@ -506,6 +506,29 @@ progress.lab-progress::-moz-progress-bar {
   color: var(--text-secondary);
   line-height: 1.4;
 }
+.callout-tech {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--err-border);
+}
+.callout-tech summary {
+  cursor: pointer;
+  font-size: max(12px, 0.75rem);
+  font-weight: 600;
+  color: var(--err);
+  padding-block: 4px;
+}
+.callout-tech p {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--err-border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: max(12px, 0.75rem);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 
 /* Thermal strip (nozzle & heated bed gauges) */
 .temp-strip {
@@ -677,6 +700,10 @@ progress.lab-progress::-moz-progress-bar {
   }
   .kpi-btn {
     min-block-size: 44px;
+  }
+  .callout-tech summary {
+    min-block-size: 44px;
+    padding-block: 13px;
   }
   .search-clear-btn {
     min-inline-size: 44px;

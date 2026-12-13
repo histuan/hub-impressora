@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { Fragment, useEffect, useRef } from "react";
 import { isAdminRole } from "@lapin/shared";
 import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { Icon, IconSprite } from "./components/Icon.js";
@@ -159,7 +159,7 @@ function AppShell() {
   }
 
   return (
-    <>
+    <Fragment key={user.id}>
       <IconSprite />
       <a className="skip-link" href="#conteudo">
         {STRINGS.skipToContent}
@@ -196,7 +196,7 @@ function AppShell() {
       </footer>
       <MobileNav />
       <Toast />
-    </>
+    </Fragment>
   );
 }
 

@@ -7,12 +7,38 @@ import {
   type PrintJob,
   type PrinterProfile,
   type PrinterStatus,
+  type SessionUser,
 } from "@lapin/shared";
-import type { PrinterWithStatus, ValidateUploadResponse } from "../src/api/types.js";
+import {
+  advanceSessionEpoch,
+  getSessionEpoch,
+  hubApi,
+  setUnauthorizedHandler,
+} from "../src/api/client.js";
+import {
+  HubApiError,
+  type PrinterWithStatus,
+  type ValidateUploadResponse,
+} from "../src/api/types.js";
+import {
+  HubSocketClient,
+  type AuthProbeContext,
+  type WebSocketLike,
+} from "../src/api/ws.js";
+import {
+  AUTH_SYNC_STORAGE_KEY,
+  createAuthSyncBus,
+  mergeCurrentUser,
+  parseAuthSyncMessage,
+  type AuthSyncMessage,
+  type BroadcastChannelLike,
+  type StorageEventLike,
+} from "../src/core/auth-sync.js";
 import {
   computeBedFootprint,
   formatDuration,
   formatFileSize,
+  formatRelativeDateTime,
   getInitials,
   resolveBedPlan,
   selectPartBounds,
@@ -33,10 +59,12 @@ import {
   DASHBOARD_FLEET_SEARCH_THRESHOLD,
   deriveCardVisualState,
   formatEtaSummary,
+  hasThermalUnconfirmedAlert,
   isFleetSearchEnabled,
   matchesPrinterFilter,
   matchesPrinterSearch,
   PRINTER_SORT_KEYS,
+  resolvePrinterCallout,
   sortDashboardPrinters,
   splitHighlightSegments,
 } from "../src/core/printer-view-model.js";
@@ -1114,5 +1142,532 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     );
     assert.equal(afterNewBootLive[0]?.status.state, "idle");
     assert.equal(afterNewBootLive[0]?.status.statusRev, 1);
+  });
+
+  it("I08: ignores delayed 401 responses from previous session epochs after login, password rotation, or session clear", async () => {
+    const originalFetch = globalThis.fetch;
+    let unauthorizedCount = 0;
+    setUnauthorizedHandler(() => {
+      unauthorizedCount += 1;
+    });
+
+    const sampleUser: SessionUser = {
+      id: "user-b",
+      username: "user_b",
+      displayName: "User B",
+      role: "member",
+      active: true,
+      avatarUpdatedAt: null,
+      createdAt: "2026-12-01T12:00:00.000Z",
+    };
+
+    try {
+      // 1. Deferred 401 from Session A arrives AFTER login as Session B -> MUST NOT fire unauthorizedHandler
+      let releaseOld401!: (resp: Response) => void;
+      const old401Promise = new Promise<Response>((resolve) => {
+        releaseOld401 = resolve;
+      });
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === "/api/printers") {
+          return old401Promise;
+        }
+        if (url === "/api/auth/login") {
+          return new Response(JSON.stringify({ user: sampleUser }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch;
+
+      const epochBefore = getSessionEpoch();
+      const pendingPrinters = hubApi.listPrinters();
+      const loggedIn = await hubApi.login({
+        username: "user_b",
+        password: "strong-password-1",
+      });
+      assert.equal(loggedIn.id, "user-b");
+      assert.ok(getSessionEpoch() > epochBefore);
+
+      releaseOld401(
+        new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await assert.rejects(
+        () => pendingPrinters,
+        (err: unknown) => err instanceof HubApiError && err.statusCode === 401,
+      );
+      assert.equal(
+        unauthorizedCount,
+        0,
+        "Stale 401 from pre-login session MUST NOT log out newly logged-in session",
+      );
+
+      // 2. Deferred 401 started before password rotation -> MUST NOT fire unauthorizedHandler
+      let releasePreRotate401!: (resp: Response) => void;
+      const preRotate401Promise = new Promise<Response>((resolve) => {
+        releasePreRotate401 = resolve;
+      });
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === "/api/jobs") {
+          return preRotate401Promise;
+        }
+        if (url === "/api/auth/me/password") {
+          return new Response(JSON.stringify({ user: sampleUser }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as typeof fetch;
+
+      const pendingJobs = hubApi.listJobs();
+      await hubApi.changeMyPassword({
+        currentPassword: "strong-password-1",
+        newPassword: "strong-password-2",
+      });
+      releasePreRotate401(
+        new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await assert.rejects(
+        () => pendingJobs,
+        (err: unknown) => err instanceof HubApiError && err.statusCode === 401,
+      );
+      assert.equal(
+        unauthorizedCount,
+        0,
+        "Stale 401 from pre-rotation token MUST NOT log out rotated session",
+      );
+
+      // 3. Deferred 401 started before manual advanceSessionEpoch (clearAuthenticatedState) -> ignored
+      let releasePreClear401!: (resp: Response) => void;
+      const preClear401Promise = new Promise<Response>((resolve) => {
+        releasePreClear401 = resolve;
+      });
+      globalThis.fetch = (async () => preClear401Promise) as typeof fetch;
+
+      const pendingAudit = hubApi.getPrinterAudit("p1");
+      advanceSessionEpoch();
+      releasePreClear401(
+        new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await assert.rejects(
+        () => pendingAudit,
+        (err: unknown) => err instanceof HubApiError && err.statusCode === 401,
+      );
+      assert.equal(unauthorizedCount, 0);
+
+      // 4. Current-epoch 401 MUST fire unauthorizedHandler once; getMe 401 MUST NOT fire it
+      //    and preserveCookieOn401 appends ?probe=1 to protect peer-tab cookie rotations
+      const seenUrls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        seenUrls.push(String(input));
+        return new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch;
+
+      assert.equal(await hubApi.getMe(), null);
+      assert.equal(await hubApi.getMe(undefined, { preserveCookieOn401: true }), null);
+      assert.deepEqual(seenUrls, ["/api/auth/me", "/api/auth/me?probe=1"]);
+      assert.equal(unauthorizedCount, 0);
+
+      await assert.rejects(
+        () => hubApi.listPrinters(),
+        (err: unknown) => err instanceof HubApiError && err.statusCode === 401,
+      );
+      assert.equal(unauthorizedCount, 1);
+    } finally {
+      setUnauthorizedHandler(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("I06 & R06: syncs auth events across tabs (BroadcastChannel + storage fallback) and merges partial profile updates safely", () => {
+    // 1. R06: out-of-order partial updates preserve independent sections and reject cross-user patches
+    const baseUser: SessionUser = {
+      id: "u1",
+      username: "alice",
+      displayName: "Alice",
+      role: "member",
+      active: true,
+      avatarUpdatedAt: null,
+      createdAt: "2026-01-01T10:00:00.000Z",
+    };
+
+    // Avatar upload resolves first, then older displayName save resolves second -> avatar must NOT vanish
+    const afterAvatar = mergeCurrentUser(baseUser, {
+      id: "u1",
+      avatarUpdatedAt: "2026-12-12T10:00:00.000Z",
+    });
+    assert.equal(afterAvatar?.avatarUpdatedAt, "2026-12-12T10:00:00.000Z");
+    const afterStaleName = mergeCurrentUser(afterAvatar, {
+      id: "u1",
+      displayName: "Alice Updated",
+    });
+    assert.equal(afterStaleName?.displayName, "Alice Updated");
+    assert.equal(afterStaleName?.avatarUpdatedAt, "2026-12-12T10:00:00.000Z");
+
+    // Avatar removal followed by older displayName save -> avatarUpdatedAt stays null
+    const afterRemove = mergeCurrentUser(afterStaleName, {
+      id: "u1",
+      avatarUpdatedAt: null,
+    });
+    assert.equal(afterRemove?.avatarUpdatedAt, null);
+    const afterName2 = mergeCurrentUser(afterRemove, {
+      id: "u1",
+      displayName: "Alice Final",
+    });
+    assert.equal(afterName2?.displayName, "Alice Final");
+    assert.equal(afterName2?.avatarUpdatedAt, null);
+
+    // Functional updater works and rejects account-id swap
+    const viaFn = mergeCurrentUser(afterName2, (prev) => ({
+      ...prev,
+      displayName: "Alice Fn",
+    }));
+    assert.equal(viaFn?.displayName, "Alice Fn");
+    const rejectedFn = mergeCurrentUser(viaFn, (prev) => ({
+      ...prev,
+      id: "u2",
+      displayName: "Hijacked",
+    }));
+    assert.equal(rejectedFn?.id, "u1");
+    assert.equal(rejectedFn?.displayName, "Alice Fn");
+
+    // Adversarial: stale response for different user ID is ignored
+    const crossUserIgnored = mergeCurrentUser(viaFn, {
+      id: "other-user",
+      displayName: "Should Not Apply",
+    });
+    assert.equal(crossUserIgnored?.displayName, "Alice Fn");
+    assert.equal(mergeCurrentUser(null, { id: "u1", displayName: "X" }), null);
+
+    // 2. I06: BroadcastChannel delivery ignores own messages and invalid payloads
+    const listeners = new Set<(ev: Event) => void>();
+    const makeFakeChannel = (): BroadcastChannelLike => {
+      let ownListener: ((ev: Event) => void) | null = null;
+      return {
+        postMessage(message: unknown) {
+          for (const fn of listeners) {
+            if (fn !== ownListener) {
+              fn({ data: message } as unknown as Event);
+            }
+          }
+        },
+        close() {
+          if (ownListener) listeners.delete(ownListener);
+        },
+        addEventListener(_type, listener) {
+          ownListener = listener;
+          listeners.add(listener);
+        },
+        removeEventListener(_type, listener) {
+          listeners.delete(listener);
+        },
+      };
+    };
+
+    const tabAReceived: AuthSyncMessage[] = [];
+    const tabBReceived: AuthSyncMessage[] = [];
+    const busA = createAuthSyncBus({
+      senderId: "tab-a",
+      createChannel: makeFakeChannel,
+      storage: null,
+      onMessage: (msg) => tabAReceived.push(msg),
+    });
+    const busB = createAuthSyncBus({
+      senderId: "tab-b",
+      createChannel: makeFakeChannel,
+      storage: null,
+      onMessage: (msg) => tabBReceived.push(msg),
+    });
+
+    busB.publish("login", "user-b");
+    assert.equal(tabAReceived.length, 1);
+    assert.equal(tabAReceived[0]?.type, "login");
+    assert.equal(tabAReceived[0]?.userId, "user-b");
+    assert.equal(tabBReceived.length, 0);
+
+    // Malformed / hostile messages are rejected cleanly
+    assert.equal(parseAuthSyncMessage("not-json"), null);
+    assert.equal(parseAuthSyncMessage({ type: "admin_override", senderId: "x", nonce: "1", userId: null }), null);
+    assert.equal(parseAuthSyncMessage({ type: "login", senderId: "", nonce: "1", userId: null }), null);
+    assert.equal(parseAuthSyncMessage({ type: "login", senderId: "x", nonce: "1", userId: 123 }), null);
+
+    busA.dispose();
+    busB.publish("logout", null);
+    assert.equal(tabAReceived.length, 1);
+    busB.dispose();
+
+    // 3. I06: localStorage fallback delivers cross-tab events and leaves zero persisted data
+    const storageListeners = new Set<(ev: StorageEventLike) => void>();
+    const backingStore = new Map<string, string>();
+    const fakeStorage = {
+      setItem(key: string, value: string) {
+        backingStore.set(key, value);
+        for (const fn of storageListeners) {
+          fn({ key, newValue: value });
+        }
+      },
+      removeItem(key: string) {
+        backingStore.delete(key);
+        for (const fn of storageListeners) {
+          fn({ key, newValue: null });
+        }
+      },
+    };
+    const fallbackReceived: AuthSyncMessage[] = [];
+    const fallbackA = createAuthSyncBus({
+      senderId: "fallback-a",
+      createChannel: () => null,
+      storage: fakeStorage,
+      addStorageListener: (fn) => storageListeners.add(fn),
+      removeStorageListener: (fn) => storageListeners.delete(fn),
+      onMessage: (msg) => fallbackReceived.push(msg),
+    });
+    const fallbackB = createAuthSyncBus({
+      senderId: "fallback-b",
+      createChannel: () => null,
+      storage: fakeStorage,
+      addStorageListener: (fn) => storageListeners.add(fn),
+      removeStorageListener: (fn) => storageListeners.delete(fn),
+      onMessage: () => undefined,
+    });
+
+    fallbackB.publish("logout", null);
+    assert.equal(fallbackReceived.length, 1);
+    assert.equal(fallbackReceived[0]?.type, "logout");
+    assert.equal(
+      backingStore.has(AUTH_SYNC_STORAGE_KEY),
+      false,
+      "Storage fallback must remove transient sync key immediately after publishing",
+    );
+    fallbackA.dispose();
+    fallbackB.dispose();
+
+    // Blocked storage must never throw
+    const throwingBus = createAuthSyncBus({
+      senderId: "blocked",
+      createChannel: () => null,
+      storage: {
+        setItem() {
+          throw new Error("SecurityError");
+        },
+        removeItem() {
+          throw new Error("SecurityError");
+        },
+      },
+      onMessage: () => undefined,
+    });
+    assert.doesNotThrow(() => throwingBus.publish("login", "u1"));
+    throwingBus.dispose();
+  });
+
+  it("U02 & U05: adapts unknown-bed callout for hasCamera=false and localizes thermal unconfirmed alerts with raw technical details", () => {
+    const unknownProfile: PrinterProfile = {
+      ...SAMPLE_PROFILE,
+      bedState: "unknown",
+      bedConfirmedBy: null,
+      bedConfirmedAt: null,
+    };
+
+    // U02: with camera vs without camera
+    const withCam = resolvePrinterCallout(unknownProfile, SAMPLE_STATUS, true);
+    assert.equal(withCam.tone, "warn");
+    assert.match(withCam.description, /câmera/i);
+
+    const withoutCam = resolvePrinterCallout(unknownProfile, SAMPLE_STATUS, false);
+    assert.equal(withoutCam.tone, "warn");
+    assert.equal(withoutCam.title, STRINGS.printerCard.callouts.unknownTitle);
+    assert.doesNotMatch(withoutCam.description, /câmera/i);
+    assert.match(withoutCam.description, /presencialmente na bancada/i);
+
+    // U05: MARLIN_CANCEL_UNCONFIRMED in error state -> Portuguese warning + raw technicalDetails
+    const rawCancelMsg =
+      "MARLIN_CANCEL_UNCONFIRMED: heaters may still be energized; verify printer physically";
+    assert.equal(hasThermalUnconfirmedAlert(rawCancelMsg), true);
+    const cancelCallout = resolvePrinterCallout(
+      unknownProfile,
+      { state: "error", message: rawCancelMsg },
+      false,
+    );
+    assert.equal(cancelCallout.tone, "err");
+    assert.match(cancelCallout.title, /aquecedores não confirmado/i);
+    assert.match(cancelCallout.description, /fisicamente na bancada/i);
+    assert.equal(cancelCallout.technicalDetails, rawCancelMsg);
+
+    // U05: HEATERS_MAY_BE_ON in offline state -> Portuguese warning + raw technicalDetails
+    const rawHeatersMsg = "Serial write failed (EIO) | HEATERS_MAY_BE_ON";
+    assert.equal(hasThermalUnconfirmedAlert(rawHeatersMsg), true);
+    const offlineHeatersCallout = resolvePrinterCallout(
+      unknownProfile,
+      { state: "offline", message: rawHeatersMsg },
+      false,
+    );
+    assert.equal(offlineHeatersCallout.tone, "err");
+    assert.match(offlineHeatersCallout.title, /aquecedores não confirmado/i);
+    assert.match(offlineHeatersCallout.description, /desligue a máquina/i);
+    assert.equal(offlineHeatersCallout.technicalDetails, rawHeatersMsg);
+
+    // formatErrorCodeMessage also translates HEATERS_MAY_BE_ON
+    const heatersErrToast = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: rawHeatersMsg,
+    });
+    assert.match(heatersErrToast, /ATENÇÃO/);
+    assert.match(heatersErrToast, /aquecedores/i);
+
+    // Ordinary offline/error messages keep technicalDetails undefined
+    assert.equal(hasThermalUnconfirmedAlert("Moonraker connection refused"), false);
+    const normalErr = resolvePrinterCallout(
+      unknownProfile,
+      { state: "error", message: "Extruder fault" },
+      true,
+    );
+    assert.equal(normalErr.title, STRINGS.printerCard.callouts.errorTitle);
+    assert.equal(normalErr.description, "Extruder fault");
+    assert.equal(normalErr.technicalDetails, undefined);
+  });
+
+  it("S05: formats dates from previous years as DD/MM/YYYY HH:MM while preserving hoje, ontem, and same-year DD/MM HH:MM", () => {
+    const nowLocal = new Date(2026, 11, 13, 15, 30, 0); // 13/12/2026 15:30 local
+    const nowMs = nowLocal.getTime();
+
+    const todayIso = new Date(2026, 11, 13, 9, 5, 0).toISOString();
+    assert.equal(formatRelativeDateTime(todayIso, nowMs), "hoje 09:05");
+
+    const yesterdayIso = new Date(2026, 11, 12, 22, 40, 0).toISOString();
+    assert.equal(formatRelativeDateTime(yesterdayIso, nowMs), "ontem 22:40");
+
+    const sameYearIso = new Date(2026, 0, 1, 12, 0, 0).toISOString();
+    assert.equal(formatRelativeDateTime(sameYearIso, nowMs), "01/01 12:00");
+
+    const prevYearIso = new Date(2025, 0, 1, 12, 0, 0).toISOString();
+    assert.equal(formatRelativeDateTime(prevYearIso, nowMs), "01/01/2025 12:00");
+
+    // Cross-year boundary: Dec 31 is still "ontem" on Jan 1, but Dec 30 includes the year
+    const jan1Now = new Date(2026, 0, 1, 10, 0, 0).getTime();
+    const dec31Prev = new Date(2025, 11, 31, 18, 15, 0).toISOString();
+    const dec30Prev = new Date(2025, 11, 30, 18, 15, 0).toISOString();
+    assert.equal(formatRelativeDateTime(dec31Prev, jan1Now), "ontem 18:15");
+    assert.equal(formatRelativeDateTime(dec30Prev, jan1Now), "30/12/2025 18:15");
+
+    // Invalid / missing values
+    assert.equal(formatRelativeDateTime(null, nowMs), "—");
+    assert.equal(formatRelativeDateTime("not-a-date", nowMs), "—");
+  });
+
+  it("I06: HubSocketClient delays 4401 Session replaced probe, retries once before failing closed, and cancels cleanly on dispose", async () => {
+    interface FakeSocket extends WebSocketLike {
+      emitClose: (code: number, reason: string) => void;
+    }
+
+    const makeFakeSocket = (): FakeSocket => {
+      const closeHandlers: Array<(ev: { code: number; reason: string }) => void> = [];
+      return {
+        close() {},
+        addEventListener(type: string, listener: unknown) {
+          if (type === "close") {
+            closeHandlers.push(listener as (ev: { code: number; reason: string }) => void);
+          }
+        },
+        emitClose(code: number, reason: string) {
+          for (const fn of [...closeHandlers]) {
+            fn({ code, reason });
+          }
+        },
+      };
+    };
+
+    // 1. 4401 "Session replaced" delays probe; dispose() cancels the timer so probe NEVER runs
+    let disposedProbeCalls = 0;
+    const sock1 = makeFakeSocket();
+    const client1 = new HubSocketClient(
+      {
+        onEvent: () => undefined,
+        onStateChange: () => undefined,
+        onAuthProbe: async () => {
+          disposedProbeCalls += 1;
+          return false;
+        },
+      },
+      {
+        url: "ws://127.0.0.1/api/ws",
+        createWebSocket: () => sock1,
+        sessionReplacedInitialDelayMs: 30,
+        sessionReplacedRetryDelayMs: 30,
+      },
+    );
+    client1.connect();
+    sock1.emitClose(4401, "Session replaced");
+    assert.equal(disposedProbeCalls, 0, "Probe must not fire synchronously on Session replaced");
+    client1.dispose();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(disposedProbeCalls, 0, "dispose() must cancel pending Session replaced timer");
+
+    // 2. 4401 "Session replaced" retries once when first probe returns "retry", then runs final probe with allowRetry=false
+    const probeContexts: Array<AuthProbeContext | undefined> = [];
+    const sock2 = makeFakeSocket();
+    const client2 = new HubSocketClient(
+      {
+        onEvent: () => undefined,
+        onStateChange: () => undefined,
+        onAuthProbe: async (ctx) => {
+          probeContexts.push(ctx);
+          return ctx?.allowRetry ? "retry" : false;
+        },
+      },
+      {
+        url: "ws://127.0.0.1/api/ws",
+        createWebSocket: () => sock2,
+        sessionReplacedInitialDelayMs: 15,
+        sessionReplacedRetryDelayMs: 15,
+      },
+    );
+    client2.connect();
+    sock2.emitClose(4401, "Session replaced");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(probeContexts, [
+      { sessionReplaced: true, allowRetry: true },
+      { sessionReplaced: true, allowRetry: false },
+    ]);
+    client2.dispose();
+
+    // 3. Ordinary 4401 ("Session revoked") probes immediately without delay
+    let immediateCalls = 0;
+    const sock3 = makeFakeSocket();
+    const client3 = new HubSocketClient(
+      {
+        onEvent: () => undefined,
+        onStateChange: () => undefined,
+        onAuthProbe: async (ctx) => {
+          immediateCalls += 1;
+          assert.equal(ctx, undefined);
+          return false;
+        },
+      },
+      {
+        url: "ws://127.0.0.1/api/ws",
+        createWebSocket: () => sock3,
+        sessionReplacedInitialDelayMs: 500,
+      },
+    );
+    client3.connect();
+    sock3.emitClose(4401, "Session revoked");
+    assert.equal(immediateCalls, 1, "Non-replaced 4401 must probe immediately");
+    client3.dispose();
   });
 });

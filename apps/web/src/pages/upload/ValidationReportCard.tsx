@@ -27,6 +27,7 @@ export interface ValidationReportCardProps {
   dataError: string | null;
   onRetryData: () => void;
   validationRequestError: string | null;
+  onRetryValidation: () => void;
   validationResult: ValidateUploadResponse | null;
   targetPrinter: PrinterWithStatus | undefined;
   alternativePrinter: PrinterWithStatus | null;
@@ -51,6 +52,7 @@ export function ValidationReportCard({
   dataError,
   onRetryData,
   validationRequestError,
+  onRetryValidation,
   validationResult,
   targetPrinter,
   alternativePrinter,
@@ -123,6 +125,16 @@ export function ValidationReportCard({
           <Icon name="alert" size="sm" />
           <span>{validationRequestError ?? STRINGS.errors.INTERNAL_ERROR}</span>
         </div>
+        {targetPrinter && (
+          <button
+            type="button"
+            className="btn pri sm"
+            onClick={onRetryValidation}
+          >
+            <Icon name="refresh" size="sm" />
+            {STRINGS.upload.retryValidationBtn}
+          </button>
+        )}
       </div>
     );
   }

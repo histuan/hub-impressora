@@ -18,6 +18,8 @@
   cursor: zoom-in;
 }
 .cam.cam-empty {
+  overflow: visible;
+  block-size: auto;
   background: radial-gradient(
     circle at 50% 42%,
     color-mix(in srgb, var(--cam-surface) 92%, var(--text-on-ink) 8%),
