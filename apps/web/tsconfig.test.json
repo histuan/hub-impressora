@@ -10,6 +10,7 @@
     { "path": "../../packages/shared" }
   ],
   "include": [
+    "dev-fixtures.plugin.ts",
     "src/api/client.ts",
     "src/api/types.ts",
     "src/api/ws.ts",

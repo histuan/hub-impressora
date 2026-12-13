@@ -1,13 +1,25 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import {
+  createDevFixturesPlugin,
+  isDevFixturesEnabled,
+  resolveDevApiTarget,
+} from "./dev-fixtures.plugin.js";
+
+const devFixturesEnabled = isDevFixturesEnabled();
+const devFixturesPlugin = createDevFixturesPlugin({
+  enabled: devFixturesEnabled,
+});
+const apiTarget = resolveDevApiTarget(process.env["LAPIN_DEV_API_TARGET"]);
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), ...(devFixturesPlugin ? [devFixturesPlugin] : [])],
   server: {
+    ...(devFixturesEnabled ? { host: "127.0.0.1", strictPort: true } : {}),
     port: 5173,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:3000",
+        target: apiTarget,
         changeOrigin: false,
         ws: true,
       },
