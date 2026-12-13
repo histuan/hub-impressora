@@ -1,0 +1,3134 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>LAPIN Print Hub · Propostas Interativas da Fila de Impressão</title>
+    <style>
+      /* ======================================================================
+         Fontes reais do projeto (@fontsource-variable offline)
+         ====================================================================== */
+      @font-face {
+        font-family: "Plus Jakarta Sans Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 200 800;
+        src: url("../../node_modules/@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2")
+          format("woff2-variations");
+      }
+      @font-face {
+        font-family: "Plus Jakarta Sans Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 200 800;
+        src: url("../../node_modules/@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-ext-wght-normal.woff2")
+          format("woff2-variations");
+        unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1E00-1EFF;
+      }
+      @font-face {
+        font-family: "JetBrains Mono Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 100 800;
+        src: url("../../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2")
+          format("woff2-variations");
+      }
+
+      /* ======================================================================
+         1. TOKENS OFICIAIS LAPIN v3.1 (espelho de apps/web/src/styles/tokens.css)
+         ====================================================================== */
+      :root {
+        color-scheme: light;
+
+        --lapin-yellow: #ffcc3d;
+        --lapin-ink: #141922;
+        --lapin-surface: #ffffff;
+        --lapin-canvas: #eef2f7;
+        --lapin-ok: #1d663c;
+        --lapin-err: #b42318;
+        --lapin-paused: #7b8696;
+
+        --bg-canvas: var(--lapin-canvas);
+        --bg-surface: var(--lapin-surface);
+        --bg-subtle: color-mix(in oklab, var(--lapin-canvas) 48%, var(--lapin-surface));
+        --bg-well: color-mix(in oklab, var(--lapin-canvas) 90%, var(--lapin-ink));
+        --border-subtle: color-mix(in oklab, var(--lapin-canvas) 93%, var(--lapin-ink));
+        --border-default: color-mix(in oklab, var(--lapin-canvas) 87%, var(--lapin-ink));
+        --border-strong: color-mix(in oklab, var(--lapin-canvas) 75%, var(--lapin-ink));
+        --border-control: #767f8c;
+        --gauge-track: color-mix(in oklab, var(--lapin-canvas) 88%, var(--lapin-ink));
+        --text-primary: var(--lapin-ink);
+        --text-secondary: color-mix(in oklab, var(--lapin-ink) 84%, var(--lapin-surface));
+        --text-muted: color-mix(in oklab, var(--lapin-ink) 70%, var(--lapin-surface));
+        --text-on-ink: var(--lapin-surface);
+
+        --accent: var(--lapin-yellow);
+        --accent-hover: color-mix(in srgb, var(--lapin-yellow) 91%, #000000);
+        --accent-active: color-mix(in srgb, var(--lapin-yellow) 83%, #000000);
+        --accent-text: color-mix(in srgb, var(--lapin-yellow) 44%, #000000);
+
+        --ok: var(--lapin-ok);
+        --ok-bg: color-mix(in oklab, var(--lapin-ok) 8%, var(--lapin-surface));
+        --ok-border: color-mix(in oklab, var(--lapin-ok) 32%, var(--border-default));
+        --warn: var(--accent-text);
+        --warn-bg: color-mix(in oklab, var(--lapin-yellow) 14%, var(--lapin-surface));
+        --warn-border: color-mix(in oklab, var(--lapin-yellow) 48%, var(--border-default));
+        --err: var(--lapin-err);
+        --err-bg: color-mix(in oklab, var(--lapin-err) 6%, var(--lapin-surface));
+        --err-border: color-mix(in oklab, var(--lapin-err) 32%, var(--border-default));
+        --paused-bar: var(--lapin-paused);
+
+        --ink-hover: color-mix(in oklab, var(--text-primary) 88%, var(--text-on-ink));
+        --ink-border-soft: color-mix(in srgb, var(--text-primary) 16%, transparent);
+        --card-edge: color-mix(in srgb, var(--text-primary) 9%, transparent);
+        --card-edge-hover: color-mix(in srgb, var(--text-primary) 16%, transparent);
+        --on-ink-subtle: color-mix(in srgb, var(--text-on-ink) 18%, transparent);
+        --btn-highlight: color-mix(in srgb, var(--lapin-surface) 18%, transparent);
+        --selection-bg: color-mix(in srgb, var(--lapin-yellow) 44%, transparent);
+        --focus-ring-soft: color-mix(in srgb, var(--text-primary) 11%, transparent);
+        --backdrop-scrim: color-mix(in srgb, var(--lapin-ink) 48%, transparent);
+        --topbar-bg: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+
+        --brand-logo-bg: #ff6501;
+        --cam-bg: #12171e;
+        --cam-surface: #181f29;
+        --cam-border: color-mix(in srgb, var(--text-primary) 20%, transparent);
+        --cam-top-sheen: color-mix(in srgb, var(--text-on-ink) 8%, transparent);
+        --cam-overlay-bg: color-mix(in srgb, var(--cam-bg) 86%, transparent);
+        --cam-overlay-border: color-mix(in srgb, var(--text-on-ink) 16%, transparent);
+        --cam-overlay-text: #f3f5f8;
+        --cam-overlay-muted: #adb6c4;
+        --cam-rec-dot: #f04438;
+
+        --s-3: 12px;
+        --s-4: 16px;
+        --s-5: 20px;
+        --s-6: 24px;
+
+        --display: "Satoshi", "Plus Jakarta Sans Variable", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+        --sans: "Satoshi", "Plus Jakarta Sans Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+        --mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+
+        --r-lg: 10px;
+        --r-md: 7px;
+        --r-sm: 5px;
+
+        --m-in: 160ms;
+        --m-out: 120ms;
+        --m-press: 90ms;
+        --m-panel: 220ms;
+        --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+        --shadow-xs:
+          0 1px 2px color-mix(in srgb, var(--lapin-ink) 7%, transparent),
+          0 1px 3px color-mix(in srgb, var(--lapin-ink) 5%, transparent);
+        --shadow-topbar:
+          0 1px 2px color-mix(in srgb, var(--lapin-ink) 6%, transparent),
+          0 6px 18px -6px color-mix(in srgb, var(--lapin-ink) 9%, transparent);
+        --shadow-card:
+          0 1px 2px color-mix(in srgb, var(--lapin-ink) 7%, transparent),
+          0 4px 12px -2px color-mix(in srgb, var(--lapin-ink) 7%, transparent),
+          0 14px 30px -10px color-mix(in srgb, var(--lapin-ink) 8%, transparent);
+        --shadow-btn:
+          0 1px 2px color-mix(in srgb, var(--lapin-ink) 12%, transparent),
+          0 2px 5px -1px color-mix(in srgb, var(--lapin-ink) 8%, transparent),
+          inset 0 1px 0 var(--btn-highlight);
+        --shadow-btn-sec:
+          0 1px 2px color-mix(in srgb, var(--lapin-ink) 6%, transparent),
+          0 1px 1px color-mix(in srgb, var(--lapin-ink) 4%, transparent);
+        --shadow-well:
+          inset 0 1px 2px color-mix(in srgb, var(--lapin-ink) 7%, transparent);
+        --shadow-cam:
+          inset 0 1px 0 var(--cam-top-sheen),
+          inset 0 0 0 1px var(--cam-border),
+          0 2px 8px -2px color-mix(in srgb, var(--lapin-ink) 14%, transparent);
+        --shadow-drawer:
+          -6px 0 24px color-mix(in srgb, var(--lapin-ink) 14%, transparent),
+          -20px 0 56px -12px color-mix(in srgb, var(--lapin-ink) 24%, transparent);
+        --shadow-dialog:
+          0 8px 20px color-mix(in srgb, var(--lapin-ink) 16%, transparent),
+          0 28px 64px -10px color-mix(in srgb, var(--lapin-ink) 28%, transparent);
+
+        accent-color: var(--text-primary);
+      }
+
+      *, *::before, *::after { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; overflow-x: clip; }
+      html {
+        scrollbar-gutter: stable;
+        scrollbar-color: var(--border-strong) transparent;
+      }
+      body {
+        font-family: var(--sans);
+        color: var(--text-primary);
+        background: var(--bg-canvas);
+        font-size: 0.9375rem;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+        font-variant-numeric: tabular-nums;
+      }
+      h1, h2, h3 { font-family: var(--display); margin: 0; }
+      button, input, select { font: inherit; color: inherit; }
+      button { cursor: pointer; }
+      ::selection { background: var(--selection-bg); color: var(--text-primary); }
+      :where(a, button, input, select, summary, [tabindex]):focus-visible {
+        outline: 2px solid var(--text-primary);
+        outline-offset: 2px;
+        border-radius: var(--r-sm);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation-duration: 0.01ms !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+
+      /* ======================================================================
+         2. BARRA DO SIMULADOR (Comparador das 5 Propostas)
+         ====================================================================== */
+      .sim-bar {
+        background: var(--lapin-ink);
+        color: var(--text-on-ink);
+        border-bottom: 2px solid var(--accent);
+        padding: 10px 18px;
+      }
+      .sim-inner {
+        max-width: 1380px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .sim-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .sim-title {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 0.875rem;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .sim-mark {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 2px;
+        background: var(--accent);
+        flex: none;
+      }
+      .sim-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .sim-group {
+        display: inline-flex;
+        align-items: center;
+        background: color-mix(in srgb, var(--text-on-ink) 8%, transparent);
+        border: 1px solid var(--on-ink-subtle);
+        border-radius: var(--r-sm);
+        padding: 2px;
+        gap: 2px;
+      }
+      .sim-seg {
+        border: 0;
+        background: transparent;
+        color: color-mix(in srgb, var(--text-on-ink) 78%, transparent);
+        padding: 5px 10px;
+        border-radius: 4px;
+        font-size: max(12px, 0.78125rem);
+        font-weight: 600;
+        min-block-size: 30px;
+        transition: background-color var(--m-out) var(--ease), color var(--m-out) var(--ease);
+      }
+      .sim-seg:hover { color: var(--text-on-ink); }
+      .sim-seg[aria-pressed="true"] {
+        background: var(--accent);
+        color: var(--lapin-ink);
+      }
+      .sim-reset {
+        border: 1px solid var(--on-ink-subtle);
+        background: transparent;
+        color: var(--text-on-ink);
+        padding: 5px 11px;
+        border-radius: var(--r-sm);
+        font-size: max(12px, 0.78125rem);
+        font-weight: 600;
+        min-block-size: 34px;
+      }
+      .sim-reset:hover {
+        background: color-mix(in srgb, var(--text-on-ink) 12%, transparent);
+      }
+      .sim-tabs {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .sim-tab {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+        text-align: left;
+        padding: 8px 10px;
+        border-radius: var(--r-sm);
+        border: 1px solid var(--on-ink-subtle);
+        background: color-mix(in srgb, var(--text-on-ink) 5%, transparent);
+        color: var(--text-on-ink);
+        transition: border-color var(--m-out) var(--ease), background-color var(--m-out) var(--ease);
+      }
+      .sim-tab:hover {
+        background: color-mix(in srgb, var(--text-on-ink) 11%, transparent);
+      }
+      .sim-tab[aria-pressed="true"] {
+        background: var(--bg-surface);
+        color: var(--lapin-ink);
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px var(--accent);
+      }
+      .sim-tab strong {
+        font-size: 0.8125rem;
+        font-weight: 700;
+        line-height: 1.25;
+      }
+      .sim-tab span {
+        font-size: max(12px, 0.75rem);
+        opacity: 0.78;
+        line-height: 1.3;
+      }
+      .sim-note {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: max(12px, 0.8125rem);
+        color: color-mix(in srgb, var(--text-on-ink) 88%, transparent);
+        padding-top: 2px;
+      }
+      .sim-note b { color: var(--accent); font-weight: 700; }
+
+      /* ======================================================================
+         3. SHELL REAL LAPIN (Topbar + Main + MobileNav)
+         ====================================================================== */
+      .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: var(--topbar-bg);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border-default);
+        box-shadow: var(--shadow-topbar);
+      }
+      .topbar-inner {
+        max-width: 1380px;
+        margin: 0 auto;
+        padding: 0 20px;
+        min-block-size: 58px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        text-decoration: none;
+        color: var(--text-primary);
+        flex: none;
+      }
+      .brand-logo {
+        width: 34px;
+        height: 34px;
+        border-radius: var(--r-md);
+        background: var(--brand-logo-bg);
+        object-fit: cover;
+        display: block;
+        border: 1px solid var(--ink-border-soft);
+      }
+      .brand-name {
+        font-family: var(--display);
+        font-size: 0.9375rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+      }
+      .brand-sub {
+        font-size: max(12px, 0.75rem);
+        color: var(--text-muted);
+        line-height: 1.1;
+      }
+      .tnav {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .tnav a {
+        text-decoration: none;
+        color: var(--text-secondary);
+        font-size: 0.875rem;
+        font-weight: 600;
+        padding: 8px 12px;
+        border-radius: var(--r-sm);
+        transition: background-color var(--m-out) var(--ease), color var(--m-out) var(--ease);
+      }
+      .tnav a:hover { background: var(--bg-subtle); color: var(--text-primary); }
+      .tnav a[aria-current="page"] {
+        color: var(--text-primary);
+        background: var(--bg-subtle);
+        box-shadow: inset 0 -2px 0 var(--accent);
+      }
+      .tmeta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+      }
+      .hub-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 6px 10px;
+        border-radius: var(--r-sm);
+        border: 1px solid var(--border-control);
+        background: var(--bg-surface);
+        font-size: max(12px, 0.78125rem);
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+      .dot-ok {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ok);
+      }
+      .avatar-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        border: 1px solid var(--border-control);
+        background: var(--bg-surface);
+        border-radius: var(--r-md);
+        padding: 4px 10px 4px 5px;
+        min-block-size: 38px;
+        font-size: 0.8125rem;
+        font-weight: 600;
+      }
+      .avatar-circle {
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        background: var(--lapin-ink);
+        color: var(--text-on-ink);
+        display: inline-grid;
+        place-items: center;
+        font-size: max(12px, 0.75rem);
+        font-weight: 700;
+      }
+
+      /* Container principal */
+      .app-main {
+        max-width: 1380px;
+        margin: 0 auto;
+        padding: 24px 20px 88px;
+      }
+      .app-layout {
+        display: block;
+      }
+      /* Proposta D: Split-view no desktop */
+      body[data-proposal="D"] .app-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 392px;
+        gap: 20px;
+        align-items: start;
+      }
+      body[data-proposal="D"][data-split-collapsed="true"] .app-layout {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      body[data-proposal="D"][data-split-collapsed="true"] .split-aside {
+        display: none;
+      }
+
+      /* Page Header */
+      .page-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: var(--s-4);
+        flex-wrap: wrap;
+      }
+      .page-head h1 {
+        font-size: 1.5rem;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        line-height: 1.2;
+      }
+      .page-head-acts {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      /* Botoes institucionais LAPIN (zero pilula 999px) */
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 8px 14px;
+        min-block-size: 40px;
+        border-radius: var(--r-md);
+        border: 1px solid var(--border-control);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font-size: 0.875rem;
+        font-weight: 600;
+        box-shadow: var(--shadow-btn-sec);
+        transition: background-color var(--m-out) var(--ease), border-color var(--m-out) var(--ease), translate var(--m-press) var(--ease);
+      }
+      .btn:hover { background: var(--bg-subtle); }
+      .btn:active { translate: 0 1px; }
+      .btn.pri {
+        background: var(--lapin-ink);
+        color: var(--text-on-ink);
+        border-color: var(--lapin-ink);
+        box-shadow: var(--shadow-btn);
+      }
+      .btn.pri:hover { background: var(--ink-hover); }
+      .btn.acc {
+        background: var(--accent);
+        color: var(--lapin-ink);
+        border-color: color-mix(in srgb, var(--lapin-yellow) 72%, #000000);
+        box-shadow: var(--shadow-btn-sec);
+      }
+      .btn.acc:hover { background: var(--accent-hover); }
+      .btn.danger {
+        background: var(--err);
+        color: var(--text-on-ink);
+        border-color: var(--err);
+      }
+      .btn.danger:hover {
+        background: color-mix(in srgb, var(--err) 88%, #000000);
+      }
+      .btn.ghost {
+        background: transparent;
+        border-color: transparent;
+        box-shadow: none;
+        color: var(--text-secondary);
+        padding: 6px 10px;
+        min-block-size: 34px;
+      }
+      .btn.ghost:hover {
+        background: var(--bg-subtle);
+        color: var(--text-primary);
+      }
+      .btn.sm {
+        min-block-size: 34px;
+        padding: 5px 10px;
+        font-size: max(12px, 0.8125rem);
+      }
+
+      /* Contador retangular tecnico (nunca bola redondinha) */
+      .count-tag {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-inline-size: 22px;
+        block-size: 20px;
+        padding: 0 6px;
+        border-radius: 4px;
+        background: var(--bg-well);
+        color: var(--text-primary);
+        font-family: var(--mono);
+        font-size: max(12px, 0.75rem);
+        font-weight: 700;
+        line-height: 1;
+      }
+      .btn.pri .count-tag {
+        background: var(--accent);
+        color: var(--lapin-ink);
+      }
+      .btn.danger .count-tag {
+        background: color-mix(in srgb, var(--text-on-ink) 22%, transparent);
+        color: var(--text-on-ink);
+      }
+
+      /* KPI Strip real */
+      .kpi-strip {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: var(--s-4);
+      }
+      .kpi-btn {
+        background: var(--bg-surface);
+        border: 1px solid var(--border-control);
+        border-radius: var(--r-md);
+        padding: 9px 14px;
+        min-block-size: 46px;
+        box-shadow: var(--shadow-xs);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        text-align: start;
+      }
+      .kpi-btn[aria-pressed="true"] {
+        border-color: var(--text-primary);
+        background: var(--warn-bg);
+        box-shadow: var(--shadow-btn-sec);
+      }
+      .kpi-meta { display: flex; align-items: center; gap: 7px; min-width: 0; }
+      .kpi-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--border-strong); }
+      .kpi-dot.run { background: var(--text-primary); }
+      .kpi-dot.warn { background: var(--accent); box-shadow: 0 0 0 1px var(--ink-border-soft); }
+      .kpi-dot.ok { background: var(--ok); }
+      .kpi-lbl { font-size: 0.8125rem; font-weight: 600; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .kpi-val { font-family: var(--display); font-size: 1.1875rem; font-weight: 700; letter-spacing: -0.03em; }
+
+      /* Grid de impressoras real */
+      .printer-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--s-5);
+      }
+      body[data-proposal="D"] .printer-grid {
+        grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      }
+      .pc {
+        background: var(--bg-surface);
+        border: 1px solid var(--card-edge);
+        border-radius: var(--r-lg);
+        box-shadow: var(--shadow-card);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .pc-top-bar { height: 4px; background: var(--text-primary); }
+      .pc.state-ready .pc-top-bar { background: var(--ok); }
+      .pc.state-warn .pc-top-bar { background: var(--accent); }
+      .pc-head {
+        padding: 16px var(--s-5) 12px;
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .pc-id { display: flex; align-items: center; gap: 11px; min-width: 0; }
+      .bay-tag {
+        width: 34px;
+        height: 34px;
+        border-radius: var(--r-sm);
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-default);
+        font-family: var(--mono);
+        font-size: 0.8125rem;
+        font-weight: 700;
+        display: inline-grid;
+        place-items: center;
+        flex: none;
+      }
+      .pc-name { font-size: 1.0625rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+      .pc-model { font-size: max(12px, 0.78125rem); color: var(--text-muted); margin-top: 2px; }
+      .status-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 8px;
+        border-radius: 4px;
+        border: 1px solid var(--border-default);
+        background: var(--bg-subtle);
+        font-size: max(12px, 0.75rem);
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .status-tag.run { background: var(--lapin-ink); color: var(--text-on-ink); border-color: var(--lapin-ink); }
+      .status-tag.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+      .status-tag.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
+
+      .cam-frame {
+        margin: 0 var(--s-5);
+        border-radius: var(--r-md);
+        background: var(--cam-bg);
+        aspect-ratio: 16 / 7;
+        position: relative;
+        overflow: hidden;
+        box-shadow: var(--shadow-cam);
+        display: grid;
+        place-items: center;
+        padding: 14px;
+      }
+      .cam-tag {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: max(12px, 0.75rem);
+        font-weight: 600;
+        color: var(--cam-overlay-text);
+        background: var(--cam-overlay-bg);
+        border: 1px solid var(--cam-overlay-border);
+        padding: 3px 8px;
+        border-radius: 4px;
+      }
+      .rec-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--cam-rec-dot); }
+      .cam-empty { text-align: center; color: var(--cam-overlay-muted); font-size: max(12px, 0.78125rem); }
+      .cam-empty strong { display: block; color: var(--cam-overlay-text); font-size: 0.84375rem; margin-bottom: 2px; }
+
+      .pc-body {
+        padding: 14px var(--s-5) 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        flex: 1;
+      }
+      .job-file {
+        font-family: var(--mono);
+        font-size: 0.875rem;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .job-meta { font-size: max(12px, 0.8125rem); color: var(--text-muted); }
+      .prog-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+      .prog-pct { font-size: 1.625rem; font-weight: 700; letter-spacing: -0.04em; line-height: 1; }
+      .prog-pct small { font-size: 0.875rem; color: var(--text-muted); }
+      .prog-eta { text-align: right; font-size: max(12px, 0.8125rem); color: var(--text-muted); }
+      .prog-eta b { display: block; color: var(--text-primary); }
+      .prog-track {
+        height: 8px;
+        border-radius: 4px;
+        background: var(--gauge-track);
+        overflow: hidden;
+      }
+      .prog-fill { height: 100%; background: var(--text-primary); border-radius: 4px; }
+
+      .state-callout {
+        border-radius: var(--r-md);
+        padding: 11px 13px;
+        border: 1px solid var(--border-default);
+        background: var(--bg-subtle);
+      }
+      .state-callout.ok { background: var(--ok-bg); border-color: var(--ok-border); }
+      .state-callout.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+      .state-callout strong {
+        display: block;
+        font-size: 0.875rem;
+        color: var(--text-primary);
+      }
+      .state-callout.ok strong { color: var(--ok); }
+      .state-callout p { margin: 3px 0 0; font-size: max(12px, 0.8125rem); color: var(--text-secondary); }
+
+      .temp-strip {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--r-md);
+        background: var(--bg-subtle);
+        box-shadow: var(--shadow-well);
+      }
+      .temp-cell { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
+      .temp-cell + .temp-cell { border-left: 1px solid var(--border-subtle); }
+      .temp-top { display: flex; justify-content: space-between; font-size: max(12px, 0.8125rem); }
+      .temp-top span { color: var(--text-muted); }
+      .temp-top b { font-weight: 700; }
+      .temp-bar { height: 4px; border-radius: 2px; background: var(--gauge-track); overflow: hidden; }
+      .temp-bar i { display: block; height: 100%; background: var(--text-primary); }
+      .temp-bar.hot i { background: var(--accent-text); }
+
+      /* Faixa de resumo de fila dentro do card (visivel nas propostas A/B/C/D) */
+      .card-queue-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 9px 12px;
+        border-radius: var(--r-md);
+        border: 1px solid var(--border-default);
+        background: var(--bg-subtle);
+        font-size: max(12px, 0.8125rem);
+      }
+      .card-queue-foot.ready-callout {
+        background: var(--ok-bg);
+        border-color: var(--ok-border);
+      }
+      .card-queue-foot-txt { min-width: 0; }
+      .card-queue-foot-txt strong {
+        display: block;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .card-queue-foot-txt span { color: var(--text-muted); }
+      .acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+      .acts .btn { flex: 1 1 120px; }
+
+      /* ======================================================================
+         4. GATILHO LATERAL DIREITO (Propostas A e B)
+         ====================================================================== */
+      .edge-tab {
+        position: fixed;
+        right: 0;
+        top: 50%;
+        translate: 0 -50%;
+        z-index: 18;
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        padding: 12px 9px;
+        border: 1px solid var(--border-control);
+        border-right: 0;
+        border-radius: var(--r-md) 0 0 var(--r-md);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        box-shadow: var(--shadow-card);
+        font-size: max(12px, 0.78125rem);
+        font-weight: 700;
+        transition: background-color var(--m-out) var(--ease), translate var(--m-in) var(--ease);
+      }
+      .edge-tab:hover {
+        background: var(--bg-subtle);
+        translate: -2px -50%;
+      }
+      .edge-tab-label {
+        writing-mode: vertical-rl;
+        transform: rotate(180deg);
+        letter-spacing: 0.02em;
+      }
+      body[data-proposal="A"] .edge-tab,
+      body[data-proposal="B"] .edge-tab {
+        display: inline-flex;
+      }
+
+      /* ======================================================================
+         5. GAVETA LATERAL DIREITA (<dialog> Top-Layer + Backdrop Desfocado)
+            Segue modern-web-guidance: navigation-drawer + prevent-page-scroll
+         ====================================================================== */
+      dialog.q-drawer {
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
+      dialog.q-drawer[open] {
+        display: flex;
+        justify-content: flex-end;
+      }
+      dialog.q-drawer::backdrop {
+        background: var(--backdrop-scrim);
+        backdrop-filter: blur(5px);
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
+      .q-drawer-sheet {
+        width: min(440px, 92vw);
+        height: 100svh;
+        background: var(--bg-surface);
+        border-left: 1px solid var(--border-default);
+        box-shadow: var(--shadow-drawer);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        transform: translateX(0);
+        transition: transform var(--m-panel) var(--ease);
+      }
+      @starting-style {
+        dialog.q-drawer[open] .q-drawer-sheet {
+          transform: translateX(100%);
+        }
+      }
+
+      /* ======================================================================
+         6. SUPERFICIE DA FILA (Compartilhada entre Gaveta A/B, Secao C, Split D, Card E)
+            Inspirada na fila do Spotify + Identidade LAPIN v3.1
+         ====================================================================== */
+      .q-panel {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        flex: 1;
+      }
+      .q-surface-card {
+        background: var(--bg-surface);
+        border: 1px solid var(--card-edge);
+        border-radius: var(--r-lg);
+        box-shadow: var(--shadow-card);
+        overflow: hidden;
+      }
+      .q-section-wrap {
+        margin-top: var(--s-6);
+      }
+      .split-aside {
+        position: sticky;
+        top: 74px;
+        max-height: calc(100svh - 92px);
+        display: flex;
+        flex-direction: column;
+      }
+      .q-head {
+        padding: 14px 16px 12px;
+        border-bottom: 1px solid var(--border-subtle);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        background: var(--bg-surface);
+        flex: none;
+      }
+      .q-head-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .q-head-title {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .q-head-title h2 {
+        font-size: 1.0625rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .q-head-sub {
+        font-size: max(12px, 0.78125rem);
+        color: var(--text-muted);
+      }
+      .q-head-tools {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+      }
+
+      /* Barra contextual no topo quando bolinhas estao marcadas (Lixeira no topo) */
+      .q-bulk-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 12px;
+        border-radius: var(--r-md);
+        background: var(--err-bg);
+        border: 1px solid var(--err-border);
+      }
+      .q-bulk-bar-info {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.8125rem;
+        font-weight: 700;
+        color: var(--err);
+      }
+      .q-bulk-bar-acts {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      /* Abas de modelo compatível (retangulares, sem pilula redonda) */
+      .q-tabs-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .q-model-tabs {
+        display: inline-flex;
+        gap: 4px;
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-default);
+        border-radius: var(--r-md);
+        padding: 3px;
+      }
+      .q-tab {
+        border: 0;
+        background: transparent;
+        color: var(--text-secondary);
+        padding: 5px 10px;
+        border-radius: 5px;
+        font-size: max(12px, 0.78125rem);
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-block-size: 30px;
+      }
+      .q-tab[aria-selected="true"] {
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        box-shadow: var(--shadow-xs), inset 0 -2px 0 var(--accent);
+      }
+      .q-filter-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border: 1px solid var(--border-default);
+        background: var(--bg-surface);
+        border-radius: var(--r-sm);
+        padding: 5px 9px;
+        min-block-size: 32px;
+        font-size: max(12px, 0.78125rem);
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+      .q-filter-toggle[aria-pressed="true"] {
+        border-color: var(--text-primary);
+        color: var(--text-primary);
+        background: var(--warn-bg);
+      }
+
+      /* Faixa de resumo + Pausar fila + Pronto para iniciar */
+      .q-banner {
+        margin: 10px 16px 0;
+        padding: 10px 12px;
+        border-radius: var(--r-md);
+        border: 1px solid var(--border-default);
+        background: var(--bg-subtle);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .q-banner.ok { background: var(--ok-bg); border-color: var(--ok-border); }
+      .q-banner.paused { background: var(--warn-bg); border-color: var(--warn-border); }
+      .q-banner-copy { min-width: 0; flex: 1; }
+      .q-banner-copy strong { display: block; font-size: 0.84375rem; color: var(--text-primary); }
+      .q-banner.ok .q-banner-copy strong { color: var(--ok); }
+      .q-banner-copy span { font-size: max(12px, 0.78125rem); color: var(--text-secondary); }
+
+      /* Corpo rolavel da lista */
+      .q-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 8px 10px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .q-group-label {
+        padding: 8px 8px 4px;
+        font-size: max(12px, 0.75rem);
+        font-weight: 700;
+        color: var(--text-muted);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      /* ======================================================================
+         7. LINHA ESTILO SPOTIFY QUEUE + ACORDEAO NATIVO (<details>)
+            Segue modern-web-guidance: accordion (chevron antes do titulo!)
+         ====================================================================== */
+      .q-item {
+        border-radius: var(--r-md);
+        border: 1px solid transparent;
+        background: transparent;
+        transition: background-color var(--m-out) var(--ease), border-color var(--m-out) var(--ease), box-shadow var(--m-out) var(--ease);
+        position: relative;
+      }
+      .q-item:hover {
+        background: var(--bg-subtle);
+      }
+      .q-item.is-selected {
+        background: var(--err-bg);
+        border-color: var(--err-border);
+      }
+      .q-item.is-skipped {
+        opacity: 0.68;
+      }
+      .q-item.is-dragging {
+        background: var(--bg-surface);
+        border-color: var(--text-primary);
+        box-shadow: var(--shadow-card);
+        opacity: 0.94;
+        z-index: 4;
+      }
+      .q-item.drop-before::before {
+        content: "";
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        top: -2px;
+        height: 3px;
+        border-radius: 2px;
+        background: var(--accent);
+        box-shadow: 0 0 0 1px var(--lapin-ink);
+      }
+      .q-item.drop-after::after {
+        content: "";
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        bottom: -2px;
+        height: 3px;
+        border-radius: 2px;
+        background: var(--accent);
+        box-shadow: 0 0 0 1px var(--lapin-ink);
+      }
+
+      .q-row-shell {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        padding: 6px 6px 6px 6px;
+      }
+
+      /* Bolinha vazia -> fica vermelha ao marcar (estilo radio circle Spotify) */
+      .q-select-slot {
+        width: 32px;
+        min-height: 38px;
+        display: inline-grid;
+        place-items: center;
+        flex: none;
+      }
+      .q-select-btn {
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        display: inline-grid;
+        place-items: center;
+        border-radius: 50%;
+      }
+      .q-circle {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        border: 2px solid var(--border-control);
+        background: var(--bg-surface);
+        display: inline-grid;
+        place-items: center;
+        transition: background-color var(--m-out) var(--ease), border-color var(--m-out) var(--ease), scale var(--m-press) var(--ease);
+      }
+      .q-select-btn:hover .q-circle {
+        border-color: var(--err);
+      }
+      .q-select-btn[aria-pressed="true"] .q-circle {
+        background: var(--err);
+        border-color: var(--err);
+        color: var(--text-on-ink);
+      }
+      .q-circle svg {
+        width: 11px;
+        height: 11px;
+        opacity: 0;
+        transition: opacity var(--m-out) var(--ease);
+      }
+      .q-select-btn[aria-pressed="true"] .q-circle svg {
+        opacity: 1;
+      }
+      .q-select-placeholder {
+        width: 18px;
+        height: 18px;
+        display: inline-grid;
+        place-items: center;
+        font-family: var(--mono);
+        font-size: max(12px, 0.75rem);
+        font-weight: 700;
+        color: var(--text-muted);
+      }
+
+      /* Acordeao nativo (<details>) */
+      .q-details {
+        flex: 1;
+        min-width: 0;
+      }
+      .q-summary {
+        list-style: none;
+        display: flex;
+        align-items: flex-start;
+        gap: 7px;
+        cursor: pointer;
+        padding: 3px 4px;
+        border-radius: var(--r-sm);
+        user-select: none;
+      }
+      .q-summary::-webkit-details-marker { display: none; }
+      .q-chevron {
+        width: 16px;
+        height: 16px;
+        margin-top: 3px;
+        flex: none;
+        color: var(--text-muted);
+        rotate: -90deg;
+        transition: rotate var(--m-in) var(--ease), color var(--m-out) var(--ease);
+      }
+      .q-details[open] > .q-summary .q-chevron {
+        rotate: 0deg;
+        color: var(--text-primary);
+      }
+      .q-main-copy {
+        flex: 1;
+        min-width: 0;
+      }
+      .q-title-line {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .q-name {
+        font-size: 0.875rem;
+        font-weight: 700;
+        color: var(--text-primary);
+        line-height: 1.3;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 100%;
+      }
+      .q-sub-line {
+        font-size: max(12px, 0.78125rem);
+        color: var(--text-muted);
+        line-height: 1.35;
+        margin-top: 2px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .q-sub-line .sep { opacity: 0.5; }
+      .q-sub-line .finish-strong { color: var(--text-secondary); font-weight: 600; }
+
+      /* Tags retangulares tecnicas (4px, nunca pilula redondinha) */
+      .q-tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        border-radius: 4px;
+        font-size: max(12px, 0.75rem);
+        font-weight: 700;
+        line-height: 1.35;
+        border: 1px solid var(--border-default);
+        background: var(--bg-subtle);
+        color: var(--text-secondary);
+        white-space: nowrap;
+      }
+      .q-tag.urgent {
+        background: var(--warn-bg);
+        border-color: var(--warn-border);
+        color: var(--warn);
+      }
+      .q-tag.skipped {
+        background: var(--bg-well);
+        border-color: var(--border-strong);
+        color: var(--text-muted);
+      }
+      .q-tag.copy {
+        font-family: var(--mono);
+        background: var(--bg-surface);
+      }
+      .q-tag.mine {
+        border-color: var(--ink-border-soft);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+      }
+
+      /* Conteudo expandido do <details> (animacao progressiva ::details-content) */
+      .q-details::details-content {
+        interpolate-size: allow-keywords;
+        overflow: clip;
+        contain: layout;
+      }
+      .q-details:not([open])::details-content {
+        block-size: 0;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .q-details::details-content {
+          transition: block-size var(--m-in) var(--ease), content-visibility var(--m-in) allow-discrete;
+        }
+      }
+      .q-expanded {
+        margin: 6px 4px 6px 23px;
+        padding: 10px 12px;
+        border-radius: var(--r-md);
+        border: 1px solid var(--border-subtle);
+        background: var(--bg-surface);
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+      .q-times-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .q-time-box {
+        padding: 6px 8px;
+        border-radius: var(--r-sm);
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-subtle);
+      }
+      .q-time-box span {
+        display: block;
+        font-size: max(12px, 0.75rem);
+        color: var(--text-muted);
+      }
+      .q-time-box b {
+        display: block;
+        font-size: 0.8125rem;
+        font-weight: 700;
+        color: var(--text-primary);
+        margin-top: 1px;
+      }
+      .q-meta-strip {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+        font-size: max(12px, 0.78125rem);
+        color: var(--text-secondary);
+      }
+      .q-meta-strip b { color: var(--text-primary); }
+      .q-note-box {
+        padding: 7px 10px;
+        border-radius: var(--r-sm);
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-default);
+        font-size: max(12px, 0.8125rem);
+        color: var(--text-secondary);
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .q-note-edit {
+        display: flex;
+        gap: 6px;
+        width: 100%;
+      }
+      .q-note-edit input {
+        flex: 1;
+        min-width: 0;
+        padding: 5px 8px;
+        border: 1px solid var(--border-control);
+        border-radius: var(--r-sm);
+        background: var(--bg-surface);
+        font-size: max(12px, 0.8125rem);
+      }
+      .q-item-acts {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        padding-top: 2px;
+      }
+      .q-mini-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 4px 8px;
+        min-block-size: 30px;
+        border-radius: var(--r-sm);
+        border: 1px solid var(--border-default);
+        background: var(--bg-surface);
+        color: var(--text-secondary);
+        font-size: max(12px, 0.75rem);
+        font-weight: 600;
+      }
+      .q-mini-btn:hover {
+        background: var(--bg-subtle);
+        border-color: var(--border-control);
+        color: var(--text-primary);
+      }
+      .q-mini-btn.active {
+        background: var(--warn-bg);
+        border-color: var(--warn-border);
+        color: var(--warn);
+      }
+
+      /* Handle de arrastar estilo Spotify (tres barrinhas horizontais na direita) */
+      .q-drag-handle {
+        width: 34px;
+        height: 38px;
+        padding: 0;
+        border: 0;
+        border-radius: var(--r-sm);
+        background: transparent;
+        color: var(--text-muted);
+        display: inline-grid;
+        place-items: center;
+        flex: none;
+        cursor: grab;
+        touch-action: none;
+        transition: background-color var(--m-out) var(--ease), color var(--m-out) var(--ease);
+      }
+      .q-drag-handle:hover {
+        background: var(--bg-well);
+        color: var(--text-primary);
+      }
+      .q-drag-handle:active { cursor: grabbing; }
+
+      /* Empty state compacto */
+      .q-empty {
+        padding: 20px 16px;
+        text-align: center;
+        color: var(--text-muted);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+      }
+      .q-empty strong { color: var(--text-primary); font-size: 0.9375rem; }
+      .q-empty-strip {
+        padding: 13px 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 0.875rem;
+        color: var(--text-secondary);
+      }
+
+      /* Proposta E: Mini-fila embutida na base de cada PrinterCard */
+      .embedded-q {
+        border-top: 1px solid var(--border-default);
+        background: var(--bg-subtle);
+      }
+      .embedded-q-bar {
+        padding: 10px var(--s-5);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .embedded-q-summary {
+        flex: 1 1 180px;
+        min-width: 0;
+        font-size: max(12px, 0.8125rem);
+      }
+      .embedded-q-summary strong,
+      .embedded-q-summary span {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .embedded-q-summary strong { color: var(--text-primary); }
+      .embedded-q-summary span { color: var(--text-muted); }
+      .embedded-q-panel {
+        border-top: 1px solid var(--border-subtle);
+        background: var(--bg-surface);
+      }
+
+      /* Modal de confirmacao de lixeira (<dialog> nativo) */
+      dialog.confirm-modal {
+        border: 1px solid var(--border-default);
+        border-radius: var(--r-lg);
+        padding: 20px;
+        width: min(420px, calc(100vw - 24px));
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        box-shadow: var(--shadow-dialog);
+        overscroll-behavior: contain;
+      }
+      dialog.confirm-modal::backdrop {
+        background: var(--backdrop-scrim);
+        backdrop-filter: blur(4px);
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
+      .confirm-modal h2 {
+        font-size: 1.0625rem;
+        font-weight: 700;
+        margin-bottom: 6px;
+      }
+      .confirm-modal p {
+        margin: 0 0 14px;
+        font-size: 0.875rem;
+        color: var(--text-secondary);
+      }
+      .confirm-list {
+        margin: 0 0 16px;
+        padding: 8px 12px;
+        list-style: none;
+        border-radius: var(--r-sm);
+        background: var(--bg-subtle);
+        border: 1px solid var(--border-subtle);
+        font-size: max(12px, 0.8125rem);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .confirm-acts {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      /* Toast de feedback */
+      .toast {
+        position: fixed;
+        bottom: 72px;
+        left: 50%;
+        translate: -50% 16px;
+        z-index: 60;
+        background: var(--lapin-ink);
+        color: var(--text-on-ink);
+        padding: 10px 16px;
+        border-radius: var(--r-md);
+        box-shadow: var(--shadow-dialog);
+        font-size: 0.875rem;
+        font-weight: 600;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity var(--m-in) var(--ease), translate var(--m-in) var(--ease);
+      }
+      .toast.show { opacity: 1; translate: -50% 0; }
+
+      /* MobileNav real (5 itens intactos!) */
+      .bnav {
+        display: none;
+        position: fixed;
+        bottom: 0;
+        inset-inline: 0;
+        z-index: 19;
+        background: var(--bg-surface);
+        border-top: 1px solid var(--border-default);
+        padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+      }
+      .bnav a {
+        text-decoration: none;
+        color: var(--text-muted);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        min-block-size: 48px;
+        font-size: max(12px, 0.75rem);
+        font-weight: 600;
+        border-radius: var(--r-sm);
+      }
+      .bnav a[aria-current="page"] { color: var(--text-primary); }
+
+      /* Responsivo */
+      @media (max-width: 1080px) {
+        .sim-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        body[data-proposal="D"] .app-layout {
+          display: block;
+        }
+        body[data-proposal="D"] .split-aside {
+          display: none;
+        }
+        body[data-proposal="D"] .edge-tab {
+          display: inline-flex;
+        }
+      }
+      @media (max-width: 860px) {
+        .printer-grid { grid-template-columns: minmax(0, 1fr); }
+        .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      }
+      @media (max-width: 720px) {
+        .tnav, .hub-status-txt, .avatar-name { display: none; }
+        .bnav { display: grid; }
+        .sim-tabs { grid-template-columns: minmax(0, 1fr); }
+        .app-main { padding: 16px 14px 86px; }
+        .kpi-strip {
+          display: flex;
+          overflow-x: auto;
+          scrollbar-width: none;
+          gap: 8px;
+          padding-bottom: 2px;
+        }
+        .kpi-strip .kpi-btn { flex: 0 0 auto; }
+        .q-times-grid { grid-template-columns: minmax(0, 1fr); }
+        .q-drawer-sheet { width: min(440px, 100vw); }
+        body[data-proposal="A"] .edge-tab,
+        body[data-proposal="B"] .edge-tab,
+        body[data-proposal="D"] .edge-tab {
+          display: none;
+        }
+      }
+      @media (pointer: coarse) {
+        .q-drag-handle, .q-select-btn {
+          min-inline-size: 44px;
+          min-block-size: 44px;
+        }
+      }
+    </style>
+  </head>
+  <body data-proposal="B" data-split-collapsed="false">
+    <!-- ======================================================================
+         BARRA DO SIMULADOR DE PROPOSTAS (para comparar os 5 desenhos ao vivo)
+         ====================================================================== -->
+    <section class="sim-bar" aria-label="Simulador de propostas da Fila de Impressão">
+      <div class="sim-inner">
+        <div class="sim-top">
+          <div class="sim-title">
+            <span class="sim-mark" aria-hidden="true"></span>
+            <span>Comparador Interativo da Fila de Impressão (LAPIN v3.1)</span>
+          </div>
+          <div class="sim-controls">
+            <div class="sim-group" role="group" aria-label="Papel do usuário">
+              <button type="button" class="sim-seg" id="role-admin" aria-pressed="true">Admin (arrasta e apaga tudo)</button>
+              <button type="button" class="sim-seg" id="role-member" aria-pressed="false">Membro: Ana (só apaga os dela)</button>
+            </div>
+            <div class="sim-group" role="group" aria-label="Estado da fila">
+              <button type="button" class="sim-seg" id="state-filled" aria-pressed="true">5 itens na fila</button>
+              <button type="button" class="sim-seg" id="state-empty" aria-pressed="false">Fila vazia</button>
+            </div>
+            <button type="button" class="sim-reset" id="btn-reset">Restaurar demo</button>
+          </div>
+        </div>
+
+        <div class="sim-tabs" role="group" aria-label="Escolher proposta de layout">
+          <button type="button" class="sim-tab" data-set-proposal="A" aria-pressed="false">
+            <strong>A · Seu jeito puro</strong>
+            <span>Gaveta direita c/ blur + lista única estilo Spotify</span>
+          </button>
+          <button type="button" class="sim-tab" data-set-proposal="B" aria-pressed="true">
+            <strong>B · Seu jeito melhorado</strong>
+            <span>Gaveta direita c/ blur + abas por modelo + bloco Iniciar</span>
+          </button>
+          <button type="button" class="sim-tab" data-set-proposal="C" aria-pressed="false">
+            <strong>C · Meu jeito (Dashboard)</strong>
+            <span>Seção fixa logo abaixo das impressoras, sem cobrir nada</span>
+          </button>
+          <button type="button" class="sim-tab" data-set-proposal="D" aria-pressed="false">
+            <strong>D · Split-View (Spotify Desktop)</strong>
+            <span>Painel lateral fixo ao lado no desktop + gaveta no celular</span>
+          </button>
+          <button type="button" class="sim-tab" data-set-proposal="E" aria-pressed="false">
+            <strong>E · Dentro dos Cards</strong>
+            <span>Mini-fila expansível direto na base de cada impressora</span>
+          </button>
+        </div>
+
+        <div class="sim-note" id="sim-note"></div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         TOPBAR REAL LAPIN
+         ====================================================================== -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#top" onclick="return false;">
+          <img class="brand-logo" src="./lapin-logo.png" alt="LAPIN" width="34" height="34" />
+          <div>
+            <div class="brand-name">LAPIN Print Hub</div>
+            <div class="brand-sub">TEC Unifor</div>
+          </div>
+        </a>
+
+        <nav class="tnav" aria-label="Navegação principal">
+          <a href="#top" aria-current="page" onclick="return false;">Impressoras</a>
+          <a href="#upload" onclick="return false;">Enviar arquivo</a>
+          <a href="#history" onclick="return false;">Histórico</a>
+          <a href="#admin" id="nav-admin" onclick="return false;">Admin</a>
+          <a href="#profile" onclick="return false;">Perfil</a>
+        </nav>
+
+        <div class="tmeta">
+          <div class="hub-status">
+            <span class="dot-ok" aria-hidden="true"></span>
+            <span class="hub-status-txt">Hub online</span>
+          </div>
+          <div class="avatar-btn">
+            <span class="avatar-circle" id="avatar-initials">AD</span>
+            <span class="avatar-name" id="avatar-name">Admin LAPIN</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ======================================================================
+         GATILHO DE BORDA DIREITA (Propostas A, B e D no mobile)
+         ====================================================================== -->
+    <button
+      type="button"
+      class="edge-tab"
+      id="edge-open-drawer"
+      aria-controls="queue-drawer"
+      aria-expanded="false"
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M15 18l-6-6 6-6" />
+      </svg>
+      <span class="edge-tab-label">Fila</span>
+      <span class="count-tag" id="edge-count">5</span>
+    </button>
+
+    <!-- ======================================================================
+         CONTEUDO PRINCIPAL (Dashboard Real + Variacoes C, D, E)
+         ====================================================================== -->
+    <main class="app-main" id="top">
+      <div class="app-layout">
+        <div class="app-primary">
+          <div class="page-head">
+            <h1>Impressoras</h1>
+            <div class="page-head-acts">
+              <button type="button" class="btn" id="header-queue-btn">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </svg>
+                <span id="header-queue-label">Abrir fila</span>
+                <span class="count-tag" id="header-queue-count">5</span>
+              </button>
+              <button type="button" class="btn pri" id="btn-fake-upload">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <span>Enviar .gcode</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="kpi-strip" role="group" aria-label="Resumo da frota">
+            <button type="button" class="kpi-btn" aria-pressed="true">
+              <span class="kpi-meta"><span class="kpi-dot"></span><span class="kpi-lbl">Todas</span></span>
+              <span class="kpi-val">2</span>
+            </button>
+            <button type="button" class="kpi-btn" aria-pressed="false">
+              <span class="kpi-meta"><span class="kpi-dot run"></span><span class="kpi-lbl">Imprimindo</span></span>
+              <span class="kpi-val" id="kpi-printing">1</span>
+            </button>
+            <button type="button" class="kpi-btn" aria-pressed="false">
+              <span class="kpi-meta"><span class="kpi-dot warn"></span><span class="kpi-lbl">Ação necessária</span></span>
+              <span class="kpi-val" id="kpi-warn">0</span>
+            </button>
+            <button type="button" class="kpi-btn" aria-pressed="false">
+              <span class="kpi-meta"><span class="kpi-dot ok"></span><span class="kpi-lbl">Prontas</span></span>
+              <span class="kpi-val" id="kpi-ready">1</span>
+            </button>
+          </div>
+
+          <!-- Cards das 2 impressoras reais do LAPIN -->
+          <div class="printer-grid" id="printer-grid"></div>
+
+          <!-- PROPOSTA C: Secao da fila integrada abaixo das impressoras -->
+          <section class="q-section-wrap" id="proposal-c-mount" hidden aria-label="Fila de impressão"></section>
+        </div>
+
+        <!-- PROPOSTA D: Painel lateral persistente (Split-View no desktop) -->
+        <aside class="split-aside q-surface-card" id="proposal-d-mount" hidden aria-label="Painel lateral da fila"></aside>
+      </div>
+    </main>
+
+    <!-- ======================================================================
+         PROPOSTAS A, B (e D no mobile): GAVETA LATERAL DIREITA (<dialog>)
+         ====================================================================== -->
+    <dialog class="q-drawer" id="queue-drawer" aria-labelledby="drawer-heading">
+      <div class="q-drawer-sheet" id="drawer-sheet"></div>
+    </dialog>
+
+    <!-- ======================================================================
+         MODAL DE CONFIRMACAO DE REMOCAO DA LIXEIRA (<dialog> nativo)
+         ====================================================================== -->
+    <dialog class="confirm-modal" id="confirm-delete-modal" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Remover da fila</h2>
+      <p id="confirm-copy"></p>
+      <ul class="confirm-list" id="confirm-list"></ul>
+      <div class="confirm-acts">
+        <button type="button" class="btn" id="confirm-cancel">Cancelar</button>
+        <button type="button" class="btn danger" id="confirm-ok">Remover da fila</button>
+      </div>
+    </dialog>
+
+    <!-- Toast -->
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <!-- MobileNav real (5 itens intactos!) -->
+    <nav class="bnav" aria-label="Navegação móvel">
+      <a href="#top" aria-current="page" onclick="return false;"><span>Painel</span></a>
+      <a href="#upload" onclick="return false;"><span>Enviar</span></a>
+      <a href="#history" onclick="return false;"><span>Histórico</span></a>
+      <a href="#admin" id="bnav-admin" onclick="return false;"><span>Admin</span></a>
+      <a href="#profile" onclick="return false;"><span>Perfil</span></a>
+    </nav>
+
+    <script>
+      /* ======================================================================
+         ESTADO SIMULADO (compartilhado entre todas as 5 propostas!)
+         ====================================================================== */
+      const PROPOSAL_META = {
+        A: {
+          headline: "Proposta A (Seu jeito puro): ",
+          desc: "Gaveta lateral direita sobre o Dashboard com fundo desfocado + lista única enxuta estilo Spotify (bolinha vazia -> vermelha -> lixeira no topo, setinha antes do nome, três barrinhas para arrastar).",
+          headerLabel: "Abrir fila"
+        },
+        B: {
+          headline: "Proposta B (Seu jeito melhorado): ",
+          desc: "Mantém a gaveta direita com blur e a lista estilo Spotify, mas adiciona abas por modelo compatível (impede misturar K1 Max e Ender-3 V2 no arraste), destaque de 'Pronto para iniciar' no topo, pausa por impressora e linha com duração + horário de término.",
+          headerLabel: "Abrir fila"
+        },
+        C: {
+          headline: "Proposta C (Meu jeito · Integrado no Dashboard): ",
+          desc: "Sem overlay nem clique para abrir: a seção da fila aparece logo abaixo das impressoras na tela principal (colapsa para 1 linha compacta quando vazia), deixando impressoras e fila visíveis juntas.",
+          headerLabel: "Ir para a fila"
+        },
+        D: {
+          headline: "Proposta D (4º Jeito · Split-View estilo Spotify Desktop): ",
+          desc: "No desktop, a fila fica fixa e recolhível na coluna direita ao lado das impressoras (sem backdrop escuro tapando nada); em telas menores (< 1080px) vira a gaveta deslizante da Proposta B.",
+          headerLabel: "Ocultar fila"
+        },
+        E: {
+          headline: "Proposta E (5º Jeito · Embutida nos Cards): ",
+          desc: "Cada impressora carrega sua própria mini-fila expansível na base do card (zero painel extra), ótima quando há poucas máquinas mas menos prática para visão geral quando a frota crescer.",
+          headerLabel: "Expandir filas"
+        }
+      };
+
+      function createInitialPrinters() {
+        return [
+          {
+            id: "k1-max-01",
+            bay: "01",
+            name: "Creality K1 Max",
+            modelKey: "k1-max",
+            modelLabel: "Creality K1 Max",
+            state: "printing",
+            bedState: "printing",
+            progressPct: 68,
+            remainingMin: 42,
+            activeFile: "Carcaca_sensor_v4.gcode",
+            activeUser: "Lucas Mendes",
+            nozzle: 215,
+            nozzleTarget: 215,
+            bed: 60,
+            bedTarget: 60,
+            hasCamera: true,
+            queuePaused: false
+          },
+          {
+            id: "ender-3-v2-02",
+            bay: "02",
+            name: "Creality Ender-3 V2",
+            modelKey: "ender-3-v2",
+            modelLabel: "Creality Ender-3 V2",
+            state: "idle",
+            bedState: "clear_confirmed",
+            progressPct: 0,
+            remainingMin: 0,
+            activeFile: null,
+            activeUser: null,
+            nozzle: 28,
+            nozzleTarget: 0,
+            bed: 26,
+            bedTarget: 0,
+            hasCamera: false,
+            queuePaused: false
+          }
+        ];
+      }
+
+      function createInitialQueue() {
+        return [
+          {
+            id: "q-1",
+            name: "Suporte_braco_robotico_v3",
+            filename: "Suporte_braco_robotico_v3.gcode",
+            modelKey: "k1-max",
+            modelLabel: "K1 Max",
+            targetScope: "model",
+            targetPrinterName: null,
+            durationMin: 88,
+            material: "PLA",
+            grams: 64,
+            authorId: "ana",
+            authorName: "Ana Paula",
+            note: "TCC Robótica: se puder usar PLA preto.",
+            urgent: false,
+            skipped: false,
+            skipReason: "",
+            copyIndex: 1,
+            copyTotal: 2,
+            expiresDays: 13
+          },
+          {
+            id: "q-2",
+            name: "Suporte_braco_robotico_v3",
+            filename: "Suporte_braco_robotico_v3.gcode",
+            modelKey: "k1-max",
+            modelLabel: "K1 Max",
+            targetScope: "model",
+            targetPrinterName: null,
+            durationMin: 88,
+            material: "PLA",
+            grams: 64,
+            authorId: "ana",
+            authorName: "Ana Paula",
+            note: "Segunda peça do par (mesmo arquivo).",
+            urgent: false,
+            skipped: false,
+            skipReason: "",
+            copyIndex: 2,
+            copyTotal: 2,
+            expiresDays: 13
+          },
+          {
+            id: "q-3",
+            name: "Tampa_caixa_eletronica",
+            filename: "Tampa_caixa_eletronica.gcode",
+            modelKey: "k1-max",
+            modelLabel: "K1 Max",
+            targetScope: "printer",
+            targetPrinterName: "Creality K1 Max",
+            durationMin: 30,
+            material: "PETG",
+            grams: 22,
+            authorId: "carlos",
+            authorName: "Carlos Eduardo",
+            note: "Peça de reposição da bancada 02.",
+            urgent: true,
+            skipped: false,
+            skipReason: "",
+            copyIndex: 1,
+            copyTotal: 1,
+            expiresDays: 11
+          },
+          {
+            id: "q-4",
+            name: "Engrenagem_planetaria_m2",
+            filename: "Engrenagem_planetaria_m2.gcode",
+            modelKey: "ender-3-v2",
+            modelLabel: "Ender-3 V2",
+            targetScope: "model",
+            targetPrinterName: null,
+            durationMin: 55,
+            material: "PLA",
+            grams: 31,
+            authorId: "ana",
+            authorName: "Ana Paula",
+            note: "Qualquer cor serve, é só teste de encaixe.",
+            urgent: false,
+            skipped: false,
+            skipReason: "",
+            copyIndex: 1,
+            copyTotal: 1,
+            expiresDays: 12
+          },
+          {
+            id: "q-5",
+            name: "Base_camera_usb_bench",
+            filename: "Base_camera_usb_bench.gcode",
+            modelKey: "ender-3-v2",
+            modelLabel: "Ender-3 V2",
+            targetScope: "model",
+            targetPrinterName: null,
+            durationMin: 40,
+            material: "PETG",
+            grams: 28,
+            authorId: "joao",
+            authorName: "João Victor",
+            note: "",
+            urgent: false,
+            skipped: true,
+            skipReason: "Aguardando rolo de PETG",
+            copyIndex: 1,
+            copyTotal: 1,
+            expiresDays: 2
+          }
+        ];
+      }
+
+      const state = {
+        proposal: "B",
+        role: "admin", // "admin" | "member"
+        currentUserId: "ana",
+        printers: createInitialPrinters(),
+        queue: createInitialQueue(),
+        selectedIds: new Set(),
+        openDetailsIds: new Set(),
+        editingNoteId: null,
+        activeModelTab: "k1-max", // usado em B, C, D
+        onlyMine: false,
+        splitCollapsed: false,
+        embeddedOpen: { "k1-max-01": true, "ender-3-v2-02": true },
+        drag: null
+      };
+
+      const drawerEl = document.getElementById("queue-drawer");
+      const drawerSheetEl = document.getElementById("drawer-sheet");
+      const confirmModalEl = document.getElementById("confirm-delete-modal");
+      const toastEl = document.getElementById("toast");
+      let toastTimer = null;
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+      }
+
+      function formatDuration(min) {
+        if (min === null || min === undefined) return "Indisponível";
+        const m = Math.max(0, Math.round(min));
+        const h = Math.floor(m / 60);
+        const rem = m % 60;
+        if (h === 0) return `${rem}min`;
+        if (rem === 0) return `${h}h`;
+        return `${h}h ${String(rem).padStart(2, "0")}min`;
+      }
+
+      function formatHumanClock(offsetMin) {
+        if (offsetMin === null || offsetMin === undefined) return "sem previsão";
+        const now = new Date();
+        const target = new Date(now.getTime() + offsetMin * 60000);
+        const hh = String(target.getHours()).padStart(2, "0");
+        const mm = String(target.getMinutes()).padStart(2, "0");
+        const sameDay =
+          target.getDate() === now.getDate() &&
+          target.getMonth() === now.getMonth() &&
+          target.getFullYear() === now.getFullYear();
+        return sameDay ? `hoje ~${hh}:${mm}` : `amanhã ~${hh}:${mm}`;
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      /* ======================================================================
+         CALCULO DE TIMELINE (3 tempos por item + tempo total da fila)
+         ====================================================================== */
+      function computeTimeline() {
+        const modelClock = {};
+        const modelHasActive = {};
+        const modelPaused = {};
+
+        for (const p of state.printers) {
+          if (p.queuePaused) {
+            modelPaused[p.modelKey] = true;
+            continue;
+          }
+          modelHasActive[p.modelKey] = true;
+          const rem = p.state === "printing" ? p.remainingMin : 0;
+          if (modelClock[p.modelKey] === undefined || rem < modelClock[p.modelKey]) {
+            modelClock[p.modelKey] = rem;
+          }
+        }
+
+        const ordered = [
+          ...state.queue.filter((i) => !i.skipped),
+          ...state.queue.filter((i) => i.skipped)
+        ];
+
+        const enriched = new Map();
+        const posByModel = {};
+
+        for (const item of ordered) {
+          if (item.skipped) {
+            enriched.set(item.id, {
+              pos: null,
+              startInMin: null,
+              finishInMin: null,
+              paused: Boolean(modelPaused[item.modelKey]),
+              noPrinter: !modelHasActive[item.modelKey]
+            });
+            continue;
+          }
+          posByModel[item.modelKey] = (posByModel[item.modelKey] || 0) + 1;
+          if (!modelHasActive[item.modelKey]) {
+            enriched.set(item.id, {
+              pos: posByModel[item.modelKey],
+              startInMin: null,
+              finishInMin: null,
+              paused: Boolean(modelPaused[item.modelKey]),
+              noPrinter: true
+            });
+            continue;
+          }
+          const startInMin = modelClock[item.modelKey] ?? 0;
+          const finishInMin = startInMin + item.durationMin;
+          modelClock[item.modelKey] = finishInMin;
+          enriched.set(item.id, {
+            pos: posByModel[item.modelKey],
+            startInMin,
+            finishInMin,
+            paused: false,
+            noPrinter: false
+          });
+        }
+
+        return { ordered, enriched, totalByModel: modelClock, modelHasActive, modelPaused };
+      }
+
+      function getNextEligibleForPrinter(printer) {
+        if (printer.queuePaused) return null;
+        return state.queue.find((i) => !i.skipped && i.modelKey === printer.modelKey) || null;
+      }
+
+      function canSelectItem(item) {
+        return state.role === "admin" || item.authorId === state.currentUserId;
+      }
+
+      function canEditNote(item) {
+        return state.role === "admin" || item.authorId === state.currentUserId;
+      }
+
+      function pruneSelection() {
+        const ids = new Set(state.queue.map((i) => i.id));
+        for (const id of [...state.selectedIds]) {
+          const item = state.queue.find((q) => q.id === id);
+          if (!ids.has(id) || !item || !canSelectItem(item)) {
+            state.selectedIds.delete(id);
+          }
+        }
+      }
+
+      /* ======================================================================
+         SVG ICONS (mesmo stroke 1.8 em toda a interface)
+         ====================================================================== */
+      const ICONS = {
+        chevron: `<svg class="q-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
+        grip: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>`,
+        trash: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
+        close: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+        check: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`,
+        play: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+        pause: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`
+      };
+
+      /* ======================================================================
+         RENDERIZACAO DE UMA LINHA ESTILO SPOTIFY QUEUE
+         ====================================================================== */
+      function renderQueueItemHtml(item, meta, options) {
+        const isAdmin = state.role === "admin";
+        const selectable = canSelectItem(item);
+        const selected = state.selectedIds.has(item.id);
+        const isOpen = state.openDetailsIds.has(item.id);
+        const isMine = item.authorId === state.currentUserId;
+        const compactMode = options.mode === "A";
+
+        const timeSummary = item.skipped
+          ? `Pulado${item.skipReason ? ` (${escapeHtml(item.skipReason)})` : ""}`
+          : meta.paused
+            ? `${formatDuration(item.durationMin)} · fila pausada`
+            : meta.noPrinter
+              ? `${formatDuration(item.durationMin)} · sem impressora ativa`
+              : `${formatDuration(item.durationMin)} · termina ${formatHumanClock(meta.finishInMin)}`;
+
+        const secondaryLeft = compactMode
+          ? `${escapeHtml(item.modelLabel)} · ${timeSummary}`
+          : `${item.targetScope === "printer" ? `Fixa: ${escapeHtml(item.targetPrinterName)}` : escapeHtml(item.modelLabel)} · ${timeSummary}`;
+
+        const noteBlock =
+          state.editingNoteId === item.id
+            ? `<div class="q-note-edit">
+                 <input type="text" maxlength="140" value="${escapeHtml(item.note)}" data-note-input="${item.id}" placeholder="Adicionar nota curta (ex.: PLA preto)..." />
+                 <button type="button" class="q-mini-btn" data-save-note="${item.id}">Salvar</button>
+                 <button type="button" class="q-mini-btn" data-cancel-note>Cancelar</button>
+               </div>`
+            : `<div class="q-note-box">
+                 <span>${item.note ? escapeHtml(item.note) : "<em>Sem nota do autor</em>"}</span>
+                 ${canEditNote(item) ? `<button type="button" class="q-mini-btn" data-edit-note="${item.id}">Editar nota</button>` : ""}
+               </div>`;
+
+        return `
+          <div class="q-item ${selected ? "is-selected" : ""} ${item.skipped ? "is-skipped" : ""}" data-qid="${item.id}" data-model="${item.modelKey}">
+            <div class="q-row-shell">
+              <div class="q-select-slot">
+                ${
+                  selectable
+                    ? `<button type="button" class="q-select-btn" data-toggle-select="${item.id}" aria-pressed="${selected}" aria-label="Selecionar ${escapeHtml(item.name)} para remover">
+                         <span class="q-circle">${ICONS.check}</span>
+                       </button>`
+                    : `<span class="q-select-placeholder">${meta.pos ? `#${meta.pos}` : "-"}</span>`
+                }
+              </div>
+
+              <details class="q-details" data-details-id="${item.id}" ${isOpen ? "open" : ""}>
+                <summary class="q-summary">
+                  ${ICONS.chevron}
+                  <div class="q-main-copy">
+                    <div class="q-title-line">
+                      <span class="q-name">${escapeHtml(item.name)}</span>
+                      ${item.copyTotal > 1 ? `<span class="q-tag copy">${item.copyIndex}/${item.copyTotal}</span>` : ""}
+                      ${item.urgent ? `<span class="q-tag urgent">Urgente</span>` : ""}
+                      ${item.skipped ? `<span class="q-tag skipped">Pulado</span>` : ""}
+                      ${!isAdmin && isMine ? `<span class="q-tag mine">Seu</span>` : ""}
+                    </div>
+                    <div class="q-sub-line">
+                      <span>${secondaryLeft}</span>
+                    </div>
+                  </div>
+                </summary>
+
+                <div class="q-expanded">
+                  <div class="q-times-grid">
+                    <div class="q-time-box">
+                      <span>Duração da peça</span>
+                      <b>${formatDuration(item.durationMin)}</b>
+                    </div>
+                    <div class="q-time-box">
+                      <span>Começa em</span>
+                      <b>${meta.startInMin !== null ? (meta.startInMin === 0 ? "Agora" : `~${formatDuration(meta.startInMin)}`) : "Sem previsão"}</b>
+                    </div>
+                    <div class="q-time-box">
+                      <span>Termina em</span>
+                      <b>${meta.finishInMin !== null ? `~${formatDuration(meta.finishInMin)} (${formatHumanClock(meta.finishInMin)})` : "Sem previsão"}</b>
+                    </div>
+                  </div>
+
+                  <div class="q-meta-strip">
+                    <span>Material: <b>${escapeHtml(item.material)} · ${item.grams}g</b></span>
+                    <span>Autor: <b>${escapeHtml(item.authorName)}</b></span>
+                    ${item.expiresDays <= 2 ? `<span><b>Expira em ${item.expiresDays}d</b></span>` : ""}
+                  </div>
+
+                  ${noteBlock}
+
+                  ${
+                    isAdmin
+                      ? `<div class="q-item-acts">
+                           <button type="button" class="q-mini-btn" data-promote="${item.id}">Colocar como próximo</button>
+                           <button type="button" class="q-mini-btn ${item.urgent ? "active" : ""}" data-toggle-urgent="${item.id}">${item.urgent ? "Remover urgente" : "Urgente"}</button>
+                           <button type="button" class="q-mini-btn" data-toggle-skip="${item.id}">${item.skipped ? "Retomar na fila" : "Pular"}</button>
+                           ${
+                             item.targetScope === "printer"
+                               ? `<button type="button" class="q-mini-btn" data-release-target="${item.id}">Soltar máquina</button>`
+                               : ""
+                           }
+                           <button type="button" class="q-mini-btn" data-move-up="${item.id}" aria-label="Subir na fila">Subir</button>
+                           <button type="button" class="q-mini-btn" data-move-down="${item.id}" aria-label="Descer na fila">Descer</button>
+                         </div>`
+                      : ""
+                  }
+                </div>
+              </details>
+
+              ${
+                isAdmin
+                  ? `<button type="button" class="q-drag-handle" data-drag-handle="${item.id}" aria-label="Arrastar ${escapeHtml(item.name)} para reordenar" title="Segure e arraste para reordenar">
+                       ${ICONS.grip}
+                     </button>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+      }
+
+      /* ======================================================================
+         RENDERIZACAO DO PAINEL DE FILA (A, B, C, D)
+         ====================================================================== */
+      function renderQueuePanelHtml(options) {
+        const { mode, showClose, titleId } = options;
+        const isAdmin = state.role === "admin";
+        const { ordered, enriched, totalByModel, modelPaused } = computeTimeline();
+        const useModelTabs = mode !== "A";
+
+        // Filtragem
+        let visibleItems = ordered;
+        if (useModelTabs) {
+          visibleItems = visibleItems.filter((i) => i.modelKey === state.activeModelTab);
+        }
+        if (state.onlyMine) {
+          visibleItems = visibleItems.filter((i) => i.authorId === state.currentUserId);
+        }
+
+        const k1Count = state.queue.filter((i) => i.modelKey === "k1-max").length;
+        const enderCount = state.queue.filter((i) => i.modelKey === "ender-3-v2").length;
+        const selectedCount = state.selectedIds.size;
+
+        const activePrinterForTab = state.printers.find((p) => p.modelKey === state.activeModelTab);
+        const readyPrinter = useModelTabs
+          ? state.printers.find(
+              (p) => p.modelKey === state.activeModelTab && p.state === "idle" && p.bedState === "clear_confirmed" && !p.queuePaused
+            )
+          : state.printers.find((p) => p.state === "idle" && p.bedState === "clear_confirmed" && !p.queuePaused);
+        const nextReadyItem = readyPrinter ? getNextEligibleForPrinter(readyPrinter) : null;
+
+        const tabTotalMin = useModelTabs
+          ? totalByModel[state.activeModelTab]
+          : Math.max(totalByModel["k1-max"] || 0, totalByModel["ender-3-v2"] || 0);
+
+        const subtitle =
+          state.queue.length === 0
+            ? "Nenhuma impressão aguardando"
+            : useModelTabs
+              ? modelPaused[state.activeModelTab]
+                ? "Fila pausada nesta impressora"
+                : `Zera em ~${formatDuration(tabTotalMin || 0)} (${formatHumanClock(tabTotalMin || 0)})`
+              : `${state.queue.length} na fila · zera em ~${formatDuration(tabTotalMin || 0)}`;
+
+        // Estado vazio compacto na Proposta C
+        if (mode === "C" && state.queue.length === 0) {
+          return `
+            <div class="q-surface-card">
+              <div class="q-empty-strip">
+                <div><strong>Fila de impressão vazia</strong> · Nenhuma peça aguardando no momento.</div>
+                <button type="button" class="btn sm" data-add-sample>Simular envio para fila</button>
+              </div>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="q-panel">
+            <div class="q-head">
+              <div class="q-head-row">
+                <div class="q-head-title">
+                  <h2 ${titleId ? `id="${titleId}"` : ""}>Fila de impressão</h2>
+                  <span class="count-tag">${state.queue.length}</span>
+                </div>
+                <div class="q-head-tools">
+                  ${
+                    selectedCount > 0
+                      ? ""
+                      : mode === "D"
+                        ? `<button type="button" class="btn ghost sm" data-collapse-split>Ocultar</button>`
+                        : ""
+                  }
+                  ${
+                    showClose
+                      ? `<button type="button" class="btn ghost sm" data-close-drawer aria-label="Fechar fila" autofocus>${ICONS.close}</button>`
+                      : ""
+                  }
+                </div>
+              </div>
+              <div class="q-head-sub">${subtitle}</div>
+
+              ${
+                selectedCount > 0
+                  ? `<div class="q-bulk-bar" role="region" aria-label="Itens selecionados para remoção">
+                       <span class="q-bulk-bar-info">${selectedCount} selecionado${selectedCount > 1 ? "s" : ""}</span>
+                       <div class="q-bulk-bar-acts">
+                         <button type="button" class="btn sm" data-clear-selection>Limpar</button>
+                         <button type="button" class="btn danger sm" data-open-delete-modal>
+                           ${ICONS.trash}
+                           <span>Apagar</span>
+                         </button>
+                       </div>
+                     </div>`
+                  : ""
+              }
+
+              ${
+                useModelTabs
+                  ? `<div class="q-tabs-row">
+                       <div class="q-model-tabs" role="tablist" aria-label="Filtrar fila por modelo">
+                         <button type="button" class="q-tab" role="tab" data-model-tab="k1-max" aria-selected="${state.activeModelTab === "k1-max"}">
+                           <span>K1 Max</span><span class="count-tag">${k1Count}</span>
+                         </button>
+                         <button type="button" class="q-tab" role="tab" data-model-tab="ender-3-v2" aria-selected="${state.activeModelTab === "ender-3-v2"}">
+                           <span>Ender-3 V2</span><span class="count-tag">${enderCount}</span>
+                         </button>
+                       </div>
+                       <div style="display:flex;gap:6px;align-items:center;">
+                         <button type="button" class="q-filter-toggle" data-toggle-mine aria-pressed="${state.onlyMine}">Meus itens</button>
+                         ${
+                           isAdmin && activePrinterForTab
+                             ? `<button type="button" class="q-filter-toggle" data-toggle-pause="${activePrinterForTab.id}" aria-pressed="${activePrinterForTab.queuePaused}">
+                                  ${activePrinterForTab.queuePaused ? ICONS.play : ICONS.pause}
+                                  <span>${activePrinterForTab.queuePaused ? "Retomar" : "Pausar"}</span>
+                                </button>`
+                             : ""
+                         }
+                       </div>
+                     </div>`
+                  : ""
+              }
+            </div>
+
+            ${
+              useModelTabs && activePrinterForTab && activePrinterForTab.queuePaused
+                ? `<div class="q-banner paused">
+                     <div class="q-banner-copy">
+                       <strong>Fila pausada em ${escapeHtml(activePrinterForTab.name)}</strong>
+                       <span>A impressão atual termina normalmente; a próxima só libera quando retomar.</span>
+                     </div>
+                   </div>`
+                : useModelTabs && readyPrinter && nextReadyItem
+                  ? `<div class="q-banner ok">
+                       <div class="q-banner-copy">
+                         <strong>${escapeHtml(readyPrinter.name)} com mesa livre</strong>
+                         <span>Próxima: ${escapeHtml(nextReadyItem.name)} (${formatDuration(nextReadyItem.durationMin)})</span>
+                       </div>
+                       <button type="button" class="btn pri sm" data-start-next="${readyPrinter.id}">Iniciar próximo</button>
+                     </div>`
+                  : ""
+            }
+
+            <div class="q-body" data-queue-list="${useModelTabs ? state.activeModelTab : "all"}">
+              ${
+                visibleItems.length === 0
+                  ? `<div class="q-empty">
+                       <strong>${state.onlyMine ? "Você não tem itens nesta fila" : "Fila vazia por aqui"}</strong>
+                       <span>Clique abaixo para simular um novo .gcode na fila.</span>
+                       <button type="button" class="btn sm" data-add-sample>Simular envio para fila</button>
+                     </div>`
+                  : `<div class="q-group-label">
+                       <span>A seguir ${isAdmin ? "· segure as três barrinhas para arrastar" : "· clique na bolinha nos seus itens para cancelar"}</span>
+                     </div>
+                     ${visibleItems
+                       .map((item) => renderQueueItemHtml(item, enriched.get(item.id), { mode }))
+                       .join("")}`
+              }
+            </div>
+          </div>
+        `;
+      }
+
+      /* ======================================================================
+         RENDERIZACAO DOS CARDS DAS IMPRESSORAS (incluindo Proposta E!)
+         ====================================================================== */
+      function renderPrinters() {
+        const grid = document.getElementById("printer-grid");
+        const { ordered, enriched } = computeTimeline();
+        const isPropE = state.proposal === "E";
+        const isAdmin = state.role === "admin";
+
+        let printingCount = 0;
+        let readyCount = 0;
+
+        grid.innerHTML = state.printers
+          .map((p) => {
+            if (p.state === "printing") printingCount++;
+            if (p.state === "idle" && p.bedState === "clear_confirmed") readyCount++;
+
+            const itemsForPrinter = ordered.filter((i) => i.modelKey === p.modelKey);
+            const nextItem = getNextEligibleForPrinter(p);
+            const nextMeta = nextItem ? enriched.get(nextItem.id) : null;
+            const isReadyWithQueue = p.state === "idle" && p.bedState === "clear_confirmed" && Boolean(nextItem);
+            const embOpen = Boolean(state.embeddedOpen[p.id]);
+            const selectedInPrinter = itemsForPrinter.filter((i) => state.selectedIds.has(i.id)).length;
+
+            return `
+              <article class="pc ${p.state === "idle" ? "state-ready" : ""}">
+                <div class="pc-top-bar"></div>
+                <div class="pc-head">
+                  <div class="pc-id">
+                    <span class="bay-tag">${p.bay}</span>
+                    <div>
+                      <h2 class="pc-name">${escapeHtml(p.name)}</h2>
+                      <div class="pc-model">${escapeHtml(p.modelLabel)}</div>
+                    </div>
+                  </div>
+                  <span class="status-tag ${p.state === "printing" ? "run" : "ok"}">
+                    ${p.state === "printing" ? "Imprimindo" : "Pronta"}
+                  </span>
+                </div>
+
+                <div class="cam-frame">
+                  ${
+                    p.hasCamera
+                      ? `<span class="cam-tag"><span class="rec-dot"></span>Ao vivo</span>
+                         <div class="cam-empty"><strong>Câmera da K1 Max</strong><span>Stream autenticado ativo</span></div>`
+                      : `<div class="cam-empty"><strong>Sem câmera conectada</strong><span>Configure a webcam USB via uStreamer</span></div>`
+                  }
+                </div>
+
+                <div class="pc-body">
+                  ${
+                    p.state === "printing"
+                      ? `<div>
+                           <div class="job-file">${escapeHtml(p.activeFile)}</div>
+                           <div class="job-meta">Enviado por ${escapeHtml(p.activeUser)}</div>
+                         </div>
+                         <div>
+                           <div class="prog-head">
+                             <div class="prog-pct">${p.progressPct}<small>%</small></div>
+                             <div class="prog-eta"><b>~${formatDuration(p.remainingMin)}</b>restantes</div>
+                           </div>
+                           <div class="prog-track" style="margin-top:6px;">
+                             <div class="prog-fill" style="width:${p.progressPct}%"></div>
+                           </div>
+                         </div>`
+                      : `<div class="state-callout ok">
+                           <strong>Mesa livre confirmada</strong>
+                           <p>${nextItem ? "Há peça compatível aguardando na fila. Clique abaixo para iniciar." : "Pronta para receber um novo arquivo .gcode."}</p>
+                         </div>`
+                  }
+
+                  <div class="temp-strip">
+                    <div class="temp-cell">
+                      <div class="temp-top"><span>Bico</span><b>${p.nozzle}°C</b></div>
+                      <div class="temp-bar ${p.nozzle > 60 ? "hot" : ""}"><i style="width:${Math.min(100, (p.nozzle / 300) * 100)}%"></i></div>
+                    </div>
+                    <div class="temp-cell">
+                      <div class="temp-top"><span>Mesa</span><b>${p.bed}°C</b></div>
+                      <div class="temp-bar ${p.bed > 45 ? "hot" : ""}"><i style="width:${Math.min(100, (p.bed / 110) * 100)}%"></i></div>
+                    </div>
+                  </div>
+
+                  ${
+                    !isPropE
+                      ? `<div class="card-queue-foot ${isReadyWithQueue ? "ready-callout" : ""}">
+                           <div class="card-queue-foot-txt">
+                             <strong>${
+                               p.queuePaused
+                                 ? "Fila pausada nesta máquina"
+                                 : nextItem
+                                   ? `${isReadyWithQueue ? "Pronto para iniciar: " : "Próxima: "}${escapeHtml(nextItem.name)}`
+                                   : "Nenhuma peça na fila"
+                             }</strong>
+                             <span>${
+                               nextItem && nextMeta
+                                 ? `${itemsForPrinter.length} na fila · ${formatDuration(nextItem.durationMin)} (${formatHumanClock(nextMeta.finishInMin)})`
+                                 : "Envie um .gcode para enfileirar"
+                             }</span>
+                           </div>
+                           ${
+                             isReadyWithQueue
+                               ? `<button type="button" class="btn pri sm" data-start-next="${p.id}">Iniciar próximo</button>`
+                               : `<button type="button" class="btn sm" data-focus-model="${p.modelKey}">Ver fila (${itemsForPrinter.length})</button>`
+                           }
+                         </div>`
+                      : ""
+                  }
+
+                  <div class="acts">
+                    ${
+                      p.state === "printing"
+                        ? `<button type="button" class="btn" data-finish-print="${p.id}">Simular fim da impressão</button>`
+                        : isReadyWithQueue && isPropE
+                          ? `<button type="button" class="btn pri" data-start-next="${p.id}">Iniciar próximo da fila</button>`
+                          : `<button type="button" class="btn">Ver detalhes</button>`
+                    }
+                  </div>
+                </div>
+
+                ${
+                  isPropE
+                    ? `<div class="embedded-q">
+                         <div class="embedded-q-bar">
+                           <div class="embedded-q-summary">
+                             <strong>Fila ${escapeHtml(p.modelLabel)} (${itemsForPrinter.length})${p.queuePaused ? " · Pausada" : ""}</strong>
+                             <span>${nextItem ? `Próxima: ${escapeHtml(nextItem.name)} · ${formatDuration(nextItem.durationMin)}` : "Nenhum item aguardando"}</span>
+                           </div>
+                           <div style="display:flex;gap:6px;align-items:center;">
+                             ${
+                               isAdmin
+                                 ? `<button type="button" class="q-mini-btn" data-toggle-pause="${p.id}">${p.queuePaused ? "Retomar" : "Pausar"}</button>`
+                                 : ""
+                             }
+                             <button type="button" class="btn sm" data-toggle-embedded="${p.id}">${embOpen ? "Recolher" : "Expandir"}</button>
+                           </div>
+                         </div>
+                         ${
+                           embOpen
+                             ? `<div class="embedded-q-panel">
+                                  ${
+                                    selectedInPrinter > 0
+                                      ? `<div style="padding:8px 12px 0;">
+                                           <div class="q-bulk-bar">
+                                             <span class="q-bulk-bar-info">${selectedInPrinter} selecionado${selectedInPrinter > 1 ? "s" : ""}</span>
+                                             <div class="q-bulk-bar-acts">
+                                               <button type="button" class="btn sm" data-clear-selection>Limpar</button>
+                                               <button type="button" class="btn danger sm" data-open-delete-modal>${ICONS.trash}<span>Apagar</span></button>
+                                             </div>
+                                           </div>
+                                         </div>`
+                                      : ""
+                                  }
+                                  <div class="q-body" data-queue-list="${p.modelKey}">
+                                    ${
+                                      itemsForPrinter.length === 0
+                                        ? `<div class="q-empty"><span>Sem itens para este modelo.</span></div>`
+                                        : itemsForPrinter
+                                            .map((item) => renderQueueItemHtml(item, enriched.get(item.id), { mode: "E" }))
+                                            .join("")
+                                    }
+                                  </div>
+                                </div>`
+                             : ""
+                         }
+                       </div>`
+                    : ""
+                }
+              </article>
+            `;
+          })
+          .join("");
+
+        document.getElementById("kpi-printing").textContent = String(printingCount);
+        document.getElementById("kpi-ready").textContent = String(readyCount);
+      }
+
+      /* ======================================================================
+         RENDER GERAL
+         ====================================================================== */
+      function renderAll() {
+        pruneSelection();
+
+        document.body.dataset.proposal = state.proposal;
+        document.body.dataset.splitCollapsed = String(state.splitCollapsed);
+
+        // Barra do simulador
+        const meta = PROPOSAL_META[state.proposal];
+        document.getElementById("sim-note").innerHTML = `<span><b>${meta.headline}</b>${meta.desc}</span>`;
+        document.querySelectorAll("[data-set-proposal]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", String(btn.dataset.setProposal === state.proposal));
+        });
+        document.getElementById("role-admin").setAttribute("aria-pressed", String(state.role === "admin"));
+        document.getElementById("role-member").setAttribute("aria-pressed", String(state.role === "member"));
+        document.getElementById("state-filled").setAttribute("aria-pressed", String(state.queue.length > 0));
+        document.getElementById("state-empty").setAttribute("aria-pressed", String(state.queue.length === 0));
+
+        // Topbar / MobileNav conforme papel
+        const isAdmin = state.role === "admin";
+        document.getElementById("nav-admin").hidden = !isAdmin;
+        document.getElementById("bnav-admin").hidden = !isAdmin;
+        document.getElementById("avatar-initials").textContent = isAdmin ? "AD" : "AP";
+        document.getElementById("avatar-name").textContent = isAdmin ? "Admin LAPIN" : "Ana Paula (Membro)";
+
+        // Contadores
+        const total = state.queue.length;
+        document.getElementById("edge-count").textContent = String(total);
+        document.getElementById("header-queue-count").textContent = String(total);
+        document.getElementById("header-queue-label").textContent =
+          state.proposal === "D" ? (state.splitCollapsed ? "Mostrar fila" : "Ocultar fila") : meta.headerLabel;
+
+        // Renderiza impressoras
+        renderPrinters();
+
+        // Montagens por proposta
+        const mountC = document.getElementById("proposal-c-mount");
+        const mountD = document.getElementById("proposal-d-mount");
+
+        mountC.hidden = state.proposal !== "C";
+        mountD.hidden = state.proposal !== "D";
+
+        if (state.proposal === "C") {
+          mountC.innerHTML = `<div class="${state.queue.length ? "q-surface-card" : ""}">${renderQueuePanelHtml({ mode: "C", showClose: false })}</div>`;
+        } else {
+          mountC.innerHTML = "";
+        }
+
+        if (state.proposal === "D") {
+          mountD.innerHTML = renderQueuePanelHtml({ mode: "D", showClose: false });
+        } else {
+          mountD.innerHTML = "";
+        }
+
+        // Gaveta lateral (A, B, ou D no mobile)
+        const drawerMode = state.proposal === "A" ? "A" : "B";
+        if (drawerEl.open) {
+          drawerSheetEl.innerHTML = renderQueuePanelHtml({
+            mode: drawerMode,
+            showClose: true,
+            titleId: "drawer-heading"
+          });
+        }
+      }
+
+      /* ======================================================================
+         ABRIR / FECHAR GAVETA (<dialog>)
+         ====================================================================== */
+      function openDrawer() {
+        const drawerMode = state.proposal === "A" ? "A" : "B";
+        drawerSheetEl.innerHTML = renderQueuePanelHtml({
+          mode: drawerMode,
+          showClose: true,
+          titleId: "drawer-heading"
+        });
+        if (!drawerEl.open) {
+          drawerEl.showModal();
+        }
+        document.getElementById("edge-open-drawer").setAttribute("aria-expanded", "true");
+      }
+
+      function closeDrawer() {
+        if (drawerEl.open) {
+          drawerEl.close();
+        }
+        document.getElementById("edge-open-drawer").setAttribute("aria-expanded", "false");
+      }
+
+      // Light-dismiss ao clicar fora da folha (no backdrop desfocado)
+      drawerEl.addEventListener("click", (e) => {
+        if (!drawerSheetEl.contains(e.target)) {
+          closeDrawer();
+        }
+      });
+
+      /* ======================================================================
+         MODAL DE CONFIRMACAO DE LIXEIRA
+         ====================================================================== */
+      function openDeleteConfirm() {
+        const items = state.queue.filter((i) => state.selectedIds.has(i.id));
+        if (items.length === 0) return;
+        const n = items.length;
+        document.getElementById("confirm-title").textContent =
+          n === 1 ? "Remover 1 item da fila?" : `Remover ${n} itens da fila?`;
+        document.getElementById("confirm-copy").textContent =
+          n === 1
+            ? "O item abaixo será retirado da fila e o próximo assumirá a vez imediatamente."
+            : `Os ${n} itens abaixo serão retirados da fila e os tempos estimados serão recalculados.`;
+        document.getElementById("confirm-list").innerHTML = items
+          .map((i) => `<li><strong>${escapeHtml(i.name)}</strong> · ${escapeHtml(i.modelLabel)} (${escapeHtml(i.authorName)})</li>`)
+          .join("");
+        confirmModalEl.showModal();
+      }
+
+      document.getElementById("confirm-cancel").addEventListener("click", () => confirmModalEl.close());
+      confirmModalEl.addEventListener("click", (e) => {
+        if (e.target === confirmModalEl) confirmModalEl.close();
+      });
+      document.getElementById("confirm-ok").addEventListener("click", () => {
+        const count = state.selectedIds.size;
+        state.queue = state.queue.filter((i) => !state.selectedIds.has(i.id));
+        state.selectedIds.clear();
+        confirmModalEl.close();
+        renderAll();
+        showToast(count === 1 ? "1 item removido da fila." : `${count} itens removidos da fila.`);
+      });
+
+      /* ======================================================================
+         DRAG-AND-DROP REAL VIA POINTER EVENTS (nas tres barrinhas)
+         ====================================================================== */
+      let activeDrag = null;
+
+      document.addEventListener("pointerdown", (e) => {
+        const handle = e.target.closest("[data-drag-handle]");
+        if (!handle || state.role !== "admin") return;
+        const itemEl = handle.closest(".q-item");
+        const listEl = handle.closest("[data-queue-list]");
+        if (!itemEl || !listEl) return;
+
+        e.preventDefault();
+        handle.setPointerCapture(e.pointerId);
+        activeDrag = {
+          pointerId: e.pointerId,
+          id: handle.dataset.dragHandle,
+          model: itemEl.dataset.model,
+          listEl,
+          itemEl,
+          startY: e.clientY,
+          started: false,
+          targetId: null,
+          placeAfter: false
+        };
+      });
+
+      document.addEventListener("pointermove", (e) => {
+        if (!activeDrag || e.pointerId !== activeDrag.pointerId) return;
+        if (!activeDrag.started) {
+          if (Math.abs(e.clientY - activeDrag.startY) < 4) return;
+          activeDrag.started = true;
+          activeDrag.itemEl.classList.add("is-dragging");
+        }
+
+        const siblings = [...activeDrag.listEl.querySelectorAll(".q-item")];
+        siblings.forEach((el) => el.classList.remove("drop-before", "drop-after"));
+
+        let best = null;
+        for (const el of siblings) {
+          if (el.dataset.qid === activeDrag.id) continue;
+          const rect = el.getBoundingClientRect();
+          if (e.clientY >= rect.top - 10 && e.clientY <= rect.bottom + 10) {
+            best = { el, after: e.clientY > rect.top + rect.height / 2 };
+            break;
+          }
+        }
+        if (best) {
+          best.el.classList.add(best.after ? "drop-after" : "drop-before");
+          activeDrag.targetId = best.el.dataset.qid;
+          activeDrag.placeAfter = best.after;
+        } else {
+          activeDrag.targetId = null;
+        }
+      });
+
+      function finishDrag(commit) {
+        if (!activeDrag) return;
+        const drag = activeDrag;
+        activeDrag = null;
+        drag.listEl.querySelectorAll(".q-item").forEach((el) => {
+          el.classList.remove("is-dragging", "drop-before", "drop-after");
+        });
+
+        if (commit && drag.started && drag.targetId && drag.targetId !== drag.id) {
+          const fromIdx = state.queue.findIndex((i) => i.id === drag.id);
+          if (fromIdx >= 0) {
+            const [moved] = state.queue.splice(fromIdx, 1);
+            let toIdx = state.queue.findIndex((i) => i.id === drag.targetId);
+            if (toIdx >= 0) {
+              if (drag.placeAfter) toIdx += 1;
+              state.queue.splice(toIdx, 0, moved);
+              renderAll();
+              showToast(`Ordem atualizada: "${moved.name}" movida.`);
+            }
+          }
+        }
+      }
+
+      document.addEventListener("pointerup", (e) => {
+        if (activeDrag && e.pointerId === activeDrag.pointerId) finishDrag(true);
+      });
+      document.addEventListener("pointercancel", () => finishDrag(false));
+
+      /* ======================================================================
+         EVENTOS DE INTERACAO (delegacao limpa)
+         ====================================================================== */
+      document.addEventListener("toggle", (e) => {
+        const det = e.target;
+        if (!(det instanceof HTMLDetailsElement) || !det.dataset.detailsId) return;
+        const id = det.dataset.detailsId;
+        if (det.open) state.openDetailsIds.add(id);
+        else state.openDetailsIds.delete(id);
+      }, { capture: true });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (activeDrag) {
+            finishDrag(false);
+            return;
+          }
+          if (!confirmModalEl.open && !drawerEl.open && state.selectedIds.size > 0) {
+            state.selectedIds.clear();
+            renderAll();
+            showToast("Seleção limpa.");
+          }
+        }
+      });
+
+      document.addEventListener("click", (e) => {
+        const target = e.target.closest("button");
+        if (!target) return;
+
+        // Troca de proposta
+        if (target.dataset.setProposal) {
+          const next = target.dataset.setProposal;
+          state.proposal = next;
+          state.splitCollapsed = false;
+          closeDrawer();
+          renderAll();
+          if (next === "A" || next === "B") {
+            openDrawer();
+          }
+          return;
+        }
+
+        // Papel
+        if (target.id === "role-admin") {
+          state.role = "admin";
+          renderAll();
+          showToast("Modo Admin ativado.");
+          return;
+        }
+        if (target.id === "role-member") {
+          state.role = "member";
+          renderAll();
+          showToast("Modo Membro (Ana Paula): você só seleciona os seus itens.");
+          return;
+        }
+
+        // Cheia vs Vazia
+        if (target.id === "state-filled") {
+          if (state.queue.length === 0) state.queue = createInitialQueue();
+          renderAll();
+          return;
+        }
+        if (target.id === "state-empty") {
+          state.queue = [];
+          state.selectedIds.clear();
+          renderAll();
+          return;
+        }
+        if (target.id === "btn-reset") {
+          state.printers = createInitialPrinters();
+          state.queue = createInitialQueue();
+          state.selectedIds.clear();
+          state.openDetailsIds.clear();
+          state.editingNoteId = null;
+          state.onlyMine = false;
+          renderAll();
+          showToast("Cenário de demonstração restaurado.");
+          return;
+        }
+
+        // Abrir gaveta / rolar / alternar split
+        if (target.id === "edge-open-drawer") {
+          openDrawer();
+          return;
+        }
+        if (target.id === "header-queue-btn") {
+          if (state.proposal === "A" || state.proposal === "B") {
+            openDrawer();
+          } else if (state.proposal === "C") {
+            document.getElementById("proposal-c-mount").scrollIntoView({ behavior: "smooth" });
+          } else if (state.proposal === "D") {
+            if (window.innerWidth <= 1080) {
+              openDrawer();
+            } else {
+              state.splitCollapsed = !state.splitCollapsed;
+              renderAll();
+            }
+          } else if (state.proposal === "E") {
+            const anyClosed = state.printers.some((p) => !state.embeddedOpen[p.id]);
+            state.printers.forEach((p) => (state.embeddedOpen[p.id] = anyClosed));
+            renderAll();
+          }
+          return;
+        }
+
+        if (target.hasAttribute("data-close-drawer")) {
+          closeDrawer();
+          return;
+        }
+        if (target.hasAttribute("data-collapse-split")) {
+          state.splitCollapsed = true;
+          renderAll();
+          return;
+        }
+
+        // Focar modelo a partir do card
+        if (target.dataset.focusModel) {
+          state.activeModelTab = target.dataset.focusModel;
+          if (state.proposal === "A" || state.proposal === "B") {
+            openDrawer();
+          } else if (state.proposal === "C") {
+            renderAll();
+            document.getElementById("proposal-c-mount").scrollIntoView({ behavior: "smooth" });
+          } else if (state.proposal === "D") {
+            state.splitCollapsed = false;
+            renderAll();
+            if (window.innerWidth <= 1080) openDrawer();
+          }
+          return;
+        }
+
+        // Tabs de modelo e filtros
+        if (target.dataset.modelTab) {
+          state.activeModelTab = target.dataset.modelTab;
+          renderAll();
+          return;
+        }
+        if (target.hasAttribute("data-toggle-mine")) {
+          state.onlyMine = !state.onlyMine;
+          renderAll();
+          return;
+        }
+        if (target.dataset.togglePause) {
+          const p = state.printers.find((x) => x.id === target.dataset.togglePause);
+          if (p) {
+            p.queuePaused = !p.queuePaused;
+            renderAll();
+            showToast(p.queuePaused ? `Fila pausada em ${p.name}.` : `Fila retomada em ${p.name}.`);
+          }
+          return;
+        }
+
+        // Selecao da bolinha vermelha
+        if (target.dataset.toggleSelect) {
+          const id = target.dataset.toggleSelect;
+          if (state.selectedIds.has(id)) state.selectedIds.delete(id);
+          else state.selectedIds.add(id);
+          renderAll();
+          return;
+        }
+        if (target.hasAttribute("data-clear-selection")) {
+          state.selectedIds.clear();
+          renderAll();
+          return;
+        }
+        if (target.hasAttribute("data-open-delete-modal")) {
+          openDeleteConfirm();
+          return;
+        }
+
+        // Editar nota inline
+        if (target.dataset.editNote) {
+          state.editingNoteId = target.dataset.editNote;
+          renderAll();
+          const inp = document.querySelector(`[data-note-input="${state.editingNoteId}"]`);
+          if (inp) inp.focus();
+          return;
+        }
+        if (target.dataset.saveNote) {
+          const id = target.dataset.saveNote;
+          const inp = document.querySelector(`[data-note-input="${id}"]`);
+          const item = state.queue.find((q) => q.id === id);
+          if (item && inp) {
+            item.note = inp.value.trim();
+            state.editingNoteId = null;
+            renderAll();
+            showToast("Nota atualizada.");
+          }
+          return;
+        }
+        if (target.hasAttribute("data-cancel-note")) {
+          state.editingNoteId = null;
+          renderAll();
+          return;
+        }
+
+        // Acoes de admin no acordeao
+        if (target.dataset.promote) {
+          const idx = state.queue.findIndex((i) => i.id === target.dataset.promote);
+          if (idx >= 0) {
+            const [item] = state.queue.splice(idx, 1);
+            item.skipped = false;
+            item.skipReason = "";
+            state.queue.unshift(item);
+            renderAll();
+            showToast(`"${item.name}" colocada como próxima da fila.`);
+          }
+          return;
+        }
+        if (target.dataset.toggleUrgent) {
+          const item = state.queue.find((i) => i.id === target.dataset.toggleUrgent);
+          if (item) {
+            item.urgent = !item.urgent;
+            renderAll();
+            showToast(item.urgent ? "Marcada como urgente." : "Urgência removida.");
+          }
+          return;
+        }
+        if (target.dataset.toggleSkip) {
+          const item = state.queue.find((i) => i.id === target.dataset.toggleSkip);
+          if (item) {
+            item.skipped = !item.skipped;
+            item.skipReason = item.skipped ? "Pulada temporariamente" : "";
+            renderAll();
+            showToast(item.skipped ? "Item pulado sem apagar." : "Item recolocado na fila.");
+          }
+          return;
+        }
+        if (target.dataset.releaseTarget) {
+          const item = state.queue.find((i) => i.id === target.dataset.releaseTarget);
+          if (item) {
+            item.targetScope = "model";
+            item.targetPrinterName = null;
+            renderAll();
+            showToast("Trava de máquina removida (pool do modelo).");
+          }
+          return;
+        }
+        if (target.dataset.moveUp || target.dataset.moveDown) {
+          const id = target.dataset.moveUp || target.dataset.moveDown;
+          const dir = target.dataset.moveUp ? -1 : 1;
+          const idx = state.queue.findIndex((i) => i.id === id);
+          const item = state.queue[idx];
+          if (!item) return;
+          // Troca com vizinho do mesmo modelo (ou vizinho geral no modo A)
+          let swapIdx = idx + dir;
+          while (swapIdx >= 0 && swapIdx < state.queue.length) {
+            if (state.proposal === "A" || state.queue[swapIdx].modelKey === item.modelKey) break;
+            swapIdx += dir;
+          }
+          if (swapIdx >= 0 && swapIdx < state.queue.length) {
+            [state.queue[idx], state.queue[swapIdx]] = [state.queue[swapIdx], state.queue[idx]];
+            renderAll();
+          }
+          return;
+        }
+
+        // Proposta E: expandir/recolher card
+        if (target.dataset.toggleEmbedded) {
+          const pid = target.dataset.toggleEmbedded;
+          state.embeddedOpen[pid] = !state.embeddedOpen[pid];
+          renderAll();
+          return;
+        }
+
+        // Disparo simulado do proximo da fila
+        if (target.dataset.startNext) {
+          const printer = state.printers.find((p) => p.id === target.dataset.startNext);
+          if (!printer) return;
+          const next = getNextEligibleForPrinter(printer);
+          if (!next) return;
+          state.queue = state.queue.filter((i) => i.id !== next.id);
+          state.selectedIds.delete(next.id);
+          printer.state = "printing";
+          printer.bedState = "printing";
+          printer.activeFile = next.filename;
+          printer.activeUser = next.authorName;
+          printer.progressPct = 4;
+          printer.remainingMin = next.durationMin;
+          printer.nozzle = 210;
+          printer.bed = 60;
+          renderAll();
+          showToast(`Iniciada "${next.name}" na ${printer.name}.`);
+          return;
+        }
+
+        // Simular fim da impressao + mesa livre
+        if (target.dataset.finishPrint) {
+          const printer = state.printers.find((p) => p.id === target.dataset.finishPrint);
+          if (printer) {
+            printer.state = "idle";
+            printer.bedState = "clear_confirmed";
+            printer.activeFile = null;
+            printer.activeUser = null;
+            printer.progressPct = 0;
+            printer.remainingMin = 0;
+            printer.nozzle = 32;
+            printer.bed = 28;
+            renderAll();
+            showToast(`${printer.name} liberada e mesa confirmada livre.`);
+          }
+          return;
+        }
+
+        // Simular novo item na fila
+        if (target.hasAttribute("data-add-sample") || target.id === "btn-fake-upload") {
+          const id = "q-" + Date.now();
+          state.queue.push({
+            id,
+            name: "Presilha_cabo_extruder_v2",
+            filename: "Presilha_cabo_extruder_v2.gcode",
+            modelKey: state.activeModelTab,
+            modelLabel: state.activeModelTab === "k1-max" ? "K1 Max" : "Ender-3 V2",
+            targetScope: "model",
+            targetPrinterName: null,
+            durationMin: 25,
+            material: "PLA",
+            grams: 14,
+            authorId: "ana",
+            authorName: "Ana Paula",
+            note: "Adicionada na simulação.",
+            urgent: false,
+            skipped: false,
+            skipReason: "",
+            copyIndex: 1,
+            copyTotal: 1,
+            expiresDays: 14
+          });
+          renderAll();
+          showToast("Peça adicionada ao fim da fila.");
+        }
+      });
+
+      // Inicializa na Proposta B com gaveta aberta para impacto imediato!
+      renderAll();
+      openDrawer();
+    </script>
+  </body>
+</html>

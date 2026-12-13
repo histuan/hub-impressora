@@ -8,6 +8,7 @@ Single source of truth for every approved visual, layout, typography, and UX dec
   - [`UNIFOR_PROPOSALS.md`](./UNIFOR_PROPOSALS.md): critical evaluation of UNIFOR portal proposals (1B, 2, 4, 5 approved; 1A greeting and 3 edge-to-edge camera rejected).
   - [`prototype-v2.html`](./prototype-v2.html): historical standalone v2.86 layout spec.
   - [`unifor-proposals-mock.html`](./unifor-proposals-mock.html): interactive comparison simulator for the UNIFOR visual proposals.
+  - [`queue-proposals-mock.html`](./queue-proposals-mock.html): interactive 5-proposal simulator for the future Print Queue (**Proposal B: enhanced right drawer** approved; see [`docs/plans/print-queue.md`](../plans/print-queue.md)).
 
 ---
 

@@ -77,6 +77,7 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
 
 To prevent security, data-loss, and UI regressions from reaching late-stage reviews, every phase must follow this loop from line 1:
 
+0. **Honest engineering pushback:** never agree with a requirement, UX, or architecture choice just to please; if an idea introduces a bug, safety risk, or poor tradeoff, push back explicitly with concrete justification and propose a better alternative (or removal) before writing code.
 1. **Pre-implementation Failure & Abuse Mode list:** before writing code for a new phase or feature, explicitly review (or add) the phase's security, concurrency, and failure-mode invariants in `docs/PHASES.md` (hostile input, unauthorized/cross-origin callers, mid-operation crashes/disconnects, physical/thermal hazards, resource limits).
 2. **1-to-1 adversarial test rule:** every new feature or endpoint must ship with automated negative/adversarial tests alongside happy-path tests:
    - **Backend / IPC / Protocol:** invalid/oversized/truncated payloads, missing/wrong role or cross-origin headers, concurrent race conditions, crash/restart reconciliation, and data-preservation checks.

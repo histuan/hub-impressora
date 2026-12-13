@@ -156,7 +156,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 ## Phase 9 — Post-v1.0 Enhancements (`v1.x`, On Demand)
 
 Each item lands independently without modifying core safety guarantees (any feature introducing external tokens/webhooks or power control—such as Telegram bot or Smart Plug—requires its own pre-implementation threat model and `security` skill audit):
-- Scheduled print queue (start at configured time once bed is confirmed clear).
+- **Assisted print queue (model-matched, right drawer + unified 1-click bed confirmation):** full implementation blueprint in [`docs/plans/print-queue.md`](./plans/print-queue.md) and approved interactive UI prototype in [`docs/design/queue-proposals-mock.html`](./design/queue-proposals-mock.html) (Proposal B). (Note: public visitor submission portal was evaluated and discarded in [`docs/plans/visitor-requests-discarded.md`](./plans/visitor-requests-discarded.md); external requests stay on Google Forms.)
 - Per-printer filament spool tracking (material type + remaining grams check against G-code).
 - Assisted cleanup of old `.gcode` files on the K1 Max's 8 GB storage.
 - Telegram bot integration (listening on the Hub's internal event bus for notifications and quick status).
