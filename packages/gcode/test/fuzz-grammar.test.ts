@@ -305,11 +305,13 @@ describe("@lapin/gcode Lote 1 regression & strict grammar checks", () => {
     }
   });
 
-  it("handles block-delete '/' safely without allowing thermal, bounds, dangerous, or kinematic bypasses", async () => {
-    // Benign block-delete line with valid body passes
-    const benign = wrapGcode(["/G1 X50 Y50 Z0.2"], "Creality K1 Max");
-    const aBenign = await analyzeGcodeStream(Readable.from([benign]));
-    assert.equal(validateGcodeForPrinter(aBenign, K1_MAX_PROFILE).ok, true);
+  it("rejects block-delete '/' consistently while still flagging thermal, bounds, dangerous, and kinematic violations behind '/'", async () => {
+    // Block-delete '/' is unsupported by both Klipper and Marlin/serial-daemon -> rejected fail-closed
+    const slashLine = wrapGcode(["/G1 X50 Y50 Z0.2"], "Creality K1 Max");
+    const aSlash = await analyzeGcodeStream(Readable.from([slashLine]));
+    const rSlash = validateGcodeForPrinter(aSlash, K1_MAX_PROFILE);
+    assert.equal(rSlash.ok, false);
+    assert.ok(dangerousCommandNames(rSlash).includes("MALFORMED_GCODE_COMMAND"));
 
     // Malicious commands behind '/' MUST still be blocked
     const maliciousSlashCases = [
@@ -698,5 +700,50 @@ describe("@lapin/gcode Lote A2 regressions (I01 uint16 opcode bounds, R07 duplic
     const rDupG92 = validateGcodeForPrinter(aDupG92, ENDER3_V2_PROFILE);
     assert.equal(rDupG92.ok, false);
     assert.ok(dangerousCommandNames(rDupG92).includes("MALFORMED_GCODE_COMMAND"));
+  });
+
+  it("Lote A5 (protocol.ts:154 parity): rejects block-delete '/' and inline '(...)' comments outside M117/M486/EXCLUDE_OBJECT", async () => {
+    const rejectedLines = [
+      "G1 X31 (move)",
+      "/G1 X31",
+      "N1 /G1 X31",
+      "(standalone comment)",
+      "M104 S200 (preheat)",
+      "M486 S0 (bad) APart.stl",
+    ];
+    for (const line of rejectedLines) {
+      for (const profile of [ENDER3_V2_PROFILE, K1_MAX_PROFILE]) {
+        const analysis = await analyzeGcodeStream(
+          Readable.from([wrapGcode([line], profile.model)]),
+        );
+        const result = validateGcodeForPrinter(analysis, profile);
+        assert.equal(
+          result.ok,
+          false,
+          `expected "${line}" to be rejected for ${profile.model}`,
+        );
+        assert.ok(
+          dangerousCommandNames(result).includes("MALFORMED_GCODE_COMMAND"),
+          `expected "${line}" to report MALFORMED_GCODE_COMMAND, got: ${JSON.stringify(result.errors)}`,
+        );
+      }
+    }
+
+    // Semicolon comments and legitimate M117/M486/EXCLUDE_OBJECT parens MUST remain allowed
+    const allowedMarlin = wrapGcode(
+      [
+        "G1 X31 Y20 Z0.2 ; (move)",
+        "M117 Printing Part (1/2)",
+        "M486 APart_(1).stl",
+      ],
+      ENDER3_V2_PROFILE.model,
+    );
+    const aMarlin = await analyzeGcodeStream(Readable.from([allowedMarlin]));
+    const rMarlin = validateGcodeForPrinter(aMarlin, ENDER3_V2_PROFILE);
+    assert.equal(
+      rMarlin.ok,
+      true,
+      `Legitimate Marlin lines must pass: ${JSON.stringify(rMarlin.errors)}`,
+    );
   });
 });

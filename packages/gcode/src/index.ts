@@ -5,6 +5,8 @@ export {
 } from "./stream-reader.js";
 export {
   hasMalformedOrDuplicateAxisParams,
+  hasUnbalancedParens,
+  isAllowedParenInTextCommand,
   MAX_MARLIN_GCODE_OPCODE,
   parseG28Flags,
   parseGcodeParams,

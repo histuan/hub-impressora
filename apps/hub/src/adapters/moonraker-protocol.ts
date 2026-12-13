@@ -53,6 +53,9 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
 const HAS_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const MAX_STATUS_MESSAGE_LEN = 200;
 const MAX_FILENAME_LEN = 180;
+// Reported Moonraker paths include the `lapin/` prefix (6 chars) + up to MAX_FILENAME_LEN + `.gcode` (6 chars)
+// and optional leading slash, so never truncate valid `lapin/` filenames before equality matching.
+const MAX_REPORTED_FILENAME_LEN = MAX_FILENAME_LEN + 20;
 const MAX_ONESHOT_TOKEN_LEN = 1024;
 
 export function normalizeMoonrakerBaseUrl(rawUrl: string): URL {
@@ -344,7 +347,11 @@ export function parseMoonrakerStatusPatch(
         patch.filename = null;
         hasAny = true;
       } else {
-        const safeFn = sanitizeMoonrakerText(fn, secrets, MAX_FILENAME_LEN);
+        const safeFn = sanitizeMoonrakerText(
+          fn,
+          secrets,
+          MAX_REPORTED_FILENAME_LEN,
+        );
         patch.filename = safeFn;
         hasAny = true;
       }

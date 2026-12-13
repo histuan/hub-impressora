@@ -177,3 +177,49 @@ export function parseG28Flags(rawArgs: string): ParsedG28Flags {
     hasExplicitAxis: hasX || hasY || hasZ,
   };
 }
+
+/**
+ * Returns true if `line` has unbalanced parentheses (`(` without matching `)` or stray `)`).
+ * Shared between `@lapin/gcode` and `@lapin/serial-daemon` for identical upload/framing grammar.
+ */
+export function hasUnbalancedParens(line: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) {
+        return true;
+      }
+    }
+  }
+  return depth !== 0;
+}
+
+/**
+ * Returns true ONLY when balanced parentheses appear inside free-text filename/message
+ * arguments of `M117`, `M486 A<name>`, or Klipper `EXCLUDE_OBJECT_(DEFINE|START|END)`.
+ * Shared single source of truth between `@lapin/gcode` validation and `@lapin/serial-daemon` framing.
+ */
+export function isAllowedParenInTextCommand(
+  commandWithoutLineNumber: string,
+): boolean {
+  if (/^M0*117\s/i.test(commandWithoutLineNumber)) {
+    return true;
+  }
+  if (/^EXCLUDE_OBJECT_(?:DEFINE|START|END)\s/i.test(commandWithoutLineNumber)) {
+    return true;
+  }
+  if (/^M0*486\s/i.test(commandWithoutLineNumber)) {
+    const rawArgs = commandWithoutLineNumber.replace(/^M0*486/i, "");
+    const aIdx = rawArgs.search(/(?:^|\s)A/i);
+    if (aIdx < 0) {
+      return false;
+    }
+    const beforeName = rawArgs.slice(0, aIdx);
+    return !beforeName.includes("(") && !beforeName.includes(")");
+  }
+  return false;
+}

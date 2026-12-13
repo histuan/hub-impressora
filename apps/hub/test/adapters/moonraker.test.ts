@@ -2452,4 +2452,117 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     await waitFor(() => completedJobs.length === 1);
     assert.deepEqual(completedJobs, ["job-lowercase"]);
   });
+
+  it("R05 (Lote A5): ignores foreign-case terminal events (complete/cancelled/error for lapin/PART.gcode) even AFTER lapin/part.gcode is confirmed printing", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const completedJobs: string[] = [];
+    const canceledJobs: string[] = [];
+    const failedJobs: string[] = [];
+    let sawPrinting = false;
+    const adapter = new MoonrakerAdapter(
+      "k1-r05-post-confirm",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {
+        onStatusChange: (s) => {
+          if (s.state === "printing") sawPrinting = true;
+        },
+        onJobCompleted: (_pid, jobId) => completedJobs.push(jobId),
+        onJobCanceled: (_pid, jobId) => canceledJobs.push(jobId),
+        onJobFailed: (_pid, jobId) => failedJobs.push(jobId),
+      },
+      { reconnectDelaysMs: [40, 80] },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(() => server.getState().activeWsCount >= 1);
+    adapter.attachActiveJob("job-lowercase-confirmed", "part.gcode");
+
+    // 1. Confirm printing of exact case `lapin/part.gcode` (hubJobConfirmedPrinting = true)
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/part.gcode" },
+    });
+    await waitFor(() => sawPrinting);
+
+    // 2. Foreign-case terminal events for `lapin/PART.gcode` (both single-frame and
+    //    multi-frame delta where filename changes first and terminal state follows without filename)
+    //    MUST NOT terminate `part.gcode`!
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/PART.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "cancelled", filename: "lapin/PART.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "error", filename: "lapin/PART.gcode", message: "Foreign error" },
+    });
+    // Multi-frame delta: foreign filename in frame 1, then filename-omitted terminal state in frame 2
+    server.broadcastStatusUpdate({
+      print_stats: { filename: "lapin/PART.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "cancelled" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "error", message: "Foreign delta error" },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.deepEqual(
+      completedJobs,
+      [],
+      "Foreign complete for lapin/PART.gcode MUST NOT complete confirmed job lapin/part.gcode",
+    );
+    assert.deepEqual(
+      canceledJobs,
+      [],
+      "Foreign cancelled for lapin/PART.gcode MUST NOT cancel confirmed job lapin/part.gcode",
+    );
+    assert.deepEqual(
+      failedJobs,
+      [],
+      "Foreign error for lapin/PART.gcode MUST NOT fail confirmed job lapin/part.gcode",
+    );
+
+    // 3. Only matching exact case `lapin/part.gcode` completes the job
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/part.gcode" },
+    });
+    await waitFor(() => completedJobs.length === 1);
+    assert.deepEqual(completedJobs, ["job-lowercase-confirmed"]);
+
+    // 4. After confirmation, an empty filename (`""` -> null) on cancelled MUST still finalize the job
+    //    (e.g. firmware macros clearing filename during cancel) instead of leaving it stuck in printing.
+    sawPrinting = false;
+    adapter.attachActiveJob("job-empty-cancel", "part2.gcode");
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/part2.gcode" },
+    });
+    await waitFor(() => sawPrinting);
+    server.broadcastStatusUpdate({
+      print_stats: { state: "cancelled", filename: "" },
+    });
+    await waitFor(() => canceledJobs.length === 1);
+    assert.deepEqual(canceledJobs, ["job-empty-cancel"]);
+
+    // 5. Long filenames up to MAX_FILENAME_LEN (180 chars) + `lapin/` prefix MUST NOT be truncated
+    //    into a false foreign-filename mismatch during completion.
+    const longBase = `${"a".repeat(174)}.gcode`;
+    const longLapinPath = `lapin/${longBase}`;
+    sawPrinting = false;
+    adapter.attachActiveJob("job-long-name", longBase);
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: longLapinPath },
+    });
+    await waitFor(() => sawPrinting);
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: longLapinPath },
+    });
+    await waitFor(() => completedJobs.length === 2);
+    assert.deepEqual(completedJobs, ["job-lowercase-confirmed", "job-long-name"]);
+  });
 });

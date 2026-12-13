@@ -1871,4 +1871,146 @@ exit 1
       "Pre-existing legacy .deploy-last-good (v1) must be preserved until a post-restart health check succeeds",
     );
   });
+
+  it("I10 (Lote A5): first deploy without any .deploy-last-good failing initial health check writes no broken markers and fails --rollback predictably", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-deploy-i10-firstfail-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+      "utf8",
+    );
+
+    const fakeBinDir = createFakeDeployBinDir(tmpDir, {
+      systemctlLogFile,
+      systemctlStateFile,
+      npmLogFile,
+    });
+
+    let hubHealthStatus = 500;
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(hubHealthStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: hubHealthStatus === 200 ? "ok" : "error" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) =>
+      healthServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const healthAddr = healthServer.address();
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+
+    const originDir = path.join(tmpDir, "origin.git");
+    const workDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(originDir, { recursive: true });
+    runGit(originDir, ["init", "--bare", "-b", "main"]);
+    runGit(tmpDir, ["clone", originDir, workDir]);
+
+    fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
+    fs.writeFileSync(path.join(workDir, ".gitignore"), "dist/\n.env\n");
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v1-initial\n");
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v1"]);
+    runGit(workDir, ["push", "-u", "origin", "main"]);
+    const commitV1 = runGit(workDir, ["rev-parse", "HEAD"]);
+
+    const envFile = path.join(workDir, ".env");
+    fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
+
+    const runDeploy = (extraArgs: string[]) =>
+      runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [
+          scriptPath,
+          "--skip-npm-ci",
+          "--repo-dir",
+          workDir,
+          "--env-file",
+          envFile,
+          ...extraArgs,
+        ],
+        {
+          ...process.env,
+          LAPIN_HUB_PORT: String(healthAddr.port),
+        },
+      );
+
+    // 1. First deploy ever (no .deploy-last-good / no .deploy-current-good) with unhealthy /api/health
+    assert.equal(fs.existsSync(path.join(workDir, ".deploy-last-good")), false);
+    assert.equal(fs.existsSync(path.join(workDir, ".deploy-current-good")), false);
+
+    const firstRes = await runDeploy([]);
+    assert.notEqual(
+      firstRes.status,
+      0,
+      "First deploy MUST fail when initial health check fails",
+    );
+    assert.equal(
+      fs.existsSync(path.join(workDir, ".deploy-current-good")),
+      false,
+      "Failed first deploy must NOT write .deploy-current-good",
+    );
+    assert.equal(
+      fs.existsSync(path.join(workDir, ".deploy-last-good")),
+      false,
+      "Failed first deploy must NOT write a broken .deploy-last-good marker",
+    );
+    assert.doesNotMatch(
+      firstRes.stderr,
+      /--rollback/,
+      "Failed first deploy without .deploy-last-good must not suggest --rollback",
+    );
+
+    // 2. Calling --rollback with no verified rollback marker MUST fail closed predictably without mutating git/services
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    const rollbackRes = await runDeploy(["--rollback"]);
+    assert.notEqual(
+      rollbackRes.status,
+      0,
+      "--rollback without .deploy-last-good must fail cleanly",
+    );
+    assert.match(rollbackRes.stderr, /Rollback file not found/i);
+    assert.equal(runGit(workDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV1);
+    assert.equal(
+      fs.readFileSync(systemctlLogFile, "utf8").trim(),
+      "",
+      "Failed --rollback must not restart any service",
+    );
+    assert.equal(
+      fs.readFileSync(npmLogFile, "utf8").trim(),
+      "",
+      "Failed --rollback must not run npm",
+    );
+
+    // 3. Once Hub becomes healthy, re-running deploy succeeds and records .deploy-current-good = v1
+    hubHealthStatus = 200;
+    const recoveryRes = await runDeploy([]);
+    assert.equal(
+      recoveryRes.status,
+      0,
+      `Recovery deploy failed: ${recoveryRes.stderr}`,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
+      commitV1,
+    );
+  });
 });

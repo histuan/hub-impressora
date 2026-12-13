@@ -7,20 +7,53 @@ export class HubEventBus {
   readonly bootId = randomUUID();
   private seq = 0;
   private readonly statusRevs = new Map<string, number>();
+  private readonly trustedStatusRevs = new WeakMap<PrinterStatus, number>();
   private readonly listeners = new Set<HubEventListener>();
 
   getCursor(): EventCursor {
     return { bootId: this.bootId, seq: this.seq };
   }
 
-  stampPrinterStatus(status: PrinterStatus): PrinterStatus {
-    const nextRev = (this.statusRevs.get(status.printerId) ?? 0) + 1;
-    this.statusRevs.set(status.printerId, nextRev);
-    return {
+  allocateStatusRev(printerId: string): number {
+    const nextRev = (this.statusRevs.get(printerId) ?? 0) + 1;
+    this.statusRevs.set(printerId, nextRev);
+    return nextRev;
+  }
+
+  /**
+   * Stamps a status snapshot at the exact moment an adapter observes a state update,
+   * recording bus ownership in a WeakMap so spoofed statusRev values are never trusted
+   * while genuine observation-time revisions are preserved across HTTP/WS return order.
+   */
+  stampObservedStatus(status: PrinterStatus): PrinterStatus {
+    const nextRev = this.allocateStatusRev(status.printerId);
+    const stamped: PrinterStatus = {
       ...status,
       temperatures: { ...status.temperatures },
       statusRev: nextRev,
     };
+    this.trustedStatusRevs.set(stamped, nextRev);
+    return stamped;
+  }
+
+  cloneTrustedStatus(status: PrinterStatus): PrinterStatus {
+    const trustedRev = this.trustedStatusRevs.get(status);
+    const clone: PrinterStatus = {
+      ...status,
+      temperatures: { ...status.temperatures },
+    };
+    if (trustedRev !== undefined && trustedRev === status.statusRev) {
+      this.trustedStatusRevs.set(clone, trustedRev);
+    }
+    return clone;
+  }
+
+  stampPrinterStatus(status: PrinterStatus): PrinterStatus {
+    const trustedRev = this.trustedStatusRevs.get(status);
+    if (trustedRev !== undefined && trustedRev === status.statusRev) {
+      return this.cloneTrustedStatus(status);
+    }
+    return this.stampObservedStatus(status);
   }
 
   clearPrinterStatusRev(printerId: string): void {

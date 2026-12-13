@@ -55,6 +55,8 @@ export interface MoonrakerAdapterCallbacks {
   onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
   onJobCanceled?: (printerId: string, jobId: string) => void;
   onExternalPrintDetected?: (printerId: string, filename: string) => void;
+  stampObservedStatus?: (status: PrinterStatus) => PrinterStatus;
+  cloneTrustedStatus?: (status: PrinterStatus) => PrinterStatus;
 }
 
 export interface MoonrakerWebSocketLike {
@@ -165,6 +167,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private printDurationSec = 0;
   private message: string | null = null;
   private updatedAt = new Date().toISOString();
+  private localStatusRev = 0;
+  private cachedStatus: PrinterStatus;
 
   // Active Hub job tracking & external print guards
   private activeHubJobId: string | null = null;
@@ -251,6 +255,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       options.fallbackCameraUrl !== undefined
         ? options.fallbackCameraUrl
         : null;
+    this.cachedStatus = this.stampObserved(this.buildRawStatus());
 
     if (options.autoConnect !== false) {
       this.startWebSocketConnection();
@@ -572,7 +577,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.progress = 0;
         this.printDurationSec = 0;
         this.message = "Starting print";
-        this.updatedAt = new Date().toISOString();
+        this.recordStatusObservation();
         this.emitStatus();
       }
     } catch (err) {
@@ -613,7 +618,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.rawPrintState = "paused";
     this.state = "paused";
     this.message = "Paused";
-    this.updatedAt = new Date().toISOString();
+    this.recordStatusObservation();
     this.emitStatus();
   }
 
@@ -634,7 +639,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.rawPrintState = "printing";
     this.state = "printing";
     this.message = "Printing";
-    this.updatedAt = new Date().toISOString();
+    this.recordStatusObservation();
     this.emitStatus();
   }
 
@@ -666,7 +671,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     // misclassified as the next Hub upload.
     this.printDurationSec = 0;
     this.message = "Canceled";
-    this.updatedAt = new Date().toISOString();
+    this.recordStatusObservation();
     this.emitStatus();
   }
 
@@ -720,7 +725,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.lastObservedFilename = null;
       this.printDurationSec = 0;
       this.message = null;
-      this.updatedAt = new Date().toISOString();
+      this.recordStatusObservation();
       this.emitStatus();
       return;
     }
@@ -737,7 +742,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.lastObservedFilename = null;
       this.printDurationSec = 0;
       this.message = null;
-      this.updatedAt = new Date().toISOString();
+      this.recordStatusObservation();
       this.emitStatus();
     }
   }
@@ -1173,7 +1178,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         if (this.rawPrintState === null) {
           this.rawPrintState = "standby";
           this.state = "idle";
-          this.updatedAt = new Date().toISOString();
+          this.recordStatusObservation();
           this.emitStatus();
         }
       }
@@ -1239,7 +1244,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.rawPrintState = "error";
     this.state = "error";
     this.message = "Klippy shutdown";
-    this.updatedAt = new Date().toISOString();
+    this.recordStatusObservation();
     if (emitChange) {
       this.emitStatus();
     }
@@ -1328,7 +1333,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         message: this.message,
       });
     }
-    this.updatedAt = new Date().toISOString();
+    this.recordStatusObservation();
 
     let pausedJobId: string | null = null;
     let resumedJobId: string | null = null;
@@ -1357,21 +1362,36 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.attachedJobAwaitingFilename = false;
     }
 
-    // Protect a freshly uploaded or re-attached job against residual/foreign states
-    // belonging to a DIFFERENT or non-`lapin/` filename before Klippy confirms printing.
-    // Compare against `lastObservedFilename` (never optimistic `currentFilename`).
-    const isResidualPreviousFileState =
-      !this.hubJobConfirmedPrinting &&
+    // Any patch explicitly naming a DIFFERENT non-empty file (including case-only differences
+    // on Linux, e.g. `lapin/PART.gcode` vs `lapin/part.gcode`), OR a subsequent filename-omitted
+    // delta after observing a foreign filename (`lastObservedFilename`), is ALWAYS foreign even
+    // after printing has been confirmed for the active Hub job (R05).
+    // Empty filename (`""` -> `null`, which also clears `lastObservedFilename` to `null`) is
+    // treated as residual only BEFORE confirmation so firmware macros that clear `filename`
+    // alongside `cancelled`/`error`/`complete` still finalize an already-confirmed job cleanly.
+    const hasForeignExplicitFilename =
       this.activeHubFilename !== null &&
       (patch.filename !== undefined
-        ? !patchMatchesActiveFile
+        ? patch.filename !== null && !patchMatchesActiveFile
         : this.lastObservedFilename !== null && !lastObservedMatchesActiveFile);
 
+    // Protect an active or freshly uploaded/re-attached job against foreign or residual states
+    // belonging to a DIFFERENT or non-`lapin/` filename.
+    // Compare against `lastObservedFilename` (never optimistic `currentFilename`).
+    const isResidualPreviousFileState =
+      hasForeignExplicitFilename ||
+      (!this.hubJobConfirmedPrinting &&
+        this.activeHubFilename !== null &&
+        (patch.filename !== undefined
+          ? !patchMatchesActiveFile
+          : this.lastObservedFilename !== null && !lastObservedMatchesActiveFile));
+
     const hasActiveFileEvidence =
-      this.hubJobConfirmedPrinting ||
-      patchMatchesActiveFile ||
-      this.hubJobFilenameObserved ||
-      lastObservedMatchesActiveFile;
+      !hasForeignExplicitFilename &&
+      (this.hubJobConfirmedPrinting ||
+        patchMatchesActiveFile ||
+        this.hubJobFilenameObserved ||
+        lastObservedMatchesActiveFile);
 
     const canConfirmHubPrinting =
       !isResidualPreviousFileState &&
@@ -1510,11 +1530,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.startingHubJob &&
         !this.hubJobConfirmedPrinting &&
         prevRawState === "cancelled";
-      if (wasCancelRequested) {
+      if (wasCancelRequested && !hasForeignExplicitFilename) {
         // Hub-initiated cancel already updated the job state; avoid duplicate callback.
         this.cancelRequested = false;
         clearActiveHubJob();
       } else if (
+        !wasCancelRequested &&
         this.activeHubJobId !== null &&
         canProcessTerminalDuringStart &&
         !isResidualPreviousFileState &&
@@ -1547,6 +1568,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.activeHubJobId !== null &&
         canProcessTerminalDuringStart &&
         this.hubJobConfirmedPrinting &&
+        !hasForeignExplicitFilename &&
         prevRawState !== "standby"
       ) {
         failedJob = {
@@ -1638,13 +1660,15 @@ export class MoonrakerAdapter implements PrinterAdapter {
     const changed = this.state !== "offline" || this.message !== reason;
     this.state = "offline";
     this.message = reason;
-    this.updatedAt = new Date().toISOString();
+    if (changed) {
+      this.recordStatusObservation();
+    }
     if (emitChange && changed) {
       this.emitStatus();
     }
   }
 
-  private snapshotStatus(
+  private buildRawStatus(
     overrideState?: PrinterOperationalState,
   ): PrinterStatus {
     const effectiveState = overrideState ?? this.state;
@@ -1667,6 +1691,42 @@ export class MoonrakerAdapter implements PrinterAdapter {
       message: this.message,
       updatedAt: this.updatedAt,
     };
+  }
+
+  private stampObserved(status: PrinterStatus): PrinterStatus {
+    if (this.callbacks.stampObservedStatus) {
+      return this.callbacks.stampObservedStatus(status);
+    }
+    this.localStatusRev += 1;
+    return {
+      ...status,
+      temperatures: { ...status.temperatures },
+      statusRev: this.localStatusRev,
+    };
+  }
+
+  private cloneStatus(status: PrinterStatus): PrinterStatus {
+    if (this.callbacks.cloneTrustedStatus) {
+      return this.callbacks.cloneTrustedStatus(status);
+    }
+    return {
+      ...status,
+      temperatures: { ...status.temperatures },
+    };
+  }
+
+  private recordStatusObservation(): void {
+    this.updatedAt = new Date().toISOString();
+    this.cachedStatus = this.stampObserved(this.buildRawStatus());
+  }
+
+  private snapshotStatus(
+    overrideState?: PrinterOperationalState,
+  ): PrinterStatus {
+    if (overrideState !== undefined && overrideState !== this.state) {
+      return this.stampObserved(this.buildRawStatus(overrideState));
+    }
+    return this.cloneStatus(this.cachedStatus);
   }
 
   private emitStatus(): void {

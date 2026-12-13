@@ -1921,8 +1921,8 @@ export class MarlinPrinterSession {
 
       if (flags.skipIfTrusted) {
         // Track firmware axis trust (`homed*`) separately from whether the daemon knows the exact
-        // coordinate (`last* !== null`) so a second `G28 O` never fabricates `0,0` for an already-homed
-        // axis whose position became uncertain during a prior partial-trust `G28 O`.
+        // coordinate (`last* !== null`) so `G28 O` never fabricates `0` for an axis whose physical
+        // state the daemon does not know (e.g. a printer already homed at Z=248 from a prior job/LCD).
         const xHomed = this.motionState.homedX;
         const yHomed = this.motionState.homedY;
         const zHomed = this.motionState.homedZ;
@@ -1935,59 +1935,34 @@ export class MarlinPrinterSession {
           return;
         }
 
-        const anyHomed = xHomed || yHomed || zHomed;
-        if (!anyHomed) {
-          if (targetX) {
-            this.motionState.homedX = true;
-            this.motionState.lastX = 0;
-            this.motionState.offsetX = 0;
-          }
-          if (targetY) {
-            this.motionState.homedY = true;
-            this.motionState.lastY = 0;
-            this.motionState.offsetY = 0;
-          }
-          if (targetZ) {
-            this.motionState.homedZ = true;
-            this.motionState.lastZ = 0;
-            this.motionState.offsetZ = 0;
-          }
-          return;
-        }
-
-        // Partial trust on G28 O: home untrusted target axes, while keeping `homed* = true` on
-        // previously homed axes and invalidating uncertain coordinates and non-zero offsets as `null`
-        // (never silently resetting a live G92 offset to 0!).
+        // At least one requested axis has unknown homing trust from the daemon's perspective.
+        // Fail closed: NEVER fabricate `homed* = true`, `last* = 0`, or `offset* = 0` for any
+        // untrusted axis, and invalidate uncertain coordinates / non-zero offsets on previously
+        // homed axes affected by conditional homing or Z_SAFE_HOMING.
         if (targetX) {
+          this.motionState.lastX = null;
           if (!xHomed) {
-            this.motionState.homedX = true;
-            this.motionState.lastX = 0;
-            this.motionState.offsetX = 0;
-          } else {
-            this.motionState.lastX = null;
-            if (this.motionState.offsetX !== 0) {
-              this.motionState.offsetX = null;
-            }
+            this.motionState.homedX = false;
+            this.motionState.offsetX = null;
+          } else if (this.motionState.offsetX !== 0) {
+            this.motionState.offsetX = null;
           }
         }
         if (targetY) {
+          this.motionState.lastY = null;
           if (!yHomed) {
-            this.motionState.homedY = true;
-            this.motionState.lastY = 0;
-            this.motionState.offsetY = 0;
-          } else {
-            this.motionState.lastY = null;
-            if (this.motionState.offsetY !== 0) {
-              this.motionState.offsetY = null;
-            }
+            this.motionState.homedY = false;
+            this.motionState.offsetY = null;
+          } else if (this.motionState.offsetY !== 0) {
+            this.motionState.offsetY = null;
           }
         }
         if (targetZ) {
+          this.motionState.lastZ = null;
           if (!zHomed) {
-            this.motionState.homedZ = true;
-            this.motionState.lastZ = 0;
-            this.motionState.offsetZ = 0;
-            // Z_SAFE_HOMING may move X/Y to bed center while homing Z, leaving X/Y coordinate uncertain.
+            this.motionState.homedZ = false;
+            this.motionState.offsetZ = null;
+            // Z_SAFE_HOMING may move X/Y to bed center while homing Z, leaving X/Y coordinates uncertain.
             this.motionState.lastX = null;
             this.motionState.lastY = null;
             if (this.motionState.offsetX !== 0) {
@@ -1996,11 +1971,8 @@ export class MarlinPrinterSession {
             if (this.motionState.offsetY !== 0) {
               this.motionState.offsetY = null;
             }
-          } else {
-            this.motionState.lastZ = null;
-            if (this.motionState.offsetZ !== 0) {
-              this.motionState.offsetZ = null;
-            }
+          } else if (this.motionState.offsetZ !== 0) {
+            this.motionState.offsetZ = null;
           }
         }
         return;

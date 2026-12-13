@@ -325,8 +325,16 @@ export class PrintService {
     options: StartPrintOptions,
   ): Promise<{ job: PrintJob; validation: GcodeValidationResult }> {
     // Fast pre-check BEFORE streaming up to 200 MB to disk (prevents disk-exhaustion DoS
-    // against locked, busy, or maintenance printers).
-    const preProfile = this.printerService.requirePrinter(printerId);
+    // against locked, busy, or maintenance printers). Flush any deferred offline bed
+    // revocation first (fail-closed if SQLite is still failing) while draining the upload stream cleanly.
+    let preProfile: ReturnType<PrinterService["requirePrinter"]>;
+    try {
+      this.printerService.flushPendingOfflineBedRevocation(printerId);
+      preProfile = this.printerService.requirePrinter(printerId);
+    } catch (err) {
+      await drainStreamQuietly(stream);
+      throw err;
+    }
     const preFailure = this.checkFastPreconditions(preProfile);
     if (preFailure) {
       await drainStreamQuietly(stream);
@@ -379,7 +387,16 @@ export class PrintService {
     try {
       const latestBeforeAdapter = this.printerService.requirePrinter(printerId);
       const adapter = this.registry.getOrCreate(latestBeforeAdapter);
-      const status = await adapter.getStatus();
+      let status: Awaited<ReturnType<typeof adapter.getStatus>>;
+      try {
+        status = await adapter.getStatus();
+      } catch (statusErr) {
+        this.printerService.recordOfflineObservation(printerId);
+        throw statusErr;
+      }
+      if (status.state === "offline") {
+        this.printerService.recordOfflineObservation(printerId);
+      }
 
       if (
         adapter.checkStorage &&
@@ -399,10 +416,13 @@ export class PrintService {
 
       // Pre-validate G-code bounds, print guards, and dedup BEFORE writing thumbnail PNG
       // so 422/409 rejections never leave orphan files or waste Pi 4 microSD writes.
+      // Flush any offline bed revocation triggered during upload/status poll first.
+      this.printerService.flushPendingOfflineBedRevocation(printerId);
+      const latestAfterStatus = this.printerService.requirePrinter(printerId);
       const preCheckNowMs = Date.now();
       this.assertStartGuardsOrThrow(
         actor,
-        latestBeforeAdapter,
+        latestAfterStatus,
         status.state,
         analysis,
         options,
@@ -415,6 +435,9 @@ export class PrintService {
           ? await this.gcodeStore.saveThumbnail(sha, candidateThumbnailBase64)
           : false;
 
+      // Flush again right before entering the SQLite write transaction in case an offline
+      // event arrived during thumbnail persistence.
+      this.printerService.flushPendingOfflineBedRevocation(printerId);
       const nowMs = Date.now();
       const reserved = withImmediateTransaction(this.db, () => {
         const profile = this.printerService.requirePrinter(printerId);

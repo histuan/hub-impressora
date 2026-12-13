@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { Readable } from "node:stream";
 import { describe, it } from "node:test";
+import { analyzeGcodeStream, validateGcodeForPrinter } from "@lapin/gcode";
 import {
   assertValidMarlinDevicePath,
   buildSafeCancelMacro,
@@ -1092,5 +1094,85 @@ describe("Marlin Lote A2 protocol hardening (I01 uint16 opcode bounds)", () => {
       unknownOffsetMotion,
     );
     assert.deepEqual(unkCancel, ["M104 S0", "M140 S0", "M106 S0", "M84"]);
+  });
+
+  it("Lote A5 (protocol.ts:154 parity): guarantees 100% agreement between @lapin/gcode validation and stripAndCleanGcodeLine for G1 X31 (move), /G1 X31, and allowed text parens", async () => {
+    const enderProfile = {
+      model: "Creality Ender-3 V2",
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 260,
+      maxBedTemp: 110,
+    };
+
+    const cases: Array<{ line: string; expectedAllowed: boolean }> = [
+      { line: "G1 X31 (move)", expectedAllowed: false },
+      { line: "/G1 X31", expectedAllowed: false },
+      { line: "N1 /G1 X31", expectedAllowed: false },
+      { line: "(start print)", expectedAllowed: false },
+      { line: "M486 S4(x)50 APart.stl", expectedAllowed: false },
+      { line: "M117 Unbalanced (", expectedAllowed: false },
+      { line: "G1 X31 ; (move)", expectedAllowed: true },
+      { line: "M117 Printing Part (1/2)", expectedAllowed: true },
+      { line: "M486 APart_(1).stl", expectedAllowed: true },
+      { line: "EXCLUDE_OBJECT_START NAME=Part_(1).stl", expectedAllowed: true },
+    ];
+
+    for (const { line, expectedAllowed } of cases) {
+      const gcode = [
+        `; printer_model = ${enderProfile.model}`,
+        "G28",
+        "G90",
+        "G1 X10 Y10 Z0.2 E1.0",
+        line,
+        "M104 S0",
+        "M140 S0",
+        "M84",
+        "",
+      ].join("\n");
+      const analysis = await analyzeGcodeStream(Readable.from([gcode]));
+      const validation = validateGcodeForPrinter(analysis, enderProfile);
+
+      let daemonAccepted = false;
+      try {
+        stripAndCleanGcodeLine(line);
+        daemonAccepted = true;
+      } catch {
+        daemonAccepted = false;
+      }
+
+      assert.equal(
+        validation.ok,
+        expectedAllowed,
+        `@lapin/gcode expectation mismatch for "${line}": errors=${JSON.stringify(validation.errors)}`,
+      );
+      assert.equal(
+        daemonAccepted,
+        expectedAllowed,
+        `stripAndCleanGcodeLine expectation mismatch for "${line}"`,
+      );
+      assert.equal(
+        validation.ok,
+        daemonAccepted,
+        `Golden parity broken for "${line}": @lapin/gcode=${validation.ok}, serial-daemon=${daemonAccepted}`,
+      );
+    }
+
+    // Truncated M117 / M486 A<name> whose balanced `(...)` straddles the 70B/75B boundary
+    // MUST remain valid for formatMarlinFrame() (never leaving an unclosed `(` mid-print).
+    const longBoundaryLines = [
+      "M486 APeça_Sensor_Ultrassônico_LAPIN_UNIFOR_Laboratorio_v3_(final).stl_id_0",
+      `M486 A${"B".repeat(66)}(copy_1).stl`,
+      `M117 ${"C".repeat(66)} (12/100)`,
+    ];
+    for (const longLine of longBoundaryLines) {
+      const cleaned = stripAndCleanGcodeLine(longLine);
+      assert.ok(cleaned !== null);
+      assert.doesNotThrow(
+        () => formatMarlinFrame(42, cleaned),
+        `formatMarlinFrame must accept truncated output of "${longLine}" -> "${cleaned}"`,
+      );
+    }
   });
 });

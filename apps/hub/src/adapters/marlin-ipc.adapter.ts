@@ -180,7 +180,10 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   private lastStatus: PrinterStatus;
   private knownActiveJobId: string | null = null;
   private controlGeneration = 0;
-  private statusObservationRev = 0;
+  private statusExternalRev = 0;
+  private nextPollSeq = 0;
+  private lastAppliedPollSeq = 0;
+  private localStatusRev = 0;
   private registered = false;
   private lastOfflineEnsureAttemptMs = 0;
   private ensurePromise: Promise<DaemonSnapshotPayload> | null = null;
@@ -213,7 +216,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     this.callbacks = callbacks;
     this.target = resolveSerialIpcTarget(this.connectionConfig, clientConfig);
     this.cameraUrl = profile.cameraUrl;
-    this.lastStatus = {
+    this.lastStatus = this.stampObserved({
       printerId: profile.id,
       state: "offline",
       temperatures: {
@@ -228,39 +231,35 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       estimatedTotalSec: null,
       message: null,
       updatedAt: new Date().toISOString(),
-    };
+    });
   }
 
   async getStatus(): Promise<PrinterStatus> {
     this.assertNotDisposed();
-    const generation = this.controlGeneration;
-    const obsRev = this.statusObservationRev;
-    const snapshot = await this.fetchCurrentSnapshot();
+    const pollContext = {
+      generation: this.controlGeneration,
+      externalRev: this.statusExternalRev,
+      pollSeq: ++this.nextPollSeq,
+    };
+    const snapshot = await this.fetchCurrentSnapshot(pollContext);
     this.assertNotDisposed();
     if (
-      this.controlGeneration !== generation ||
-      this.statusObservationRev !== obsRev
+      this.controlGeneration !== pollContext.generation ||
+      this.statusExternalRev !== pollContext.externalRev ||
+      pollContext.pollSeq < this.lastAppliedPollSeq
     ) {
       this.ensureSseConnected();
-      return {
-        ...this.lastStatus,
-        temperatures: { ...this.lastStatus.temperatures },
-      };
+      return this.cloneLastStatus();
     }
+    this.lastAppliedPollSeq = pollContext.pollSeq;
     this.reconcileSnapshotJobState(snapshot);
     this.ensureSseConnected();
     const prevState = this.lastStatus.state;
-    this.updateCachedStatus(snapshot.status);
+    this.updateCachedStatus(snapshot.status, false);
     if (!this.disposed && this.lastStatus.state !== prevState) {
-      this.callbacks.onStatusChange?.({
-        ...this.lastStatus,
-        temperatures: { ...this.lastStatus.temperatures },
-      });
+      this.callbacks.onStatusChange?.(this.cloneLastStatus());
     }
-    return {
-      ...this.lastStatus,
-      temperatures: { ...this.lastStatus.temperatures },
-    };
+    return this.cloneLastStatus();
   }
 
   /**
@@ -310,7 +309,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
     this.assertNotDisposed();
     this.ensureSseConnected();
-    this.updateCachedStatus(snapshot.status);
+    this.updateCachedStatus(snapshot.status, false);
     if (snapshot.activeJobId !== null) {
       this.knownActiveJobId = snapshot.activeJobId;
     }
@@ -348,7 +347,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       this.knownActiveJobId = request.jobId;
       this.reconcileSnapshotJobState(snapshot);
       this.updateCachedStatus(snapshot.status);
-      this.callbacks.onStatusChange?.(this.lastStatus);
+      this.callbacks.onStatusChange?.(this.cloneLastStatus());
     }
   }
 
@@ -375,7 +374,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
     const snapshot = parseSnapshotEnvelope(body);
     this.updateCachedStatus(snapshot.status);
-    this.callbacks.onStatusChange?.(this.lastStatus);
+    this.callbacks.onStatusChange?.(this.cloneLastStatus());
   }
 
   async resume(): Promise<void> {
@@ -401,7 +400,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
     const snapshot = parseSnapshotEnvelope(body);
     this.updateCachedStatus(snapshot.status);
-    this.callbacks.onStatusChange?.(this.lastStatus);
+    this.callbacks.onStatusChange?.(this.cloneLastStatus());
   }
 
   async cancel(): Promise<void> {
@@ -423,7 +422,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     ) {
       this.reconcileSnapshotJobState(snapshot);
       this.updateCachedStatus(snapshot.status);
-      this.callbacks.onStatusChange?.(this.lastStatus);
+      this.callbacks.onStatusChange?.(this.cloneLastStatus());
       throw new AppError("ADAPTER_ERROR", 502, {
         reason:
           snapshot.lastTerminalJob?.reason ??
@@ -440,7 +439,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       this.knownActiveJobId = null;
     }
     this.updateCachedStatus(snapshot.status);
-    this.callbacks.onStatusChange?.(this.lastStatus);
+    this.callbacks.onStatusChange?.(this.cloneLastStatus());
   }
 
   async resetError(): Promise<void> {
@@ -457,7 +456,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     this.assertNotDisposed();
     const snapshot = parseSnapshotEnvelope(body);
     this.updateCachedStatus(snapshot.status);
-    this.callbacks.onStatusChange?.(this.lastStatus);
+    this.callbacks.onStatusChange?.(this.cloneLastStatus());
   }
 
   /**
@@ -537,7 +536,11 @@ export class MarlinIpcAdapter implements PrinterAdapter {
    * or with a short cooldown when the printer is currently `offline` (e.g. Ender-3 V2 powered on
    * after the Pi booted). NEVER auto-calls `/ensure` when `state === "error"`.
    */
-  private async fetchCurrentSnapshot(): Promise<DaemonSnapshotPayload> {
+  private async fetchCurrentSnapshot(pollContext?: {
+    generation: number;
+    externalRev: number;
+    pollSeq: number;
+  }): Promise<DaemonSnapshotPayload> {
     if (this.registered) {
       try {
         const body = await this.requestJson(
@@ -557,13 +560,50 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           this.ensurePromise === null &&
           Date.now() - this.lastOfflineEnsureAttemptMs >= cooldownMs
         ) {
+          // Propagate the observed offline transition BEFORE POST /ensure reconnects
+          // straight to idle so PrinterService revokes any clear_confirmed bed lock (I04).
+          // If this poll was already superseded by SSE/control/newer poll, do NOT call /ensure
+          // without propagating offline; let the next fresh poll handle revocation & reconnect.
+          if (!this.propagateObservedOfflineBeforeEnsure(snapshot.status, pollContext)) {
+            return snapshot;
+          }
           this.lastOfflineEnsureAttemptMs = Date.now();
           return this.ensureRegisteredOnDaemon();
         }
         return snapshot;
       } catch (err) {
         if (err instanceof AppError && err.statusCode === 404) {
+          // If a newer control command or SSE event already superseded this poll, do NOT
+          // clear `registered` or call `/ensure` on a stale 404; return cached state instead.
+          if (
+            pollContext &&
+            (this.controlGeneration !== pollContext.generation ||
+              this.statusExternalRev !== pollContext.externalRev)
+          ) {
+            return {
+              printerId: this.printerId,
+              activeJobId: this.knownActiveJobId,
+              lastTerminalJob: null,
+              status: this.cloneLastStatus(),
+            };
+          }
           this.registered = false;
+          // 404 proves the daemon restarted or dropped this printer session after registration;
+          // refresh pollSeq so the offline revocation and subsequent /ensure reconnect are never
+          // dropped by an earlier pre-restart pollSeq.
+          if (pollContext) {
+            pollContext.pollSeq = ++this.nextPollSeq;
+          }
+          this.propagateObservedOfflineBeforeEnsure(
+            {
+              ...this.lastStatus,
+              state: "offline",
+              temperatures: { ...this.lastStatus.temperatures },
+              message: "Serial daemon session lost",
+              updatedAt: new Date().toISOString(),
+            },
+            pollContext,
+          );
         } else {
           throw err;
         }
@@ -571,6 +611,36 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
     this.lastOfflineEnsureAttemptMs = Date.now();
     return this.ensureRegisteredOnDaemon();
+  }
+
+  private propagateObservedOfflineBeforeEnsure(
+    offlineStatus: PrinterStatus,
+    pollContext?: {
+      generation: number;
+      externalRev: number;
+      pollSeq: number;
+    },
+  ): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    if (
+      pollContext &&
+      (this.controlGeneration !== pollContext.generation ||
+        this.statusExternalRev !== pollContext.externalRev ||
+        pollContext.pollSeq < this.lastAppliedPollSeq)
+    ) {
+      return false;
+    }
+    if (pollContext) {
+      this.lastAppliedPollSeq = pollContext.pollSeq;
+    }
+    const prevState = this.lastStatus.state;
+    this.updateCachedStatus(offlineStatus, false);
+    if (prevState !== "offline") {
+      this.callbacks.onStatusChange?.(this.cloneLastStatus());
+    }
+    return true;
   }
 
   private async ensureRegisteredOnDaemon(): Promise<DaemonSnapshotPayload> {
@@ -809,10 +879,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           updatedAt: new Date().toISOString(),
         });
         if (!alreadyOffline) {
-          this.callbacks.onStatusChange?.({
-            ...this.lastStatus,
-            temperatures: { ...this.lastStatus.temperatures },
-          });
+          this.callbacks.onStatusChange?.(this.cloneLastStatus());
         }
         this.scheduleSseReconnect();
       }
@@ -937,7 +1004,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           if (this.disposed) return;
           this.reconcileSnapshotJobState(snapshot);
           this.updateCachedStatus(snapshot.status);
-          this.callbacks.onStatusChange?.(this.lastStatus);
+          this.callbacks.onStatusChange?.(this.cloneLastStatus());
         })
         .catch(() => {
           // Daemon still unavailable; connectSse will retry with backoff.
@@ -962,7 +1029,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         this.registered = true;
         if (parsed.status) {
           this.updateCachedStatus(parsed.status);
-          this.callbacks.onStatusChange?.(this.lastStatus);
+          this.callbacks.onStatusChange?.(this.cloneLastStatus());
         }
         this.reconcileSnapshotJobState({
           printerId: this.printerId,
@@ -973,13 +1040,13 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       } else {
         // Daemon restarted without this printer registered yet -> re-register and reconcile lost job!
         this.registered = false;
-        this.statusObservationRev += 1;
+        this.statusExternalRev += 1;
         void this.ensureRegisteredOnDaemon()
           .then((snapshot) => {
             if (this.disposed) return;
             this.reconcileSnapshotJobState(snapshot);
             this.updateCachedStatus(snapshot.status);
-            this.callbacks.onStatusChange?.(this.lastStatus);
+            this.callbacks.onStatusChange?.(this.cloneLastStatus());
           })
           .catch(() => {});
       }
@@ -989,7 +1056,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     if (parsed.kind === "printer.status") {
       const prevState = this.lastStatus.state;
       this.updateCachedStatus(parsed.status);
-      this.callbacks.onStatusChange?.(this.lastStatus);
+      this.callbacks.onStatusChange?.(this.cloneLastStatus());
       const activeJobId = parsed.activeJobId ?? this.knownActiveJobId;
       if (activeJobId) {
         try {
@@ -1118,12 +1185,36 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
   }
 
-  private updateCachedStatus(status: PrinterStatus): void {
-    this.statusObservationRev += 1;
-    this.lastStatus = {
+  private stampObserved(status: PrinterStatus): PrinterStatus {
+    if (this.callbacks.stampObservedStatus) {
+      return this.callbacks.stampObservedStatus(status);
+    }
+    this.localStatusRev += 1;
+    return {
       ...status,
       temperatures: { ...status.temperatures },
+      statusRev: this.localStatusRev,
     };
+  }
+
+  private cloneLastStatus(): PrinterStatus {
+    if (this.callbacks.cloneTrustedStatus) {
+      return this.callbacks.cloneTrustedStatus(this.lastStatus);
+    }
+    return {
+      ...this.lastStatus,
+      temperatures: { ...this.lastStatus.temperatures },
+    };
+  }
+
+  private updateCachedStatus(
+    status: PrinterStatus,
+    authoritative = true,
+  ): void {
+    if (authoritative) {
+      this.statusExternalRev += 1;
+    }
+    this.lastStatus = this.stampObserved(status);
   }
 }
 

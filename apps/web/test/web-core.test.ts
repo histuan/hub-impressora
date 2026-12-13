@@ -1142,6 +1142,42 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     );
     assert.equal(afterNewBootLive[0]?.status.state, "idle");
     assert.equal(afterNewBootLive[0]?.status.statusRev, 1);
+
+    // 6. D02 (Lote A5): Delayed HTTP reading 40% (observation statusRev=1) returning AFTER WS 50% (statusRev=2)
+    //    MUST preserve WS 50% when merged with overlay.
+    const overlayDelayedHttp = createWsRefreshOverlay();
+    recordEventInOverlay(overlayDelayedHttp, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 2,
+      status: {
+        ...SAMPLE_STATUS,
+        printerId: "p1",
+        state: "printing",
+        progress: 0.5,
+        statusRev: 2,
+      },
+    });
+    const delayedHttp40Snapshot: PrinterWithStatus[] = [
+      {
+        profile: p1Profile,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p1",
+          state: "printing",
+          progress: 0.4,
+          statusRev: 1,
+        },
+        hasCamera: true,
+      },
+    ];
+    const mergedDelayedHttp = mergePrintersWithOverlay(
+      delayedHttp40Snapshot,
+      { bootId: "boot-A", seq: 1 },
+      overlayDelayedHttp,
+    );
+    assert.equal(mergedDelayedHttp[0]?.status.progress, 0.5);
+    assert.equal(mergedDelayedHttp[0]?.status.statusRev, 2);
   });
 
   it("I08: ignores delayed 401 responses from previous session epochs after login, password rotation, or session clear", async () => {

@@ -1,6 +1,8 @@
 import type { GcodeMetadata, GcodeThumbnail, SlicerType } from "@lapin/shared";
 import {
   hasMalformedOrDuplicateAxisParams,
+  hasUnbalancedParens,
+  isAllowedParenInTextCommand,
   parseG28Flags,
   parseGcodeParams,
   parseStandardGcodeCommand,
@@ -220,13 +222,10 @@ export class MetadataAccumulator {
     }
 
     const stripped = stripParenComments(rawCommandPart).trim();
-    const compact = stripParenCommentsCompact(rawCommandPart).trim();
-    if (
-      normalizeWhitespace(compact) !== normalizeWhitespace(stripped) &&
-      !isSafeParenInTextArg(rawCommandPart)
-    ) {
-      // Marlin PAREN_COMMENTS deletes `(...)` without inserting spaces, so mid-token
-      // comments (e.g. `M10(x)9 S450`, `M109 S4(x)50`, `M109 S4(x)e2`) glue tokens.
+    if (!isSafeParenInTextArg(rawCommandPart)) {
+      // Reject inline parenthesized comments/tokens outside M117, M486 A<name>, and
+      // EXCLUDE_OBJECT_* so upload validation matches @lapin/serial-daemon framing (protocol.ts)
+      // and avoids stock-Marlin PAREN_COMMENTS=OFF / Klipper parse differentials (e.g. `G1 X31 (move)`).
       this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
     }
 
@@ -495,8 +494,11 @@ export class MetadataAccumulator {
     }
 
     if (stripped.startsWith("/")) {
+      // Reject CNC block-delete `/` unconditionally so upload validation matches
+      // @lapin/serial-daemon framing and Klipper/Marlin firmware (neither supports `/`).
+      // Still parse the body via alternate path so underlying thermal/bounds/dangerous errors are reported.
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
       if (!allowBlockDelete) {
-        this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
         return;
       }
       const afterSlash = stripped.slice(1).trim();
@@ -504,12 +506,11 @@ export class MetadataAccumulator {
         return;
       }
       if (!VALID_COMMAND_LETTER_START_RE.test(afterSlash)) {
-        this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
         return;
       }
       // Dual-path block-delete: primary skips (block-delete ON), alternate validates &
       // executes (block-delete OFF) so `/M109 S500`, `/G1 X999`, `/M112`, `/G28`, `/G91`
-      // cannot bypass thermal, bounds, dangerous-command, or kinematic checks.
+      // still report all thermal, bounds, dangerous-command, or kinematic violations.
       if (this.isAlternate) {
         this.parseCommand(afterSlash, false);
       } else if (this.altAccumulator === null) {
@@ -1156,19 +1157,6 @@ export class MetadataAccumulator {
   }
 }
 
-function hasUnbalancedParens(line: string): boolean {
-  let depth = 0;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      depth -= 1;
-      if (depth < 0) return true;
-    }
-  }
-  return depth !== 0;
-}
-
 function stripParenComments(line: string): string {
   if (!line.includes("(")) {
     return line;
@@ -1191,34 +1179,11 @@ function stripParenComments(line: string): string {
   return result;
 }
 
-function stripParenCommentsCompact(line: string): string {
-  if (!line.includes("(")) {
-    return line;
-  }
-  let result = "";
-  let depth = 0;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")" && depth > 0) {
-      depth -= 1;
-    } else if (depth === 0) {
-      result += ch;
-    }
-  }
-  return result;
-}
-
-function normalizeWhitespace(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
-
 /**
  * Allows balanced parentheses inside free-text filename/object arguments of
  * `M117`, `M486 A<name>`, and Klipper `EXCLUDE_OBJECT_(DEFINE|START|END)`
- * (e.g. `Suporte_(1).stl`) while keeping strict mid-token paren blocking for
- * every other command and for all command names / numeric parameters.
+ * (e.g. `Suporte_(1).stl`) while blocking parenthesized comments/tokens on
+ * every other command and on all command names / numeric parameters.
  */
 function isSafeParenInTextArg(rawCommandPart: string): boolean {
   const { rest, malformedLineNumber } =
@@ -1226,22 +1191,7 @@ function isSafeParenInTextArg(rawCommandPart: string): boolean {
   if (malformedLineNumber || rest.length === 0) {
     return false;
   }
-  if (/^M0*117\s/i.test(rest)) {
-    return true;
-  }
-  if (/^EXCLUDE_OBJECT_(?:DEFINE|START|END)\s/i.test(rest)) {
-    return true;
-  }
-  if (/^M0*486\s/i.test(rest)) {
-    const rawArgs = rest.replace(/^M0*486/i, "");
-    const aIdx = rawArgs.search(/(?:^|\s)A/i);
-    if (aIdx < 0) {
-      return false;
-    }
-    const beforeName = rawArgs.slice(0, aIdx);
-    return !beforeName.includes("(") && !beforeName.includes(")");
-  }
-  return false;
+  return isAllowedParenInTextCommand(rest);
 }
 
 function extractNumericArgsForFormatCheck(

@@ -73,6 +73,7 @@ export class PrinterService {
   private readonly activeTransitionVersions = new Map<string, number>();
   private readonly offlineTransitionVersions = new Map<string, number>();
   private readonly lastObservedStates = new Map<string, PrinterOperationalState>();
+  private readonly pendingOfflineBedRevocations = new Set<string>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -88,23 +89,7 @@ export class PrinterService {
       if (event.type !== "printer.status") {
         return;
       }
-      const { printerId, state } = event.status;
-      const prevState = this.lastObservedStates.get(printerId);
-      this.lastObservedStates.set(printerId, state);
-      if (state === "printing" || state === "heating" || state === "paused") {
-        this.activeTransitionVersions.set(
-          printerId,
-          (this.activeTransitionVersions.get(printerId) ?? 0) + 1,
-        );
-      } else if (state === "offline") {
-        this.offlineTransitionVersions.set(
-          printerId,
-          (this.offlineTransitionVersions.get(printerId) ?? 0) + 1,
-        );
-        if (prevState !== "offline") {
-          this.revokeClearConfirmedOnOffline(printerId);
-        }
-      }
+      this.observePrinterState(event.status.printerId, event.status.state);
     });
   }
 
@@ -396,6 +381,7 @@ export class PrinterService {
 
       if (bedResetToUnknown) {
         this.lastObservedStates.delete(printerId);
+        this.pendingOfflineBedRevocations.delete(printerId);
         this.eventBus.emit({
           type: "printer.bed_state",
           printerId,
@@ -459,6 +445,7 @@ export class PrinterService {
       this.activeTransitionVersions.delete(printerId);
       this.offlineTransitionVersions.delete(printerId);
       this.lastObservedStates.delete(printerId);
+      this.pendingOfflineBedRevocations.delete(printerId);
       this.eventBus.clearPrinterStatusRev(printerId);
       this.eventBus.emit({
         type: "printer.changed",
@@ -539,6 +526,7 @@ export class PrinterService {
         return { updated: saved, offlineTransitioned: sawOfflineTransition };
       });
 
+      this.pendingOfflineBedRevocations.delete(printerId);
       this.lastObservedStates.set(
         printerId,
         offlineTransitioned ? "offline" : status.state,
@@ -628,6 +616,82 @@ export class PrinterService {
       bedConfirmedBy: updated.bedConfirmedBy,
       bedConfirmedAt: updated.bedConfirmedAt,
     });
+  }
+
+  /**
+   * Fail-closed retry hook invoked before authorizing a new print: if an earlier
+   * offline transition failed transiently in SQLite, re-runs revocation now and
+   * propagates any persistent DB error so a print can never start across an
+   * unrevoked offline gap (I04).
+   */
+  flushPendingOfflineBedRevocation(printerId: string): void {
+    if (!this.pendingOfflineBedRevocations.has(printerId)) {
+      return;
+    }
+    this.revokeClearConfirmedOnOffline(printerId);
+    this.pendingOfflineBedRevocations.delete(printerId);
+  }
+
+  /**
+   * Records an offline observation detected outside the event bus (e.g. direct
+   * `adapter.getStatus()` failure in `PrintService.startUploadedPrint()`) so
+   * `clear_confirmed` is revoked fail-closed (I04).
+   */
+  recordOfflineObservation(printerId: string): void {
+    this.observePrinterState(printerId, "offline");
+  }
+
+  private observePrinterState(
+    printerId: string,
+    state: PrinterOperationalState,
+  ): void {
+    const prevState = this.lastObservedStates.get(printerId);
+    if (state === "printing" || state === "heating" || state === "paused") {
+      this.lastObservedStates.set(printerId, state);
+      this.activeTransitionVersions.set(
+        printerId,
+        (this.activeTransitionVersions.get(printerId) ?? 0) + 1,
+      );
+      return;
+    }
+    if (state === "offline") {
+      this.offlineTransitionVersions.set(
+        printerId,
+        (this.offlineTransitionVersions.get(printerId) ?? 0) + 1,
+      );
+      if (
+        prevState !== "offline" ||
+        this.pendingOfflineBedRevocations.has(printerId)
+      ) {
+        this.tryRevokeClearConfirmedOnOffline(printerId);
+        // Only record lastObservedStates="offline" once revocation succeeded so
+        // a transient SQLite failure never suppresses future retries (I04).
+        if (!this.pendingOfflineBedRevocations.has(printerId)) {
+          this.lastObservedStates.set(printerId, "offline");
+        }
+        return;
+      }
+      this.lastObservedStates.set(printerId, "offline");
+      return;
+    }
+
+    if (this.pendingOfflineBedRevocations.has(printerId)) {
+      this.tryRevokeClearConfirmedOnOffline(printerId);
+    }
+    this.lastObservedStates.set(printerId, state);
+  }
+
+  private tryRevokeClearConfirmedOnOffline(printerId: string): void {
+    this.pendingOfflineBedRevocations.add(printerId);
+    try {
+      this.revokeClearConfirmedOnOffline(printerId);
+      this.pendingOfflineBedRevocations.delete(printerId);
+    } catch (err) {
+      console.error(
+        `[printer-service] Failed to revoke clear_confirmed on offline for ${printerId}; keeping pending for retry`,
+        err,
+      );
+    }
   }
 
   private revokeClearConfirmedOnOffline(printerId: string): void {
@@ -761,10 +825,21 @@ export class PrinterService {
   }
 
   private async safeGetStatus(profile: PrinterProfile): Promise<PrinterStatus> {
+    const offlineVersionBefore =
+      this.offlineTransitionVersions.get(profile.id) ?? 0;
     try {
       const adapter = this.registry.getOrCreate(profile);
-      return this.eventBus.stampPrinterStatus(await adapter.getStatus());
+      const status = await adapter.getStatus();
+      if (
+        status.state === "offline" ||
+        (this.offlineTransitionVersions.get(profile.id) ?? 0) ===
+          offlineVersionBefore
+      ) {
+        this.observePrinterState(profile.id, status.state);
+      }
+      return this.eventBus.stampPrinterStatus(status);
     } catch {
+      this.observePrinterState(profile.id, "offline");
       return this.eventBus.stampPrinterStatus({
         printerId: profile.id,
         state: "offline",

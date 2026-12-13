@@ -17,6 +17,8 @@ export interface MockAdapterCallbacks {
   onJobFailed?: (printerId: string, jobId: string, reason: string) => void;
   onJobCanceled?: (printerId: string, jobId: string) => void;
   onExternalPrintDetected?: (printerId: string, filename: string) => void;
+  stampObservedStatus?: (status: PrinterStatus) => PrinterStatus;
+  cloneTrustedStatus?: (status: PrinterStatus) => PrinterStatus;
 }
 
 export class MockPrinterAdapter implements PrinterAdapter {
@@ -36,6 +38,8 @@ export class MockPrinterAdapter implements PrinterAdapter {
   private estimatedTotalSec: number | null = null;
   private message: string | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private localStatusRev = 0;
+  private cachedStatus: PrinterStatus;
 
   constructor(
     printerId: string,
@@ -46,10 +50,11 @@ export class MockPrinterAdapter implements PrinterAdapter {
     this.printerId = printerId;
     this.config = config;
     this.callbacks = callbacks;
+    this.cachedStatus = this.stampObserved(this.buildRawStatus());
   }
 
   async getStatus(): Promise<PrinterStatus> {
-    return this.snapshotStatus();
+    return this.cloneStatus(this.cachedStatus);
   }
 
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
@@ -226,7 +231,7 @@ export class MockPrinterAdapter implements PrinterAdapter {
     }
   }
 
-  private snapshotStatus(): PrinterStatus {
+  private buildRawStatus(): PrinterStatus {
     return {
       printerId: this.printerId,
       state: this.state,
@@ -245,7 +250,30 @@ export class MockPrinterAdapter implements PrinterAdapter {
     };
   }
 
+  private stampObserved(status: PrinterStatus): PrinterStatus {
+    if (this.callbacks.stampObservedStatus) {
+      return this.callbacks.stampObservedStatus(status);
+    }
+    this.localStatusRev += 1;
+    return {
+      ...status,
+      temperatures: { ...status.temperatures },
+      statusRev: this.localStatusRev,
+    };
+  }
+
+  private cloneStatus(status: PrinterStatus): PrinterStatus {
+    if (this.callbacks.cloneTrustedStatus) {
+      return this.callbacks.cloneTrustedStatus(status);
+    }
+    return {
+      ...status,
+      temperatures: { ...status.temperatures },
+    };
+  }
+
   private emitStatus(): void {
-    this.callbacks.onStatusChange?.(this.snapshotStatus());
+    this.cachedStatus = this.stampObserved(this.buildRawStatus());
+    this.callbacks.onStatusChange?.(this.cloneStatus(this.cachedStatus));
   }
 }

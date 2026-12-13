@@ -3391,6 +3391,79 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
     } finally {
       await session5.dispose();
     }
+
+    // Case 6 (Lote A5 I03): Job starts directly with `G28 O` without prior homing seen by daemon
+    // (simulating a printer already physically homed at Z=248 from a prior job/LCD).
+    // Daemon MUST NOT fabricate homedZ=true / lastZ=0 — pause/resume/cancel must NEVER send G1 Z10 or G1 Z0!
+    const { dir: dir6, filePath: file6 } = await writeTempGcode([
+      "G28 O",
+      "G1 X50 Y50 F1800",
+      "M84",
+    ]);
+
+    let transport6!: FakeMarlinTransport;
+    let pausePromise6: Promise<void> | null = null;
+    let completed6: string | null = null;
+    let countAtG28O6 = 0;
+
+    const session6 = new MarlinPrinterSession(
+      "ender-i03-untrusted-first-o",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir6, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport6 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28 O" && !pausePromise6) {
+            countAtG28O6 = t.sentFrames.length;
+            pausePromise6 = session6.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport6;
+      },
+      { onJobCompleted: (_p, id) => { completed6 = id; } },
+    );
+
+    try {
+      await session6.startPrint({
+        jobId: "job-i03-untrusted-first-o",
+        filename: "g28-o-first.gcode",
+        filePath: file6,
+        sha256: await sha256File(file6),
+      });
+      await waitFor(() => pausePromise6 !== null);
+      await pausePromise6!;
+
+      const pauseCmds6 = transport6.sentFrames
+        .slice(countAtG28O6)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds6.some((c) => /^G1\s+Z/i.test(c)),
+        false,
+        `Initial untrusted G28 O must NOT fabricate Z=0 or send blind Z-lift (e.g. G1 Z10), got: ${JSON.stringify(pauseCmds6)}`,
+      );
+      assert.equal(
+        pauseCmds6.includes("G1 X0 Y0 F3000"),
+        false,
+        `Initial untrusted G28 O must NOT fabricate X/Y=0 and park XY, got: ${JSON.stringify(pauseCmds6)}`,
+      );
+
+      const beforeResume6 = transport6.sentFrames.length;
+      await session6.resume();
+      await waitFor(() => completed6 === "job-i03-untrusted-first-o");
+
+      const resumeCmds6 = transport6.sentFrames
+        .slice(beforeResume6)
+        .map((f) => f.command);
+      assert.equal(
+        resumeCmds6.some((c) => /^G1\s+Z/i.test(c)),
+        false,
+        `Resume after initial untrusted G28 O must NEVER send G1 Z0 through the part, got: ${JSON.stringify(resumeCmds6)}`,
+      );
+    } finally {
+      await session6.dispose();
+    }
   });
 
   it("R04: tracks G92 X/Y/Z and bare G92 physical offsets across pause, resume, and cancel", async () => {

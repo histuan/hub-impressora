@@ -1,4 +1,6 @@
 import {
+  hasUnbalancedParens,
+  isAllowedParenInTextCommand,
   MAX_MARLIN_GCODE_OPCODE,
   parseStandardGcodeCommand,
   type ParsedStandardGcodeCommand,
@@ -160,9 +162,11 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
     const spaceIdx = stripped.search(/\s/);
     if (spaceIdx >= 0) {
       const prefix = stripped.slice(0, spaceIdx);
-      const message = truncateUtf8Bytes(
-        stripped.slice(spaceIdx + 1).trim(),
-        MAX_M117_MESSAGE_BYTES,
+      const message = stripTrailingUnclosedParens(
+        truncateUtf8Bytes(
+          stripped.slice(spaceIdx + 1).trim(),
+          MAX_M117_MESSAGE_BYTES,
+        ),
       );
       cleaned = message.length > 0 ? `${prefix} ${message}` : prefix;
     } else {
@@ -187,9 +191,11 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
       const prefix = cleaned.slice(0, nameStart);
       const prefixBytes = Buffer.byteLength(prefix, "utf8");
       if (prefixBytes <= MAX_M486_COMMAND_BYTES) {
-        const truncatedName = truncateUtf8Bytes(
-          cleaned.slice(nameStart),
-          MAX_M486_COMMAND_BYTES - prefixBytes,
+        const truncatedName = stripTrailingUnclosedParens(
+          truncateUtf8Bytes(
+            cleaned.slice(nameStart),
+            MAX_M486_COMMAND_BYTES - prefixBytes,
+          ),
         );
         cleaned = `${prefix}${truncatedName}`;
       }
@@ -215,30 +221,16 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
   return cleaned;
 }
 
-function isAllowedParenInMarlinCommand(cmd: string): boolean {
-  if (/^M0*117\s/i.test(cmd)) {
-    return true;
-  }
-  if (/^M0*486\s/i.test(cmd)) {
-    const rawArgs = cmd.replace(/^M0*486/i, "");
-    const aIdx = rawArgs.search(/(?:^|\s)A/i);
-    if (aIdx < 0) {
-      return false;
-    }
-    const beforeName = rawArgs.slice(0, aIdx);
-    return !beforeName.includes("(") && !beforeName.includes(")");
-  }
-  return false;
-}
-
 function assertSafeMarlinCommandGrammar(
   cmd: string,
 ): ParsedStandardGcodeCommand | null {
   if (cmd.startsWith("/")) {
     throw new Error("G-code command contains unsupported block-delete '/' prefix");
   }
-  if ((cmd.includes("(") || cmd.includes(")")) && !isAllowedParenInMarlinCommand(cmd)) {
-    throw new Error("G-code command contains disallowed parenthesized comment/token");
+  if (cmd.includes("(") || cmd.includes(")")) {
+    if (hasUnbalancedParens(cmd) || !isAllowedParenInTextCommand(cmd)) {
+      throw new Error("G-code command contains disallowed parenthesized comment/token");
+    }
   }
   if (SIGNED_OR_MALFORMED_OPCODE_RE.test(cmd)) {
     throw new Error("G-code command contains malformed signed or decimal opcode");
@@ -267,6 +259,27 @@ function truncateUtf8Bytes(input: string, maxBytes: number): string {
     usedBytes += chBytes;
   }
   return out.trimEnd();
+}
+
+/**
+ * If UTF-8 truncation cut inside a balanced `(...)` group in `M117`/`M486 A<name>`,
+ * trims back before the earliest unclosed `(` so downstream `formatMarlinFrame()` never
+ * rejects an already-validated command with unbalanced parentheses.
+ */
+function stripTrailingUnclosedParens(input: string): string {
+  const openIndices: number[] = [];
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "(") {
+      openIndices.push(i);
+    } else if (ch === ")" && openIndices.length > 0) {
+      openIndices.pop();
+    }
+  }
+  if (openIndices.length === 0) {
+    return input;
+  }
+  return input.slice(0, openIndices[0]!).trimEnd();
 }
 
 function extractNumericArgsForFormatCheck(

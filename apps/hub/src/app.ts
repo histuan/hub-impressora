@@ -102,6 +102,8 @@ export async function createHubApp(
       onExternalPrintDetected: (printerId, filename) => {
         printerService.handleExternalPrintDetected(printerId, filename);
       },
+      stampObservedStatus: (status) => eventBus.stampObservedStatus(status),
+      cloneTrustedStatus: (status) => eventBus.cloneTrustedStatus(status),
     },
     {
       resolveLiveProfile: (printerId) => printersRepo.findById(printerId),

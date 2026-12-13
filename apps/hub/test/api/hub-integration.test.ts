@@ -1361,4 +1361,111 @@ describe("@lapin/hub API integration", () => {
       enderAdapter.getStatus = origEnderGetStatus;
     }
   });
+
+  it("D02 (Lote A5): stamps statusRev at adapter observation time so delayed HTTP returning 40% after WS 50% keeps lower statusRev", async () => {
+    const loginRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "admin-password-123" },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const cookie = extractSessionCookie(loginRes.headers["set-cookie"]);
+
+    const k1Profile = ctx.services.printers.requirePrinter("mock-k1-max");
+    const k1Adapter = ctx.registry.getOrCreate(k1Profile);
+    const origGetStatus = k1Adapter.getStatus.bind(k1Adapter);
+
+    // Start from a clean idle observation, then move adapter into printing/paused states
+    const emitted: Array<{
+      bootId?: string | undefined;
+      seq?: number | undefined;
+      status: {
+        printerId: string;
+        state: string;
+        progress: number;
+        statusRev?: number | undefined;
+      };
+    }> = [];
+    const unsub = ctx.eventBus.subscribe((ev) => {
+      if (ev.type === "printer.status") {
+        emitted.push({
+          bootId: ev.bootId,
+          seq: ev.seq,
+          status: {
+            printerId: ev.status.printerId,
+            state: ev.status.state,
+            progress: ev.status.progress,
+            statusRev: ev.status.statusRev,
+          },
+        });
+      }
+    });
+
+    try {
+      // Establish real adapter state #1 (simulating 40% observation)
+      const mockAdapter = ctx.registry.getMockAdapter("mock-k1-max");
+      assert.ok(mockAdapter, "Expected MockPrinterAdapter for mock-k1-max");
+      await mockAdapter.cancel();
+      mockAdapter.setOffline(false);
+
+      // Wrap getStatus() to read the REAL adapter observation BEFORE awaiting a gate,
+      // then return that already-observed snapshot AFTER the adapter advances and emits WS!
+      let snapshotRead!: () => void;
+      const snapshotReadPromise = new Promise<void>((r) => {
+        snapshotRead = r;
+      });
+      let releaseHttp!: () => void;
+      const httpGate = new Promise<void>((r) => {
+        releaseHttp = r;
+      });
+
+      k1Adapter.getStatus = async () => {
+        const observedBeforeWs = await origGetStatus();
+        snapshotRead();
+        await httpGate;
+        return observedBeforeWs;
+      };
+
+      const httpReqPromise = ctx.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie },
+      });
+      await snapshotReadPromise;
+
+      // Now adapter observes a newer state (e.g. external print / progress advance) and emits WS
+      emitted.length = 0;
+      mockAdapter.simulateExternalPrint("later_50pct.gcode");
+      const wsNewer = emitted.find(
+        (e) =>
+          e.status.printerId === "mock-k1-max" &&
+          e.status.state === "printing",
+      );
+      assert.ok(wsNewer, "Expected live WS printer.status after adapter advance");
+
+      // Release HTTP so safeGetStatus() receives the OLDER pre-WS snapshot AFTER WS already emitted
+      releaseHttp();
+      const httpRes = await httpReqPromise;
+      assert.equal(httpRes.statusCode, 200);
+      const printers = httpRes.json().printers as Array<{
+        profile: { id: string };
+        status: { state: string; progress: number; statusRev?: number };
+      }>;
+      const httpK1 = printers.find((p) => p.profile.id === "mock-k1-max");
+      assert.ok(httpK1);
+      assert.equal(httpK1.status.state, "idle");
+      assert.equal(typeof httpK1.status.statusRev, "number");
+      assert.equal(typeof wsNewer.status.statusRev, "number");
+      assert.ok(
+        wsNewer.status.statusRev! > httpK1.status.statusRev!,
+        `WS newer observation (${wsNewer.status.statusRev}) MUST outrank delayed HTTP older observation (${httpK1.status.statusRev})`,
+      );
+
+      // Restore mock adapter to clean idle for subsequent tests
+      await mockAdapter.cancel();
+    } finally {
+      unsub();
+      k1Adapter.getStatus = origGetStatus;
+    }
+  });
 });

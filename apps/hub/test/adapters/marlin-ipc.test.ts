@@ -2142,4 +2142,214 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("D01 (Lote A5): allows concurrent getStatus() polls to advance cache (idle -> printing) while SSE paused still discards older GET", async () => {
+    const sseSockets: http.ServerResponse[] = [];
+    const buildSnapshot = (
+      state: PrinterOperationalState,
+      progress: number,
+    ) => ({
+      printerId: "ender-d01-concurrent",
+      devicePath: "/dev/lapin-ender-3",
+      baudRate: 115200,
+      activeJobId: state === "printing" || state === "paused" ? "job-d01-c" : null,
+      lastTerminalJob: null,
+      status: {
+        printerId: "ender-d01-concurrent",
+        state,
+        temperatures: {
+          nozzleCurrent: 205,
+          nozzleTarget: state === "idle" ? 0 : 205,
+          bedCurrent: 60,
+          bedTarget: state === "idle" ? 0 : 60,
+        },
+        progress,
+        currentFilename: state === "idle" ? null : "benchy.gcode",
+        printDurationSec: Math.round(progress * 600),
+        estimatedTotalSec: state === "idle" ? null : 600,
+        message: null,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+
+    interface PendingPoll {
+      id: number;
+      snapshot: ReturnType<typeof buildSnapshot>;
+      release: () => void;
+    }
+    const pendingPolls: PendingPoll[] = [];
+    let pollCounter = 0;
+    let nextPollsToRespond: Array<{ state: PrinterOperationalState; progress: number }> = [];
+
+    const server = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+
+      if (method === "GET" && pathname === "/v1/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-store",
+        });
+        res.flushHeaders();
+        sseSockets.push(res);
+        res.write(
+          `event: daemon.snapshot\ndata: ${JSON.stringify({
+            ok: true,
+            printers: [buildSnapshot("idle", 0)],
+          })}\n\n`,
+        );
+        req.on("close", () => {
+          const idx = sseSockets.indexOf(res);
+          if (idx !== -1) sseSockets.splice(idx, 1);
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/printers/ender-d01-concurrent/ensure") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: buildSnapshot("idle", 0) }));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/v1/printers/ender-d01-concurrent/status") {
+        const nextSpec = nextPollsToRespond.shift();
+        if (nextSpec) {
+          pollCounter += 1;
+          const snapshot = buildSnapshot(nextSpec.state, nextSpec.progress);
+          const gate = new Promise<void>((resolve) => {
+            pendingPolls.push({ id: pollCounter, snapshot, release: resolve });
+          });
+          void gate.then(() => {
+            if (res.destroyed || res.writableEnded) return;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, snapshot }));
+          });
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: buildSnapshot("printing", 0.42) }));
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${addr.port}`;
+
+    const broadcasts: PrinterStatus[] = [];
+    const adapter = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-d01-concurrent" },
+      { onStatusChange: (s) => broadcasts.push(s) },
+      { daemonUrl: serverUrl, requestTimeoutMs: 3000 },
+    );
+
+    const pushSseStatus = (state: PrinterOperationalState, progress: number) => {
+      const sse = sseSockets.at(-1);
+      assert.ok(sse, "Expected active SSE socket");
+      sse.write(
+        `event: printer.status\ndata: ${JSON.stringify({
+          type: "printer.status",
+          snapshot: buildSnapshot(state, progress),
+        })}\n\n`,
+      );
+    };
+
+    try {
+      // Initial registration & SSE setup in idle
+      const init = await adapter.getStatus();
+      assert.equal(init.state, "idle");
+      await waitFor(() => sseSockets.length >= 1, 1500);
+      broadcasts.length = 0;
+
+      // Case 1: Two concurrent getStatus() calls — Poll 1 resolves `idle` first, Poll 2 resolves `printing` second.
+      // Poll 1 MUST NOT invalidate Poll 2's fresher `printing` observation!
+      nextPollsToRespond = [
+        { state: "idle", progress: 0 },
+        { state: "printing", progress: 0.42 },
+      ];
+      const poll1 = adapter.getStatus();
+      await waitFor(() => pendingPolls.length === 1, 1500);
+      const poll2 = adapter.getStatus();
+      await waitFor(() => pendingPolls.length === 2, 1500);
+
+      // Release Poll 1 (idle) first, await it, then release Poll 2 (printing)
+      pendingPolls.shift()!.release();
+      const res1 = await poll1;
+      assert.equal(res1.state, "idle");
+
+      pendingPolls.shift()!.release();
+      const res2 = await poll2;
+      assert.equal(
+        res2.state,
+        "printing",
+        "Second concurrent getStatus() must NOT be discarded by first poll's cache update",
+      );
+      assert.equal(res2.progress, 0.42);
+      assert.ok(
+        broadcasts.some((s) => s.state === "printing" && s.progress === 0.42),
+        "Transition from idle -> printing via 2nd concurrent poll must broadcast",
+      );
+
+      // Case 2: Out-of-order concurrent polls — Poll 3 (idle) starts first, Poll 4 (printing 0.6) finishes first,
+      // then older Poll 3 (idle) finishes last -> cache MUST stay at printing 0.6!
+      broadcasts.length = 0;
+      nextPollsToRespond = [
+        { state: "idle", progress: 0 },
+        { state: "printing", progress: 0.6 },
+      ];
+      const poll3 = adapter.getStatus();
+      await waitFor(() => pendingPolls.length === 1, 1500);
+      const poll4 = adapter.getStatus();
+      await waitFor(() => pendingPolls.length === 2, 1500);
+
+      const p3 = pendingPolls.shift()!;
+      const p4 = pendingPolls.shift()!;
+      p4.release();
+      const res4 = await poll4;
+      assert.equal(res4.state, "printing");
+      assert.equal(res4.progress, 0.6);
+
+      p3.release();
+      const res3 = await poll3;
+      assert.equal(
+        res3.state,
+        "printing",
+        "Older poll finishing out-of-order must NOT revert newer poll's printing state to idle",
+      );
+      assert.equal(res3.progress, 0.6);
+
+      // Case 3: SSE `paused` arriving mid-flight STILL discards older in-flight GET returning `printing`
+      broadcasts.length = 0;
+      nextPollsToRespond = [{ state: "printing", progress: 0.65 }];
+      const poll5 = adapter.getStatus();
+      await waitFor(() => pendingPolls.length === 1, 1500);
+
+      pushSseStatus("paused", 0.66);
+      await waitFor(
+        () => broadcasts.some((s) => s.state === "paused" && s.progress === 0.66),
+        1500,
+      );
+
+      pendingPolls.shift()!.release();
+      const res5 = await poll5;
+      assert.equal(res5.state, "paused");
+      assert.equal(res5.progress, 0.66);
+      assert.deepEqual(
+        broadcasts.map((s) => s.state),
+        ["paused"],
+      );
+    } finally {
+      while (pendingPolls.length > 0) {
+        pendingPolls.shift()!.release();
+      }
+      await adapter.dispose();
+      for (const s of sseSockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
