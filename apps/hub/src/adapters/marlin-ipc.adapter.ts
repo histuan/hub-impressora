@@ -180,6 +180,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   private lastStatus: PrinterStatus;
   private knownActiveJobId: string | null = null;
   private controlGeneration = 0;
+  private statusObservationRev = 0;
   private registered = false;
   private lastOfflineEnsureAttemptMs = 0;
   private ensurePromise: Promise<DaemonSnapshotPayload> | null = null;
@@ -190,6 +191,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   private sseInactivityTimer: ReturnType<typeof setTimeout> | null = null;
   private sseReconnectAttempt = 0;
   private disposed = false;
+  private readonly activeAbortableRequests = new Set<() => void>();
 
   private readonly emittedTerminalJobs = new Set<string>();
   private readonly emittedTerminalOrder: string[] = [];
@@ -231,11 +233,30 @@ export class MarlinIpcAdapter implements PrinterAdapter {
 
   async getStatus(): Promise<PrinterStatus> {
     this.assertNotDisposed();
+    const generation = this.controlGeneration;
+    const obsRev = this.statusObservationRev;
     const snapshot = await this.fetchCurrentSnapshot();
     this.assertNotDisposed();
+    if (
+      this.controlGeneration !== generation ||
+      this.statusObservationRev !== obsRev
+    ) {
+      this.ensureSseConnected();
+      return {
+        ...this.lastStatus,
+        temperatures: { ...this.lastStatus.temperatures },
+      };
+    }
     this.reconcileSnapshotJobState(snapshot);
     this.ensureSseConnected();
+    const prevState = this.lastStatus.state;
     this.updateCachedStatus(snapshot.status);
+    if (!this.disposed && this.lastStatus.state !== prevState) {
+      this.callbacks.onStatusChange?.({
+        ...this.lastStatus,
+        temperatures: { ...this.lastStatus.temperatures },
+      });
+    }
     return {
       ...this.lastStatus,
       temperatures: { ...this.lastStatus.temperatures },
@@ -263,6 +284,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         `/v1/printers/${encodeURIComponent(this.printerId)}/status`,
         undefined,
         statusTimeoutMs,
+        { abortOnDispose: true },
       );
       this.registered = true;
       snapshot = parseSnapshotEnvelope(body);
@@ -298,6 +320,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
     this.assertNotDisposed();
     this.controlGeneration += 1;
+    const startGen = this.controlGeneration;
     await this.ensureRegisteredOnDaemon();
     this.assertNotDisposed();
     this.ensureSseConnected();
@@ -316,8 +339,12 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     this.assertNotDisposed();
 
     const snapshot = parseSnapshotEnvelope(body);
-    // Avoid reverting state if a fast SSE terminal event already resolved this job before HTTP returned.
-    if (!this.emittedTerminalJobs.has(request.jobId)) {
+    // Avoid reverting state if a fast SSE terminal event (or cancel/reset) already resolved
+    // this job before HTTP returned, even if a transient callback failure rolled back emittedTerminalJobs.
+    if (
+      this.controlGeneration === startGen &&
+      !this.emittedTerminalJobs.has(request.jobId)
+    ) {
       this.knownActiveJobId = request.jobId;
       this.reconcileSnapshotJobState(snapshot);
       this.updateCachedStatus(snapshot.status);
@@ -395,7 +422,6 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       snapshot.lastTerminalJob?.outcome === "failed"
     ) {
       this.reconcileSnapshotJobState(snapshot);
-      this.knownActiveJobId = null;
       this.updateCachedStatus(snapshot.status);
       this.callbacks.onStatusChange?.(this.lastStatus);
       throw new AppError("ADAPTER_ERROR", 502, {
@@ -405,7 +431,14 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           "MARLIN_CANCEL_UNCONFIRMED",
       });
     }
-    this.knownActiveJobId = null;
+    if (
+      this.knownActiveJobId !== null &&
+      snapshot.lastTerminalJob?.jobId === this.knownActiveJobId
+    ) {
+      this.reconcileSnapshotJobState(snapshot);
+    } else {
+      this.knownActiveJobId = null;
+    }
     this.updateCachedStatus(snapshot.status);
     this.callbacks.onStatusChange?.(this.lastStatus);
   }
@@ -485,6 +518,11 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       this.sseRequest.destroy();
       this.sseRequest = null;
     }
+    const abortHandlers = Array.from(this.activeAbortableRequests);
+    this.activeAbortableRequests.clear();
+    for (const abortReq of abortHandlers) {
+      abortReq();
+    }
   }
 
   private assertNotDisposed(): void {
@@ -507,6 +545,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           `/v1/printers/${encodeURIComponent(this.printerId)}/status`,
           undefined,
           this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+          { abortOnDispose: true },
         );
         const snapshot = parseSnapshotEnvelope(body);
         const cooldownMs =
@@ -551,6 +590,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         },
       },
       this.clientConfig.requestTimeoutMs ?? DEFAULT_HANDSHAKE_REQUEST_TIMEOUT_MS,
+      { abortOnDispose: true },
     )
       .then((body) => {
         this.registered = true;
@@ -595,7 +635,15 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     path: string,
     payload: unknown,
     timeoutMs: number,
+    options?: { abortOnDispose?: boolean },
   ): Promise<unknown> {
+    const abortOnDispose = options?.abortOnDispose === true;
+    if (abortOnDispose && this.disposed) {
+      return Promise.reject(
+        new AppError("ADAPTER_ERROR", 500, { reason: "adapter_disposed" }),
+      );
+    }
+
     const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
     const headers: Record<string, string> = {
       accept: "application/json",
@@ -608,16 +656,40 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     const reqOptions = this.buildRequestOptions(method, path, headers);
 
     return new Promise<unknown>((resolve, reject) => {
+      if (abortOnDispose && this.disposed) {
+        reject(
+          new AppError("ADAPTER_ERROR", 500, { reason: "adapter_disposed" }),
+        );
+        return;
+      }
+
       let settled = false;
+      let activeRes: IncomingMessage | null = null;
+      let abortHandler: (() => void) | null = null;
+
       const done = (err: unknown, result?: unknown) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (abortHandler) {
+          this.activeAbortableRequests.delete(abortHandler);
+          abortHandler = null;
+        }
         if (err) reject(err);
         else resolve(result);
       };
 
       const req = http.request(reqOptions, (res) => {
+        activeRes = res;
+        if (abortOnDispose && this.disposed) {
+          res.destroy();
+          req.destroy();
+          done(
+            new AppError("ADAPTER_ERROR", 500, { reason: "adapter_disposed" }),
+          );
+          return;
+        }
+
         const chunks: Buffer[] = [];
         let total = 0;
 
@@ -625,6 +697,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           total += chunk.length;
           if (total > MAX_IPC_RESPONSE_BYTES) {
             res.destroy();
+            req.destroy();
             done(
               new AppError("ADAPTER_ERROR", 502, {
                 reason: "ipc_response_too_large",
@@ -666,6 +739,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       });
 
       const timer = setTimeout(() => {
+        activeRes?.destroy();
         req.destroy();
         done(
           new AppError("SERIAL_DAEMON_UNAVAILABLE", 503, {
@@ -673,6 +747,18 @@ export class MarlinIpcAdapter implements PrinterAdapter {
           }),
         );
       }, timeoutMs);
+      timer.unref();
+
+      if (abortOnDispose) {
+        abortHandler = () => {
+          activeRes?.destroy();
+          req.destroy();
+          done(
+            new AppError("ADAPTER_ERROR", 500, { reason: "adapter_disposed" }),
+          );
+        };
+        this.activeAbortableRequests.add(abortHandler);
+      }
 
       req.on("error", () => {
         done(new AppError("SERIAL_DAEMON_UNAVAILABLE", 503));
@@ -715,13 +801,13 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         const alreadyOffline =
           this.lastStatus.state === "offline" &&
           this.lastStatus.message === offlineMessage;
-        this.lastStatus = {
+        this.updateCachedStatus({
           ...this.lastStatus,
           state: "offline",
           temperatures: { ...this.lastStatus.temperatures },
           message: offlineMessage,
           updatedAt: new Date().toISOString(),
-        };
+        });
         if (!alreadyOffline) {
           this.callbacks.onStatusChange?.({
             ...this.lastStatus,
@@ -747,12 +833,13 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       this.sseReconnectAttempt = 0;
       this.sseResponse = res;
       this.resetSseInactivityTimer(res);
+      res.setEncoding("utf8");
       let buffer = "";
 
-      res.on("data", (chunk: Buffer) => {
+      res.on("data", (chunk: string) => {
         if (this.disposed) return;
         this.resetSseInactivityTimer(res);
-        buffer += chunk.toString("utf8").replace(/\r\n/g, "\n");
+        buffer = (buffer + chunk).replace(/\r\n/g, "\n");
         if (buffer.length > MAX_SSE_BUFFER_BYTES) {
           buffer = "";
           res.destroy();
@@ -865,54 +952,28 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   }
 
   private handleSseFrame(rawFrame: string): void {
-    const lines = rawFrame.split("\n");
-    let eventName = "";
-    const dataLines: string[] = [];
-
-    for (const line of lines) {
-      if (line.startsWith(":") || line.length === 0) {
-        continue;
-      }
-      if (line.startsWith("event:")) {
-        eventName = line.slice(6).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-
-    if (dataLines.length === 0) {
+    const parsed = parseSseFrame(rawFrame, this.printerId);
+    if (!parsed) {
       return;
     }
 
-    let payload: unknown;
-    try {
-      payload = JSON.parse(dataLines.join("\n"));
-    } catch {
-      return;
-    }
-
-    if (eventName === "daemon.snapshot") {
-      const data = payload as DaemonStatusPayload;
-      const match = data.printers?.find((p) => p.printerId === this.printerId);
-      if (match) {
+    if (parsed.kind === "daemon.snapshot") {
+      if (parsed.matched) {
         this.registered = true;
-        const parsed = PrinterStatusSchema.safeParse(match.status);
-        if (parsed.success) {
-          this.updateCachedStatus(parsed.data);
+        if (parsed.status) {
+          this.updateCachedStatus(parsed.status);
           this.callbacks.onStatusChange?.(this.lastStatus);
         }
         this.reconcileSnapshotJobState({
-          printerId: match.printerId,
-          activeJobId:
-            typeof match.activeJobId === "string" ? match.activeJobId : null,
-          lastTerminalJob: parseTerminalJob(
-            (match as unknown as Record<string, unknown>)["lastTerminalJob"],
-          ),
-          status: parsed.success ? parsed.data : this.lastStatus,
+          printerId: this.printerId,
+          activeJobId: parsed.activeJobId,
+          lastTerminalJob: parsed.lastTerminalJob,
+          status: parsed.status ?? this.lastStatus,
         });
       } else {
         // Daemon restarted without this printer registered yet -> re-register and reconcile lost job!
         this.registered = false;
+        this.statusObservationRev += 1;
         void this.ensureRegisteredOnDaemon()
           .then((snapshot) => {
             if (this.disposed) return;
@@ -925,88 +986,47 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       return;
     }
 
-    if (!payload || typeof payload !== "object") {
-      return;
-    }
-
-    const record = payload as Record<string, unknown>;
-    if (eventName === "printer.status") {
-      const snapshot = record["snapshot"] as Record<string, unknown> | undefined;
-      if (!snapshot || snapshot["printerId"] !== this.printerId) {
-        return;
-      }
-      const parsed = PrinterStatusSchema.safeParse(snapshot["status"]);
-      if (parsed.success) {
-        const prevState = this.lastStatus.state;
-        this.updateCachedStatus(parsed.data);
-        this.callbacks.onStatusChange?.(this.lastStatus);
-        const activeJobId =
-          typeof snapshot["activeJobId"] === "string"
-            ? snapshot["activeJobId"]
-            : this.knownActiveJobId;
-        if (activeJobId) {
-          if (parsed.data.state === "paused" && prevState !== "paused") {
+    if (parsed.kind === "printer.status") {
+      const prevState = this.lastStatus.state;
+      this.updateCachedStatus(parsed.status);
+      this.callbacks.onStatusChange?.(this.lastStatus);
+      const activeJobId = parsed.activeJobId ?? this.knownActiveJobId;
+      if (activeJobId) {
+        try {
+          if (parsed.status.state === "paused" && prevState !== "paused") {
             this.callbacks.onJobPaused?.(this.printerId, activeJobId);
           } else if (
-            (parsed.data.state === "printing" || parsed.data.state === "heating") &&
+            (parsed.status.state === "printing" ||
+              parsed.status.state === "heating") &&
             prevState === "paused"
           ) {
             this.callbacks.onJobResumed?.(this.printerId, activeJobId);
           }
+        } catch (err) {
+          console.error(
+            `[marlin-ipc] Pause/resume job callback failed (${parsed.status.state} ${activeJobId} on ${this.printerId})`,
+            err,
+          );
         }
       }
       return;
     }
 
-    if (eventName === "job.completed") {
-      if (
-        record["printerId"] === this.printerId &&
-        typeof record["jobId"] === "string"
-      ) {
-        this.controlGeneration += 1;
-        if (this.knownActiveJobId === record["jobId"]) {
-          this.knownActiveJobId = null;
-        }
-        if (this.markTerminalJobOnce(record["jobId"])) {
-          this.callbacks.onJobCompleted?.(this.printerId, record["jobId"]);
-        }
-      }
+    if (parsed.kind === "job.completed") {
+      this.controlGeneration += 1;
+      this.emitTerminalJobOnce(parsed.jobId, "completed");
       return;
     }
 
-    if (eventName === "job.failed") {
-      if (
-        record["printerId"] === this.printerId &&
-        typeof record["jobId"] === "string"
-      ) {
-        this.controlGeneration += 1;
-        if (this.knownActiveJobId === record["jobId"]) {
-          this.knownActiveJobId = null;
-        }
-        if (this.markTerminalJobOnce(record["jobId"])) {
-          const reason =
-            typeof record["reason"] === "string"
-              ? record["reason"].slice(0, 160)
-              : "serial_print_failed";
-          this.callbacks.onJobFailed?.(this.printerId, record["jobId"], reason);
-        }
-      }
+    if (parsed.kind === "job.failed") {
+      this.controlGeneration += 1;
+      this.emitTerminalJobOnce(parsed.jobId, "failed", parsed.reason);
       return;
     }
 
-    if (eventName === "job.canceled") {
-      if (
-        record["printerId"] === this.printerId &&
-        typeof record["jobId"] === "string"
-      ) {
-        this.controlGeneration += 1;
-        if (this.knownActiveJobId === record["jobId"]) {
-          this.knownActiveJobId = null;
-        }
-        if (this.markTerminalJobOnce(record["jobId"])) {
-          this.callbacks.onJobCanceled?.(this.printerId, record["jobId"]);
-        }
-      }
+    if (parsed.kind === "job.canceled") {
+      this.controlGeneration += 1;
+      this.emitTerminalJobOnce(parsed.jobId, "canceled");
     }
   }
 
@@ -1023,32 +1043,54 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
 
     const trackedJobId = this.knownActiveJobId;
-    this.knownActiveJobId = null;
-
     const terminal = snapshot.lastTerminalJob;
     if (terminal && terminal.jobId === trackedJobId) {
-      if (this.markTerminalJobOnce(terminal.jobId)) {
-        if (terminal.outcome === "completed") {
-          this.callbacks.onJobCompleted?.(this.printerId, terminal.jobId);
-        } else if (terminal.outcome === "canceled") {
-          this.callbacks.onJobCanceled?.(this.printerId, terminal.jobId);
-        } else if (terminal.outcome === "failed") {
-          this.callbacks.onJobFailed?.(
-            this.printerId,
-            terminal.jobId,
-            terminal.reason ?? "serial_print_failed",
-          );
-        }
-      }
+      this.emitTerminalJobOnce(
+        terminal.jobId,
+        terminal.outcome,
+        terminal.reason ?? "serial_print_failed",
+      );
       return;
     }
 
     // Daemon restarted/crashed mid-print and no longer has this active job or terminal outcome.
-    if (this.markTerminalJobOnce(trackedJobId)) {
-      this.callbacks.onJobFailed?.(
-        this.printerId,
-        trackedJobId,
-        "serial_daemon_job_lost",
+    this.emitTerminalJobOnce(trackedJobId, "failed", "serial_daemon_job_lost");
+  }
+
+  private emitTerminalJobOnce(
+    jobId: string,
+    outcome: "completed" | "failed" | "canceled",
+    reason?: string,
+  ): void {
+    const wasTrackedActive = this.knownActiveJobId === jobId;
+    if (wasTrackedActive) {
+      this.knownActiveJobId = null;
+    }
+    if (!this.markTerminalJobOnce(jobId)) {
+      return;
+    }
+    try {
+      if (outcome === "completed") {
+        this.callbacks.onJobCompleted?.(this.printerId, jobId);
+      } else if (outcome === "canceled") {
+        this.callbacks.onJobCanceled?.(this.printerId, jobId);
+      } else {
+        this.callbacks.onJobFailed?.(
+          this.printerId,
+          jobId,
+          reason ?? "serial_print_failed",
+        );
+      }
+    } catch (err) {
+      // Roll back terminal dedup and restore active-job tracking (unless a newer job
+      // already took ownership) so the next snapshot/reconciliation redelivers the outcome.
+      this.unmarkTerminalJob(jobId);
+      if (this.knownActiveJobId === null) {
+        this.knownActiveJobId = jobId;
+      }
+      console.error(
+        `[marlin-ipc] Terminal job callback failed (${outcome} ${jobId} on ${this.printerId}); will retry on next snapshot`,
+        err,
       );
     }
   }
@@ -1068,11 +1110,174 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     return true;
   }
 
+  private unmarkTerminalJob(jobId: string): void {
+    this.emittedTerminalJobs.delete(jobId);
+    const idx = this.emittedTerminalOrder.indexOf(jobId);
+    if (idx !== -1) {
+      this.emittedTerminalOrder.splice(idx, 1);
+    }
+  }
+
   private updateCachedStatus(status: PrinterStatus): void {
+    this.statusObservationRev += 1;
     this.lastStatus = {
       ...status,
       temperatures: { ...status.temperatures },
     };
+  }
+}
+
+type ParsedSseFrame =
+  | {
+      kind: "daemon.snapshot";
+      matched: false;
+    }
+  | {
+      kind: "daemon.snapshot";
+      matched: true;
+      status: PrinterStatus | null;
+      activeJobId: string | null;
+      lastTerminalJob: TerminalJobPayload | null;
+    }
+  | {
+      kind: "printer.status";
+      status: PrinterStatus;
+      activeJobId: string | null;
+    }
+  | {
+      kind: "job.completed";
+      jobId: string;
+    }
+  | {
+      kind: "job.failed";
+      jobId: string;
+      reason: string;
+    }
+  | {
+      kind: "job.canceled";
+      jobId: string;
+    };
+
+function parseSseFrame(
+  rawFrame: string,
+  printerId: string,
+): ParsedSseFrame | null {
+  try {
+    const lines = rawFrame.split("\n");
+    let eventName = "";
+    const dataLines: string[] = [];
+
+    for (const line of lines) {
+      if (line.startsWith(":") || line.length === 0) {
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+
+    if (dataLines.length === 0) {
+      return null;
+    }
+
+    const payload: unknown = JSON.parse(dataLines.join("\n"));
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return null;
+    }
+
+    if (eventName === "daemon.snapshot") {
+      const data = payload as DaemonStatusPayload;
+      if (!Array.isArray(data.printers)) {
+        return null;
+      }
+      const match = data.printers.find(
+        (p): p is DaemonSnapshotPayload =>
+          p !== null &&
+          typeof p === "object" &&
+          (p as { printerId?: unknown }).printerId === printerId,
+      );
+      if (!match) {
+        return { kind: "daemon.snapshot", matched: false };
+      }
+      const parsed = PrinterStatusSchema.safeParse(match.status);
+      return {
+        kind: "daemon.snapshot",
+        matched: true,
+        status: parsed.success ? parsed.data : null,
+        activeJobId:
+          typeof match.activeJobId === "string" ? match.activeJobId : null,
+        lastTerminalJob: parseTerminalJob(
+          (match as unknown as Record<string, unknown>)["lastTerminalJob"],
+        ),
+      };
+    }
+
+    const record = payload as Record<string, unknown>;
+    if (eventName === "printer.status") {
+      const rawSnapshot = record["snapshot"];
+      const snapshot =
+        rawSnapshot &&
+        typeof rawSnapshot === "object" &&
+        !Array.isArray(rawSnapshot)
+          ? (rawSnapshot as Record<string, unknown>)
+          : undefined;
+      if (!snapshot || snapshot["printerId"] !== printerId) {
+        return null;
+      }
+      const parsed = PrinterStatusSchema.safeParse(snapshot["status"]);
+      if (!parsed.success) {
+        return null;
+      }
+      return {
+        kind: "printer.status",
+        status: parsed.data,
+        activeJobId:
+          typeof snapshot["activeJobId"] === "string"
+            ? snapshot["activeJobId"]
+            : null,
+      };
+    }
+
+    if (eventName === "job.completed") {
+      if (
+        record["printerId"] === printerId &&
+        typeof record["jobId"] === "string"
+      ) {
+        return { kind: "job.completed", jobId: record["jobId"] };
+      }
+      return null;
+    }
+
+    if (eventName === "job.failed") {
+      if (
+        record["printerId"] === printerId &&
+        typeof record["jobId"] === "string"
+      ) {
+        const reason =
+          typeof record["reason"] === "string"
+            ? record["reason"].slice(0, 160)
+            : "serial_print_failed";
+        return { kind: "job.failed", jobId: record["jobId"], reason };
+      }
+      return null;
+    }
+
+    if (eventName === "job.canceled") {
+      if (
+        record["printerId"] === printerId &&
+        typeof record["jobId"] === "string"
+      ) {
+        return { kind: "job.canceled", jobId: record["jobId"] };
+      }
+      return null;
+    }
+
+    return null;
+  } catch {
+    // Ignore malformed SSE frames so live telemetry keeps flowing.
+    return null;
   }
 }
 

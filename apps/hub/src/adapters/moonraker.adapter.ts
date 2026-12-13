@@ -23,6 +23,7 @@ import {
   asPlainRecord,
   assertValidSha256,
   buildMoonrakerHttpUrl,
+  buildMoonrakerLapinPath,
   buildMoonrakerWsUrl,
   computeEstimatedTotalSec,
   mapMoonrakerOperationalState,
@@ -144,6 +145,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private bedTarget = 0;
   private progress = 0;
   private currentFilename: string | null = null;
+  private lastObservedFilename: string | null = null;
   private printDurationSec = 0;
   private message: string | null = null;
   private updatedAt = new Date().toISOString();
@@ -154,6 +156,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private startingHubJob = false;
   private hubJobConfirmedPrinting = false;
   private hubJobFilenameObserved = false;
+  private attachedJobAwaitingFilename = false;
   private cancelRequested = false;
   private externalPrintActive = false;
   private externalEventVersion = 0;
@@ -262,6 +265,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   }
 
   private async pollStatusOnce(): Promise<void> {
+    const generation = this.controlGeneration;
     try {
       const url = buildMoonrakerHttpUrl(this.baseUrl, "/printer/objects/query", {
         print_stats: "",
@@ -280,14 +284,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
         signal: this.disposeController.signal,
       });
 
-      if (this.disposed || this.wsSubscribed || this.klippyShutdown) {
+      if (
+        this.disposed ||
+        this.wsSubscribed ||
+        this.klippyShutdown ||
+        generation !== this.controlGeneration
+      ) {
         return;
       }
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         if (response.statusCode === 503 || response.statusCode === 400) {
           const klippyState = await this.probeKlippyState();
-          if (this.disposed || this.wsSubscribed || this.klippyShutdown) {
+          if (
+            this.disposed ||
+            this.wsSubscribed ||
+            this.klippyShutdown ||
+            generation !== this.controlGeneration
+          ) {
             return;
           }
           if (klippyState === "shutdown") {
@@ -313,9 +327,18 @@ export class MoonrakerAdapter implements PrinterAdapter {
       }
 
       this.lastPollFailureMs = 0;
+      const prevState = this.state;
       this.applyStatusPatch(patch, false);
+      if (!this.disposed && this.state !== prevState) {
+        this.emitStatus();
+      }
     } catch {
-      if (this.disposed || this.wsSubscribed || this.klippyShutdown) {
+      if (
+        this.disposed ||
+        this.wsSubscribed ||
+        this.klippyShutdown ||
+        generation !== this.controlGeneration
+      ) {
         return;
       }
       this.lastPollFailureMs = Date.now();
@@ -342,6 +365,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = confirmed;
     this.hubJobFilenameObserved = confirmed;
+    this.attachedJobAwaitingFilename = !confirmed && this.activeHubFilename !== null;
     this.cancelRequested = false;
     this.externalPrintActive = false;
   }
@@ -357,6 +381,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.startingHubJob = false;
       this.hubJobConfirmedPrinting = false;
       this.hubJobFilenameObserved = false;
+      this.attachedJobAwaitingFilename = false;
       this.cancelRequested = false;
     }
   }
@@ -448,6 +473,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.activeHubFilename = safeFilename;
     this.hubJobConfirmedPrinting = false;
     this.hubJobFilenameObserved = false;
+    this.attachedJobAwaitingFilename = false;
     this.cancelRequested = false;
 
     const uploadUrl = buildMoonrakerHttpUrl(
@@ -521,7 +547,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       if (!this.hubJobConfirmedPrinting) {
         this.rawPrintState = null;
         this.state = "heating";
-        this.currentFilename = request.filename;
+        this.currentFilename = buildMoonrakerLapinPath(safeFilename);
         this.progress = 0;
         this.printDurationSec = 0;
         this.message = "Starting print";
@@ -534,6 +560,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.activeHubFilename = null;
       this.hubJobConfirmedPrinting = false;
       this.hubJobFilenameObserved = false;
+      this.attachedJobAwaitingFilename = false;
       if (uploadController.signal.aborted && !this.disposed) {
         throw new AppError("BED_NOT_CONFIRMED", 409, {
           reason: "External print activity detected during upload",
@@ -606,11 +633,13 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = false;
     this.hubJobFilenameObserved = false;
+    this.attachedJobAwaitingFilename = false;
     this.externalPrintActive = false;
     this.rawPrintState = "cancelled";
     this.state = "idle";
     this.progress = 0;
     this.currentFilename = null;
+    this.lastObservedFilename = null;
     this.printDurationSec = 0;
     this.message = "Canceled";
     this.updatedAt = new Date().toISOString();
@@ -664,6 +693,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.state = "idle";
       this.progress = 0;
       this.currentFilename = null;
+      this.lastObservedFilename = null;
       this.printDurationSec = 0;
       this.message = null;
       this.updatedAt = new Date().toISOString();
@@ -680,6 +710,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.state = "idle";
       this.progress = 0;
       this.currentFilename = null;
+      this.lastObservedFilename = null;
       this.printDurationSec = 0;
       this.message = null;
       this.updatedAt = new Date().toISOString();
@@ -909,6 +940,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
       await validateUpstreamUrlWithDnsPinning(this.baseUrl.toString(), {
         allowLoopback: true,
         label: "Moonraker",
+        timeoutMs: this.wsConnectTimeoutMs,
+        signal: this.disposeController.signal,
       });
     } catch (err: unknown) {
       if (this.disposed || generation !== this.wsGeneration) {
@@ -1167,6 +1200,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = false;
     this.hubJobFilenameObserved = false;
+    this.attachedJobAwaitingFilename = false;
     this.externalPrintActive = false;
     this.rawPrintState = "error";
     this.state = "error";
@@ -1230,6 +1264,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
     if (patch.filename !== undefined) {
       this.currentFilename = patch.filename;
+      this.lastObservedFilename = patch.filename;
     }
     if (patch.printDurationSec !== undefined) {
       this.printDurationSec = patch.printDurationSec;
@@ -1274,15 +1309,39 @@ export class MoonrakerAdapter implements PrinterAdapter {
       matchesMoonrakerLapinFilename(patch.filename, this.activeHubFilename);
     if (patchMatchesActiveFile) {
       this.hubJobFilenameObserved = true;
+      this.attachedJobAwaitingFilename = false;
+    }
+
+    const lastObservedMatchesActiveFile =
+      this.activeHubFilename !== null &&
+      this.lastObservedFilename !== null &&
+      matchesMoonrakerLapinFilename(
+        this.lastObservedFilename,
+        this.activeHubFilename,
+      );
+    if (lastObservedMatchesActiveFile) {
+      this.attachedJobAwaitingFilename = false;
     }
 
     // Protect a freshly uploaded or re-attached job against residual/foreign states
     // belonging to a DIFFERENT or non-`lapin/` filename before Klippy confirms printing.
+    // Compare against `lastObservedFilename` (never optimistic `currentFilename`).
     const isResidualPreviousFileState =
       !this.hubJobConfirmedPrinting &&
       this.activeHubFilename !== null &&
-      patch.filename !== undefined &&
-      !patchMatchesActiveFile;
+      (patch.filename !== undefined
+        ? !patchMatchesActiveFile
+        : this.lastObservedFilename !== null && !lastObservedMatchesActiveFile);
+
+    const hasActiveFileEvidence =
+      this.hubJobConfirmedPrinting ||
+      patchMatchesActiveFile ||
+      this.hubJobFilenameObserved ||
+      lastObservedMatchesActiveFile;
+
+    const canConfirmHubPrinting =
+      !isResidualPreviousFileState &&
+      (!this.attachedJobAwaitingFilename || hasActiveFileEvidence);
 
     const canProcessTerminalDuringStart =
       !this.startingHubJob ||
@@ -1296,17 +1355,19 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.activeHubFilename = null;
       this.hubJobConfirmedPrinting = false;
       this.hubJobFilenameObserved = false;
+      this.attachedJobAwaitingFilename = false;
     };
 
     if (reportedRawState === "printing") {
       this.cancelRequested = false;
       if (this.activeHubJobId !== null || this.startingHubJob) {
-        if (!isResidualPreviousFileState) {
+        if (canConfirmHubPrinting) {
           this.hubJobConfirmedPrinting = true;
           if (this.activeHubJobId !== null && prevRawState === "paused") {
             resumedJobId = this.activeHubJobId;
           }
         } else if (
+          isResidualPreviousFileState &&
           this.startingHubJob &&
           prevRawState !== "printing" &&
           prevRawState !== "paused"
@@ -1314,33 +1375,38 @@ export class MoonrakerAdapter implements PrinterAdapter {
           // A new external print with a different filename started on the printer screen
           // while the Hub was still streaming the upload: abort upload immediately.
           this.externalPrintActive = true;
-          externalFilename = this.currentFilename ?? "external.gcode";
+          externalFilename =
+            this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
           this.uploadAbortController?.abort();
         }
       } else if (!this.externalPrintActive) {
         this.externalPrintActive = true;
-        externalFilename = this.currentFilename ?? "external.gcode";
+        externalFilename =
+          this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
       }
     } else if (reportedRawState === "paused") {
       this.cancelRequested = false;
       if (this.activeHubJobId !== null || this.startingHubJob) {
-        if (!isResidualPreviousFileState) {
+        if (canConfirmHubPrinting) {
           this.hubJobConfirmedPrinting = true;
           if (this.activeHubJobId !== null && prevRawState !== "paused") {
             pausedJobId = this.activeHubJobId;
           }
         } else if (
+          isResidualPreviousFileState &&
           this.startingHubJob &&
           prevRawState !== "printing" &&
           prevRawState !== "paused"
         ) {
           this.externalPrintActive = true;
-          externalFilename = this.currentFilename ?? "external.gcode";
+          externalFilename =
+            this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
           this.uploadAbortController?.abort();
         }
       } else if (!this.externalPrintActive) {
         this.externalPrintActive = true;
-        externalFilename = this.currentFilename ?? "external.gcode";
+        externalFilename =
+          this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
       }
     } else if (reportedRawState === "complete") {
       const hadExternalPrint = this.externalPrintActive;
@@ -1354,7 +1420,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.activeHubJobId !== null &&
         canProcessTerminalDuringStart &&
         !isResidualPreviousFileState &&
-        !isSameStateResidualDuringStart
+        !isSameStateResidualDuringStart &&
+        hasActiveFileEvidence
       ) {
         completedJobId = this.activeHubJobId;
         clearActiveHubJob();

@@ -4,6 +4,7 @@ import {
   ERROR_CODES,
   normalizePrinterModel,
   printerModelsMatch,
+  type PrintJob,
   type PrinterProfile,
   type PrinterStatus,
 } from "@lapin/shared";
@@ -40,6 +41,18 @@ import {
   splitHighlightSegments,
 } from "../src/core/printer-view-model.js";
 import { buildRoutePath, parseRoute } from "../src/core/routes.js";
+import {
+  applyLivePrinterStatus,
+  clearWsRefreshOverlay,
+  createWsRefreshOverlay,
+  extractEventCursor,
+  mergeJobsWithOverlay,
+  mergePrintersWithOverlay,
+  needsHelloReconcile,
+  parseEventCursorHeaders,
+  recordEventInOverlay,
+  upsertJobInList,
+} from "../src/core/ws-sync.js";
 import {
   buildCreatePrinterPayload,
   buildPrinterDiffPatch,
@@ -601,5 +614,505 @@ describe("@lapin/web pure core and pt-BR strings", () => {
       formatErrorCodeMessage("PRINTER_STORAGE_LOW"),
       STRINGS.errors.PRINTER_STORAGE_LOW,
     );
+  });
+
+  it("merges HTTP snapshots with cursor-stamped WS overlays without stale overwrites, resurrections, or job misordering", () => {
+    // 1. Header cursor parsing (valid and adversarial inputs)
+    assert.deepEqual(parseEventCursorHeaders("boot-1", "0"), {
+      bootId: "boot-1",
+      seq: 0,
+    });
+    assert.deepEqual(parseEventCursorHeaders("  boot-1  ", " 42 "), {
+      bootId: "boot-1",
+      seq: 42,
+    });
+    for (const [b, s] of [
+      [null, "10"],
+      ["boot-1", null],
+      ["   ", "10"],
+      ["boot-1", ""],
+      ["boot-1", "-1"],
+      ["boot-1", "1.5"],
+      ["boot-1", "10abc"],
+      ["boot-1", "999999999999999999999999"],
+    ] as const) {
+      assert.equal(parseEventCursorHeaders(b, s), null);
+    }
+
+    // 2. Printer snapshot merge: newer WS (seq > cursor.seq) wins slow HTTP; stale WS (seq <= cursor.seq) loses (Attack 1)
+    const overlay = createWsRefreshOverlay();
+    const httpSnapshot: PrinterWithStatus[] = [
+      {
+        profile: { ...SAMPLE_PROFILE, id: "p1", bedState: "occupied", bedConfirmedBy: null, bedConfirmedAt: null },
+        status: { ...SAMPLE_STATUS, printerId: "p1", state: "printing", progress: 0.42 },
+        hasCamera: true,
+      },
+      {
+        profile: { ...SAMPLE_PROFILE, id: "p2", bedState: "unknown", bedConfirmedBy: null, bedConfirmedAt: null },
+        status: { ...SAMPLE_STATUS, printerId: "p2", state: "idle", progress: 0 },
+        hasCamera: false,
+      },
+    ];
+
+    // Stale WS event in flight (seq <= cursor.seq = 10) for p1 must NOT overwrite fresher HTTP poll status
+    recordEventInOverlay(overlay, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 10,
+      status: { ...SAMPLE_STATUS, printerId: "p1", state: "idle", progress: 0 },
+    });
+    // Newer WS events (seq > 10) for p2 must win over slow snapshot
+    recordEventInOverlay(overlay, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 11,
+      status: { ...SAMPLE_STATUS, printerId: "p2", state: "heating", progress: 0.05 },
+    });
+    recordEventInOverlay(overlay, {
+      type: "printer.bed_state",
+      bootId: "boot-A",
+      seq: 12,
+      printerId: "p2",
+      bedState: "clear_confirmed",
+      bedConfirmedBy: "John Doe",
+      bedConfirmedAt: "2026-12-08T19:00:00.000Z",
+    });
+    // Deleted printer p-deleted present in overlay must NEVER be resurrected (Attack 4)
+    recordEventInOverlay(overlay, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 15,
+      status: { ...SAMPLE_STATUS, printerId: "p-deleted", state: "printing", progress: 0.9 },
+    });
+    // Event without cursor metadata must be ignored safely
+    recordEventInOverlay(overlay, {
+      type: "printer.status",
+      status: { ...SAMPLE_STATUS, printerId: "p1", state: "error", progress: 0 },
+    });
+
+    const mergedPrinters = mergePrintersWithOverlay(
+      httpSnapshot,
+      { bootId: "boot-A", seq: 10 },
+      overlay,
+    );
+    assert.equal(mergedPrinters.length, 2);
+    assert.equal(mergedPrinters[0]?.profile.id, "p1");
+    assert.equal(mergedPrinters[0]?.status.state, "printing");
+    assert.equal(mergedPrinters[0]?.status.progress, 0.42);
+    assert.equal(mergedPrinters[1]?.profile.id, "p2");
+    assert.equal(mergedPrinters[1]?.status.state, "heating");
+    assert.equal(mergedPrinters[1]?.profile.bedState, "clear_confirmed");
+    assert.equal(mergedPrinters[1]?.profile.bedConfirmedBy, "John Doe");
+
+    // Different bootId (Hub restarted) must ignore stale overlay from previous boot
+    const mergedDifferentBoot = mergePrintersWithOverlay(
+      httpSnapshot,
+      { bootId: "boot-B", seq: 0 },
+      overlay,
+    );
+    assert.equal(mergedDifferentBoot[1]?.status.state, "idle");
+    assert.equal(mergedDifferentBoot[1]?.profile.bedState, "unknown");
+
+    // Missing cursor (null) must not blindly apply overlay
+    const mergedNullCursor = mergePrintersWithOverlay(httpSnapshot, null, overlay);
+    assert.equal(mergedNullCursor[1]?.status.state, "idle");
+
+    // Out-of-order lower seq on same bootId must not regress overlay, while new bootId replaces it
+    recordEventInOverlay(overlay, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 9,
+      status: { ...SAMPLE_STATUS, printerId: "p2", state: "offline", progress: 0 },
+    });
+    assert.equal(overlay.statusByPrinter.get("p2")?.payload.state, "heating");
+    recordEventInOverlay(overlay, {
+      type: "printer.status",
+      bootId: "boot-B",
+      seq: 1,
+      status: { ...SAMPLE_STATUS, printerId: "p2", state: "paused", progress: 0.3 },
+    });
+    assert.equal(overlay.statusByPrinter.get("p2")?.bootId, "boot-B");
+    assert.equal(overlay.statusByPrinter.get("p2")?.payload.state, "paused");
+
+    // 3. Job snapshot merge: preserves chronological order before .slice(0, 100) (Attack 3)
+    const makeJob = (id: string, createdAt: string, state: PrintJob["state"] = "completed"): PrintJob => ({
+      id,
+      printerId: "p1",
+      printerName: "K1 Max",
+      userId: "u1",
+      userDisplayName: "John Doe",
+      filename: `${id}.gcode`,
+      sha256: "a".repeat(64),
+      state,
+      metadata: null,
+      hasThumbnail: false,
+      startedAt: createdAt,
+      finishedAt: createdAt,
+      errorCode: null,
+      createdAt,
+    });
+
+    const jobOverlay = createWsRefreshOverlay();
+    // Build 100 jobs ordered newest (idx 0) to oldest (idx 99)
+    const snapshotJobs: PrintJob[] = Array.from({ length: 100 }, (_, i) => {
+      const ts = new Date(Date.UTC(2026, 11, 8, 12, 0, 100 - i)).toISOString();
+      return makeJob(`job-${String(i).padStart(3, "0")}`, ts, "completed");
+    });
+
+    // Stale WS update (seq <= cursor.seq = 20) must be ignored
+    recordEventInOverlay(jobOverlay, {
+      type: "job.updated",
+      bootId: "boot-A",
+      seq: 20,
+      job: makeJob("job-000", snapshotJobs[0]!.createdAt, "printing"),
+    });
+    // Newer WS update for a middle job (job-050) must stay in its chronological slot, not jump to index 0
+    recordEventInOverlay(jobOverlay, {
+      type: "job.updated",
+      bootId: "boot-A",
+      seq: 21,
+      job: makeJob("job-050", snapshotJobs[50]!.createdAt, "failed"),
+    });
+    // Newer WS update for a very old job (older than all 100 snapshot jobs) must be sliced out, not evict newest job
+    recordEventInOverlay(jobOverlay, {
+      type: "job.updated",
+      bootId: "boot-A",
+      seq: 22,
+      job: makeJob("job-ancient", "2026-01-01T00:00:00.000Z", "canceled"),
+    });
+    // Brand new job created during slow refresh must land at index 0 and evict job-099
+    const brandNewTs = new Date(Date.UTC(2026, 11, 8, 12, 5, 0)).toISOString();
+    recordEventInOverlay(jobOverlay, {
+      type: "job.updated",
+      bootId: "boot-A",
+      seq: 23,
+      job: makeJob("job-newest", brandNewTs, "printing"),
+    });
+
+    const mergedJobs = mergeJobsWithOverlay(
+      snapshotJobs,
+      { bootId: "boot-A", seq: 20 },
+      jobOverlay,
+    );
+    assert.equal(mergedJobs.length, 100);
+    assert.equal(mergedJobs[0]?.id, "job-newest");
+    assert.equal(mergedJobs[1]?.id, "job-000");
+    assert.equal(mergedJobs[1]?.state, "completed"); // stale seq=20 did not revert
+    assert.equal(mergedJobs[51]?.id, "job-050");
+    assert.equal(mergedJobs[51]?.state, "failed");
+    assert.equal(mergedJobs.some((j) => j.id === "job-ancient"), false);
+    assert.equal(mergedJobs.some((j) => j.id === "job-099"), false);
+
+    // Live upsertJobInList also preserves chronological order
+    const upserted = upsertJobInList(
+      [snapshotJobs[0]!, snapshotJobs[2]!],
+      snapshotJobs[1]!,
+    );
+    assert.deepEqual(
+      upserted.map((j) => j.id),
+      ["job-000", "job-001", "job-002"],
+    );
+
+    clearWsRefreshOverlay(overlay);
+    assert.equal(overlay.statusByPrinter.size, 0);
+    assert.equal(overlay.bedByPrinter.size, 0);
+    assert.equal(overlay.jobsById.size, 0);
+
+    // 4. Boot hub.hello gap reconciliation check
+    assert.deepEqual(
+      extractEventCursor({
+        type: "hub.hello",
+        serverTime: "2026-12-08T19:00:00.000Z",
+        bootId: "boot-A",
+        seq: 6,
+      }),
+      { bootId: "boot-A", seq: 6 },
+    );
+    assert.equal(
+      extractEventCursor({
+        type: "hub.hello",
+        serverTime: "2026-12-08T19:00:00.000Z",
+      }),
+      null,
+    );
+    assert.equal(
+      needsHelloReconcile(
+        { bootId: "boot-A", seq: 6 },
+        [
+          { bootId: "boot-A", seq: 6 },
+          { bootId: "boot-A", seq: 5 },
+        ],
+      ),
+      true,
+    );
+    assert.equal(
+      needsHelloReconcile(
+        { bootId: "boot-A", seq: 6 },
+        [
+          { bootId: "boot-A", seq: 6 },
+          { bootId: "boot-A", seq: 7 },
+        ],
+      ),
+      false,
+    );
+    assert.equal(
+      needsHelloReconcile(
+        { bootId: "boot-B", seq: 0 },
+        [{ bootId: "boot-A", seq: 10 }],
+      ),
+      true,
+    );
+    assert.equal(needsHelloReconcile(null, [{ bootId: "boot-A", seq: 1 }]), false);
+    assert.equal(needsHelloReconcile({ bootId: "boot-A", seq: 6 }, [null, null]), false);
+  });
+
+  it("D02: resolves HTTP vs WS printer status freshness via per-printer statusRev without wall-clock updatedAt", () => {
+    const p1Profile: PrinterProfile = {
+      ...SAMPLE_PROFILE,
+      id: "p1",
+      bedState: "printing",
+    };
+    const p2Profile: PrinterProfile = {
+      ...SAMPLE_PROFILE,
+      id: "p2",
+      name: "LAPIN Ender-3 V2",
+      bedState: "unknown",
+      bedConfirmedBy: null,
+      bedConfirmedAt: null,
+    };
+
+    // 1. Order A: WS 40% (seq=11, statusRev=1) arrived during probe, HTTP returned fresher 50% (statusRev=2)
+    // Intentionally give WS a LATER wall-clock updatedAt to prove Date.parse(updatedAt) is NOT used.
+    const overlayA = createWsRefreshOverlay();
+    recordEventInOverlay(overlayA, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 11,
+      status: {
+        ...SAMPLE_STATUS,
+        printerId: "p1",
+        state: "printing",
+        progress: 0.4,
+        statusRev: 1,
+        updatedAt: "2026-12-12T12:00:09.000Z",
+      },
+    });
+
+    const snapshotA: PrinterWithStatus[] = [
+      {
+        profile: p1Profile,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p1",
+          state: "printing",
+          progress: 0.5,
+          statusRev: 2,
+          updatedAt: "2026-12-12T12:00:01.000Z",
+        },
+        hasCamera: true,
+      },
+    ];
+
+    const mergedA = mergePrintersWithOverlay(
+      snapshotA,
+      { bootId: "boot-A", seq: 10 },
+      overlayA,
+    );
+    assert.equal(
+      mergedA[0]?.status.progress,
+      0.5,
+      "Fresher HTTP status (statusRev=2) MUST NOT regress to older WS (statusRev=1) even when ws.seq > cursor.seq",
+    );
+    assert.equal(mergedA[0]?.status.statusRev, 2);
+
+    // 2. Order B: HTTP 40% (statusRev=1) observed first, WS 50% (seq=11, statusRev=2) emitted afterward
+    // Intentionally give HTTP a LATER wall-clock updatedAt to prove statusRev decides strictly.
+    const overlayB = createWsRefreshOverlay();
+    recordEventInOverlay(overlayB, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 11,
+      status: {
+        ...SAMPLE_STATUS,
+        printerId: "p1",
+        state: "printing",
+        progress: 0.5,
+        statusRev: 2,
+        updatedAt: "2026-12-12T12:00:01.000Z",
+      },
+    });
+
+    const snapshotB: PrinterWithStatus[] = [
+      {
+        profile: p1Profile,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p1",
+          state: "printing",
+          progress: 0.4,
+          statusRev: 1,
+          updatedAt: "2026-12-12T12:00:09.000Z",
+        },
+        hasCamera: true,
+      },
+    ];
+
+    const mergedB = mergePrintersWithOverlay(
+      snapshotB,
+      { bootId: "boot-A", seq: 10 },
+      overlayB,
+    );
+    assert.equal(
+      mergedB[0]?.status.progress,
+      0.5,
+      "Fresher WS status (statusRev=2) MUST win over older HTTP status (statusRev=1)",
+    );
+    assert.equal(mergedB[0]?.status.statusRev, 2);
+
+    // 3. Multi-printer mixed orders in the same refresh + bed_state preserved on bootId + seq
+    const overlayMulti = createWsRefreshOverlay();
+    recordEventInOverlay(overlayMulti, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 11,
+      status: {
+        ...SAMPLE_STATUS,
+        printerId: "p1",
+        state: "printing",
+        progress: 0.4,
+        statusRev: 3,
+      },
+    });
+    recordEventInOverlay(overlayMulti, {
+      type: "printer.status",
+      bootId: "boot-A",
+      seq: 12,
+      status: {
+        ...SAMPLE_STATUS,
+        printerId: "p2",
+        state: "printing",
+        progress: 0.5,
+        statusRev: 8,
+      },
+    });
+    recordEventInOverlay(overlayMulti, {
+      type: "printer.bed_state",
+      bootId: "boot-A",
+      seq: 13,
+      printerId: "p2",
+      bedState: "clear_confirmed",
+      bedConfirmedBy: "John Doe",
+      bedConfirmedAt: "2026-12-12T12:00:05.000Z",
+    });
+
+    const snapshotMulti: PrinterWithStatus[] = [
+      {
+        profile: p1Profile,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p1",
+          state: "printing",
+          progress: 0.5,
+          statusRev: 4,
+        },
+        hasCamera: true,
+      },
+      {
+        profile: p2Profile,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p2",
+          state: "printing",
+          progress: 0.4,
+          statusRev: 7,
+        },
+        hasCamera: false,
+      },
+    ];
+
+    const mergedMulti = mergePrintersWithOverlay(
+      snapshotMulti,
+      { bootId: "boot-A", seq: 10 },
+      overlayMulti,
+    );
+    assert.equal(mergedMulti[0]?.status.progress, 0.5);
+    assert.equal(mergedMulti[0]?.status.statusRev, 4);
+    assert.equal(mergedMulti[1]?.status.progress, 0.5);
+    assert.equal(mergedMulti[1]?.status.statusRev, 8);
+    assert.equal(mergedMulti[1]?.profile.bedState, "clear_confirmed");
+
+    // 4. Boot change: stale overlay from previous bootId with huge statusRev MUST be ignored
+    const overlayOldBoot = createWsRefreshOverlay();
+    recordEventInOverlay(overlayOldBoot, {
+      type: "printer.status",
+      bootId: "boot-OLD",
+      seq: 999,
+      status: {
+        ...SAMPLE_STATUS,
+        printerId: "p1",
+        state: "error",
+        progress: 0.99,
+        statusRev: 999,
+      },
+    });
+    const mergedNewBoot = mergePrintersWithOverlay(
+      [
+        {
+          profile: p1Profile,
+          status: {
+            ...SAMPLE_STATUS,
+            printerId: "p1",
+            state: "idle",
+            progress: 0,
+            statusRev: 1,
+          },
+          hasCamera: true,
+        },
+      ],
+      { bootId: "boot-NEW", seq: 0 },
+      overlayOldBoot,
+    );
+    assert.equal(mergedNewBoot[0]?.status.state, "idle");
+    assert.equal(mergedNewBoot[0]?.status.statusRev, 1);
+
+    // 5. Live WS printer.status updates ignore delayed older statusRev on same bootId,
+    //    but accept lower statusRev after a Hub bootId switch
+    const afterStaleLive = applyLivePrinterStatus(
+      mergedA,
+      {
+        type: "printer.status",
+        bootId: "boot-A",
+        seq: 11,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p1",
+          state: "printing",
+          progress: 0.4,
+          statusRev: 1,
+        },
+      },
+      "boot-A",
+    );
+    assert.equal(afterStaleLive[0]?.status.progress, 0.5);
+    assert.equal(afterStaleLive[0]?.status.statusRev, 2);
+
+    const afterNewBootLive = applyLivePrinterStatus(
+      mergedA,
+      {
+        type: "printer.status",
+        bootId: "boot-B",
+        seq: 1,
+        status: {
+          ...SAMPLE_STATUS,
+          printerId: "p1",
+          state: "idle",
+          progress: 0,
+          statusRev: 1,
+        },
+      },
+      "boot-A",
+    );
+    assert.equal(afterNewBootLive[0]?.status.state, "idle");
+    assert.equal(afterNewBootLive[0]?.status.statusRev, 1);
   });
 });

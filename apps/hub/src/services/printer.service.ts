@@ -151,13 +151,31 @@ export class PrinterService {
     viewerRole: UserRole = "member",
   ): Promise<PrinterWithStatus[]> {
     const profiles = this.printersRepo.listAll();
-    return Promise.all(
-      profiles.map(async (profile) => ({
-        profile: sanitizePrinterProfile(profile, viewerRole),
-        status: await this.safeGetStatus(profile),
-        hasCamera: await this.safeHasCamera(profile),
-      })),
+    const resolved = await Promise.all(
+      profiles.map(async (profile): Promise<PrinterWithStatus | null> => {
+        const [status, probedHasCamera] = await Promise.all([
+          this.safeGetStatus(profile),
+          this.safeHasCamera(profile),
+        ]);
+        const fresh = this.printersRepo.findById(profile.id);
+        if (!fresh) {
+          return null;
+        }
+        const hadConfiguredCamera = Boolean(profile.cameraUrl?.trim());
+        const hasConfiguredCamera = Boolean(fresh.cameraUrl?.trim());
+        const hasCamera =
+          hasConfiguredCamera ||
+          (hadConfiguredCamera
+            ? await this.safeHasCamera(fresh)
+            : probedHasCamera);
+        return {
+          profile: sanitizePrinterProfile(fresh, viewerRole),
+          status,
+          hasCamera,
+        };
+      }),
     );
+    return resolved.filter((item): item is PrinterWithStatus => item !== null);
   }
 
   async getPrinterWithStatus(
@@ -165,10 +183,23 @@ export class PrinterService {
     viewerRole: UserRole = "member",
   ): Promise<PrinterWithStatus> {
     const profile = this.requirePrinter(printerId);
-    const status = await this.safeGetStatus(profile);
-    const hasCamera = await this.safeHasCamera(profile);
+    const [status, probedHasCamera] = await Promise.all([
+      this.safeGetStatus(profile),
+      this.safeHasCamera(profile),
+    ]);
+    const fresh = this.printersRepo.findById(profile.id);
+    if (!fresh) {
+      throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
+    }
+    const hadConfiguredCamera = Boolean(profile.cameraUrl?.trim());
+    const hasConfiguredCamera = Boolean(fresh.cameraUrl?.trim());
+    const hasCamera =
+      hasConfiguredCamera ||
+      (hadConfiguredCamera
+        ? await this.safeHasCamera(fresh)
+        : probedHasCamera);
     return {
-      profile: sanitizePrinterProfile(profile, viewerRole),
+      profile: sanitizePrinterProfile(fresh, viewerRole),
       status,
       hasCamera,
     };
@@ -419,6 +450,7 @@ export class PrinterService {
       this.externalEventVersions.delete(printerId);
       this.activeTransitionVersions.delete(printerId);
       this.offlineTransitionVersions.delete(printerId);
+      this.eventBus.clearPrinterStatusRev(printerId);
       this.eventBus.emit({
         type: "printer.changed",
         printerId,
@@ -675,9 +707,9 @@ export class PrinterService {
   private async safeGetStatus(profile: PrinterProfile): Promise<PrinterStatus> {
     try {
       const adapter = this.registry.getOrCreate(profile);
-      return await adapter.getStatus();
+      return this.eventBus.stampPrinterStatus(await adapter.getStatus());
     } catch {
-      return {
+      return this.eventBus.stampPrinterStatus({
         printerId: profile.id,
         state: "offline",
         temperatures: {
@@ -692,7 +724,7 @@ export class PrinterService {
         estimatedTotalSec: null,
         message: null,
         updatedAt: new Date().toISOString(),
-      };
+      });
     }
   }
 }

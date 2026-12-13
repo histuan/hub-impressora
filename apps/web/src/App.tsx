@@ -183,6 +183,15 @@ function AppShell() {
             <strong>{STRINGS.brand.fullTitle}</strong> · {STRINGS.brand.subtitle}
           </span>
           <span>{STRINGS.brand.institution}</span>
+          <a
+            className="developer-credit"
+            href="https://github.com/histuan"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {STRINGS.developerCredit}
+            <span className="sr-only"> · {STRINGS.developerLinkHint}</span>
+          </a>
         </div>
       </footer>
       <MobileNav />

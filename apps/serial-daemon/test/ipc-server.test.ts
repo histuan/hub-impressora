@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   SerialDaemonConfigSchema,
+  SerialDaemonManager,
   startSerialDaemon,
+  startSerialIpcServer,
   type RunningSerialDaemon,
   type SerialTransport,
 } from "../dist/index.js";
@@ -631,5 +634,178 @@ describe("Serial daemon IPC server security & lifecycle", () => {
       240_000,
       "POST /pause must set 240_000 ms socket timeout for slow G28/G29/moves",
     );
+  });
+
+  it("T04-04: cleans up manager listener and heartbeat timer on startup failure without unlinking live socket", async (t) => {
+    const gcodeDir = await fsp.mkdtemp(path.join(os.tmpdir(), "lapin-ipc-t04-"));
+    tempDirs.push(gcodeDir);
+
+    const baseCfg = SerialDaemonConfigSchema.parse({
+      ipcHost: "127.0.0.1",
+      ipcPort: 0,
+      ipcToken: VALID_TOKEN,
+      gcodeBaseDir: gcodeDir,
+      dtrSettleMs: 30,
+      commandTimeoutMs: 500,
+    });
+    const manager = new SerialDaemonManager(
+      baseCfg,
+      (dev, baud) => new ControllableFakeTransport(dev, baud),
+    );
+
+    let activeSubscribers = 0;
+    const origSubscribe = manager.subscribe.bind(manager);
+    manager.subscribe = (listener) => {
+      activeSubscribers += 1;
+      const unsub = origSubscribe(listener);
+      let removed = false;
+      return () => {
+        if (!removed) {
+          removed = true;
+          activeSubscribers -= 1;
+        }
+        unsub();
+      };
+    };
+
+    const activeIntervals = new Set<ReturnType<typeof setInterval>>();
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    t.mock.method(globalThis, "setInterval", (...args: Parameters<typeof setInterval>) => {
+      const id = origSetInterval(...args);
+      activeIntervals.add(id);
+      return id;
+    });
+    t.mock.method(globalThis, "clearInterval", (id?: ReturnType<typeof setInterval>) => {
+      if (id !== undefined) {
+        activeIntervals.delete(id);
+      }
+      return origClearInterval(id);
+    });
+
+    const closeNetServer = (srv: net.Server): Promise<void> =>
+      new Promise((resolve) => srv.close(() => resolve()));
+
+    try {
+      // 1. Live UNIX socket (POSIX real AF_UNIX; Windows live named pipe + lstat isSocket stub):
+      // cleanupStaleUnixSocket MUST reject, leak 0 listeners/timers, and NEVER unlink/kill live socket!
+      const liveServer = net.createServer();
+      const liveSocketPath =
+        process.platform === "win32"
+          ? `\\\\.\\pipe\\lapin-t04-live-${process.pid}-${Date.now()}`
+          : path.join(gcodeDir, "live-ipc.sock");
+      await new Promise<void>((resolve, reject) => {
+        liveServer.once("error", reject);
+        liveServer.listen(liveSocketPath, () => {
+          liveServer.off("error", reject);
+          resolve();
+        });
+      });
+
+      try {
+        const lstatMock =
+          process.platform === "win32"
+            ? t.mock.method(fsp, "lstat", async () => ({
+                isSocket: () => true,
+              }) as unknown as Awaited<ReturnType<typeof fsp.lstat>>)
+            : null;
+        const unlinkSpy = t.mock.method(fsp, "unlink");
+
+        const liveCfg = SerialDaemonConfigSchema.parse({
+          ipcPath: liveSocketPath,
+          ipcToken: VALID_TOKEN,
+          gcodeBaseDir: gcodeDir,
+        });
+
+        await assert.rejects(
+          () => startSerialIpcServer(liveCfg, manager),
+          /Refusing to unlink live serial daemon IPC socket/,
+        );
+
+        assert.equal(
+          activeSubscribers,
+          0,
+          "Failed startSerialIpcServer must unsubscribe manager listener",
+        );
+        assert.equal(
+          activeIntervals.size,
+          0,
+          "Failed startSerialIpcServer must clear SSE heartbeat timer",
+        );
+        assert.equal(
+          unlinkSpy.mock.callCount(),
+          0,
+          "Failed cleanupStaleUnixSocket must NEVER unlink live socket",
+        );
+
+        // Verify live socket is still reachable and accepting connections
+        const stillLive = await new Promise<boolean>((resolve) => {
+          const probe = net.createConnection({ path: liveSocketPath });
+          probe.once("connect", () => {
+            probe.destroy();
+            resolve(true);
+          });
+          probe.once("error", () => {
+            probe.destroy();
+            resolve(false);
+          });
+        });
+        assert.equal(stillLive, true, "Live IPC socket must remain intact and reachable");
+
+        if (process.platform !== "win32") {
+          const stat = await fsp.lstat(liveSocketPath);
+          assert.equal(stat.isSocket(), true);
+        }
+        lstatMock?.mock.restore();
+        unlinkSpy.mock.restore();
+      } finally {
+        await closeNetServer(liveServer);
+        if (process.platform !== "win32") {
+          await fsp.unlink(liveSocketPath).catch(() => {});
+        }
+      }
+
+      // 2. Non-socket file at ipcPath MUST NOT be unlinked and MUST clean up listener & timer
+      const sentinelFile = path.join(gcodeDir, "not-a-socket.sock");
+      await fsp.writeFile(sentinelFile, "keep-me", "utf8");
+      const fileCfg = SerialDaemonConfigSchema.parse({
+        ipcPath: sentinelFile,
+        ipcToken: VALID_TOKEN,
+        gcodeBaseDir: gcodeDir,
+      });
+      await assert.rejects(
+        () => startSerialIpcServer(fileCfg, manager),
+        /Refusing to overwrite non-socket file/,
+      );
+      assert.equal(activeSubscribers, 0);
+      assert.equal(activeIntervals.size, 0);
+      assert.equal(await fsp.readFile(sentinelFile, "utf8"), "keep-me");
+
+      // 3. TCP EADDRINUSE failure MUST also clean up listener & heartbeat timer
+      const blocker = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        blocker.once("error", reject);
+        blocker.listen(0, "127.0.0.1", () => {
+          blocker.off("error", reject);
+          resolve();
+        });
+      });
+      try {
+        const blockerAddr = blocker.address() as net.AddressInfo;
+        const tcpConflictCfg = SerialDaemonConfigSchema.parse({
+          ipcHost: "127.0.0.1",
+          ipcPort: blockerAddr.port,
+          ipcToken: VALID_TOKEN,
+          gcodeBaseDir: gcodeDir,
+        });
+        await assert.rejects(() => startSerialIpcServer(tcpConflictCfg, manager));
+        assert.equal(activeSubscribers, 0);
+        assert.equal(activeIntervals.size, 0);
+      } finally {
+        await closeNetServer(blocker);
+      }
+    } finally {
+      await manager.disposeAll();
+    }
   });
 });

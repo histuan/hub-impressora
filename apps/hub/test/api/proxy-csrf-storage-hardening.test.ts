@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { statfs } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -922,6 +923,353 @@ describe("Lote 4 adversarial hardening (camera proxy, CSRF host ports, IPv6 SSRF
     } finally {
       await ctx.close();
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("T06-02: binds camera snapshot disconnect abort to reply.raw close (does not falsely abort normal GET, does abort on client disconnect)", async () => {
+    const png1x1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    let slowReqEntered!: () => void;
+    const slowReqPromise = new Promise<void>((r) => {
+      slowReqEntered = r;
+    });
+    let slowUpstreamClosed = false;
+
+    const camServer = http.createServer((req, res) => {
+      if (req.url === "/delayed-png") {
+        setTimeout(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, { "content-type": "image/png" });
+            res.end(png1x1);
+          }
+        }, 60);
+        return;
+      }
+      if (req.url === "/hang") {
+        slowReqEntered();
+        req.on("close", () => {
+          slowUpstreamClosed = true;
+        });
+        // Hold open until client aborts
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      camServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const camAddr = camServer.address();
+    assert.ok(camAddr && typeof camAddr !== "string");
+    const camBase = `http://127.0.0.1:${camAddr.port}`;
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-t06-02-cam-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_HUB_HOST: "127.0.0.1",
+        LAPIN_HUB_PORT: "0",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "strong-admin-password-t0602",
+      }),
+    );
+
+    try {
+      // Simulate request.raw draining before handler completes (as middleware/parsers do on Node 24):
+      // request.raw emits 'close' immediately on empty GET while reply.raw is still open!
+      ctx.app.addHook("onRequest", async (req) => {
+        if (req.url.includes("/camera/snapshot")) {
+          req.raw.resume();
+        }
+      });
+
+      const hubBase = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const loginRes = await fetch(`${hubBase}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "admin",
+          password: "strong-admin-password-t0602",
+        }),
+      });
+      assert.equal(loginRes.status, 200);
+      const cookie = extractSessionCookie(
+        loginRes.headers.get("set-cookie") ?? undefined,
+      );
+
+      const createRes = await fetch(`${hubBase}/api/printers`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: hubBase,
+        },
+        body: JSON.stringify({
+          name: "Camera Reply Close Printer",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 60 },
+          cameraUrl: `${camBase}/delayed-png`,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const printerId = ((await createRes.json()) as { printer: { id: string } })
+        .printer.id;
+
+      // 1. Real HTTP GET over TCP must NOT falsely abort when request.raw emits 'close'
+      // after empty GET request body finishes before delayed upstream responds.
+      const snapRes = await fetch(
+        `${hubBase}/api/printers/${printerId}/camera/snapshot`,
+        { headers: { cookie } },
+      );
+      assert.equal(snapRes.status, 200);
+      assert.equal(snapRes.headers.get("content-type"), "image/png");
+      const snapBytes = Buffer.from(await snapRes.arrayBuffer());
+      assert.deepEqual(snapBytes, png1x1);
+
+      // 2. Client closing TCP mid-flight MUST abort upstream camera fetch via reply.raw 'close'.
+      const patchRes = await fetch(`${hubBase}/api/printers/${printerId}`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: hubBase,
+        },
+        body: JSON.stringify({ cameraUrl: `${camBase}/hang` }),
+      });
+      assert.equal(patchRes.status, 200);
+
+      const clientReq = http.get(
+        `${hubBase}/api/printers/${printerId}/camera/snapshot`,
+        { headers: { cookie } },
+      );
+      clientReq.on("error", () => {
+        // Expected when destroyed
+      });
+
+      await slowReqPromise;
+      clientReq.destroy();
+
+      const deadline = Date.now() + 2000;
+      while (!slowUpstreamClosed && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(
+        slowUpstreamClosed,
+        true,
+        "Client disconnect must abort upstream camera socket via reply.raw close",
+      );
+    } finally {
+      await ctx.close();
+      camServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => camServer.close(() => resolve()));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("T06-03: enforces DNS lookup timeout, AbortSignal cancellation without unhandledRejection, singleflight dedupe, and per-caller IP policy", async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      // 1. Timeout rejects promptly with 502 ADAPTER_ERROR and late lookup rejection causes zero unhandledRejection
+      let rejectLateTimeout!: (err: Error) => void;
+      const timeoutStart = Date.now();
+      await assert.rejects(
+        () =>
+          validateUpstreamUrlWithDnsPinning("http://stalled-printer.local:7125", {
+            label: "Moonraker",
+            timeoutMs: 35,
+            lookup: () =>
+              new Promise((_resolve, reject) => {
+                rejectLateTimeout = reject;
+              }),
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 502 &&
+          err.code === "ADAPTER_ERROR",
+      );
+      assert.ok(Date.now() - timeoutStart < 1000);
+      rejectLateTimeout(new Error("late ENOTFOUND after timeout"));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(unhandledRejections, []);
+
+      // 2. AbortSignal cancels pending DNS lookup with 502 ADAPTER_ERROR without unhandledRejection
+      const abortCtrl = new AbortController();
+      let rejectLateAbort!: (err: Error) => void;
+      const abortedPending = validateUpstreamUrlWithDnsPinning(
+        "http://aborted-camera.local/snap",
+        {
+          label: "Camera",
+          timeoutMs: 5_000,
+          signal: abortCtrl.signal,
+          lookup: () =>
+            new Promise((_resolve, reject) => {
+              rejectLateAbort = reject;
+            }),
+        },
+      );
+      abortCtrl.abort();
+      await assert.rejects(
+        () => abortedPending,
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 502 &&
+          err.code === "ADAPTER_ERROR",
+      );
+      rejectLateAbort(new Error("late EAI_AGAIN after abort"));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(unhandledRejections, []);
+
+      // Already-aborted signal fails immediately before invoking lookup (also via validateCameraUpstreamUrl)
+      let calledOnPreAborted = false;
+      await assert.rejects(
+        () =>
+          validateUpstreamUrlWithDnsPinning("http://never-called.local/snap", {
+            signal: abortCtrl.signal,
+            lookup: async () => {
+              calledOnPreAborted = true;
+              return [{ address: "192.168.1.50", family: 4 }];
+            },
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 502 &&
+          err.code === "ADAPTER_ERROR",
+      );
+      assert.equal(calledOnPreAborted, false);
+
+      await assert.rejects(
+        () =>
+          validateCameraUpstreamUrl(
+            "http://never-called-camera.local/snap",
+            abortCtrl.signal,
+          ),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 502 &&
+          err.code === "ADAPTER_ERROR",
+      );
+
+      // 3. Singleflight deduplicates concurrent lookups per hostname and enforces allowLoopback per caller
+      const isolatedCache = new Map<
+        string,
+        Promise<Array<{ address: string; family: number }>>
+      >();
+      let lookupCalls = 0;
+      let resolveShared!: (
+        addrs: Array<{ address: string; family: number }>,
+      ) => void;
+      const sharedLookup = () => {
+        lookupCalls += 1;
+        return new Promise<Array<{ address: string; family: number }>>(
+          (resolve) => {
+            resolveShared = resolve;
+          },
+        );
+      };
+
+      const callerAllowLoopback = validateUpstreamUrlWithDnsPinning(
+        "http://shared-host.local:7125",
+        {
+          allowLoopback: true,
+          timeoutMs: 2_000,
+          lookup: sharedLookup,
+          singleflightCache: isolatedCache,
+        },
+      );
+      const callerBlockLoopback = validateUpstreamUrlWithDnsPinning(
+        "http://shared-host.local:7125",
+        {
+          allowLoopback: false,
+          timeoutMs: 2_000,
+          lookup: sharedLookup,
+          singleflightCache: isolatedCache,
+        },
+      );
+
+      assert.equal(lookupCalls, 1, "Singleflight must coalesce concurrent lookups");
+      assert.equal(isolatedCache.size, 1);
+
+      resolveShared([{ address: "127.0.0.1", family: 4 }]);
+      const allowedTarget = await callerAllowLoopback;
+      assert.equal(allowedTarget.resolvedAddress, "127.0.0.1");
+      await assert.rejects(
+        () => callerBlockLoopback,
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 403 &&
+          err.code === "FORBIDDEN",
+      );
+
+      // Cache entry must be cleaned up in .finally() after settlement
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(isolatedCache.size, 0);
+
+      // Custom lookup WITHOUT singleflightCache must ignore global inFlightLookups
+      let customCount = 0;
+      await Promise.all([
+        validateUpstreamUrlWithDnsPinning("http://isolated-custom.local:7125", {
+          lookup: async () => {
+            customCount += 1;
+            return [{ address: "192.168.1.20", family: 4 }];
+          },
+        }),
+        validateUpstreamUrlWithDnsPinning("http://isolated-custom.local:7125", {
+          lookup: async () => {
+            customCount += 1;
+            return [{ address: "192.168.1.21", family: 4 }];
+          },
+        }),
+      ]);
+      assert.equal(customCount, 2);
+
+      // Singleflight cleans up cache on rejection too, with zero unhandledRejection
+      await assert.rejects(
+        () =>
+          validateUpstreamUrlWithDnsPinning("http://failing-sf.local:7125", {
+            timeoutMs: 2_000,
+            singleflightCache: isolatedCache,
+            lookup: async () => {
+              throw new Error("ENOTFOUND");
+            },
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 502 &&
+          err.code === "ADAPTER_ERROR",
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(isolatedCache.size, 0);
+      assert.deepEqual(unhandledRejections, []);
+
+      // Real default-lookup singleflight on localhost resolves cleanly
+      const [locA, locB] = await Promise.all([
+        validateUpstreamUrlWithDnsPinning("http://localhost:7125", {
+          allowLoopback: true,
+        }),
+        validateUpstreamUrlWithDnsPinning("http://localhost:7125", {
+          allowLoopback: true,
+        }),
+      ]);
+      assert.ok(
+        locA.resolvedAddress === "127.0.0.1" || locA.resolvedAddress === "::1",
+      );
+      assert.equal(locB.resolvedAddress, locA.resolvedAddress);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 });

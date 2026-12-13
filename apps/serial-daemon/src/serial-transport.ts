@@ -34,31 +34,88 @@ export interface RealSerialPortTransportOptions {
  */
 export class BoundedLineSplitter {
   private remainder = "";
+  private discardingOverflow = false;
 
   constructor(private readonly maxLineBytes = MAX_INCOMING_LINE_BYTES) {}
 
   push(chunk: Buffer | string): string[] {
-    const text =
-      this.remainder +
-      (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    const incoming = typeof chunk === "string" ? chunk : chunk.toString("utf8");
     const lines: string[] = [];
     let start = 0;
-    let newlineIdx = text.indexOf("\n", start);
 
-    while (newlineIdx !== -1) {
-      lines.push(text.slice(start, newlineIdx).replace(/\r$/, ""));
+    if (this.discardingOverflow) {
+      const newlineIdx = incoming.indexOf("\n");
+      if (newlineIdx === -1) {
+        return lines;
+      }
+      this.discardingOverflow = false;
       start = newlineIdx + 1;
-      newlineIdx = text.indexOf("\n", start);
     }
 
-    const tail = text.slice(start);
-    this.remainder =
-      tail.length > this.maxLineBytes ? tail.slice(-this.maxLineBytes) : tail;
+    let newlineIdx = incoming.indexOf("\n", start);
+    if (newlineIdx === -1) {
+      const tailLen = this.remainder.length + (incoming.length - start);
+      const endsWithCr =
+        incoming.length > start
+          ? incoming.charCodeAt(incoming.length - 1) === 13
+          : this.remainder.endsWith("\r");
+      const withinCap =
+        tailLen <= this.maxLineBytes ||
+        (tailLen === this.maxLineBytes + 1 && endsWithCr);
+      if (!withinCap) {
+        this.remainder = "";
+        this.discardingOverflow = true;
+      } else if (start === 0) {
+        this.remainder += incoming;
+      } else {
+        this.remainder += incoming.slice(start);
+      }
+      return lines;
+    }
+
+    const firstSegment = incoming.slice(start, newlineIdx);
+    const firstRawLen = this.remainder.length + firstSegment.length;
+    if (firstRawLen <= this.maxLineBytes + 1) {
+      const fullFirst = (this.remainder + firstSegment).replace(/\r$/, "");
+      if (fullFirst.length <= this.maxLineBytes) {
+        lines.push(fullFirst);
+      }
+    }
+    this.remainder = "";
+    start = newlineIdx + 1;
+
+    newlineIdx = incoming.indexOf("\n", start);
+    while (newlineIdx !== -1) {
+      const segLen = newlineIdx - start;
+      if (segLen <= this.maxLineBytes + 1) {
+        const line = incoming.slice(start, newlineIdx).replace(/\r$/, "");
+        if (line.length <= this.maxLineBytes) {
+          lines.push(line);
+        }
+      }
+      start = newlineIdx + 1;
+      newlineIdx = incoming.indexOf("\n", start);
+    }
+
+    const tailLen = incoming.length - start;
+    const tailEndsWithCr =
+      tailLen > 0 && incoming.charCodeAt(incoming.length - 1) === 13;
+    const tailWithinCap =
+      tailLen <= this.maxLineBytes ||
+      (tailLen === this.maxLineBytes + 1 && tailEndsWithCr);
+    if (!tailWithinCap) {
+      this.remainder = "";
+      this.discardingOverflow = true;
+    } else if (tailLen > 0) {
+      this.remainder = incoming.slice(start);
+    }
+
     return lines;
   }
 
   reset(): void {
     this.remainder = "";
+    this.discardingOverflow = false;
   }
 
   getRemainderLength(): number {

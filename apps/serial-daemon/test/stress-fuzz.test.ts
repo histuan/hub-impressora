@@ -181,10 +181,10 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
       assert.ok(splitter.getRemainderLength() <= 8192);
     }
 
-    // Flush garbage with '\n', then send fragmented 1-byte CRLF burst
+    // Flush garbage with '\n': overflowed line MUST be discarded (0 lines emitted),
+    // then fragmented 1-byte CRLF valid lines MUST be read intact
     const flushed = splitter.push("\n");
-    assert.equal(flushed.length, 1);
-    assert.equal(flushed[0]!.length, 8192);
+    assert.equal(flushed.length, 0);
     assert.equal(splitter.getRemainderLength(), 0);
 
     const streamText = "ok\r\nT:205.5 /210.0 B:60.0 /60.0\r\necho:busy: processing\nok\n";
@@ -198,6 +198,49 @@ describe("Serial daemon stress, fragmentation & concurrency fuzzing", () => {
       "echo:busy: processing",
       "ok",
     ]);
+  });
+
+  it("T03-03: discards overflowed serial lines completely so trailing 'ok' noise cannot spoof a valid ok", () => {
+    const splitter = new BoundedLineSplitter(8192);
+
+    // Single chunk containing > 8192 bytes ending in "ok\n" MUST be discarded (never yield "ok")
+    const singleChunkOverflow = splitter.push("X" + " ".repeat(8192) + "ok\n");
+    assert.deepEqual(singleChunkOverflow, []);
+    assert.equal(splitter.getRemainderLength(), 0);
+
+    // Subsequent valid line after discarded single-chunk overflow MUST still parse cleanly
+    assert.deepEqual(splitter.push("T:200.0 /210.0\n"), ["T:200.0 /210.0"]);
+
+    // Multi-chunk overflow where the prefix exceeds maxLineBytes and trailing "ok\n" arrives next
+    assert.deepEqual(splitter.push("X" + " ".repeat(8192)), []);
+    assert.equal(splitter.getRemainderLength(), 0);
+    assert.deepEqual(splitter.push("ok\n"), []);
+    assert.deepEqual(splitter.push("ok\n"), ["ok"]);
+
+    // Boundary-spanning overflow (8192 bytes buffered, then "ok\n" pushes total > 8192)
+    assert.deepEqual(splitter.push("X" + " ".repeat(8191)), []);
+    assert.equal(splitter.getRemainderLength(), 8192);
+    assert.deepEqual(splitter.push("ok\n"), []);
+    assert.equal(splitter.getRemainderLength(), 0);
+
+    // Mixed single chunk: valid line + overflowed spoofed ok + valid line
+    const mixed = splitter.push(
+      "T:195.0 /210.0\n" + "X" + " ".repeat(8192) + "ok\nok\n",
+    );
+    assert.deepEqual(mixed, ["T:195.0 /210.0", "ok"]);
+
+    // reset() must clear discardingOverflow state so next valid line is not dropped
+    assert.deepEqual(splitter.push("Z".repeat(9000)), []);
+    splitter.reset();
+    assert.deepEqual(splitter.push("ok\n"), ["ok"]);
+
+    // Exact maxLineBytes CRLF line split across chunk boundary ('\r' at end of chunk 1, '\n' in chunk 2)
+    const exactSplitter = new BoundedLineSplitter(8);
+    assert.deepEqual(exactSplitter.push("12345678\r"), []);
+    assert.deepEqual(exactSplitter.push("\n"), ["12345678"]);
+    // Non-LF byte after exact maxLineBytes + '\r' MUST overflow and be discarded
+    assert.deepEqual(exactSplitter.push("12345678\r"), []);
+    assert.deepEqual(exactSplitter.push("X\nok\n"), ["ok"]);
   });
 
   it("streams 5,000 G-code lines with CRLF split across the exact 64 KiB chunk boundary", async () => {

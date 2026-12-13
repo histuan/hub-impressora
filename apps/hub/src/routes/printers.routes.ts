@@ -4,12 +4,14 @@ import {
   CreatePrinterInputSchema,
   UpdatePrinterInputSchema,
 } from "@lapin/shared";
+import type { HubEventBus } from "../events/event-bus.js";
 import type { PrintService } from "../services/print.service.js";
 import type { PrinterService } from "../services/printer.service.js";
 
 export interface PrinterRoutesDeps {
   printerService: PrinterService;
   printService: PrintService;
+  eventBus: HubEventBus;
   requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
   requireAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
   requireMasterAdmin: (
@@ -25,11 +27,16 @@ export async function registerPrinterRoutes(
   app.get(
     "/api/printers",
     { preHandler: deps.requireAuth },
-    async (request) => ({
-      printers: await deps.printerService.listPrintersWithStatus(
+    async (request, reply) => {
+      const cursor = deps.eventBus.getCursor();
+      const printers = await deps.printerService.listPrintersWithStatus(
         request.sessionUser?.role ?? "member",
-      ),
-    }),
+      );
+      reply
+        .header("x-lapin-boot-id", cursor.bootId)
+        .header("x-lapin-event-seq", String(cursor.seq));
+      return { printers };
+    },
   );
 
   app.get<{ Params: { id: string } }>(

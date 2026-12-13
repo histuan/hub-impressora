@@ -157,8 +157,10 @@ export function AdminPage() {
     setDeleteUserPending(true);
     setDeleteUserError(null);
     try {
+      const removedId = deletingUser.id;
       const removedUsername = deletingUser.username;
-      await hubApi.deleteUser(deletingUser.id);
+      await hubApi.deleteUser(removedId);
+      setUsers((prev) => prev.filter((u) => u.id !== removedId));
       setDeletingUser(null);
       showToast(STRINGS.admin.userDeletedToast(removedUsername));
       await loadUsers();

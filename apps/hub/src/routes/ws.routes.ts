@@ -232,10 +232,13 @@ export async function registerWsRoutes(
       socket.on("error", cleanup);
 
       try {
+        const cursor = deps.eventBus.getCursor();
         socket.send(
           JSON.stringify({
             type: "hub.hello",
             serverTime: new Date().toISOString(),
+            bootId: cursor.bootId,
+            seq: cursor.seq,
           }),
         );
       } catch {

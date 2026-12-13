@@ -67,6 +67,10 @@ interface AdversarialMoonrakerControls {
     fn: ((filename: string) => Promise<void> | void) | null,
   ) => void;
   setControlDelayMs: (action: "pause" | "resume" | "cancel", delayMs: number) => void;
+  setControlHook: (
+    action: "pause" | "resume" | "cancel",
+    fn: (() => Promise<void> | void) | null,
+  ) => void;
   setServerInfo: (info: Record<string, unknown>) => void;
   setSubscribeError: (err: { code: number; message: string } | null) => void;
   broadcastStatusUpdate: (patch: Record<string, unknown>) => void;
@@ -106,6 +110,7 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     | null = null;
   let uploadHook: ((filename: string) => Promise<void> | void) | null = null;
   const controlDelays = new Map<string, number>();
+  const controlHooks = new Map<string, () => Promise<void> | void>();
   let serverInfo: Record<string, unknown> = {
     klippy_connected: true,
     klippy_state: "ready",
@@ -175,6 +180,10 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
   for (const action of ["pause", "resume", "cancel"] as const) {
     app.post(`/printer/print/${action}`, async () => {
       controls.push(action);
+      const hook = controlHooks.get(action);
+      if (hook) {
+        await hook();
+      }
       const delayMs = controlDelays.get(action) ?? 0;
       if (delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
@@ -299,6 +308,13 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     },
     setControlDelayMs: (action, delayMs) => {
       controlDelays.set(action, delayMs);
+    },
+    setControlHook: (action, fn) => {
+      if (fn) {
+        controlHooks.set(action, fn);
+      } else {
+        controlHooks.delete(action);
+      }
     },
     setServerInfo: (info) => {
       serverInfo = info;
@@ -1809,9 +1825,33 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
     });
     assert.equal(pauseRes.statusCode, 200);
 
-    // Make Moonraker /printer/print/resume slow (simulating M190/M109 reheat after idle pause)
-    mr.setControlDelayMs("resume", 400);
-    mr.setControlDelayMs("cancel", 80);
+    // Gate Moonraker /printer/print/resume and /cancel deterministically (no timing sleeps)
+    let signalResumeEntered!: () => void;
+    const resumeEntered = new Promise<void>((r) => {
+      signalResumeEntered = r;
+    });
+    let releaseResume!: () => void;
+    const resumeGate = new Promise<void>((r) => {
+      releaseResume = r;
+    });
+
+    let signalCancelEntered!: () => void;
+    const cancelEntered = new Promise<void>((r) => {
+      signalCancelEntered = r;
+    });
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((r) => {
+      releaseCancel = r;
+    });
+
+    mr.setControlHook("resume", async () => {
+      signalResumeEntered();
+      await resumeGate;
+    });
+    mr.setControlHook("cancel", async () => {
+      signalCancelEntered();
+      await cancelGate;
+    });
 
     const inFlightResume = hub.app.inject({
       method: "POST",
@@ -1819,8 +1859,8 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       headers: { cookie },
     });
 
-    // Wait briefly so resumePrint holds pauseResumeLocks + printerLocks
-    await new Promise((r) => setTimeout(r, 40));
+    // Deterministic wait: resumePrint is now inside Moonraker /resume holding pauseResumeLocks + printerLocks
+    await resumeEntered;
 
     // Concurrent second pause/resume and hardware edit MUST still be blocked with 409
     const dupResume = await hub.app.inject({
@@ -1844,7 +1884,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       url: `/api/printers/${printerId}/cancel`,
       headers: { cookie },
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await cancelEntered;
     // Simultaneous double-cancel MUST still serialize with 409
     const cancel2Res = await hub.app.inject({
       method: "POST",
@@ -1852,6 +1892,11 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       headers: { cookie },
     });
     assert.equal(cancel2Res.statusCode, 409);
+
+    releaseCancel();
+    releaseResume();
+    mr.setControlHook("resume", null);
+    mr.setControlHook("cancel", null);
 
     const [cancel1Res, resumeRes] = await Promise.all([
       cancel1Promise,
@@ -2267,6 +2312,255 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       (startRes.json() as { error: { code: string } }).error.code,
       "BED_NOT_CONFIRMED",
     );
+  });
+
+  it("T24-02: rejects PATCH /api/printers/:id connectionConfig edit during active print with 409 PRINTER_BUSY and preserves config", async () => {
+    const mr = await startAdversarialMoonrakerServer();
+    disposables.push(() => mr.close());
+
+    const { hub, cookie } = await createTestHub();
+    const createRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 Busy Config Guard",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: mr.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const printerId = (createRes.json() as { printer: { id: string } }).printer.id;
+
+    const confirmRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+
+    const mp = makeMultipart("busy-config.gcode", SAMPLE_K1_GCODE);
+    const startRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": mp.contentType },
+      payload: mp.body,
+    });
+    assert.equal(startRes.statusCode, 201);
+
+    // Attempt to mutate connectionConfig while printer is actively printing
+    const patchRes = await hub.app.inject({
+      method: "PATCH",
+      url: `/api/printers/${printerId}`,
+      headers: { cookie },
+      payload: {
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: "http://127.0.0.1:9999",
+          minFreeStorageMb: 1024,
+        },
+      },
+    });
+    assert.equal(patchRes.statusCode, 409);
+    assert.equal(
+      (patchRes.json() as { error: { code: string } }).error.code,
+      "PRINTER_BUSY",
+    );
+
+    // Verify original connectionConfig is preserved intact in DB and API
+    const persisted = hub.services.printers.requirePrinter(printerId);
+    assert.equal(persisted.connectionConfig.type, "moonraker");
+    if (persisted.connectionConfig.type === "moonraker") {
+      assert.equal(persisted.connectionConfig.baseUrl, mr.baseUrl);
+      assert.equal(persisted.connectionConfig.minFreeStorageMb, 500);
+    }
+  });
+
+  it("T24-03: serializes concurrent confirmBedClear calls and confirmBedClear vs startUploadedPrint via printerLocks", async () => {
+    const mr = await startAdversarialMoonrakerServer();
+    disposables.push(() => mr.close());
+
+    const { hub, cookie: adminCookie } = await createTestHub();
+
+    // Create a second authenticated user to simulate two concurrent operators confirming the bed
+    const memberCreateRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/users",
+      headers: { cookie: adminCookie },
+      payload: {
+        username: "operator2",
+        displayName: "Operator Two",
+        password: "OperatorPassword123!",
+        role: "member",
+      },
+    });
+    assert.equal(memberCreateRes.statusCode, 201);
+    const memberLogin = await hub.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "operator2", password: "OperatorPassword123!" },
+    });
+    assert.equal(memberLogin.statusCode, 200);
+    const memberSetCookie = memberLogin.headers["set-cookie"];
+    const memberCookie = (
+      Array.isArray(memberSetCookie) ? memberSetCookie[0] : memberSetCookie
+    )!.split(";")[0]!;
+
+    const createRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie: adminCookie },
+      payload: {
+        name: "K1 Lock Contention",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: mr.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const printerId = (createRes.json() as { printer: { id: string } }).printer.id;
+
+    // Gate Moonraker /printer/objects/query so confirmBedClear pauses while holding printerLocks
+    let signalQuery1Entered!: () => void;
+    const query1Entered = new Promise<void>((r) => {
+      signalQuery1Entered = r;
+    });
+    let releaseQuery1!: () => void;
+    const query1Gate = new Promise<void>((r) => {
+      releaseQuery1 = r;
+    });
+
+    mr.setQueryHandler(async () => {
+      signalQuery1Entered();
+      await query1Gate;
+      return {
+        result: {
+          eventtime: 100.5,
+          status: {
+            print_stats: {
+              state: "standby",
+              filename: "",
+              total_duration: 0,
+              print_duration: 0,
+              filament_used: 0,
+              message: "",
+            },
+            display_status: { progress: 0 },
+            extruder: { temperature: 28, target: 0 },
+            heater_bed: { temperature: 25, target: 0 },
+          },
+        },
+      };
+    });
+
+    // (a) Two users calling confirmBedClear simultaneously -> second gets 409 PRINTER_BUSY
+    const confirm1Promise = hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie: adminCookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    await query1Entered;
+
+    const confirm2Res = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie: memberCookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(confirm2Res.statusCode, 409);
+    assert.equal(
+      (confirm2Res.json() as { error: { code: string } }).error.code,
+      "PRINTER_BUSY",
+    );
+
+    releaseQuery1();
+    const confirm1Res = await confirm1Promise;
+    assert.equal(confirm1Res.statusCode, 200);
+    assert.equal(
+      hub.services.printers.requirePrinter(printerId).bedState,
+      "clear_confirmed",
+    );
+
+    // (b) confirmBedClear racing with startUploadedPrint -> print start gets 409 PRINTER_BUSY
+    // Force a fresh adapter query by setting a new gate (and dropping WS so getStatus polls HTTP)
+    mr.dropAllWsClients();
+    let signalQuery2Entered!: () => void;
+    const query2Entered = new Promise<void>((r) => {
+      signalQuery2Entered = r;
+    });
+    let releaseQuery2!: () => void;
+    const query2Gate = new Promise<void>((r) => {
+      releaseQuery2 = r;
+    });
+    mr.setQueryHandler(async () => {
+      signalQuery2Entered();
+      await query2Gate;
+      return {
+        result: {
+          eventtime: 101.0,
+          status: {
+            print_stats: {
+              state: "standby",
+              filename: "",
+              total_duration: 0,
+              print_duration: 0,
+              filament_used: 0,
+              message: "",
+            },
+            display_status: { progress: 0 },
+            extruder: { temperature: 28, target: 0 },
+            heater_bed: { temperature: 25, target: 0 },
+          },
+        },
+      };
+    });
+
+    const confirm3Promise = hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie: memberCookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    await query2Entered;
+
+    const mp = makeMultipart("race-lock.gcode", SAMPLE_K1_GCODE);
+    const startDuringConfirm = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie: adminCookie, "content-type": mp.contentType },
+      payload: mp.body,
+    });
+    assert.equal(startDuringConfirm.statusCode, 409);
+    assert.equal(
+      (startDuringConfirm.json() as { error: { code: string } }).error.code,
+      "PRINTER_START_CONFLICT",
+    );
+
+    releaseQuery2();
+    mr.setQueryHandler(null);
+    const confirm3Res = await confirm3Promise;
+    assert.equal(confirm3Res.statusCode, 200);
   });
 });
 

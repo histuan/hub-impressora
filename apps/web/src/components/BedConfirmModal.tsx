@@ -49,18 +49,50 @@ export function BedConfirmModal({
 
   const hasCamera = printer ? printerHasCamera(printer) : false;
   const printerId = printer?.profile.id;
+  const hasCameraRef = useRef(hasCamera);
+  hasCameraRef.current = hasCamera;
+  const prevHasCameraRef = useRef(hasCamera);
+  const printerIdRef = useRef(printerId);
+  printerIdRef.current = printerId;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+
   useEffect(() => {
+    prevHasCameraRef.current = hasCameraRef.current;
     if (printerId) {
-      setMode(hasCamera ? "remote_camera" : "local");
+      const initialHasCamera = hasCameraRef.current;
+      setMode(initialHasCamera ? "remote_camera" : "local");
       setStep(1);
       setCheck1(false);
       setCheck2(false);
       setSubmitting(false);
       submittingRef.current = false;
       setErrorMsg(null);
-      setCamState(hasCamera ? "loading" : "unavailable");
+      setCamState(initialHasCamera ? "loading" : "unavailable");
     }
-  }, [printerId, hasCamera]);
+  }, [printerId]);
+
+  useEffect(() => {
+    if (submitting) {
+      return;
+    }
+    const hadCamera = prevHasCameraRef.current;
+    prevHasCameraRef.current = hasCamera;
+    if (
+      printerIdRef.current &&
+      hadCamera &&
+      !hasCamera &&
+      modeRef.current === "remote_camera" &&
+      !submittingRef.current
+    ) {
+      setMode("local");
+      setStep(1);
+      setCamState("unavailable");
+      setCheck1(false);
+      setCheck2(false);
+      setErrorMsg(null);
+    }
+  }, [hasCamera, submitting]);
 
   const handleCamStateChange = useCallback((state: CameraLoadState) => {
     setCamState(state);

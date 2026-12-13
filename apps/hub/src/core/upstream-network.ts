@@ -213,16 +213,80 @@ function parseIpv6Hextets(canonical: string): number[] | null {
   return hextets;
 }
 
+const DEFAULT_DNS_LOOKUP_TIMEOUT_MS = 5_000;
+
+export type UpstreamDnsLookup = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family: number }>>;
+
+export interface ValidateUpstreamUrlOptions {
+  allowLoopback?: boolean | undefined;
+  label?: string | undefined;
+  timeoutMs?: number | undefined;
+  signal?: AbortSignal | undefined;
+  lookup?: UpstreamDnsLookup | undefined;
+  singleflightCache?:
+    | Map<string, Promise<Array<{ address: string; family: number }>>>
+    | undefined;
+}
+
+const inFlightLookups = new Map<
+  string,
+  Promise<Array<{ address: string; family: number }>>
+>();
+
+function startDnsLookup(
+  hostname: string,
+  lookupFn: UpstreamDnsLookup,
+  cache: Map<string, Promise<Array<{ address: string; family: number }>>> | null,
+): Promise<Array<{ address: string; family: number }>> {
+  if (cache) {
+    const existing = cache.get(hostname);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  let lookupPromise: Promise<Array<{ address: string; family: number }>>;
+  try {
+    lookupPromise = Promise.resolve(lookupFn(hostname, { all: true }));
+  } catch (err) {
+    lookupPromise = Promise.reject(err);
+  }
+  // Prevent unhandledRejection when all callers time out or abort before lookup fails.
+  lookupPromise.catch(() => {});
+
+  if (cache) {
+    cache.set(hostname, lookupPromise);
+    lookupPromise
+      .finally(() => {
+        if (cache.get(hostname) === lookupPromise) {
+          cache.delete(hostname);
+        }
+      })
+      .catch(() => {});
+  }
+
+  return lookupPromise;
+}
+
 /**
  * Validates an upstream HTTP(S) URL against SSRF blocklists and resolves DNS once
  * so the caller can pin the validated IP on the outbound socket (prevents DNS rebinding).
  */
 export async function validateUpstreamUrlWithDnsPinning(
   rawUrl: string,
-  options?: { allowLoopback?: boolean; label?: string },
+  options?: ValidateUpstreamUrlOptions,
 ): Promise<ValidatedUpstreamTarget> {
   const label = options?.label ?? "Upstream";
   const allowLoopback = options?.allowLoopback ?? true;
+  const rawTimeoutMs = options?.timeoutMs ?? DEFAULT_DNS_LOOKUP_TIMEOUT_MS;
+  const timeoutMs =
+    Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 0
+      ? rawTimeoutMs
+      : DEFAULT_DNS_LOOKUP_TIMEOUT_MS;
+  const signal = options?.signal;
 
   let parsed: URL;
   try {
@@ -273,13 +337,78 @@ export async function validateUpstreamUrlWithDnsPinning(
     };
   }
 
-  let addresses: Array<{ address: string; family: number }>;
-  try {
-    addresses = await lookup(hostname, { all: true });
-  } catch {
+  if (signal?.aborted) {
     throw new AppError("ADAPTER_ERROR", 502, {
-      reason: `Unable to resolve ${label.toLowerCase()} host`,
+      reason: `${label} host resolution aborted`,
     });
+  }
+
+  const lookupPromise = startDnsLookup(
+    hostname,
+    options?.lookup ?? lookup,
+    options?.lookup ? (options.singleflightCache ?? null) : inFlightLookups,
+  );
+
+  let addresses: Array<{ address: string; family: number }>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    addresses = await new Promise<Array<{ address: string; family: number }>>(
+      (resolve, reject) => {
+        let settled = false;
+        const finish = (
+          err: unknown,
+          resolved?: Array<{ address: string; family: number }>,
+        ) => {
+          if (settled) return;
+          settled = true;
+          if (err) reject(err);
+          else resolve(resolved!);
+        };
+
+        timer = setTimeout(() => {
+          finish(
+            new AppError("ADAPTER_ERROR", 502, {
+              reason: `${label} host resolution timed out`,
+            }),
+          );
+        }, timeoutMs);
+        timer.unref();
+
+        if (signal) {
+          onAbort = () => {
+            finish(
+              new AppError("ADAPTER_ERROR", 502, {
+                reason: `${label} host resolution aborted`,
+              }),
+            );
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        lookupPromise.then(
+          (resolved) => finish(null, resolved),
+          () => {
+            finish(
+              new AppError("ADAPTER_ERROR", 502, {
+                reason: `Unable to resolve ${label.toLowerCase()} host`,
+              }),
+            );
+          },
+        );
+      },
+    );
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
   if (addresses.length === 0) {
     throw new AppError("ADAPTER_ERROR", 502, {

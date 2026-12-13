@@ -434,38 +434,65 @@ export async function startSerialIpcServer(
   }
 
   let address: SerialIpcServerHandle["address"];
+  let boundUnixSocket = false;
 
-  if (config.ipcPath) {
-    await cleanupStaleUnixSocket(config.ipcPath);
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(config.ipcPath, () => {
-        server.off("error", reject);
-        resolve();
+  try {
+    if (config.ipcPath) {
+      await cleanupStaleUnixSocket(config.ipcPath);
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(config.ipcPath, () => {
+          server.off("error", reject);
+          boundUnixSocket = true;
+          resolve();
+        });
       });
-    });
-    if (process.platform !== "win32") {
-      await fsp.chmod(config.ipcPath, 0o600);
+      if (process.platform !== "win32") {
+        await fsp.chmod(config.ipcPath, 0o600);
+      }
+      address = { socketPath: config.ipcPath };
+    } else {
+      const bindHost = normalizeLoopbackBindHost(config.ipcHost);
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(config.ipcPort, bindHost, () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+      const info = server.address() as AddressInfo;
+      const hostForUrl = info.address.includes(":")
+        ? `[${info.address}]`
+        : info.address;
+      address = {
+        host: info.address,
+        port: info.port,
+        url: `http://${hostForUrl}:${info.port}`,
+      };
     }
-    address = { socketPath: config.ipcPath };
-  } else {
-    const bindHost = normalizeLoopbackBindHost(config.ipcHost);
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(config.ipcPort, bindHost, () => {
-        server.off("error", reject);
-        resolve();
+  } catch (err) {
+    clearInterval(heartbeatTimer);
+    unsubscribeEvents();
+    if (boundUnixSocket && config.ipcPath) {
+      closing = true;
+      const serverClosed = new Promise<void>((resolve) => {
+        server.close(() => resolve());
       });
-    });
-    const info = server.address() as AddressInfo;
-    const hostForUrl = info.address.includes(":")
-      ? `[${info.address}]`
-      : info.address;
-    address = {
-      host: info.address,
-      port: info.port,
-      url: `http://${hostForUrl}:${info.port}`,
-    };
+      for (const client of Array.from(sseClients)) {
+        client.end();
+        client.destroy();
+      }
+      sseClients.clear();
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+      await serverClosed;
+      try {
+        await fsp.unlink(config.ipcPath);
+      } catch {
+        // Ignore if already removed
+      }
+    }
+    throw err;
   }
 
   // Keep a persistent runtime error handler so transient socket errors (e.g. EMFILE)

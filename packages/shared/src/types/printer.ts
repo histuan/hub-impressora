@@ -206,6 +206,7 @@ export const PrinterStatusSchema = z.object({
   estimatedTotalSec: z.number().nonnegative().nullable(),
   message: z.string().nullable(),
   updatedAt: z.string().datetime(),
+  statusRev: z.number().int().nonnegative().optional(),
 });
 export type PrinterStatus = z.infer<typeof PrinterStatusSchema>;
 

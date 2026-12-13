@@ -41,6 +41,9 @@ interface MockMoonrakerControls {
       | "redirect"
       | "emit-printing-mid-upload",
   ) => void;
+  setUploadHook: (
+    fn: ((filename: string) => Promise<void> | void) | null,
+  ) => void;
   setWebcams: (webcams: unknown[]) => void;
   setWebcamsStatus: (statusCode: number) => void;
   setControlHandler: (
@@ -99,6 +102,7 @@ async function startMockMoonrakerServer(options?: {
     | "hang"
     | "redirect"
     | "emit-printing-mid-upload" = "checksum-check";
+  let uploadHook: ((filename: string) => Promise<void> | void) | null = null;
   let webcams: unknown[] = [
     {
       name: "K1 Front",
@@ -255,7 +259,11 @@ async function startMockMoonrakerServer(options?: {
       return reply.code(422).send({ error: "Checksum mismatch" });
     }
     if (uploadBehavior === "print-not-started") {
-      return reply.code(201).send({
+      if (uploadHook) {
+      await uploadHook(filename);
+    }
+
+    return reply.code(201).send({
         result: {
           item: { path: `lapin/${filename}` },
           print_started: false,
@@ -284,6 +292,10 @@ async function startMockMoonrakerServer(options?: {
           client.send(payload);
         }
       }
+    }
+
+    if (uploadHook) {
+      await uploadHook(filename);
     }
 
     return reply.code(201).send({
@@ -389,6 +401,9 @@ async function startMockMoonrakerServer(options?: {
     },
     setUploadBehavior: (mode) => {
       uploadBehavior = mode;
+    },
+    setUploadHook: (fn) => {
+      uploadHook = fn;
     },
     setWebcams: (list) => {
       webcams = list;
@@ -811,7 +826,11 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       sha256: gcode.sha256,
     });
     server.broadcastStatusUpdate({
-      print_stats: { state: "cancelled", message: "Cancelled on touchscreen" },
+      print_stats: {
+        state: "cancelled",
+        filename: "lapin/benchy2.gcode",
+        message: "Cancelled on touchscreen",
+      },
     });
     await waitFor(() => failed.length === 1);
     assert.equal(failed[0]?.jobId, "job-ws-2");
@@ -1961,5 +1980,197 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       null,
       "Transient DNS failure must schedule WebSocket reconnect",
     );
+  });
+
+  it("T05-02: tracks lastObservedFilename separately from optimistic UI filename for filename-less deltas", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const gcode = createTempGcodeFile(4 * 1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+
+    // (a) LCD reprint of previous file sending { state: "printing" } WITHOUT filename during startPrint
+    // MUST abort the upload with 409 BED_NOT_CONFIRMED and fire onExternalPrintDetected.
+    server.setQueryStatus({
+      print_stats: {
+        state: "complete",
+        filename: "touchscreen_local.gcode",
+        total_duration: 120,
+        print_duration: 110,
+        filament_used: 500,
+        message: "",
+      },
+      display_status: { progress: 1 },
+      extruder: { temperature: 30, target: 0 },
+      heater_bed: { temperature: 28, target: 0 },
+    });
+
+    const externalA: string[] = [];
+    let latestFilenameA: string | null = null;
+    const adapterA = new MoonrakerAdapter(
+      "k1-t05-reprint",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {
+        onStatusChange: (s) => {
+          latestFilenameA = s.currentFilename;
+        },
+        onExternalPrintDetected: (_pid, fn) => externalA.push(fn),
+      },
+      { reconnectDelaysMs: [40, 80] },
+    );
+    disposables.push(() => adapterA.dispose());
+
+    await waitFor(() => server.getState().subscribeMessages.length >= 1);
+    await waitFor(() => latestFilenameA === "touchscreen_local.gcode");
+
+    let releaseUploadA!: () => void;
+    const uploadGateA = new Promise<void>((r) => {
+      releaseUploadA = r;
+    });
+    server.setUploadHook(async () => {
+      // Klipper reprints the already-loaded filename, so delta omits `filename`.
+      server.broadcastStatusUpdate({
+        print_stats: { state: "printing" },
+      });
+      await Promise.race([
+        uploadGateA,
+        new Promise<void>((r) => setTimeout(r, 250)),
+      ]);
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          adapterA.startPrint({
+            jobId: "job-t05-a",
+            filename: "hub-job.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 409 &&
+          err.code === "BED_NOT_CONFIRMED",
+      );
+    } finally {
+      releaseUploadA();
+      server.setUploadHook(null);
+    }
+    assert.deepEqual(externalA, ["touchscreen_local.gcode"]);
+
+    // (b) Residual { state: "complete" } WITHOUT filename from previous `lapin/antigo.gcode`
+    // arriving right after HTTP 201 of startPrint("novo.gcode") MUST be ignored.
+    server.setQueryStatus({
+      print_stats: {
+        state: "complete",
+        filename: "lapin/antigo.gcode",
+        total_duration: 200,
+        print_duration: 190,
+        filament_used: 800,
+        message: "",
+      },
+      display_status: { progress: 1 },
+      extruder: { temperature: 32, target: 0 },
+      heater_bed: { temperature: 29, target: 0 },
+    });
+
+    const completedB: string[] = [];
+    let latestFilenameB: string | null = null;
+    const adapterB = new MoonrakerAdapter(
+      "k1-t05-residual",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {
+        onStatusChange: (s) => {
+          latestFilenameB = s.currentFilename;
+        },
+        onJobCompleted: (_pid, jobId) => completedB.push(jobId),
+      },
+      { reconnectDelaysMs: [40, 80] },
+    );
+    disposables.push(() => adapterB.dispose());
+
+    await waitFor(() => latestFilenameB === "lapin/antigo.gcode");
+
+    await adapterB.startPrint({
+      jobId: "job-novo",
+      filename: "novo.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+    });
+    const optimisticStatus = await adapterB.getStatus();
+    assert.equal(optimisticStatus.currentFilename, "lapin/novo.gcode");
+
+    // Residual complete without filename must NOT falsely complete job-novo!
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(completedB, []);
+
+    // Real print + complete for novo.gcode finishes job-novo cleanly.
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/novo.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete" },
+    });
+    await waitFor(() => completedB.length === 1);
+    assert.deepEqual(completedB, ["job-novo"]);
+
+    // (c) attachActiveJob() on fresh adapter (lastObservedFilename === null) MUST NOT
+    // blindly confirm printing or complete from filename-less deltas without evidence.
+    server.setQueryStatus({
+      print_stats: {
+        state: "standby",
+        filename: "",
+        total_duration: 0,
+        print_duration: 0,
+        filament_used: 0,
+        message: "",
+      },
+      display_status: { progress: 0 },
+      extruder: { temperature: 28, target: 0 },
+      heater_bed: { temperature: 26, target: 0 },
+    });
+    const completedC: string[] = [];
+    const adapterC = new MoonrakerAdapter(
+      "k1-t05-attach",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {
+        onJobCompleted: (_pid, jobId) => completedC.push(jobId),
+      },
+      { autoConnect: true, reconnectDelaysMs: [40, 80] },
+    );
+    disposables.push(() => adapterC.dispose());
+
+    await waitFor(() => server.getState().activeWsCount >= 1);
+    adapterC.attachActiveJob("reattached-no-fn", "part.gcode");
+
+    // Filename-less printing delta must NOT confirm hubJobConfirmedPrinting
+    server.broadcastStatusUpdate({ print_stats: { state: "printing" } });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      (adapterC as unknown as { hubJobConfirmedPrinting: boolean })
+        .hubJobConfirmedPrinting,
+      false,
+    );
+
+    // Filename-less complete delta must NOT falsely complete reattached job
+    server.broadcastStatusUpdate({ print_stats: { state: "complete" } });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(completedC, []);
+
+    // Once matching filename arrives, printing confirmation and completion succeed.
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/part.gcode" },
+    });
+    await waitFor(
+      () =>
+        (adapterC as unknown as { hubJobConfirmedPrinting: boolean })
+          .hubJobConfirmedPrinting === true,
+    );
+    server.broadcastStatusUpdate({ print_stats: { state: "complete" } });
+    await waitFor(() => completedC.length === 1);
+    assert.deepEqual(completedC, ["reattached-no-fn"]);
   });
 });

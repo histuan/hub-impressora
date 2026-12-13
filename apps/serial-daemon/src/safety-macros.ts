@@ -26,6 +26,12 @@ const DEFAULT_LIMITS: MotionLimits = {
 // Marlin default PREVENT_COLD_EXTRUSION threshold is 170°C.
 const MIN_EXTRUSION_TEMP_C = 170;
 
+export const SAFE_CANCEL_HEATER_OFF_COMMANDS = [
+  "M104 S0",
+  "M140 S0",
+  "M106 S0",
+] as const;
+
 function clampNumber(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
@@ -84,7 +90,7 @@ export function buildSafeCancelMacro(
   const canParkXY =
     motion === undefined ? true : Boolean(motion.homedX && motion.homedY);
 
-  const commands: string[] = ["M104 S0", "M140 S0", "M106 S0"];
+  const commands: string[] = [...SAFE_CANCEL_HEATER_OFF_COMMANDS];
   if (liftZ > 0) {
     commands.push("G91");
     commands.push(`G1 Z${formatCoord(liftZ)} F600`);

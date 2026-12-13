@@ -162,6 +162,9 @@
   .cam-btn {
     min-block-size: 44px;
   }
+  .cam-btn.icon-only {
+    min-inline-size: 44px;
+  }
 }
 
 @media (max-width: 720px) {

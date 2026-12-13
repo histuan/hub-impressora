@@ -276,11 +276,12 @@ export async function createHubApp(
   await registerPrinterRoutes(app, {
     printerService,
     printService,
+    eventBus,
     requireAuth,
     requireAdmin,
     requireMasterAdmin,
   });
-  await registerJobRoutes(app, { printService, requireAuth });
+  await registerJobRoutes(app, { printService, eventBus, requireAuth });
   await registerCameraRoutes(app, { cameraService, requireAuth });
   await registerWsRoutes(app, {
     eventBus,

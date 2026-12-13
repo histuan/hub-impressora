@@ -1662,12 +1662,20 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       await waitFor(() => reachedM109);
 
       const cancelStart = Date.now();
-      await Promise.race([
-        session1.cancel(),
-        new Promise<never>((_r, reject) =>
-          setTimeout(() => reject(new Error("cancel() hung on stalled M108 write")), 1500),
-        ),
-      ]);
+      let cancelTimeout1: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          session1.cancel(),
+          new Promise<never>((_r, reject) => {
+            cancelTimeout1 = setTimeout(
+              () => reject(new Error("cancel() hung on stalled M108 write")),
+              1500,
+            );
+          }),
+        ]);
+      } finally {
+        if (cancelTimeout1 !== undefined) clearTimeout(cancelTimeout1);
+      }
       const elapsed = Date.now() - cancelStart;
       assert.ok(elapsed < 1400, `cancel() took too long (${elapsed}ms)`);
       assert.equal(transport1.closeCalled, true, "Stalled transport must be closed");
@@ -1734,15 +1742,23 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       const cancelStart = Date.now();
       const cancelP = session2.cancel();
       releaseMove2!();
-      await Promise.race([
-        cancelP,
-        new Promise<never>((_r, reject) =>
-          setTimeout(
-            () => reject(new Error("cancel() hung on stalled M104 S0 failsafe write")),
-            1800,
-          ),
-        ),
-      ]);
+      let cancelTimeout2: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          cancelP,
+          new Promise<never>((_r, reject) => {
+            cancelTimeout2 = setTimeout(
+              () =>
+                reject(
+                  new Error("cancel() hung on stalled M104 S0 failsafe write"),
+                ),
+              1800,
+            );
+          }),
+        ]);
+      } finally {
+        if (cancelTimeout2 !== undefined) clearTimeout(cancelTimeout2);
+      }
       const elapsed = Date.now() - cancelStart;
       assert.ok(elapsed < 1700, `failsafe cancel() took too long (${elapsed}ms)`);
       assert.equal(transport2.closeCalled, true, "Stalled failsafe transport must be closed");
@@ -2148,6 +2164,765 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       assert.ok(cmds.includes("M84 S120"), "Resume macro must restore stepper timeout (M84 S120)");
     } finally {
       await session.dispose();
+    }
+  });
+
+  it("T02-03: sets thermalAlert and HEATERS_MAY_BE_ON when watchdog timeout during heating fails M105 zero-target check after orphan ok", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "M109 S210",
+      "G1 X20 Y20 Z0.2 F1500",
+    ]);
+
+    let m105Probes = 0;
+    let m109Seen = false;
+    let failedReason: string | null = null;
+
+    const session = new MarlinPrinterSession(
+      "ender-t02-03",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir,
+        commandTimeoutMs: 180,
+        cancelMacroTimeoutMs: 1200,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28") {
+            t.emitLine("T:180.0 /210.0 B:60.0 /60.0");
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "M109 S210") {
+            m109Seen = true;
+            // Wedged inside M109: no ok/busy -> triggers MARLIN_WATCHDOG_TIMEOUT
+            return;
+          }
+          if (frame.command === "M105") {
+            m105Probes += 1;
+            // Heaters are STILL energized (orphan ok tricked M104/M140)
+            t.emitLine("ok T:195.0 /210.0 B:60.0 /60.0");
+            return;
+          }
+          // Orphan/spurious ok responses to M110/M104/M140/M106
+          t.emitLine("ok");
+        }),
+      {
+        onJobFailed: (_p, _j, reason) => {
+          failedReason = reason;
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-t02-03",
+        filename: "heat-timeout.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => m109Seen);
+      await waitFor(() => failedReason !== null, 3000);
+
+      assert.ok(m105Probes >= 1, "Must probe M105 after watchdog preempts energized heating command");
+      assert.match(failedReason!, /^MARLIN_WATCHDOG_TIMEOUT/);
+      assert.ok(
+        failedReason!.endsWith(" | HEATERS_MAY_BE_ON"),
+        `Expected HEATERS_MAY_BE_ON suffix, got: ${failedReason}`,
+      );
+      assert.ok(failedReason!.length <= 160);
+
+      const snap = session.getSnapshot();
+      assert.equal(snap.status.state, "error");
+      assert.match(snap.status.message ?? "", /HEATERS_MAY_BE_ON/);
+      assert.ok(
+        snap.status.temperatures.nozzleTarget > 0,
+        "Unconfirmed heater-off must NOT zero nozzleTarget",
+      );
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("T02-02: preserves thermalAlert across failed ensureConnected and targetless T: lines on energized USB disconnect, clearing only on resetError or idle 0/0 telemetry", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "M140 S60",
+      "M104 S210",
+      "G1 X20 Y20 Z0.2 F1500",
+      "G1 X50 Y50 F1500",
+    ]);
+
+    let transportIndex = 0;
+    let firstTransport!: FakeMarlinTransport;
+    let reconnectedTransport!: FakeMarlinTransport;
+    let heldMove = false;
+    let failedReason: string | null = null;
+    const statusSnapshots: Array<{ state: string; message: string | null }> = [];
+
+    const session = new MarlinPrinterSession(
+      "ender-t02-02",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+      (dev, baud) => {
+        transportIndex += 1;
+        if (transportIndex === 1) {
+          firstTransport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+            if (frame.command === "M104 S210") {
+              t.emitLine("T:205.0 /210.0 B:60.0 /60.0");
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "G1 X20 Y20 Z0.2 F1500") {
+              heldMove = true;
+              return;
+            }
+            t.emitLine("ok");
+          });
+          return firstTransport;
+        }
+        if (transportIndex === 2) {
+          // Simulate reconnect failure while cable is still unplugged
+          const failing = new FakeMarlinTransport(dev, baud);
+          failing.open = async () => {
+            throw new Error("ENOENT: /dev/lapin-ender-1");
+          };
+          return failing;
+        }
+        reconnectedTransport = new FakeMarlinTransport(dev, baud);
+        return reconnectedTransport;
+      },
+      {
+        onJobFailed: (_p, _j, reason) => {
+          failedReason = reason;
+        },
+        onStatusChange: (snap) => {
+          statusSnapshots.push({
+            state: snap.status.state,
+            message: snap.status.message,
+          });
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-t02-02",
+        filename: "energized-unplug.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => heldMove);
+
+      // Unplug USB while nozzle=210 and bed=60 are energized
+      firstTransport.simulateUsbUnplug(new Error("EIO: cable pulled"));
+      await waitFor(() => failedReason !== null);
+
+      assert.match(failedReason!, /^SERIAL_IO_ERROR:/);
+      assert.ok(failedReason!.endsWith(" | HEATERS_MAY_BE_ON"));
+      assert.equal(session.getSnapshot().status.state, "offline");
+      assert.match(session.getSnapshot().status.message ?? "", /HEATERS_MAY_BE_ON/);
+
+      // Failed auto-reconnect ensureConnected() MUST NOT erase thermalAlert
+      await assert.rejects(() => session.ensureConnected(), /ENOENT/);
+      assert.equal(session.getSnapshot().status.state, "offline");
+      assert.match(
+        session.getSnapshot().status.message ?? "",
+        /HEATERS_MAY_BE_ON/,
+        "Failed ensureConnected() must not wipe thermalAlert",
+      );
+
+      // Successful reconnect without 0/0 telemetry yet MUST hold `error` + thermalAlert
+      // so backend print-guard and UI never hide the alert or allow starting a print.
+      await session.ensureConnected();
+      assert.equal(session.getSnapshot().status.state, "error");
+      assert.match(
+        session.getSnapshot().status.message ?? "",
+        /HEATERS_MAY_BE_ON/,
+        "Reconnecting without 0/0 target telemetry must hold error + thermalAlert",
+      );
+
+      // Targetless heating report `T:180.50 E:0 W:?` MUST NOT clear thermalAlert
+      reconnectedTransport.emitLine("T:180.50 E:0 W:?");
+      assert.equal(session.getSnapshot().status.state, "error");
+      assert.match(
+        session.getSnapshot().status.message ?? "",
+        /HEATERS_MAY_BE_ON/,
+        "Targetless T: report must NEVER clear thermalAlert",
+      );
+
+      // Nozzle 0/0 alone while bedTarget is still 60 MUST NOT clear thermalAlert
+      reconnectedTransport.emitLine("T:180.0 /0.0");
+      assert.equal(session.getSnapshot().status.state, "error");
+      assert.match(
+        session.getSnapshot().status.message ?? "",
+        /HEATERS_MAY_BE_ON/,
+        "Nozzle-only /0 report while bedTarget > 0 must not clear thermalAlert",
+      );
+
+      // Explicit 0/0 telemetry for nozzle and bed MUST clear thermalAlert, return to idle, and emit status
+      const countBeforeClear = statusSnapshots.length;
+      reconnectedTransport.emitLine("T:170.0 /0.0 B:50.0 /0.0");
+      assert.equal(session.getSnapshot().status.state, "idle");
+      assert.equal(session.getSnapshot().status.message, null);
+      assert.ok(statusSnapshots.length > countBeforeClear);
+      assert.equal(statusSnapshots.at(-1)?.state, "idle");
+      assert.equal(statusSnapshots.at(-1)?.message, null);
+
+      // Idle disconnect while heaters energized MUST set thermalAlert, and resetError() MUST clear it
+      reconnectedTransport.emitLine("T:195.0 /200.0 B:55.0 /60.0");
+      reconnectedTransport.simulateUsbUnplug();
+      assert.equal(session.getSnapshot().status.state, "offline");
+      assert.match(session.getSnapshot().status.message ?? "", /HEATERS_MAY_BE_ON/);
+
+      await session.resetError();
+      assert.equal(session.getSnapshot().status.state, "idle");
+      assert.equal(session.getSnapshot().status.message, null);
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("T23-03: reports MARLIN_CANCEL_UNCONFIRMED (never canceled) on EIO disconnect mid-cancel-macro after M110 N0 and M104 S0 before M140 S0", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "M140 S60",
+      "M104 S210",
+      "G1 X30 Y30 Z0.2 F1500",
+      "G1 X60 Y60 F1500",
+    ]);
+
+    let inCancel = false;
+    let releaseMove: (() => void) | null = null;
+    let m110ConfirmedInCancel = false;
+    let m104ConfirmedInCancel = false;
+    let m140DispatchedInCancel = false;
+    let canceledCalled = false;
+    let failedReason: string | null = null;
+
+    const session = new MarlinPrinterSession(
+      "ender-t23-03",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M104 S210") {
+            t.emitLine("T:205.0 /210.0 B:60.0 /60.0");
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "G1 X30 Y30 Z0.2 F1500") {
+            releaseMove = () => t.emitLine("ok");
+            return;
+          }
+          if (inCancel) {
+            if (frame.command === "M110 N0") {
+              m110ConfirmedInCancel = true;
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "M104 S0") {
+              m104ConfirmedInCancel = true;
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "M140 S0") {
+              m140DispatchedInCancel = true;
+              t.simulateUsbUnplug(new Error("EIO: serial disconnect before M140 S0"));
+              return;
+            }
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobCanceled: () => {
+          canceledCalled = true;
+        },
+        onJobFailed: (_p, _j, reason) => {
+          failedReason = reason;
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-t23-03",
+        filename: "mid-cancel-eio.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+      await waitFor(() => releaseMove !== null);
+
+      inCancel = true;
+      const cancelP = session.cancel();
+      releaseMove!();
+      await cancelP;
+
+      assert.equal(m110ConfirmedInCancel, true);
+      assert.equal(m104ConfirmedInCancel, true);
+      assert.equal(m140DispatchedInCancel, true);
+      assert.equal(canceledCalled, false, "Job must NEVER be finalized as canceled when M140 S0 fails");
+      assert.match(failedReason ?? "", /MARLIN_CANCEL_UNCONFIRMED/);
+
+      const snap = session.getSnapshot();
+      assert.equal(snap.lastTerminalJob?.outcome, "failed");
+      assert.equal(snap.status.state, "offline");
+      assert.match(snap.status.message ?? "", /MARLIN_CANCEL_UNCONFIRMED/);
+      assert.ok(snap.status.temperatures.bedTarget > 0);
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("T23-04: rejects resume() cleanly on firmware reboot during M190/M109 reheat, clears resuming, and cancels without unhomed XY park", async () => {
+    for (const rebootOnCmd of ["M190 S60", "M109 S210"] as const) {
+      const { dir, filePath } = await writeTempGcode([
+        "G28",
+        "G90",
+        "M82",
+        "M140 S60",
+        "M104 S210",
+        "G1 X40 Y60 Z1.2 F1800",
+        "G1 X80 Y80 F1800",
+      ]);
+
+      let transport!: FakeMarlinTransport;
+      let releaseMove: (() => void) | null = null;
+      let inResume = false;
+      let rebooted = false;
+      let countAtReboot = 0;
+      const events: string[] = [];
+
+      const session = new MarlinPrinterSession(
+        `ender-t23-04-${rebootOnCmd.slice(0, 4).toLowerCase()}`,
+        VALID_DEVICE,
+        115200,
+        { bedX: 220, bedY: 220, bedZ: 250 },
+        makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 2000 }),
+        (dev, baud) => {
+          transport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+            if (frame.command === "G28") {
+              t.emitLine("T:210.0 /210.0 B:60.0 /60.0");
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "G1 X40 Y60 Z1.2 F1800") {
+              releaseMove = () => t.emitLine("ok");
+              return;
+            }
+            if (inResume && frame.command === rebootOnCmd && !rebooted) {
+              rebooted = true;
+              countAtReboot = t.sentFrames.length;
+              t.emitLine("start");
+              t.emitLine("echo:Marlin 2.1.2");
+              return;
+            }
+            if (rebooted && frame.command === "M105") {
+              t.emitLine("ok T:165.0 /0.0 B:50.0 /0.0");
+              return;
+            }
+            t.emitLine("ok");
+          });
+          return transport;
+        },
+        {
+          onJobCompleted: () => events.push("completed"),
+          onJobFailed: (_p, _j, reason) => events.push(`failed:${reason}`),
+        },
+      );
+
+      try {
+        await session.startPrint({
+          jobId: `job-t23-04-${rebootOnCmd.slice(0, 4).toLowerCase()}`,
+          filename: "resume-reboot.gcode",
+          filePath,
+          sha256: await sha256File(filePath),
+        });
+        await waitFor(() => releaseMove !== null);
+
+        const pauseP = session.pause();
+        releaseMove!();
+        await pauseP;
+        assert.equal(session.getSnapshot().status.state, "paused");
+
+        // Simulate HOTEND_IDLE_TIMEOUT cooling both bed and nozzle so resume() emits M190 S60 + M109 S210
+        transport.emitLine("T:140.0 /0.0 B:42.0 /0.0");
+        inResume = true;
+
+        let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await assert.rejects(
+            () =>
+              Promise.race([
+                session.resume(),
+                new Promise<never>((_r, reject) => {
+                  resumeTimer = setTimeout(
+                    () => reject(new Error(`resume() hung on reboot during ${rebootOnCmd}`)),
+                    2000,
+                  );
+                }),
+              ]),
+            /MARLIN_UNEXPECTED_REBOOT/,
+          );
+        } finally {
+          if (resumeTimer !== undefined) clearTimeout(resumeTimer);
+        }
+
+        await waitFor(() => events.length >= 1, 2000);
+        assert.equal(rebooted, true);
+        assert.equal(events.length, 1);
+        assert.match(events[0]!, /^failed:MARLIN_FATAL_ERROR: MARLIN_UNEXPECTED_REBOOT/);
+        assert.equal(session.hasActiveJob(), false);
+        assert.equal(session.getSnapshot().status.state, "error");
+        assert.equal(session.getSnapshot().lastTerminalJob?.outcome, "failed");
+
+        // `resuming` flag must be cleared (no lingering PRINTER_RESUMING / hung state)
+        await assert.rejects(() => session.pause(), /NO_ACTIVE_JOB/);
+        await assert.rejects(() => session.resume(), /PRINTER_NOT_PAUSED/);
+
+        const cmdsAfterReboot = transport.sentFrames
+          .slice(countAtReboot)
+          .map((f) => f.command);
+        assert.ok(cmdsAfterReboot.includes("M104 S0"));
+        assert.ok(cmdsAfterReboot.includes("M140 S0"));
+        assert.ok(cmdsAfterReboot.includes("M106 S0"));
+        assert.ok(cmdsAfterReboot.includes("M84"));
+        assert.equal(
+          cmdsAfterReboot.includes("G1 X0 Y200 F3000"),
+          false,
+          `Must NOT send unhomed XY park after reboot during ${rebootOnCmd}`,
+        );
+        assert.equal(
+          cmdsAfterReboot.includes("G1 X40 Y60 F3000"),
+          false,
+          `Must NOT continue XY resume restore after reboot during ${rebootOnCmd}`,
+        );
+        assert.equal(
+          cmdsAfterReboot.includes("G1 X80 Y80 F1800"),
+          false,
+          `Must NOT stream remaining G-code after reboot during ${rebootOnCmd}`,
+        );
+      } finally {
+        await session.dispose();
+      }
+    }
+  });
+
+  it("C01: verifies M105 zero-targets right after M104/M140/M106 S0 before slow park/M84 and retries M105 timeouts while port stays open", async () => {
+    // Case 1: Sequential Marlin transport with 210 C hotend + 60 C bed, Resend limit abort,
+    // and M84 blocking longer than perCommandTimeoutMs (simulating planner.synchronize()).
+    const { dir: dir1, filePath: filePath1 } = await writeTempGcode([
+      "G28",
+      "M140 S60",
+      "M104 S210",
+      "G1 X30 Y30 Z0.2 F1500",
+      "G1 X60 Y60 F1500",
+    ]);
+
+    let nozzleTarget1 = 0;
+    let bedTarget1 = 0;
+    let resendAbortActive = false;
+    const cancelCommands1: string[] = [];
+    const pendingTimers: ReturnType<typeof setTimeout>[] = [];
+    let failedReason1: string | null = null;
+
+    // Strict FIFO queue modeling Marlin's sequential command planner (M84 blocks subsequent commands).
+    let serialChain = Promise.resolve();
+    const enqueueSequential = (fn: () => Promise<void> | void): void => {
+      serialChain = serialChain.then(fn);
+    };
+
+    const session1 = new MarlinPrinterSession(
+      "ender-c01-slow-m84",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir1,
+        commandTimeoutMs: 1500,
+        cancelMacroTimeoutMs: 1200,
+        maxResendRetriesPerLine: 2,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          enqueueSequential(async () => {
+            if (!t.isOpen()) return;
+            if (frame.command === "M140 S60") {
+              bedTarget1 = 60;
+              t.emitLine("T:195.0 /0.0 B:58.0 /60.0");
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "M104 S210") {
+              nozzleTarget1 = 210;
+              t.emitLine("T:210.0 /210.0 B:60.0 /60.0");
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "G1 X30 Y30 Z0.2 F1500") {
+              resendAbortActive = true;
+              t.emitLine(
+                `Error:checksum mismatch, Last Line: ${Math.max(0, (frame.lineNumber ?? 1) - 1)}`,
+              );
+              t.emitLine(`Resend: ${frame.lineNumber ?? 1}`);
+              t.emitLine("ok");
+              return;
+            }
+
+            if (resendAbortActive) {
+              cancelCommands1.push(frame.command);
+            }
+            if (frame.command === "M104 S0") {
+              nozzleTarget1 = 0;
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "M140 S0") {
+              bedTarget1 = 0;
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.command === "M105") {
+              t.emitLine(
+                `ok T:210.0 /${nozzleTarget1}.0 B:60.0 /${bedTarget1}.0`,
+              );
+              return;
+            }
+            if (frame.command === "M84") {
+              // Simulate planner.synchronize() exceeding perCommandTimeoutMs (~109ms)
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, 350);
+                pendingTimers.push(timer);
+              });
+              if (t.isOpen()) {
+                t.emitLine("ok");
+              }
+              return;
+            }
+            t.emitLine("ok");
+          });
+        }),
+      {
+        onJobFailed: (_p, _j, reason) => {
+          failedReason1 = reason;
+        },
+      },
+    );
+
+    try {
+      await session1.startPrint({
+        jobId: "job-c01-slow-m84",
+        filename: "slow-m84.gcode",
+        filePath: filePath1,
+        sha256: await sha256File(filePath1),
+      });
+      await waitFor(() => failedReason1 !== null, 4000);
+
+      assert.match(failedReason1!, /^MARLIN_RESEND_LIMIT_EXCEEDED:/);
+      assert.equal(
+        failedReason1!.includes("HEATERS_MAY_BE_ON"),
+        false,
+        `Slow M84 must not trigger false HEATERS_MAY_BE_ON when M105 already confirmed 0/0: ${failedReason1}`,
+      );
+
+      const m106Idx = cancelCommands1.indexOf("M106 S0");
+      const m105Idx = cancelCommands1.indexOf("M105");
+      const g91Idx = cancelCommands1.indexOf("G91");
+      const m84Idx = cancelCommands1.indexOf("M84");
+      assert.ok(m106Idx >= 0, "Cancel macro must run M106 S0");
+      assert.ok(m105Idx > m106Idx, "M105 check must run immediately after M104/M140/M106 S0");
+      assert.ok(g91Idx > m105Idx, "G91/park must run AFTER M105 confirms 0/0");
+      assert.ok(m84Idx > m105Idx, "M84 must run AFTER M105 confirms 0/0");
+
+      const snap1 = session1.getSnapshot();
+      assert.equal(snap1.status.temperatures.nozzleTarget, 0);
+      assert.equal(snap1.status.temperatures.bedTarget, 0);
+      assert.equal(
+        (snap1.status.message ?? "").includes("HEATERS_MAY_BE_ON"),
+        false,
+      );
+    } finally {
+      for (const timer of pendingTimers) clearTimeout(timer);
+      await session1.dispose();
+    }
+
+    // Case 2: First M105 probe times out transiently while port remains open;
+    // second M105 probe confirms 0/0 instead of bailing out on first catch.
+    const { dir: dir2, filePath: filePath2 } = await writeTempGcode([
+      "G28",
+      "M140 S60",
+      "M109 S210",
+      "G1 X20 Y20 Z0.2 F1500",
+    ]);
+
+    let reachedM109 = false;
+    let m105Attempts = 0;
+    let canceledJobId2: string | null = null;
+    let failedReason2: string | null = null;
+
+    const session2 = new MarlinPrinterSession(
+      "ender-c01-m105-retry",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir2,
+        commandTimeoutMs: 1500,
+        cancelMacroTimeoutMs: 1500,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M108") return;
+          if (frame.command === "M140 S60") {
+            t.emitLine("T:195.0 /210.0 B:60.0 /60.0");
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "M109 S210") {
+            reachedM109 = true;
+            return; // wedged -> cancel() preempts
+          }
+          if (frame.command === "M105") {
+            m105Attempts += 1;
+            if (m105Attempts === 1) {
+              // Drop 1st M105 response so probe #1 times out while port stays open
+              return;
+            }
+            t.emitLine("ok T:205.0 /0.0 B:59.0 /0.0");
+            return;
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobCanceled: (_p, jobId) => {
+          canceledJobId2 = jobId;
+        },
+        onJobFailed: (_p, _j, reason) => {
+          failedReason2 = reason;
+        },
+      },
+    );
+
+    try {
+      await session2.startPrint({
+        jobId: "job-c01-m105-retry",
+        filename: "m105-retry.gcode",
+        filePath: filePath2,
+        sha256: await sha256File(filePath2),
+      });
+      await waitFor(() => reachedM109);
+      await session2.cancel();
+
+      assert.equal(m105Attempts, 2, "Must retry M105 after a single transient timeout");
+      assert.equal(failedReason2, null, `Unexpected failure: ${failedReason2}`);
+      assert.equal(canceledJobId2, "job-c01-m105-retry");
+      assert.equal(session2.getSnapshot().status.state, "idle");
+    } finally {
+      await session2.dispose();
+    }
+
+    // Case 3: Strict LastN+1 firmware rejects 1st M105 with checksum mismatch (MARLIN_PROTOCOL_REJECTED);
+    // probe loop must re-sync M110 N0 so the 2nd M105 succeeds instead of failing on LastN+1 mismatch.
+    const { dir: dir3, filePath: filePath3 } = await writeTempGcode([
+      "G28",
+      "M140 S60",
+      "M109 S210",
+      "G1 X20 Y20 Z0.2 F1500",
+    ]);
+
+    let reachedM109Case3 = false;
+    let strictLastN = 0;
+    let m105ChecksumAttempts = 0;
+    let canceledJobId3: string | null = null;
+    let failedReason3: string | null = null;
+
+    const session3 = new MarlinPrinterSession(
+      "ender-c01-m105-lastn",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir3,
+        commandTimeoutMs: 1500,
+        cancelMacroTimeoutMs: 1500,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M108") return;
+          if (frame.command === "M110 N0") {
+            strictLastN = 0;
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.lineNumber !== null && frame.lineNumber !== strictLastN + 1) {
+            t.emitLine(
+              `Error:Line Number is not Last Line Number+1, Last Line: ${strictLastN}`,
+            );
+            t.emitLine(`Resend: ${strictLastN + 1}`);
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "M105" && reachedM109Case3) {
+            m105ChecksumAttempts += 1;
+            if (m105ChecksumAttempts === 1) {
+              // Simulate checksum corruption on 1st M105 without advancing firmware LastN
+              t.emitLine(`Error:checksum mismatch, Last Line: ${strictLastN}`);
+              t.emitLine(`Resend: ${strictLastN + 1}`);
+              t.emitLine("ok");
+              return;
+            }
+            if (frame.lineNumber !== null) strictLastN = frame.lineNumber;
+            t.emitLine("ok T:205.0 /0.0 B:59.0 /0.0");
+            return;
+          }
+          if (frame.lineNumber !== null) strictLastN = frame.lineNumber;
+          if (frame.command === "M140 S60") {
+            t.emitLine("T:195.0 /210.0 B:60.0 /60.0");
+            t.emitLine("ok");
+            return;
+          }
+          if (frame.command === "M109 S210") {
+            reachedM109Case3 = true;
+            return;
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobCanceled: (_p, jobId) => {
+          canceledJobId3 = jobId;
+        },
+        onJobFailed: (_p, _j, reason) => {
+          failedReason3 = reason;
+        },
+      },
+    );
+
+    try {
+      await session3.startPrint({
+        jobId: "job-c01-m105-lastn",
+        filename: "m105-lastn.gcode",
+        filePath: filePath3,
+        sha256: await sha256File(filePath3),
+      });
+      await waitFor(() => reachedM109Case3);
+      await session3.cancel();
+
+      assert.equal(
+        m105ChecksumAttempts,
+        2,
+        "Must re-sync M110 N0 after MARLIN_PROTOCOL_REJECTED on 1st M105 so 2nd probe passes LastN+1 check",
+      );
+      assert.equal(failedReason3, null, `Unexpected failure: ${failedReason3}`);
+      assert.equal(canceledJobId3, "job-c01-m105-lastn");
+      assert.equal(session3.getSnapshot().status.state, "idle");
+    } finally {
+      await session3.dispose();
     }
   });
 });

@@ -151,6 +151,28 @@ class FakeSerialDaemonServer {
     this.broadcast("job.failed", { type: "job.failed", printerId, jobId, reason });
   }
 
+  cancelActiveJob(printerId: string): void {
+    const p = this.printers.get(printerId);
+    if (!p || !p.activeJobId) return;
+    const jobId = p.activeJobId;
+    p.activeJobId = null;
+    p.lastTerminalJob = {
+      jobId,
+      outcome: "canceled",
+      reason: null,
+      finishedAt: new Date().toISOString(),
+    };
+    p.status = {
+      ...p.status,
+      state: "idle",
+      progress: 0,
+      currentFilename: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.broadcast("printer.status", { type: "printer.status", snapshot: p });
+    this.broadcast("job.canceled", { type: "job.canceled", printerId, jobId });
+  }
+
   broadcastRawSse(raw: string): void {
     for (const c of Array.from(this.sseClients)) {
       if (c.writableEnded || c.destroyed) {
@@ -1082,5 +1104,1042 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
     });
     assert.equal(delRes.statusCode, 204);
     assert.ok(daemon.deletedPrinterIds.includes(printerId));
+  });
+
+  it("T07-02 & T07-03: survives malformed daemon.snapshot SSE payloads without bogus /ensure and decodes split UTF-8 + CRLF chunks cleanly", async () => {
+    let ensureCount = 0;
+    const sseSockets: ServerResponse[] = [];
+    const customServer = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+
+      if (method === "GET" && pathname === "/v1/events") {
+        req.socket.setNoDelay(true);
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-store",
+        });
+        res.flushHeaders();
+        sseSockets.push(res);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/printers/ender-t07/ensure") {
+        ensureCount += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            snapshot: {
+              printerId: "ender-t07",
+              activeJobId: null,
+              lastTerminalJob: null,
+              status: {
+                printerId: "ender-t07",
+                state: "idle",
+                temperatures: {
+                  nozzleCurrent: 26,
+                  nozzleTarget: 0,
+                  bedCurrent: 25,
+                  bedTarget: 0,
+                },
+                progress: 0,
+                currentFilename: null,
+                printDurationSec: 0,
+                estimatedTotalSec: null,
+                message: "Ready",
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "NOT_FOUND" }));
+    });
+
+    await new Promise<void>((resolve) =>
+      customServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = customServer.address() as AddressInfo;
+    const customUrl = `http://127.0.0.1:${addr.port}`;
+
+    const statuses: PrinterStatus[] = [];
+    const adapter = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-t07" },
+      {
+        onStatusChange: (s) => statuses.push(s),
+      },
+      { daemonUrl: customUrl, requestTimeoutMs: 2000 },
+    );
+
+    try {
+      await adapter.getStatus();
+      assert.equal(ensureCount, 1);
+      await waitFor(() => sseSockets.length === 1);
+      const sseRes = sseSockets[0]!;
+
+      // T07-02: malformed daemon.snapshot frames MUST NOT throw or trigger bogus POST /ensure
+      sseRes.write("event: daemon.snapshot\ndata: null\n\n");
+      sseRes.write('event: daemon.snapshot\ndata: {"ok":true}\n\n');
+      sseRes.write('event: daemon.snapshot\ndata: {"printers":"not-an-array"}\n\n');
+      sseRes.write(
+        'event: daemon.snapshot\ndata: {"printers":[null, 42, {"printerId":"other-printer"}]}\n\n',
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      // The first 3 malformed frames (null, missing printers, non-array printers) must NOT call /ensure!
+      // Only the 4th valid array without our printer triggers legitimate re-registration (+1).
+      assert.equal(
+        ensureCount,
+        2,
+        `Expected ensureCount === 2 (1 initial + 1 valid missing-printer snapshot, 0 from malformed snapshots), got ${ensureCount}`,
+      );
+
+      // Also verify an array containing null/primitive BEFORE our valid printer matches safely without throwing
+      const validSnapEvent = {
+        printers: [
+          null,
+          "bad-entry",
+          {
+            printerId: "ender-t07",
+            activeJobId: null,
+            lastTerminalJob: null,
+            status: {
+              printerId: "ender-t07",
+              state: "idle",
+              temperatures: {
+                nozzleCurrent: 27,
+                nozzleTarget: 0,
+                bedCurrent: 25,
+                bedTarget: 0,
+              },
+              progress: 0,
+              currentFilename: null,
+              printDurationSec: 0,
+              estimatedTotalSec: null,
+              message: "After malformed entries",
+              updatedAt: new Date().toISOString(),
+            },
+          },
+        ],
+      };
+      sseRes.write(`event: daemon.snapshot\ndata: ${JSON.stringify(validSnapEvent)}\n\n`);
+      await waitFor(() =>
+        statuses.some((s) => s.message === "After malformed entries"),
+      );
+      assert.equal(ensureCount, 2);
+
+      // T07-03: Split multi-byte UTF-8 ("Peça ação") AND split CRLF frame delimiter (\r | \n\r\n)
+      const utf8Payload = JSON.stringify({
+        type: "printer.status",
+        snapshot: {
+          printerId: "ender-t07",
+          activeJobId: "job-utf8",
+          lastTerminalJob: null,
+          status: {
+            printerId: "ender-t07",
+            state: "printing",
+            temperatures: {
+              nozzleCurrent: 205,
+              nozzleTarget: 205,
+              bedCurrent: 60,
+              bedTarget: 60,
+            },
+            progress: 0.33,
+            currentFilename: "Peça_ação.gcode",
+            printDurationSec: 42,
+            estimatedTotalSec: 120,
+            message: "Imprimindo peça — ação",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      });
+      const fullFrameBuf = Buffer.from(
+        `event: printer.status\r\ndata: ${utf8Payload}\r\n\r\n`,
+        "utf8",
+      );
+      // Locate the 2-byte UTF-8 sequence for 'ç' (0xC3 0xA7) and split right in the middle!
+      const cedillaIdx = fullFrameBuf.indexOf(Buffer.from([0xc3, 0xa7]));
+      assert.ok(cedillaIdx > 0);
+      // Also split the trailing \r\n\r\n right between \r and \n!
+      const crlfEndIdx = fullFrameBuf.length - 3; // points at first \n of \r\n\r\n
+
+      sseRes.write(fullFrameBuf.subarray(0, cedillaIdx + 1));
+      await new Promise((r) => setTimeout(r, 20));
+      sseRes.write(fullFrameBuf.subarray(cedillaIdx + 1, crlfEndIdx));
+      await new Promise((r) => setTimeout(r, 20));
+      sseRes.write(fullFrameBuf.subarray(crlfEndIdx));
+
+      await waitFor(() =>
+        statuses.some((s) => s.currentFilename === "Peça_ação.gcode"),
+      );
+      const matched = statuses.find(
+        (s) => s.currentFilename === "Peça_ação.gcode",
+      );
+      assert.ok(matched);
+      assert.equal(matched.message, "Imprimindo peça — ação");
+      assert.equal(matched.currentFilename?.includes("\uFFFD"), false);
+      assert.equal(matched.message?.includes("\uFFFD"), false);
+    } finally {
+      await adapter.dispose();
+      for (const s of sseSockets) {
+        s.destroy();
+      }
+      await new Promise<void>((resolve) => customServer.close(() => resolve()));
+    }
+  });
+
+  it("T07-04: dispose() aborts in-flight GET/ensure without leaking listeners, but NEVER aborts mutating POST /print", async () => {
+    let statusHangEntered!: () => void;
+    const statusHangPromise = new Promise<void>((r) => {
+      statusHangEntered = r;
+    });
+    let statusSocketClosed = false;
+
+    let ensureHangEntered!: () => void;
+    const ensureHangPromise = new Promise<void>((r) => {
+      ensureHangEntered = r;
+    });
+    let ensureSocketClosed = false;
+    let hangNextEnsure = false;
+
+    let printEntered!: () => void;
+    const printEnteredPromise = new Promise<void>((r) => {
+      printEntered = r;
+    });
+    let releasePrint!: () => void;
+    const printGate = new Promise<void>((r) => {
+      releasePrint = r;
+    });
+    let printReqAborted = false;
+    let printResponseFinished = false;
+    let statusCalls = 0;
+
+    const slowServer = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+
+      if (method === "GET" && pathname === "/v1/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        return;
+      }
+
+      if (method === "POST" && pathname.endsWith("/ensure")) {
+        if (hangNextEnsure) {
+          hangNextEnsure = false;
+          ensureHangEntered();
+          res.on("close", () => {
+            if (!res.writableEnded) {
+              ensureSocketClosed = true;
+            }
+          });
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            snapshot: {
+              printerId: "ender-t07-04",
+              activeJobId: null,
+              lastTerminalJob: null,
+              status: {
+                printerId: "ender-t07-04",
+                state: "idle",
+                temperatures: {
+                  nozzleCurrent: 25,
+                  nozzleTarget: 0,
+                  bedCurrent: 25,
+                  bedTarget: 0,
+                },
+                progress: 0,
+                currentFilename: null,
+                printDurationSec: 0,
+                estimatedTotalSec: null,
+                message: "Ready",
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && pathname.endsWith("/status")) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          // Fast first call to verify zero leaked abort callbacks after normal completion
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              snapshot: {
+                printerId: "ender-t07-04",
+                activeJobId: null,
+                lastTerminalJob: null,
+                status: {
+                  printerId: "ender-t07-04",
+                  state: "idle",
+                  temperatures: {
+                    nozzleCurrent: 25,
+                    nozzleTarget: 0,
+                    bedCurrent: 25,
+                    bedTarget: 0,
+                  },
+                  progress: 0,
+                  currentFilename: null,
+                  printDurationSec: 0,
+                  estimatedTotalSec: null,
+                  message: "Ready",
+                  updatedAt: new Date().toISOString(),
+                },
+              },
+            }),
+          );
+          return;
+        }
+        // Second call hangs until aborted by dispose()
+        statusHangEntered();
+        req.on("close", () => {
+          statusSocketClosed = true;
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname.endsWith("/print")) {
+        // Consume body before pausing; listen on `res` close (not `req` close which fires after body end on Node 24)
+        res.on("close", () => {
+          if (!res.writableEnded) {
+            printReqAborted = true;
+          }
+        });
+        req.resume();
+        req.on("end", () => {
+          printEntered();
+          void printGate.then(() => {
+            if (res.destroyed || res.writableEnded) return;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                snapshot: {
+                  printerId: "ender-t07-04",
+                  activeJobId: "job-mutating",
+                  lastTerminalJob: null,
+                  status: {
+                    printerId: "ender-t07-04",
+                    state: "printing",
+                    temperatures: {
+                      nozzleCurrent: 205,
+                      nozzleTarget: 205,
+                      bedCurrent: 60,
+                      bedTarget: 60,
+                    },
+                    progress: 0,
+                    currentFilename: "part.gcode",
+                    printDurationSec: 0,
+                    estimatedTotalSec: null,
+                    message: "Printing",
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }),
+              () => {
+                printResponseFinished = true;
+              },
+            );
+          });
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      slowServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = slowServer.address() as AddressInfo;
+    const slowUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Part A: hanging GET /status MUST abort promptly on dispose() and not leak callbacks
+    const adapterRead = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-t07-04" },
+      {},
+      { daemonUrl: slowUrl, requestTimeoutMs: 10_000 },
+    );
+    const adapterEnsure = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-t07-04" },
+      {},
+      { daemonUrl: slowUrl, requestTimeoutMs: 10_000 },
+    );
+    const adapterWrite = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-t07-04" },
+      {},
+      { daemonUrl: slowUrl, requestTimeoutMs: 10_000 },
+    );
+    try {
+      // Initial ensure + fast status
+      await adapterRead.getStatus();
+      await adapterRead.getStatus();
+      const abortSet = (
+        adapterRead as unknown as { activeAbortableRequests?: Set<unknown> }
+      ).activeAbortableRequests;
+      assert.ok(abortSet instanceof Set, "Expected activeAbortableRequests Set");
+      assert.equal(abortSet.size, 0, "Completed requests must clean up abort callbacks");
+
+      const hangingStatusPromise = adapterRead.getStatus();
+      await statusHangPromise;
+      assert.equal(abortSet.size, 1);
+
+      const disposeStart = Date.now();
+      await adapterRead.dispose();
+      await assert.rejects(
+        () => hangingStatusPromise,
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR",
+      );
+      const abortElapsed = Date.now() - disposeStart;
+      assert.ok(
+        abortElapsed < 1000,
+        `dispose() must abort hanging GET immediately (<1s), took ${abortElapsed}ms`,
+      );
+      assert.equal(abortSet.size, 0);
+      await waitFor(() => statusSocketClosed, 1000);
+
+      // Part A2: hanging POST /ensure MUST also abort promptly on dispose() and clean up callbacks
+      hangNextEnsure = true;
+      const hangingEnsurePromise = adapterEnsure.getStatus();
+      await ensureHangPromise;
+      const ensureDisposeStart = Date.now();
+      await adapterEnsure.dispose();
+      await assert.rejects(
+        () => hangingEnsurePromise,
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR",
+      );
+      assert.ok(Date.now() - ensureDisposeStart < 1000);
+      await waitFor(() => ensureSocketClosed, 1000);
+      const ensureAbortSet = (
+        adapterEnsure as unknown as { activeAbortableRequests: Set<unknown> }
+      ).activeAbortableRequests;
+      assert.equal(ensureAbortSet.size, 0);
+
+      // Part B: in-flight mutating POST /print MUST NOT be aborted by dispose()!
+      // Ensure registered first so startPrint proceeds directly to POST /print
+      await adapterWrite.getStatus();
+
+      const startPromise = adapterWrite.startPrint({
+        jobId: "job-mutating",
+        filename: "part.gcode",
+        filePath: "/tmp/part.gcode",
+        sha256: "a".repeat(64),
+      });
+      // Prevent unhandledRejection if an assertion throws before awaiting startPromise
+      startPromise.catch(() => {});
+      await printEnteredPromise;
+
+      // Call dispose() while POST /print is in flight
+      await adapterWrite.dispose();
+      // Give event loop a moment to ensure socket was NOT destroyed prematurely
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        printReqAborted,
+        false,
+        "dispose() MUST NOT abort in-flight mutating POST /print",
+      );
+
+      // Daemon completes /print and writes HTTP 200 without client socket reset
+      releasePrint();
+      await waitFor(() => printResponseFinished, 1000);
+      assert.equal(printReqAborted, false);
+      // startPromise settles cleanly after HTTP finishes (assertNotDisposed after response)
+      await startPromise.catch(() => {});
+    } finally {
+      releasePrint();
+      await adapterRead.dispose();
+      await adapterEnsure.dispose();
+      await adapterWrite.dispose();
+      slowServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => slowServer.close(() => resolve()));
+    }
+  });
+
+  it("C02: rolls back emittedTerminalJobs and restores knownActiveJobId when terminal callback throws, then redelivers on next getStatus()", async () => {
+    const daemon = new FakeSerialDaemonServer(TEST_IPC_TOKEN);
+    servers.push(daemon);
+    const daemonUrl = await daemon.start();
+
+    let completedCalls = 0;
+    const completedSucceeded: string[] = [];
+    let failedCalls = 0;
+    const failedSucceeded: Array<{ jobId: string; reason: string }> = [];
+    let canceledCalls = 0;
+    const canceledSucceeded: string[] = [];
+
+    const origConsoleError = console.error;
+    const loggedErrors: unknown[] = [];
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args);
+    };
+
+    const adapter = new MarlinIpcAdapter(
+      buildTestMarlinProfile(),
+      {
+        onJobCompleted: (_p, jobId) => {
+          completedCalls += 1;
+          if (completedCalls === 1) {
+            throw new Error("SQLITE_BUSY: database is locked");
+          }
+          completedSucceeded.push(jobId);
+        },
+        onJobFailed: (_p, jobId, reason) => {
+          failedCalls += 1;
+          if (failedCalls === 1) {
+            throw new Error("SQLITE_IOERR: transient disk error");
+          }
+          failedSucceeded.push({ jobId, reason });
+        },
+        onJobCanceled: (_p, jobId) => {
+          canceledCalls += 1;
+          if (canceledCalls === 1) {
+            throw new Error("SQLITE_FULL: transient write error");
+          }
+          canceledSucceeded.push(jobId);
+        },
+      },
+      { daemonUrl, ipcToken: TEST_IPC_TOKEN },
+    );
+
+    try {
+      // 1. job.completed fails transiently on 1st SSE delivery, then succeeds on next getStatus()
+      await adapter.startPrint({
+        jobId: "job-c02-complete",
+        filename: "part1.gcode",
+        filePath: "/tmp/part1.gcode",
+        sha256: "a".repeat(64),
+      });
+      await waitFor(() => daemon.getSseClientCount() >= 1);
+
+      daemon.completeActiveJob("ender-usb-1");
+      await waitFor(() => completedCalls === 1, 1500);
+      assert.deepEqual(completedSucceeded, []);
+
+      // Next snapshot poll must redeliver the terminal event once and succeed
+      await adapter.getStatus();
+      assert.equal(completedCalls, 2);
+      assert.deepEqual(completedSucceeded, ["job-c02-complete"]);
+
+      // Subsequent poll must NOT duplicate an already-succeeded delivery
+      await adapter.getStatus();
+      assert.equal(completedCalls, 2);
+
+      // 2. job.failed fails transiently on 1st SSE delivery, then succeeds on next getStatus()
+      await adapter.startPrint({
+        jobId: "job-c02-fail",
+        filename: "part2.gcode",
+        filePath: "/tmp/part2.gcode",
+        sha256: "b".repeat(64),
+      });
+      daemon.failActiveJob("ender-usb-1", "THERMAL_RUNAWAY");
+      await waitFor(() => failedCalls === 1, 1500);
+      assert.deepEqual(failedSucceeded, []);
+
+      await adapter.getStatus();
+      assert.equal(failedCalls, 2);
+      assert.deepEqual(failedSucceeded, [
+        { jobId: "job-c02-fail", reason: "THERMAL_RUNAWAY" },
+      ]);
+      await adapter.getStatus();
+      assert.equal(failedCalls, 2);
+
+      // 3. job.canceled fails transiently on 1st SSE delivery, then succeeds on next getStatus()
+      await adapter.startPrint({
+        jobId: "job-c02-cancel",
+        filename: "part3.gcode",
+        filePath: "/tmp/part3.gcode",
+        sha256: "c".repeat(64),
+      });
+      daemon.cancelActiveJob("ender-usb-1");
+      await waitFor(() => canceledCalls === 1, 1500);
+      assert.deepEqual(canceledSucceeded, []);
+
+      await adapter.getStatus();
+      assert.equal(canceledCalls, 2);
+      assert.deepEqual(canceledSucceeded, ["job-c02-cancel"]);
+      await adapter.getStatus();
+      assert.equal(canceledCalls, 2);
+
+      assert.ok(
+        loggedErrors.length >= 3,
+        "Transient terminal callback failures must be logged rather than swallowed silently",
+      );
+    } finally {
+      console.error = origConsoleError;
+      await adapter.dispose();
+    }
+
+    // 4. Edge cases:
+    //    (a) adapter.cancel() when SSE job.canceled fails transiently before HTTP 200 must keep retryable
+    //        tracking until onJobCanceled succeeds on a subsequent getStatus()
+    //    (b) fast SSE job.failed arriving before POST /print HTTP 200 with transient callback failure
+    //        must NOT let startPrint() revert lastStatus to stale `printing`
+    const sseSocketsEdge: ServerResponse[] = [];
+    let holdPrintResp = false;
+    const printRespGate: { release: (() => void) | null } = { release: null };
+    let edgeActiveJobId: string | null = null;
+    let edgeLastTerminal: {
+      jobId: string;
+      outcome: "completed" | "failed" | "canceled";
+      reason: string | null;
+      finishedAt: string;
+    } | null = null;
+    let edgeState: PrinterOperationalState = "idle";
+
+    const makeEdgeSnap = () => ({
+      printerId: "ender-c02-edge",
+      activeJobId: edgeActiveJobId,
+      lastTerminalJob: edgeLastTerminal,
+      status: {
+        printerId: "ender-c02-edge",
+        state: edgeState,
+        temperatures: {
+          nozzleCurrent: 205,
+          nozzleTarget: edgeState === "printing" ? 205 : 0,
+          bedCurrent: 60,
+          bedTarget: edgeState === "printing" ? 60 : 0,
+        },
+        progress: edgeState === "printing" ? 0.1 : 0,
+        currentFilename: edgeState === "printing" ? "edge.gcode" : null,
+        printDurationSec: 0,
+        estimatedTotalSec: null,
+        message: edgeState === "error" ? "THERMAL_RUNAWAY" : null,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+
+    const edgeServer = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+
+      if (method === "GET" && pathname === "/v1/events") {
+        req.socket.setNoDelay(true);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        sseSocketsEdge.push(res);
+        return;
+      }
+      if (method === "POST" && pathname.endsWith("/ensure")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: makeEdgeSnap() }));
+        return;
+      }
+      if (method === "GET" && pathname.endsWith("/status")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: makeEdgeSnap() }));
+        return;
+      }
+      if (method === "POST" && pathname.endsWith("/print")) {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            jobId: string;
+          };
+          edgeActiveJobId = parsed.jobId;
+          edgeState = "printing";
+          const startSnap = makeEdgeSnap();
+          if (holdPrintResp) {
+            holdPrintResp = false;
+            const gate = new Promise<void>((resolve) => {
+              printRespGate.release = resolve;
+            });
+            // Immediately fail job via SSE BEFORE HTTP 200 of POST /print returns
+            edgeActiveJobId = null;
+            edgeState = "error";
+            edgeLastTerminal = {
+              jobId: parsed.jobId,
+              outcome: "failed",
+              reason: "THERMAL_RUNAWAY",
+              finishedAt: new Date().toISOString(),
+            };
+            const failSnap = makeEdgeSnap();
+            for (const s of sseSocketsEdge) {
+              s.write(
+                `event: printer.status\ndata: ${JSON.stringify({ type: "printer.status", snapshot: failSnap })}\n\n`,
+              );
+              s.write(
+                `event: job.failed\ndata: ${JSON.stringify({ type: "job.failed", printerId: "ender-c02-edge", jobId: parsed.jobId, reason: "THERMAL_RUNAWAY" })}\n\n`,
+              );
+            }
+            void gate.then(() => {
+              if (res.destroyed || res.writableEnded) return;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ ok: true, snapshot: startSnap }));
+            });
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, snapshot: startSnap }));
+        });
+        return;
+      }
+      if (method === "POST" && pathname.endsWith("/cancel")) {
+        const jobId = edgeActiveJobId!;
+        edgeActiveJobId = null;
+        edgeState = "idle";
+        edgeLastTerminal = {
+          jobId,
+          outcome: "canceled",
+          reason: null,
+          finishedAt: new Date().toISOString(),
+        };
+        const snap = makeEdgeSnap();
+        for (const s of sseSocketsEdge) {
+          s.write(
+            `event: job.canceled\ndata: ${JSON.stringify({ type: "job.canceled", printerId: "ender-c02-edge", jobId })}\n\n`,
+          );
+        }
+        // Small delay so SSE job.canceled processes before HTTP 200
+        setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, snapshot: snap }));
+        }, 25);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      edgeServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const edgeAddr = edgeServer.address() as AddressInfo;
+    const edgeUrl = `http://127.0.0.1:${edgeAddr.port}`;
+
+    let edgeCancelAttempts = 0;
+    const edgeCanceledOk: string[] = [];
+    let edgeFailAttempts = 0;
+    const edgeFailedOk: string[] = [];
+    const edgeStatuses: PrinterOperationalState[] = [];
+    const origConsoleErr2 = console.error;
+    console.error = () => {};
+
+    const edgeAdapter = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-c02-edge" },
+      {
+        onStatusChange: (s) => edgeStatuses.push(s.state),
+        onJobCanceled: (_p, jobId) => {
+          edgeCancelAttempts += 1;
+          // Fail both the initial SSE delivery AND the HTTP 200 cancel reconciliation; succeed on 3rd (getStatus)
+          if (edgeCancelAttempts <= 2) {
+            throw new Error("SQLITE_BUSY: still locked during cancel");
+          }
+          edgeCanceledOk.push(jobId);
+        },
+        onJobFailed: (_p, jobId) => {
+          edgeFailAttempts += 1;
+          if (edgeFailAttempts === 1) {
+            throw new Error("SQLITE_BUSY: locked on fast SSE failure");
+          }
+          edgeFailedOk.push(jobId);
+        },
+      },
+      { daemonUrl: edgeUrl, requestTimeoutMs: 2000 },
+    );
+
+    try {
+      await edgeAdapter.getStatus();
+      await waitFor(() => sseSocketsEdge.length >= 1, 1500);
+
+      // (a) cancel() with failing SSE + failing HTTP 200 retry preserves retryability for next getStatus()
+      await edgeAdapter.startPrint({
+        jobId: "job-c02-cancel-http",
+        filename: "edge1.gcode",
+        filePath: "/tmp/edge1.gcode",
+        sha256: "d".repeat(64),
+      });
+      await edgeAdapter.cancel();
+      assert.equal(edgeCancelAttempts, 2);
+      assert.deepEqual(edgeCanceledOk, []);
+
+      await edgeAdapter.getStatus();
+      assert.equal(edgeCancelAttempts, 3);
+      assert.deepEqual(edgeCanceledOk, ["job-c02-cancel-http"]);
+
+      // (b) fast SSE job.failed before POST /print HTTP 200 with callback failure must NOT revert state to printing
+      edgeStatuses.length = 0;
+      holdPrintResp = true;
+      const fastStartP = edgeAdapter.startPrint({
+        jobId: "job-c02-fast-fail",
+        filename: "edge2.gcode",
+        filePath: "/tmp/edge2.gcode",
+        sha256: "e".repeat(64),
+      });
+      await waitFor(() => edgeFailAttempts === 1, 1500);
+      assert.equal(edgeStatuses.at(-1), "error");
+
+      printRespGate.release?.();
+      await fastStartP;
+      assert.equal(
+        edgeStatuses.at(-1),
+        "error",
+        "startPrint() must NOT overwrite SSE error status with stale printing snapshot after C02 rollback",
+      );
+
+      await edgeAdapter.getStatus();
+      assert.equal(edgeFailAttempts, 2);
+      assert.deepEqual(edgeFailedOk, ["job-c02-fast-fail"]);
+    } finally {
+      console.error = origConsoleErr2;
+      printRespGate.release?.();
+      await edgeAdapter.dispose();
+      for (const s of sseSocketsEdge) s.destroy();
+      edgeServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => edgeServer.close(() => resolve()));
+    }
+  });
+
+  it("D01: discards stale in-flight GET /status when SSE paused, SSE disconnect, or pause() updates lastStatus mid-flight", async () => {
+    const sseSockets: ServerResponse[] = [];
+    let holdNextStatus = false;
+    const statusGate: {
+      entered: (() => void) | null;
+      release: (() => void) | null;
+    } = { entered: null, release: null };
+    let currentServerState: PrinterOperationalState = "printing";
+    let currentServerProgress = 0.3;
+
+    const buildSnapshot = (
+      state: PrinterOperationalState,
+      progress: number,
+    ) => ({
+      printerId: "ender-d01",
+      activeJobId: "job-d01",
+      lastTerminalJob: null,
+      status: {
+        printerId: "ender-d01",
+        state,
+        temperatures: {
+          nozzleCurrent: 205,
+          nozzleTarget: 205,
+          bedCurrent: 60,
+          bedTarget: 60,
+        },
+        progress,
+        currentFilename: "benchy.gcode",
+        printDurationSec: 120,
+        estimatedTotalSec: 400,
+        message: null,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+
+    const server = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+
+      if (method === "GET" && pathname === "/v1/events") {
+        req.socket.setNoDelay(true);
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-store",
+        });
+        res.flushHeaders();
+        sseSockets.push(res);
+        res.on("close", () => {
+          const idx = sseSockets.indexOf(res);
+          if (idx !== -1) sseSockets.splice(idx, 1);
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/printers/ender-d01/ensure") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            snapshot: buildSnapshot(currentServerState, currentServerProgress),
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && pathname === "/v1/printers/ender-d01/status") {
+        const snapshotAtStart = buildSnapshot(
+          currentServerState,
+          currentServerProgress,
+        );
+        if (holdNextStatus) {
+          holdNextStatus = false;
+          const gate = new Promise<void>((resolve) => {
+            statusGate.release = resolve;
+          });
+          statusGate.entered?.();
+          void gate.then(() => {
+            if (res.destroyed || res.writableEnded) return;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, snapshot: snapshotAtStart }));
+          });
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: snapshotAtStart }));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/v1/printers/ender-d01/pause") {
+        currentServerState = "paused";
+        currentServerProgress = 0.55;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            snapshot: buildSnapshot(currentServerState, currentServerProgress),
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${addr.port}`;
+
+    const broadcasts: PrinterStatus[] = [];
+    const adapter = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-d01" },
+      {
+        onStatusChange: (s) => broadcasts.push(s),
+      },
+      { daemonUrl: serverUrl, requestTimeoutMs: 3000 },
+    );
+
+    const pushSseStatus = (state: PrinterOperationalState, progress: number) => {
+      const sse = sseSockets.at(-1);
+      assert.ok(sse, "Expected active SSE socket");
+      sse.write(
+        `event: printer.status\ndata: ${JSON.stringify({
+          type: "printer.status",
+          snapshot: buildSnapshot(state, progress),
+        })}\n\n`,
+      );
+    };
+
+    try {
+      // Initial registration & SSE connection in `printing` state
+      const initial = await adapter.getStatus();
+      assert.equal(initial.state, "printing");
+      await waitFor(() => sseSockets.length >= 1, 1500);
+
+      // Scenario 1: Suspended GET /status (printing) -> SSE pushes `paused` -> GET releases
+      broadcasts.length = 0;
+      holdNextStatus = true;
+      const entered1 = new Promise<void>((resolve) => {
+        statusGate.entered = resolve;
+      });
+      const slowPoll1 = adapter.getStatus();
+      slowPoll1.catch(() => {});
+      await entered1;
+
+      pushSseStatus("paused", 0.31);
+      await waitFor(
+        () => broadcasts.some((s) => s.state === "paused" && s.progress === 0.31),
+        1500,
+      );
+
+      statusGate.release?.();
+      const result1 = await slowPoll1;
+
+      assert.equal(result1.state, "paused");
+      assert.equal(result1.progress, 0.31);
+      assert.deepEqual(
+        broadcasts.map((s) => s.state),
+        ["paused"],
+        "Stale GET /status must NOT overwrite paused cache or broadcast printing",
+      );
+
+      // Scenario 2: Suspended GET /status (printing) -> SSE disconnects (offline) -> GET releases
+      pushSseStatus("printing", 0.4);
+      await waitFor(
+        () => broadcasts.some((s) => s.state === "printing" && s.progress === 0.4),
+        1500,
+      );
+      broadcasts.length = 0;
+      currentServerState = "printing";
+      currentServerProgress = 0.4;
+
+      holdNextStatus = true;
+      const entered2 = new Promise<void>((resolve) => {
+        statusGate.entered = resolve;
+      });
+      const slowPoll2 = adapter.getStatus();
+      slowPoll2.catch(() => {});
+      await entered2;
+
+      const activeSse = sseSockets.at(-1)!;
+      activeSse.destroy();
+      await waitFor(() => broadcasts.some((s) => s.state === "offline"), 1500);
+
+      statusGate.release?.();
+      const result2 = await slowPoll2;
+
+      assert.equal(result2.state, "offline");
+      assert.deepEqual(
+        broadcasts.map((s) => s.state),
+        ["offline"],
+        "Stale GET /status must NOT overwrite offline disconnect state or broadcast printing",
+      );
+
+      // Scenario 3: Suspended GET /status (printing) -> pause() completes -> GET releases
+      await waitFor(() => sseSockets.length >= 1, 2000);
+      pushSseStatus("printing", 0.5);
+      await waitFor(
+        () => broadcasts.some((s) => s.state === "printing" && s.progress === 0.5),
+        1500,
+      );
+      broadcasts.length = 0;
+      currentServerState = "printing";
+      currentServerProgress = 0.5;
+
+      holdNextStatus = true;
+      const entered3 = new Promise<void>((resolve) => {
+        statusGate.entered = resolve;
+      });
+      const slowPoll3 = adapter.getStatus();
+      slowPoll3.catch(() => {});
+      await entered3;
+
+      await adapter.pause();
+      assert.deepEqual(
+        broadcasts.map((s) => s.state),
+        ["paused"],
+      );
+
+      statusGate.release?.();
+      const result3 = await slowPoll3;
+
+      assert.equal(result3.state, "paused");
+      assert.equal(result3.progress, 0.55);
+      assert.deepEqual(
+        broadcasts.map((s) => s.state),
+        ["paused"],
+        "Stale GET /status must NOT overwrite pause() cache or broadcast printing",
+      );
+    } finally {
+      statusGate.release?.();
+      await adapter.dispose();
+      for (const s of sseSockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

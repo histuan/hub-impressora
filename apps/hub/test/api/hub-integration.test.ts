@@ -831,7 +831,7 @@ describe("@lapin/hub API integration", () => {
       assert.equal(unauthClosed, true);
 
       // 3. Authenticated real WebSocket receives hub.hello + live printer.bed_state event
-      const receivedEvents: Array<{ type: string }> = [];
+      const receivedEvents: Array<{ type: string; bootId?: string; seq?: number }> = [];
       await new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(`${wsBase}/api/ws`, {
           // Node 24 undici WebSocket supports custom headers via constructor init
@@ -844,7 +844,11 @@ describe("@lapin/hub API integration", () => {
         }, 4000);
 
         ws.addEventListener("message", (event) => {
-          const parsed = JSON.parse(String(event.data)) as { type: string };
+          const parsed = JSON.parse(String(event.data)) as {
+            type: string;
+            bootId?: string;
+            seq?: number;
+          };
           receivedEvents.push(parsed);
           if (parsed.type === "hub.hello") {
             void fetch(`${address}/api/printers/mock-k1-max/bed/confirm`, {
@@ -864,8 +868,14 @@ describe("@lapin/hub API integration", () => {
         });
       });
 
-      assert.ok(receivedEvents.some((e) => e.type === "hub.hello"));
-      assert.ok(receivedEvents.some((e) => e.type === "printer.bed_state"));
+      const helloEv = receivedEvents.find((e) => e.type === "hub.hello");
+      const bedEv = receivedEvents.find((e) => e.type === "printer.bed_state");
+      assert.ok(helloEv);
+      assert.ok(bedEv);
+      assert.equal(helloEv.bootId, netCtx.eventBus.bootId);
+      assert.equal(bedEv.bootId, netCtx.eventBus.bootId);
+      assert.ok(typeof helloEv.seq === "number" && helloEv.seq >= 0);
+      assert.ok(typeof bedEv.seq === "number" && bedEv.seq > helloEv.seq);
     } finally {
       await netCtx.close();
       rmSync(netDir, { recursive: true, force: true });
@@ -911,5 +921,406 @@ describe("@lapin/hub API integration", () => {
       url: "/api/printers",
     });
     assert.equal(protectedApi.statusCode, 401);
+  });
+
+  it("exposes pre-probe event cursor headers on /api/printers and /api/jobs and discards printers deleted mid-probe", async () => {
+    const loginRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "admin-password-123" },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const cookie = extractSessionCookie(loginRes.headers["set-cookie"]);
+
+    // 1. /api/jobs and /api/printers emit matching x-lapin-boot-id and numeric x-lapin-event-seq headers
+    const jobsRes = await ctx.app.inject({
+      method: "GET",
+      url: "/api/jobs?limit=10",
+      headers: { cookie },
+    });
+    assert.equal(jobsRes.statusCode, 200);
+    assert.equal(jobsRes.headers["x-lapin-boot-id"], ctx.eventBus.bootId);
+    assert.match(String(jobsRes.headers["x-lapin-event-seq"]), /^\d+$/);
+    assert.ok(Array.isArray(jobsRes.json().jobs));
+
+    // Create a disposable printer to test mid-probe deletion and cursor capture ordering
+    const createdRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "Temp Cursor Test Printer",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 60 },
+      },
+    });
+    assert.equal(createdRes.statusCode, 201);
+    const tempId = createdRes.json().printer.id as string;
+
+    const adapter = ctx.registry.getOrCreate(createdRes.json().printer);
+    const origGetStatus = adapter.getStatus.bind(adapter);
+
+    let releaseProbe!: () => void;
+    let probeEntered!: () => void;
+    const probeEnteredPromise = new Promise<void>((r) => {
+      probeEntered = r;
+    });
+    const probeGate = new Promise<void>((r) => {
+      releaseProbe = r;
+    });
+
+    let blockedOnce = false;
+    adapter.getStatus = async () => {
+      if (!blockedOnce) {
+        blockedOnce = true;
+        probeEntered();
+        await probeGate;
+      }
+      return origGetStatus();
+    };
+
+    try {
+      const seqBefore = ctx.eventBus.getCursor().seq;
+      const listPromise = ctx.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie },
+      });
+
+      await probeEnteredPromise;
+
+      // While GET /api/printers is blocked in adapter.getStatus(), emit an event AND delete the printer
+      const emittedEvents: Array<{ seq?: number | undefined }> = [];
+      const unsub = ctx.eventBus.subscribe((ev) => emittedEvents.push(ev));
+      const deleteRes = await ctx.app.inject({
+        method: "DELETE",
+        url: `/api/printers/${tempId}`,
+        headers: { cookie },
+      });
+      unsub();
+      assert.equal(deleteRes.statusCode, 204);
+      assert.ok(emittedEvents.length >= 1);
+      const deleteSeq = emittedEvents[emittedEvents.length - 1]?.seq ?? 0;
+      assert.ok(deleteSeq > seqBefore);
+
+      releaseProbe();
+      const listRes = await listPromise;
+      assert.equal(listRes.statusCode, 200);
+
+      // Cursor header must have been captured BEFORE the probe (seq < deleteSeq)
+      assert.equal(listRes.headers["x-lapin-boot-id"], ctx.eventBus.bootId);
+      const headerSeq = Number(listRes.headers["x-lapin-event-seq"]);
+      assert.equal(headerSeq, seqBefore);
+      assert.ok(headerSeq < deleteSeq);
+
+      // Deleted printer must NOT be resurrected in the list response
+      const listedIds = (listRes.json().printers as Array<{ profile: { id: string } }>).map(
+        (p) => p.profile.id,
+      );
+      assert.equal(listedIds.includes(tempId), false);
+    } finally {
+      adapter.getStatus = origGetStatus;
+    }
+
+    // 2. Single printer GET /api/printers/:id returns 404 PRINTER_NOT_FOUND if deleted mid-probe
+    const created2Res = await ctx.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "Temp Single Delete Probe Printer",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 60 },
+      },
+    });
+    assert.equal(created2Res.statusCode, 201);
+    const temp2Id = created2Res.json().printer.id as string;
+    const adapter2 = ctx.registry.getOrCreate(created2Res.json().printer);
+    const origGetStatus2 = adapter2.getStatus.bind(adapter2);
+
+    let releaseProbe2!: () => void;
+    let probe2Entered!: () => void;
+    const probe2EnteredPromise = new Promise<void>((r) => {
+      probe2Entered = r;
+    });
+    const probe2Gate = new Promise<void>((r) => {
+      releaseProbe2 = r;
+    });
+    let blockedOnce2 = false;
+    adapter2.getStatus = async () => {
+      if (!blockedOnce2) {
+        blockedOnce2 = true;
+        probe2Entered();
+        await probe2Gate;
+      }
+      return origGetStatus2();
+    };
+
+    try {
+      const singlePromise = ctx.app.inject({
+        method: "GET",
+        url: `/api/printers/${temp2Id}`,
+        headers: { cookie },
+      });
+      await probe2EnteredPromise;
+
+      const del2Res = await ctx.app.inject({
+        method: "DELETE",
+        url: `/api/printers/${temp2Id}`,
+        headers: { cookie },
+      });
+      assert.equal(del2Res.statusCode, 204);
+
+      releaseProbe2();
+      const singleRes = await singlePromise;
+      assert.equal(singleRes.statusCode, 404);
+      assert.equal(singleRes.json().error.code, "PRINTER_NOT_FOUND");
+    } finally {
+      adapter2.getStatus = origGetStatus2;
+    }
+  });
+
+  it("D02: stamps monotonic per-printer statusRev across HTTP probes and WS events for both freshness orders, multiple printers, and boot switches", async () => {
+    const loginRes = await ctx.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { username: "admin", password: "admin-password-123" },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const cookie = extractSessionCookie(loginRes.headers["set-cookie"]);
+
+    const k1Profile = ctx.services.printers.requirePrinter("mock-k1-max");
+    const enderProfile = ctx.services.printers.requirePrinter("mock-ender-3-v2");
+    const k1Adapter = ctx.registry.getOrCreate(k1Profile);
+    const enderAdapter = ctx.registry.getOrCreate(enderProfile);
+    const origK1GetStatus = k1Adapter.getStatus.bind(k1Adapter);
+    const origEnderGetStatus = enderAdapter.getStatus.bind(enderAdapter);
+
+    const makePrintingStatus = (
+      printerId: string,
+      progress: number,
+      spoofedRev?: number,
+    ) => ({
+      printerId,
+      state: "printing" as const,
+      temperatures: {
+        nozzleCurrent: 210,
+        nozzleTarget: 210,
+        bedCurrent: 60,
+        bedTarget: 60,
+      },
+      progress,
+      currentFilename: "part.gcode",
+      printDurationSec: Math.round(progress * 1000),
+      estimatedTotalSec: 1000,
+      message: null,
+      updatedAt: new Date().toISOString(),
+      ...(spoofedRev !== undefined ? { statusRev: spoofedRev } : {}),
+    });
+
+    const emittedStatuses: Array<{
+      bootId?: string | undefined;
+      seq?: number | undefined;
+      status: { printerId: string; progress: number; statusRev?: number | undefined };
+    }> = [];
+    const unsub = ctx.eventBus.subscribe((ev) => {
+      if (ev.type === "printer.status") {
+        emittedStatuses.push({
+          bootId: ev.bootId,
+          seq: ev.seq,
+          status: {
+            printerId: ev.status.printerId,
+            progress: ev.status.progress,
+            statusRev: ev.status.statusRev,
+          },
+        });
+      }
+    });
+
+    try {
+      // Order 1: WS 40% arrives during probe, then HTTP probe returns fresher 50% (same state "printing")
+      let enterOrder1!: () => void;
+      const enteredOrder1 = new Promise<void>((r) => {
+        enterOrder1 = r;
+      });
+      let releaseOrder1!: () => void;
+      const gateOrder1 = new Promise<void>((r) => {
+        releaseOrder1 = r;
+      });
+
+      k1Adapter.getStatus = async () => {
+        enterOrder1();
+        await gateOrder1;
+        // Also pass a spoofed statusRev to prove Hub overwrites with authoritative monotonic counter
+        return makePrintingStatus("mock-k1-max", 0.5, 999999);
+      };
+
+      const order1Promise = ctx.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie },
+      });
+      await enteredOrder1;
+
+      emittedStatuses.length = 0;
+      ctx.eventBus.emit({
+        type: "printer.status",
+        status: makePrintingStatus("mock-k1-max", 0.4, 888888),
+      });
+      const ws40 = emittedStatuses[0];
+      assert.ok(ws40, "Expected printer.status WS event");
+      assert.equal(ws40.bootId, ctx.eventBus.bootId);
+      assert.equal(typeof ws40.status.statusRev, "number");
+      assert.notEqual(ws40.status.statusRev, 888888);
+
+      releaseOrder1();
+      const order1Res = await order1Promise;
+      assert.equal(order1Res.statusCode, 200);
+      assert.equal(order1Res.headers["x-lapin-boot-id"], ctx.eventBus.bootId);
+      const order1CursorSeq = Number(order1Res.headers["x-lapin-event-seq"]);
+      assert.ok(
+        (ws40.seq ?? 0) > order1CursorSeq,
+        "WS event must have seq > pre-probe HTTP cursor",
+      );
+
+      const order1Printers = order1Res.json().printers as Array<{
+        profile: { id: string };
+        status: { progress: number; statusRev?: number };
+      }>;
+      const httpK1Order1 = order1Printers.find((p) => p.profile.id === "mock-k1-max");
+      assert.ok(httpK1Order1);
+      assert.equal(httpK1Order1.status.progress, 0.5);
+      assert.equal(typeof httpK1Order1.status.statusRev, "number");
+      assert.notEqual(httpK1Order1.status.statusRev, 999999);
+      assert.ok(
+        httpK1Order1.status.statusRev! > ws40.status.statusRev!,
+        "Later HTTP 50% observation must have strictly greater statusRev than earlier WS 40% event",
+      );
+
+      // Order 2 (Multi-printer): k1 finishes HTTP probe at 40% while ender is still probing;
+      // then k1 emits WS 50% (newer than k1 HTTP) AND ender emits WS 20% (older than ender HTTP 30%)!
+      let k1Resolved!: () => void;
+      const k1ResolvedPromise = new Promise<void>((r) => {
+        k1Resolved = r;
+      });
+      let enderEntered!: () => void;
+      const enderEnteredPromise = new Promise<void>((r) => {
+        enderEntered = r;
+      });
+      let releaseEnder!: () => void;
+      const enderGate = new Promise<void>((r) => {
+        releaseEnder = r;
+      });
+
+      k1Adapter.getStatus = async () => {
+        queueMicrotask(() => k1Resolved());
+        return makePrintingStatus("mock-k1-max", 0.4);
+      };
+      enderAdapter.getStatus = async () => {
+        enderEntered();
+        await enderGate;
+        return makePrintingStatus("mock-ender-3-v2", 0.3);
+      };
+
+      const order2Promise = ctx.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie },
+      });
+      await Promise.all([k1ResolvedPromise, enderEnteredPromise]);
+      // Yield one tick so safeGetStatus(k1) completes stamping before WS 50% fires
+      await new Promise((r) => setImmediate(r));
+
+      emittedStatuses.length = 0;
+      ctx.eventBus.emit({
+        type: "printer.status",
+        status: makePrintingStatus("mock-k1-max", 0.5),
+      });
+      ctx.eventBus.emit({
+        type: "printer.status",
+        status: makePrintingStatus("mock-ender-3-v2", 0.2),
+      });
+      const wsK1_50 = emittedStatuses.find((e) => e.status.printerId === "mock-k1-max");
+      const wsEnder_20 = emittedStatuses.find(
+        (e) => e.status.printerId === "mock-ender-3-v2",
+      );
+      assert.ok(wsK1_50 && wsEnder_20);
+
+      releaseEnder();
+      const order2Res = await order2Promise;
+      assert.equal(order2Res.statusCode, 200);
+      const order2Printers = order2Res.json().printers as Array<{
+        profile: { id: string };
+        status: { progress: number; statusRev?: number };
+      }>;
+      const httpK1_40 = order2Printers.find((p) => p.profile.id === "mock-k1-max");
+      const httpEnder_30 = order2Printers.find((p) => p.profile.id === "mock-ender-3-v2");
+      assert.ok(httpK1_40 && httpEnder_30);
+
+      assert.equal(httpK1_40.status.progress, 0.4);
+      assert.ok(
+        wsK1_50.status.statusRev! > httpK1_40.status.statusRev!,
+        "Later WS 50% for k1 must outrank earlier HTTP 40% for k1",
+      );
+      assert.equal(httpEnder_30.status.progress, 0.3);
+      assert.ok(
+        httpEnder_30.status.statusRev! > wsEnder_20.status.statusRev!,
+        "Later HTTP 30% for ender must outrank earlier WS 20% for ender",
+      );
+
+      // Boot switch: a fresh Hub instance emits a distinct bootId and resets per-printer statusRev cleanly
+      const bootDir = mkdtempSync(path.join(os.tmpdir(), "lapin-hub-boot-"));
+      const bootCtx = await createHubApp(
+        loadHubConfig({
+          LAPIN_DB_PATH: ":memory:",
+          LAPIN_GCODE_DIR: bootDir,
+          LAPIN_ADMIN_USERNAME: "admin",
+          LAPIN_ADMIN_PASSWORD: "admin-password-123",
+        }),
+      );
+      try {
+        assert.notEqual(bootCtx.eventBus.bootId, ctx.eventBus.bootId);
+        const bootLogin = await bootCtx.app.inject({
+          method: "POST",
+          url: "/api/auth/login",
+          payload: { username: "admin", password: "admin-password-123" },
+        });
+        const bootCookie = extractSessionCookie(bootLogin.headers["set-cookie"]);
+        const bootPrinters = await bootCtx.app.inject({
+          method: "GET",
+          url: "/api/printers",
+          headers: { cookie: bootCookie },
+        });
+        assert.equal(bootPrinters.statusCode, 200);
+        assert.equal(
+          bootPrinters.headers["x-lapin-boot-id"],
+          bootCtx.eventBus.bootId,
+        );
+        const bootK1 = (
+          bootPrinters.json().printers as Array<{
+            profile: { id: string };
+            status: { statusRev?: number };
+          }>
+        ).find((p) => p.profile.id === "mock-k1-max");
+        assert.equal(bootK1?.status.statusRev, 1);
+      } finally {
+        await bootCtx.close();
+        rmSync(bootDir, { recursive: true, force: true });
+      }
+    } finally {
+      unsub();
+      k1Adapter.getStatus = origK1GetStatus;
+      enderAdapter.getStatus = origEnderGetStatus;
+    }
   });
 });

@@ -62,7 +62,12 @@ export async function requestMoonrakerJson(
 
   const pinnedTarget = await validateUpstreamUrlWithDnsPinning(
     options.url.toString(),
-    { allowLoopback: true, label: "Moonraker" },
+    {
+      allowLoopback: true,
+      label: "Moonraker",
+      timeoutMs: Math.min(options.timeoutMs, 5_000),
+      signal: options.signal,
+    },
   );
 
   return new Promise((resolve, reject) => {
@@ -288,7 +293,12 @@ export async function uploadGcodeStreamToMoonraker(
 
   const pinnedTarget = await validateUpstreamUrlWithDnsPinning(
     options.url.toString(),
-    { allowLoopback: true, label: "Moonraker" },
+    {
+      allowLoopback: true,
+      label: "Moonraker",
+      timeoutMs: Math.min(options.timeoutMs, 5_000),
+      signal: options.signal,
+    },
   );
 
   return new Promise((resolve, reject) => {

@@ -10,6 +10,7 @@ import {
 } from "react";
 import type {
   ConfirmBedInput,
+  EventCursor,
   HubEvent,
   LoginInput,
   PrintJob,
@@ -23,6 +24,18 @@ import {
   type WsConnectionState,
 } from "../api/types.js";
 import { HubSocketClient } from "../api/ws.js";
+import {
+  applyLivePrinterStatus,
+  clearWsRefreshOverlay,
+  createWsRefreshOverlay,
+  extractEventCursor,
+  mergeJobsWithOverlay,
+  mergePrintersWithOverlay,
+  needsHelloReconcile,
+  recordEventInOverlay,
+  upsertJobInList,
+  type WsRefreshOverlay,
+} from "../core/ws-sync.js";
 import { useRouter } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
 
@@ -81,9 +94,31 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
   const authEpochRef = useRef(0);
+  const currentUserIdRef = useRef<string | null>(null);
   const cancelGenByPrinterRef = useRef(new Map<string, number>());
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const wsOverlayRef = useRef<WsRefreshOverlay>(createWsRefreshOverlay());
+  const wsOverlayActiveRef = useRef(false);
+  const lastSnapshotCursorsRef = useRef<{
+    printers: EventCursor | null;
+    jobs: EventCursor | null;
+  }>({ printers: null, jobs: null });
+  const statusBootIdByPrinterRef = useRef(new Map<string, string>());
+  const pendingHelloCursorRef = useRef<EventCursor | null>(null);
+  const reconciledHelloKeyRef = useRef<string | null>(null);
   const loggingOutRef = useRef(false);
+
+  const clearWsOverlay = useCallback(() => {
+    wsOverlayActiveRef.current = false;
+    clearWsRefreshOverlay(wsOverlayRef.current);
+  }, []);
+
+  const resetSyncCursors = useCallback(() => {
+    lastSnapshotCursorsRef.current = { printers: null, jobs: null };
+    statusBootIdByPrinterRef.current.clear();
+    pendingHelloCursorRef.current = null;
+    reconciledHelloKeyRef.current = null;
+  }, []);
 
   const hideToast = useCallback(() => {
     if (toastTimerRef.current !== null) {
@@ -100,8 +135,11 @@ export function HubProvider({ children }: { children: ReactNode }) {
         toastTimerRef.current = null;
       }
       refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      clearWsOverlay();
+      resetSyncCursors();
     };
-  }, []);
+  }, [clearWsOverlay, resetSyncCursors]);
 
   const showToast = useCallback(
     (message: string, tone: "ok" | "err" = "ok", durationMs = 3600) => {
@@ -121,9 +159,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const clearAuthenticatedState = useCallback(
     (expired: boolean) => {
       authEpochRef.current += 1;
+      currentUserIdRef.current = null;
       cancelGenByPrinterRef.current.clear();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      clearWsOverlay();
+      resetSyncCursors();
       hideToast();
       setUser(null);
       setPrinters([]);
@@ -133,7 +174,25 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setSessionExpiredNotice(expired);
       navigate({ name: "dashboard" }, { replace: true });
     },
-    [hideToast, navigate],
+    [clearWsOverlay, hideToast, navigate, resetSyncCursors],
+  );
+
+  const switchAuthenticatedUser = useCallback(
+    (nextUser: SessionUser) => {
+      authEpochRef.current += 1;
+      currentUserIdRef.current = nextUser.id;
+      cancelGenByPrinterRef.current.clear();
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      clearWsOverlay();
+      resetSyncCursors();
+      setPrinters([]);
+      setJobs([]);
+      setDataError(null);
+      setInitialDataLoaded(false);
+      setUser(nextUser);
+    },
+    [clearWsOverlay, resetSyncCursors],
   );
 
   const refreshAll = useCallback(async () => {
@@ -141,11 +200,16 @@ export function HubProvider({ children }: { children: ReactNode }) {
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
+    if (!wsOverlayActiveRef.current) {
+      clearWsRefreshOverlay(wsOverlayRef.current);
+      wsOverlayActiveRef.current = true;
+    }
 
+    let reconcileAfterFinally = false;
     try {
-      const [printerList, jobList, healthRes, meRes] = await Promise.all([
-        hubApi.listPrinters(controller.signal),
-        hubApi.listJobs({ limit: 100 }, controller.signal),
+      const [printersRes, jobsRes, healthRes, meRes] = await Promise.all([
+        hubApi.listPrintersWithCursor(controller.signal),
+        hubApi.listJobsWithCursor({ limit: 100 }, controller.signal),
         hubApi.getHealth(controller.signal).catch(() => null),
         hubApi.getMe(controller.signal).catch(() => undefined),
       ]);
@@ -157,15 +221,54 @@ export function HubProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (meRes !== undefined) {
-        setUser((prev) => {
-          if (prev && prev.id !== meRes.id) {
-            return meRes;
-          }
-          return meRes;
-        });
+        if (
+          currentUserIdRef.current !== null &&
+          currentUserIdRef.current !== meRes.id
+        ) {
+          switchAuthenticatedUser(meRes);
+          return;
+        }
+        currentUserIdRef.current = meRes.id;
+        setUser(meRes);
       }
-      setPrinters(printerList);
-      setJobs(jobList);
+      const mergedPrinters = mergePrintersWithOverlay(
+        printersRes.printers,
+        printersRes.cursor,
+        wsOverlayRef.current,
+      );
+      statusBootIdByPrinterRef.current.clear();
+      if (printersRes.cursor) {
+        for (const item of mergedPrinters) {
+          statusBootIdByPrinterRef.current.set(
+            item.profile.id,
+            printersRes.cursor.bootId,
+          );
+        }
+      }
+      setPrinters(mergedPrinters);
+      setJobs(
+        mergeJobsWithOverlay(
+          jobsRes.jobs,
+          jobsRes.cursor,
+          wsOverlayRef.current,
+        ),
+      );
+      lastSnapshotCursorsRef.current = {
+        printers: printersRes.cursor,
+        jobs: jobsRes.cursor,
+      };
+      const pendingHello = pendingHelloCursorRef.current;
+      pendingHelloCursorRef.current = null;
+      if (
+        pendingHello &&
+        needsHelloReconcile(pendingHello, [printersRes.cursor, jobsRes.cursor])
+      ) {
+        const helloKey = `${pendingHello.bootId}:${pendingHello.seq}`;
+        if (reconciledHelloKeyRef.current !== helloKey) {
+          reconciledHelloKeyRef.current = helloKey;
+          reconcileAfterFinally = true;
+        }
+      }
       if (healthRes) setHealth(healthRes);
       setDataError(null);
       setInitialDataLoaded(true);
@@ -180,30 +283,55 @@ export function HubProvider({ children }: { children: ReactNode }) {
         err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
       );
       throw err;
+    } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+        clearWsOverlay();
+        if (reconcileAfterFinally && epoch === authEpochRef.current) {
+          void refreshAll().catch(() => undefined);
+        }
+      }
     }
-  }, []);
+  }, [clearAuthenticatedState, clearWsOverlay, switchAuthenticatedUser]);
 
   const upsertJob = useCallback((job: PrintJob) => {
-    setJobs((prev) => {
-      const idx = prev.findIndex((j) => j.id === job.id);
-      if (idx === -1) {
-        return [job, ...prev].slice(0, 100);
-      }
-      const next = prev.slice();
-      next[idx] = job;
-      return next;
-    });
+    setJobs((prev) => upsertJobInList(prev, job));
   }, []);
 
   const applyEvent = useCallback(
     (event: HubEvent) => {
+      if (event.type === "hub.hello") {
+        const helloCursor = extractEventCursor(event);
+        if (!helloCursor) {
+          return;
+        }
+        if (wsOverlayActiveRef.current) {
+          pendingHelloCursorRef.current = helloCursor;
+          return;
+        }
+        const last = lastSnapshotCursorsRef.current;
+        if (needsHelloReconcile(helloCursor, [last.printers, last.jobs])) {
+          const helloKey = `${helloCursor.bootId}:${helloCursor.seq}`;
+          if (reconciledHelloKeyRef.current !== helloKey) {
+            reconciledHelloKeyRef.current = helloKey;
+            void refreshAll().catch(() => undefined);
+          }
+        }
+        return;
+      }
+      if (wsOverlayActiveRef.current) {
+        recordEventInOverlay(wsOverlayRef.current, event);
+      }
       if (event.type === "printer.status") {
+        const printerId = event.status.printerId;
+        const eventBootId = extractEventCursor(event)?.bootId ?? null;
+        const knownBootId =
+          statusBootIdByPrinterRef.current.get(printerId) ?? null;
+        if (eventBootId !== null) {
+          statusBootIdByPrinterRef.current.set(printerId, eventBootId);
+        }
         setPrinters((prev) =>
-          prev.map((item) =>
-            item.profile.id === event.status.printerId
-              ? { ...item, status: event.status }
-              : item,
-          ),
+          applyLivePrinterStatus(prev, event, knownBootId),
         );
         return;
       }
@@ -263,6 +391,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       .then(([h, me]) => {
         if (!active) return;
         if (h) setHealth(h);
+        currentUserIdRef.current = me?.id ?? null;
         setUser(me);
         setBootstrapError(null);
         setAuthChecked(true);
@@ -293,6 +422,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
     setInitialDataLoaded(false);
     setDataError(null);
+    clearWsRefreshOverlay(wsOverlayRef.current);
+    wsOverlayActiveRef.current = true;
     void refreshAll().catch((err) => {
       if (err instanceof HubApiError && err.statusCode !== 401) {
         showToast(err.userMessage, "err");
@@ -321,16 +452,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
           }
           if (me.id !== userId) {
             // Another tab logged in as a different user: reset scoped state and let useEffect([userId]) reconnect
-            authEpochRef.current += 1;
-            refreshAbortRef.current?.abort();
-            refreshAbortRef.current = null;
-            setPrinters([]);
-            setJobs([]);
-            setDataError(null);
-            setInitialDataLoaded(false);
-            setUser(me);
+            switchAuthenticatedUser(me);
             return false;
           }
+          currentUserIdRef.current = me.id;
           setUser(me);
           return true;
         } catch {
@@ -344,22 +469,25 @@ export function HubProvider({ children }: { children: ReactNode }) {
     return () => {
       socket.dispose();
     };
-  }, [userId, refreshAll, applyEvent, showToast, clearAuthenticatedState]);
+  }, [
+    userId,
+    refreshAll,
+    applyEvent,
+    showToast,
+    clearAuthenticatedState,
+    switchAuthenticatedUser,
+  ]);
 
-  const login = useCallback(async (input: LoginInput) => {
-    const loggedInUser = await hubApi.login(input);
-    authEpochRef.current += 1;
-    refreshAbortRef.current?.abort();
-    refreshAbortRef.current = null;
-    hideToast();
-    setPrinters([]);
-    setJobs([]);
-    setBootstrapError(null);
-    setDataError(null);
-    setSessionExpiredNotice(false);
-    setInitialDataLoaded(false);
-    setUser(loggedInUser);
-  }, [hideToast]);
+  const login = useCallback(
+    async (input: LoginInput) => {
+      const loggedInUser = await hubApi.login(input);
+      hideToast();
+      setBootstrapError(null);
+      setSessionExpiredNotice(false);
+      switchAuthenticatedUser(loggedInUser);
+    },
+    [hideToast, switchAuthenticatedUser],
+  );
 
   const logout = useCallback(async () => {
     if (loggingOutRef.current) return;

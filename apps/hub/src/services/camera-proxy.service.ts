@@ -69,7 +69,7 @@ export class CameraProxyService {
         });
       }
 
-      const target = await validateCameraUpstreamUrl(snapshotUrl);
+      const target = await validateCameraUpstreamUrl(snapshotUrl, signal);
       if (signal?.aborted) {
         throw new AppError("ADAPTER_ERROR", 502, {
           reason: "Camera request aborted",
@@ -110,10 +110,13 @@ export class CameraProxyService {
 
 export async function validateCameraUpstreamUrl(
   rawUrl: string,
+  signal?: AbortSignal,
 ): Promise<ValidatedCameraTarget> {
   return validateUpstreamUrlWithDnsPinning(rawUrl, {
     allowLoopback: true,
     label: "Camera",
+    timeoutMs: CAMERA_TIMEOUT_MS,
+    signal,
   });
 }
 

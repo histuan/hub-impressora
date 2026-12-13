@@ -11,6 +11,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { AppError } from "@lapin/shared";
 import { createHubApp } from "../../dist/app.js";
 import { loadHubConfig } from "../../dist/config.js";
 import { sanitizeFilename } from "../../dist/routes/jobs.routes.js";
@@ -170,14 +171,28 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       assert.equal(crossSite.status, 403);
 
       // Cross-origin WebSocket CSWSH attempt -> rejected
-      const cswshBlocked = await new Promise<boolean>((resolve) => {
+      const cswshBlocked = await new Promise<boolean>((resolve, reject) => {
+        let settled = false;
+        const finish = (blocked: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(blocked);
+        };
         const ws = new WebSocket(`${wsBase}/api/ws`, {
           headers: { cookie, origin: "https://evil.example" },
         } as unknown as string[]);
-        ws.addEventListener("error", () => resolve(true));
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          ws.close();
+          reject(new Error("CSWSH WebSocket attempt did not settle within 3000ms"));
+        }, 3000);
+        ws.addEventListener("error", () => finish(true));
+        ws.addEventListener("close", () => finish(true));
         ws.addEventListener("open", () => {
           ws.close();
-          resolve(false);
+          finish(false);
         });
       });
       assert.equal(cswshBlocked, true);
@@ -232,8 +247,12 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         login1.headers.get("set-cookie") ?? undefined,
       );
 
-      // 1. Open WS, then logout -> socket must close with 4401
-      const closeCodeOnLogout = await new Promise<number>((resolve, reject) => {
+      // 1. Open WS, then logout -> socket must close with 4401 and cookie must be revoked
+      const { closeCode: closeCodeOnLogout, logoutPromise } = await new Promise<{
+        closeCode: number;
+        logoutPromise: Promise<Response> | null;
+      }>((resolve, reject) => {
+        let pendingLogout: Promise<Response> | null = null;
         const ws = new WebSocket(`${wsBase}/api/ws`, {
           headers: { cookie: cookie1, origin: address },
         } as unknown as string[]);
@@ -242,17 +261,28 @@ describe("@lapin/hub deep security & reliability hardening", () => {
           reject(new Error("WS was not closed after logout"));
         }, 3000);
         ws.addEventListener("open", () => {
-          void fetch(`${address}/api/auth/logout`, {
+          pendingLogout = fetch(`${address}/api/auth/logout`, {
             method: "POST",
             headers: { cookie: cookie1, origin: address },
           });
         });
         ws.addEventListener("close", (ev) => {
           clearTimeout(timer);
-          resolve(ev.code);
+          resolve({ closeCode: ev.code, logoutPromise: pendingLogout });
         });
       });
       assert.equal(closeCodeOnLogout, 4401);
+      assert.ok(logoutPromise, "Expected logout request to have been sent");
+      const logoutRes = await logoutPromise;
+      assert.equal(logoutRes.status, 200);
+      const clearedCookie = logoutRes.headers.get("set-cookie") ?? "";
+      assert.match(clearedCookie, /lapin_session=/);
+      assert.match(clearedCookie, /Max-Age=0|Expires=Thu, 01 Jan 1970/i);
+
+      const meAfterLogout = await fetch(`${address}/api/auth/me`, {
+        headers: { cookie: cookie1 },
+      });
+      assert.equal(meAfterLogout.status, 401);
 
       // 2. Sending a client frame closes socket with 4400
       const login2 = await fetch(`${address}/api/auth/login`, {
@@ -505,12 +535,13 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       assert.equal(svgRes.statusCode, 502);
 
       // Redirect from upstream must be rejected (502) without leaking upstreamStatus
-      await ctx.app.inject({
+      const patchRedirectRes = await ctx.app.inject({
         method: "PATCH",
         url: `/api/printers/${printerId}`,
         headers: { cookie: adminCookie },
         payload: { cameraUrl: `${camBase}/redirect` },
       });
+      assert.equal(patchRedirectRes.statusCode, 200);
       const redirRes = await ctx.app.inject({
         method: "GET",
         url: `/api/printers/${printerId}/camera/snapshot`,
@@ -520,12 +551,13 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       assert.equal(redirRes.json().error.details?.upstreamStatus, undefined);
 
       // Oversized > 5 MiB upstream must be rejected (502)
-      await ctx.app.inject({
+      const patchHugeRes = await ctx.app.inject({
         method: "PATCH",
         url: `/api/printers/${printerId}`,
         headers: { cookie: adminCookie },
         payload: { cameraUrl: `${camBase}/huge` },
       });
+      assert.equal(patchHugeRes.statusCode, 200);
       const hugeRes = await ctx.app.inject({
         method: "GET",
         url: `/api/printers/${printerId}/camera/snapshot`,
@@ -1593,8 +1625,12 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         headers: { cookie },
         remoteAddress: "10.20.30.40",
       });
-      // Reaches handler (400 missing multipart) rather than 429 RATE_LIMITED!
-      assert.notEqual(authAfterFlood.statusCode, 429);
+      // Reaches handler (406 missing multipart Content-Type from @fastify/multipart) rather than 429 RATE_LIMITED!
+      assert.equal(authAfterFlood.statusCode, 406);
+      assert.equal(
+        (authAfterFlood.json() as { error: { code: string } }).error.code,
+        "VALIDATION_ERROR",
+      );
 
       // 5. Unknown-username flood (>1000 keys) MUST NOT evict real account lockout
       for (let i = 0; i < 10; i += 1) {
@@ -1757,6 +1793,136 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         new Promise<void>((r) => serverB.close(() => r())),
         new Promise<void>((r) => mjpegServer.close(() => r())),
       ]);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("T09-01: enforces global scrypt semaphore across changeMyPassword hashPassword, createUser, and updateUser", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-t09-01-scrypt-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_ADMIN_USERNAME: "master",
+        LAPIN_ADMIN_PASSWORD: "MasterStrongPassword123!",
+      }),
+    );
+
+    try {
+      const login = await ctx.services.auth.login({
+        username: "master",
+        password: "MasterStrongPassword123!",
+      });
+      const masterActor = login.user;
+      const member = await ctx.services.auth.createUser(masterActor, {
+        username: "member1",
+        displayName: "Member One",
+        password: "MemberPassword123!",
+        role: "member",
+      });
+
+      const internalAuth = ctx.services.auth as unknown as {
+        activeScryptOps: number;
+        sessionsRepo: {
+          findValidSession: (...args: unknown[]) => unknown;
+        };
+      };
+
+      // 1. When activeScryptOps is saturated (8), createUser and password-updating updateUser
+      // MUST fail closed with 429 RATE_LIMITED, while non-password updateUser still succeeds.
+      internalAuth.activeScryptOps = 8;
+      await assert.rejects(
+        () =>
+          ctx.services.auth.createUser(masterActor, {
+            username: "blocked-user",
+            displayName: "Blocked User",
+            password: "StrongPassword123!",
+            role: "member",
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 429 &&
+          err.code === "RATE_LIMITED",
+      );
+
+      await assert.rejects(
+        () =>
+          ctx.services.auth.updateUser(masterActor, member.id, {
+            password: "UpdatedStrongPassword123!",
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 429 &&
+          err.code === "RATE_LIMITED",
+      );
+
+      // Non-password metadata update must NOT be blocked by scrypt saturation
+      const renamed = await ctx.services.auth.updateUser(masterActor, member.id, {
+        displayName: "Member One Updated",
+      });
+      assert.equal(renamed.displayName, "Member One Updated");
+      assert.equal(internalAuth.activeScryptOps, 8);
+      internalAuth.activeScryptOps = 0;
+
+      // 2. changeMyPassword MUST keep activeScryptOps held across hashPassword(newPassword)
+      // and release it right BEFORE the SQLite transaction (findValidSession runs synchronously
+      // in the same microtask right after activeScryptOps drops back to 0).
+      const origFindValid = internalAuth.sessionsRepo.findValidSession.bind(
+        internalAuth.sessionsRepo,
+      );
+      let scryptBacking = internalAuth.activeScryptOps;
+      let findValidCalled = false;
+      let scryptAtTransactionStart = -1;
+      let findValidHadRunOnReleaseMicrotask: boolean | null = null;
+
+      Object.defineProperty(internalAuth, "activeScryptOps", {
+        configurable: true,
+        get: () => scryptBacking,
+        set: (next: number) => {
+          const prev = scryptBacking;
+          scryptBacking = next;
+          if (prev > 0 && next === 0) {
+            queueMicrotask(() => {
+              findValidHadRunOnReleaseMicrotask = findValidCalled;
+            });
+          }
+        },
+      });
+      internalAuth.sessionsRepo.findValidSession = (...args: unknown[]) => {
+        findValidCalled = true;
+        scryptAtTransactionStart = scryptBacking;
+        return origFindValid(...args);
+      };
+
+      try {
+        const { hashSessionToken } = await import("../../dist/auth/session.js");
+        const tokenHash = hashSessionToken(login.token);
+        await ctx.services.auth.changeMyPassword(masterActor, tokenHash, {
+          currentPassword: "MasterStrongPassword123!",
+          newPassword: "MasterNewPassword456!",
+        });
+      } finally {
+        internalAuth.sessionsRepo.findValidSession = origFindValid;
+        Object.defineProperty(internalAuth, "activeScryptOps", {
+          configurable: true,
+          writable: true,
+          value: scryptBacking,
+        });
+      }
+
+      assert.equal(
+        findValidHadRunOnReleaseMicrotask,
+        true,
+        "changeMyPassword released activeScryptOps BEFORE hashPassword(newPassword) completed!",
+      );
+      assert.equal(
+        scryptAtTransactionStart,
+        0,
+        "changeMyPassword must release activeScryptOps before entering the SQLite transaction",
+      );
+      assert.equal(internalAuth.activeScryptOps, 0);
+    } finally {
+      await ctx.close();
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

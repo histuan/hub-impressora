@@ -814,4 +814,196 @@ describe("@lapin/gcode validator", () => {
       assert.ok(starBlocked.includes(expected), `expected ${expected} to be blocked`);
     }
   });
+
+  it("T22-01: validates final physical envelope across combined G91 -> G92 X0 Y0 -> relative moves -> G90", async () => {
+    // Case 1: Combined sequence stays within Ender-3 V2 220x220 physical bed
+    const validSequence = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G90",
+      "G1 X150 Y140 Z0.2",
+      "G91",
+      "G92 X0 Y0",
+      "G1 X50 Y60", // physical (200, 200)
+      "G1 X-160 Y-150", // physical (40, 50)
+      "G90",
+      "G1 X60 Y70", // logical (60, 70) + offset (150, 140) = physical (210, 210)
+      "M84",
+      "",
+    ].join("\n");
+
+    const aValid = await analyzeGcodeStream(Readable.from([validSequence]));
+    assert.equal(aValid.metadata.bounds.minX, 40);
+    assert.equal(aValid.metadata.bounds.maxX, 210);
+    assert.equal(aValid.metadata.bounds.minY, 50);
+    assert.equal(aValid.metadata.bounds.maxY, 210);
+    const rValid = validateGcodeForPrinter(aValid, ENDER3_V2_PROFILE);
+    assert.equal(rValid.ok, true);
+
+    // Case 2: Preserved G92 offset causes G90 move to exceed positive X/Y physical bed limits
+    const g90Overflow = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G90",
+      "G1 X150 Y140 Z0.2",
+      "G91",
+      "G92 X0 Y0",
+      "G1 X30 Y40", // physical (180, 180)
+      "G90",
+      "G1 X80 Y90", // logical (80, 90) + offset (150, 140) = physical (230, 230) > 222
+      "M84",
+      "",
+    ].join("\n");
+
+    const aG90Over = await analyzeGcodeStream(Readable.from([g90Overflow]));
+    assert.equal(aG90Over.metadata.bounds.maxX, 230);
+    assert.equal(aG90Over.metadata.bounds.maxY, 230);
+    const rG90Over = validateGcodeForPrinter(aG90Over, ENDER3_V2_PROFILE);
+    assert.equal(rG90Over.ok, false);
+    const g90Axes = rG90Over.errors
+      .filter((e) => e.code === "GCODE_BOUNDS_EXCEEDED")
+      .map((e) => e.params?.["axis"]);
+    assert.ok(g90Axes.includes("X"));
+    assert.ok(g90Axes.includes("Y"));
+
+    // Case 3: Relative moves after G92 exceed +X and -Y physical bounds before G90 returns inside
+    const relOverflow = [
+      "; printer_model = Creality Ender-3 V2",
+      "G28",
+      "G90",
+      "G1 X150 Y140 Z0.2",
+      "G91",
+      "G92 X0 Y0",
+      "G1 X80 Y-145", // physical (230, -5)
+      "G90",
+      "G1 X0 Y0", // physical (150, 140)
+      "M84",
+      "",
+    ].join("\n");
+
+    const aRelOver = await analyzeGcodeStream(Readable.from([relOverflow]));
+    assert.equal(aRelOver.metadata.bounds.maxX, 230);
+    assert.equal(aRelOver.metadata.bounds.minY, -5);
+    const rRelOver = validateGcodeForPrinter(aRelOver, ENDER3_V2_PROFILE);
+    assert.equal(rRelOver.ok, false);
+    const relBoundsErrors = rRelOver.errors.filter(
+      (e) => e.code === "GCODE_BOUNDS_EXCEEDED",
+    );
+    assert.ok(
+      relBoundsErrors.some(
+        (e) => e.params?.["axis"] === "X" && e.params?.["value"] === 230,
+      ),
+    );
+    assert.ok(
+      relBoundsErrors.some(
+        (e) =>
+          e.params?.["axis"] === "Y" &&
+          e.params?.["value"] === -5 &&
+          e.params?.["limit"] === -2,
+      ),
+    );
+  });
+
+  it("T22-02: enforces exact vs +0.01 thermal and positive/negative physical tolerance boundaries", async () => {
+    const buildGcode = (lines: string[]): string =>
+      [
+        "; printer_model = Creality Ender-3 V2",
+        "G28",
+        "G90",
+        ...lines,
+        "M104 S0",
+        "M140 S0",
+        "M84",
+        "",
+      ].join("\n");
+
+    // Exact maximum limits & exact tolerances (nozzle=250, bed=100, X/Y in [-2, 222], Z in [-1, 251]) MUST pass
+    const exactOk = await analyzeGcodeStream(
+      Readable.from([
+        buildGcode([
+          "M104 S250",
+          "M140 S100",
+          "G1 X-2 Y-2 Z-1",
+          "G1 X222 Y222 Z251",
+        ]),
+      ]),
+    );
+    const exactRes = validateGcodeForPrinter(exactOk, ENDER3_V2_PROFILE);
+    assert.equal(exactRes.ok, true, `Exact boundaries should pass: ${JSON.stringify(exactRes.errors)}`);
+    assert.equal(exactRes.errors.length, 0);
+
+    // Nozzle +0.01 over maxNozzleTemp (250.01 > 250)
+    const nozzleOver = validateGcodeForPrinter(
+      await analyzeGcodeStream(
+        Readable.from([buildGcode(["M104 S250.01", "G1 X10 Y10 Z0.2"])]),
+      ),
+      ENDER3_V2_PROFILE,
+    );
+    assert.equal(nozzleOver.ok, false);
+    assert.ok(
+      nozzleOver.errors.some(
+        (e) => e.code === "GCODE_TEMP_EXCEEDED" && e.params?.["target"] === "nozzle",
+      ),
+    );
+
+    // Bed +0.01 over maxBedTemp (100.01 > 100)
+    const bedOver = validateGcodeForPrinter(
+      await analyzeGcodeStream(
+        Readable.from([buildGcode(["M140 S100.01", "G1 X10 Y10 Z0.2"])]),
+      ),
+      ENDER3_V2_PROFILE,
+    );
+    assert.equal(bedOver.ok, false);
+    assert.ok(
+      bedOver.errors.some(
+        (e) => e.code === "GCODE_TEMP_EXCEEDED" && e.params?.["target"] === "bed",
+      ),
+    );
+
+    // Positive +0.01 over XY_TOLERANCE_MM (222.01) and Z_TOLERANCE_MM (251.01)
+    for (const [move, axis, value, limit] of [
+      ["G1 X222.01 Y10 Z0.2", "X", 222.01, 220],
+      ["G1 X10 Y222.01 Z0.2", "Y", 222.01, 220],
+      ["G1 X10 Y10 Z251.01", "Z", 251.01, 250],
+    ] as const) {
+      const res = validateGcodeForPrinter(
+        await analyzeGcodeStream(Readable.from([buildGcode([move])])),
+        ENDER3_V2_PROFILE,
+      );
+      assert.equal(res.ok, false, `${move} must fail`);
+      assert.ok(
+        res.errors.some(
+          (e) =>
+            e.code === "GCODE_BOUNDS_EXCEEDED" &&
+            e.params?.["axis"] === axis &&
+            e.params?.["value"] === value &&
+            e.params?.["limit"] === limit,
+        ),
+        `Expected positive GCODE_BOUNDS_EXCEEDED for ${axis}=${value}`,
+      );
+    }
+
+    // Negative branch `minVal < -tolerance`: -2.01 on X/Y and -1.01 on Z
+    for (const [move, axis, value, limit] of [
+      ["G1 X-2.01 Y10 Z0.2", "X", -2.01, -2],
+      ["G1 X10 Y-2.01 Z0.2", "Y", -2.01, -2],
+      ["G1 X10 Y10 Z-1.01", "Z", -1.01, -1],
+    ] as const) {
+      const res = validateGcodeForPrinter(
+        await analyzeGcodeStream(Readable.from([buildGcode([move])])),
+        ENDER3_V2_PROFILE,
+      );
+      assert.equal(res.ok, false, `${move} must fail`);
+      assert.ok(
+        res.errors.some(
+          (e) =>
+            e.code === "GCODE_BOUNDS_EXCEEDED" &&
+            e.params?.["axis"] === axis &&
+            e.params?.["value"] === value &&
+            e.params?.["limit"] === limit,
+        ),
+        `Expected negative GCODE_BOUNDS_EXCEEDED for ${axis}=${value} limit=${limit}`,
+      );
+    }
+  });
 });

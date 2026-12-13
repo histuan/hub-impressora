@@ -19,6 +19,8 @@ export const STRINGS = {
     institution: "Universidade de Fortaleza",
     logoAlt: "Logo oficial do LAPIN",
   },
+  developerCredit: "Developed by Thiago Uchoa Gomes",
+  developerLinkHint: "GitHub (abre em nova aba)",
   titles: {
     login: "Entrar · LAPIN Print Hub",
     dashboard: "Impressoras · LAPIN Print Hub",

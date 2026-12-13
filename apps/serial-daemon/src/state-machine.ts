@@ -17,6 +17,7 @@ import {
   buildSafeCancelMacro,
   buildSafePauseMacro,
   buildSafeResumeMacro,
+  SAFE_CANCEL_HEATER_OFF_COMMANDS,
   type MotionLimits,
   type SavedMotionState,
 } from "./safety-macros.js";
@@ -92,6 +93,7 @@ const WORD_X_RE = /\bX(-?\d+(?:\.\d+)?)/i;
 const WORD_Y_RE = /\bY(-?\d+(?:\.\d+)?)/i;
 const WORD_Z_RE = /\bZ(-?\d+(?:\.\d+)?)/i;
 const WORD_F_RE = /\bF(\d+(?:\.\d+)?)/i;
+const HEATERS_UNCONFIRMED_SUFFIX = " | HEATERS_MAY_BE_ON";
 
 export class MarlinPrinterSession {
   public readonly printerId: string;
@@ -121,6 +123,7 @@ export class MarlinPrinterSession {
   private activeJobId: string | null = null;
   private jobStartedAtMs: number | null = null;
   private message: string | null = null;
+  private thermalAlert: string | null = null;
   private lastTerminalJob: TerminalJobRecord | null = null;
   private lastStatusEmitMs = 0;
 
@@ -145,6 +148,7 @@ export class MarlinPrinterSession {
   private cancelMacroPromise: Promise<{ heaterOffConfirmed: boolean }> | null = null;
   private preemptedDuringCancel = false;
   private cancelHadEnergizedHeaters = false;
+  private inFlightAbortedByError = false;
   private lastOkTemperatures: Partial<PrinterTemperatures> | null = null;
   private needsIdleResync = false;
   private fatalErrorReason: string | null = null;
@@ -236,7 +240,7 @@ export class MarlinPrinterSession {
         currentFilename: this.currentFilename,
         printDurationSec: durationSec,
         estimatedTotalSec,
-        message: this.message,
+        message: this.thermalAlert ?? this.message,
         updatedAt: new Date().toISOString(),
       },
     };
@@ -311,14 +315,17 @@ export class MarlinPrinterSession {
         opened.handle,
         opened.totalBytes,
       );
+      const previousThermalAlert = this.thermalAlert;
       this.activeJobId = params.jobId;
       this.currentFilename = params.filename;
       this.progress = 0;
       this.jobStartedAtMs = Date.now();
       this.message = null;
+      this.thermalAlert = null;
       this.pauseRequested = false;
       this.resuming = false;
       this.cancelRequested = false;
+      this.inFlightAbortedByError = false;
       this.fatalErrorReason = null;
       this.state = "printing";
       this.emitStatus(true);
@@ -352,6 +359,9 @@ export class MarlinPrinterSession {
         this.jobStartedAtMs = null;
         this.state = this.transport?.isOpen() ? "error" : "offline";
         this.message = reason;
+        if (this.thermalAlert === null && previousThermalAlert !== null) {
+          this.thermalAlert = previousThermalAlert;
+        }
         this.emitStatus(true);
         throw err;
       }
@@ -443,45 +453,49 @@ export class MarlinPrinterSession {
         waiter.resolve();
       }
 
-      // If error-recovery safe cancel macro is already running, NEVER preempt its own in-flight commands.
-      this.preemptedDuringCancel = false;
-      this.cancelHadEnergizedHeaters =
-        this.state === "heating" ||
-        this.temperatures.nozzleTarget > 0 ||
-        this.temperatures.bedTarget > 0 ||
-        (this.inFlight !== null &&
-          INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command));
-      if (!this.cancelMacroPromise && this.inFlight && this.transport?.isOpen()) {
-        // Send M108 ONLY for interruptible wait/heating commands (M109/M190/M0/G4/etc.),
-        // NEVER for motion commands (G28/G29/G1) just because Marlin emitted `busy: processing`.
-        const shouldSendM108 =
-          INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command) ||
-          this.state === "heating";
+      // If error-recovery safe cancel macro is already running, NEVER clobber its preemption/energized flags
+      // or preempt its own in-flight commands.
+      if (!this.cancelMacroPromise) {
+        this.preemptedDuringCancel = this.inFlightAbortedByError;
+        this.cancelHadEnergizedHeaters =
+          this.state === "heating" ||
+          this.temperatures.nozzleTarget > 0 ||
+          this.temperatures.bedTarget > 0 ||
+          (this.inFlight !== null &&
+            INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command));
+        if (this.inFlight && this.transport?.isOpen()) {
+          // Send M108 ONLY for interruptible wait/heating commands (M109/M190/M0/G4/etc.),
+          // NEVER for motion commands (G28/G29/G1) just because Marlin emitted `busy: processing`.
+          const shouldSendM108 =
+            INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command) ||
+            this.state === "heating";
 
-        if (shouldSendM108) {
-          const m108WriteTimeoutMs = Math.min(
-            2_000,
-            Math.max(100, Math.floor(this.config.cancelMacroTimeoutMs / 4)),
-          );
-          await this.writeRawWithTimeout(
-            this.transport,
-            "M108\n",
-            m108WriteTimeoutMs,
-          );
-        }
-
-        // For motion commands (G28/G29/long G1), wait generously so Marlin's legitimate `ok`
-        // arrives cleanly without leaving an orphan `ok` on the serial wire.
-        const abortGraceMs = shouldSendM108
-          ? Math.min(
-              500,
-              Math.max(50, Math.floor(this.config.cancelMacroTimeoutMs / 4)),
-            )
-          : Math.min(
-              15_000,
-              Math.max(100, Math.floor(this.config.cancelMacroTimeoutMs * 0.6)),
+          if (shouldSendM108) {
+            const m108WriteTimeoutMs = Math.min(
+              2_000,
+              Math.max(100, Math.floor(this.config.cancelMacroTimeoutMs / 4)),
             );
-        this.preemptedDuringCancel = await this.waitForInFlightOrPreempt(abortGraceMs);
+            await this.writeRawWithTimeout(
+              this.transport,
+              "M108\n",
+              m108WriteTimeoutMs,
+            );
+          }
+
+          // For motion commands (G28/G29/long G1), wait generously so Marlin's legitimate `ok`
+          // arrives cleanly without leaving an orphan `ok` on the serial wire.
+          const abortGraceMs = shouldSendM108
+            ? Math.min(
+                500,
+                Math.max(50, Math.floor(this.config.cancelMacroTimeoutMs / 4)),
+              )
+            : Math.min(
+                15_000,
+                Math.max(100, Math.floor(this.config.cancelMacroTimeoutMs * 0.6)),
+              );
+          const preempted = await this.waitForInFlightOrPreempt(abortGraceMs);
+          this.preemptedDuringCancel = this.preemptedDuringCancel || preempted;
+        }
       }
 
       if (this.printLoopPromise) {
@@ -511,11 +525,10 @@ export class MarlinPrinterSession {
         } else {
           // Firmware never acknowledged M104/M140 S0 (e.g. wedged in M109/M190 without EMERGENCY_PARSER).
           // Never lie with "idle" / 0 C targets; surface explicit error requiring physical verification.
-          this.finalizeTerminalJob(
-            cancelingJobId,
-            "failed",
-            "MARLIN_CANCEL_UNCONFIRMED: heaters may still be energized; verify printer physically",
-          );
+          const unconfirmedReason =
+            "MARLIN_CANCEL_UNCONFIRMED: heaters may still be energized; verify printer physically";
+          this.thermalAlert = unconfirmedReason;
+          this.finalizeTerminalJob(cancelingJobId, "failed", unconfirmedReason);
         }
       }
     })().finally(() => {
@@ -534,6 +547,7 @@ export class MarlinPrinterSession {
     }
     this.fatalErrorReason = null;
     this.message = null;
+    this.thermalAlert = null;
     await this.closeTransportQuietly();
     this.state = "offline";
     await this.ensureConnected();
@@ -560,6 +574,7 @@ export class MarlinPrinterSession {
   private async performConnectAndHandshake(): Promise<void> {
     await this.closeTransportQuietly();
     this.fatalErrorReason = null;
+    this.inFlightAbortedByError = false;
     this.needsIdleResync = false;
 
     const transport = this.transportFactory(this.devicePath, this.baudRate);
@@ -613,7 +628,9 @@ export class MarlinPrinterSession {
         this.lastTempReportMs = Date.now();
         this.lastTempPollAttemptMs = Date.now();
         this.startIdleTempPollTimer();
-        this.state = "idle";
+        // Keep printer in `error` while an unconfirmed thermal alert is active so both
+        // backend print-guard and the UI surface the alert and allow explicit resetError().
+        this.state = this.thermalAlert !== null ? "error" : "idle";
         this.message = null;
         this.emitStatus(true);
       }
@@ -861,15 +878,32 @@ export class MarlinPrinterSession {
         return;
       }
 
-      const reason = sanitizeReason(err, "serial_print_failed");
+      const hadEnergizedHeaters =
+        this.temperatures.nozzleTarget > 0 ||
+        this.temperatures.bedTarget > 0 ||
+        this.state === "heating";
+      const inFlightPreempted =
+        this.inFlightAbortedByError ||
+        (err instanceof Error &&
+          err.message.startsWith("MARLIN_WATCHDOG_TIMEOUT"));
+      let reason = sanitizeReason(err, "serial_print_failed");
       await this.cleanupLineSource();
       this.resuming = false;
       this.rejectWaiters(this.pauseWaiters, new Error(reason));
       this.rejectWaiters(this.resumeDoneWaiters, new Error(reason));
 
+      let heaterOffConfirmed = !hadEnergizedHeaters;
       if (this.transport?.isOpen()) {
-        await this.executeSafeCancelMacro();
+        if (inFlightPreempted) {
+          this.cancelHadEnergizedHeaters = hadEnergizedHeaters;
+          this.preemptedDuringCancel = true;
+        }
+        const cancelResult = await this.executeSafeCancelMacro();
+        heaterOffConfirmed = cancelResult.heaterOffConfirmed;
+      } else {
+        heaterOffConfirmed = !hadEnergizedHeaters;
       }
+
       if (
         !this.disposed &&
         ((this.transport && !this.transport.isOpen()) ||
@@ -879,6 +913,10 @@ export class MarlinPrinterSession {
       }
 
       if (!this.disposed && this.activeJobId === jobId) {
+        if (!heaterOffConfirmed) {
+          reason = appendHeatersUnconfirmedSuffix(reason);
+          this.thermalAlert = reason;
+        }
         this.finalizeTerminalJob(jobId, "failed", reason);
       }
     }
@@ -1067,6 +1105,13 @@ export class MarlinPrinterSession {
     }
 
     const macro = buildSafeCancelMacro(this.limits, this.motionState);
+    const heaterOffCommands = macro.slice(
+      0,
+      SAFE_CANCEL_HEATER_OFF_COMMANDS.length,
+    );
+    const postCooldownCommands = macro.slice(
+      SAFE_CANCEL_HEATER_OFF_COMMANDS.length,
+    );
     const perCommandTimeoutMs = Math.max(
       100,
       Math.floor(this.config.cancelMacroTimeoutMs / (macro.length + 3)),
@@ -1079,7 +1124,9 @@ export class MarlinPrinterSession {
     // extendWatchdogOnBusy MUST be false so M109/M155 temp or busy spam can never starve heater-off failsafe!
     let synced = false;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
-      if (!transport.isOpen()) return { heaterOffConfirmed: false };
+      if (!transport.isOpen() || this.transport !== transport) {
+        return { heaterOffConfirmed: false };
+      }
       try {
         await this.sendSingleCommand(0, "M110 N0", {
           timeoutMs: perCommandTimeoutMs,
@@ -1096,17 +1143,15 @@ export class MarlinPrinterSession {
     let heaterOffFailure = !synced;
 
     if (synced) {
-      for (let i = 0; i < macro.length; i += 1) {
-        const cmd = macro[i]!;
-        if (!transport.isOpen()) {
-          if (i < 3) heaterOffFailure = true;
+      // 1a. Heater and fan shutdown commands (M104 S0, M140 S0, M106 S0) ALWAYS run first.
+      for (const cmd of heaterOffCommands) {
+        if (!transport.isOpen() || this.transport !== transport) {
+          heaterOffFailure = true;
           break;
         }
-        const isHeaterOff = i < 3; // M104 S0, M140 S0, M106 S0
-        const maxTries = isHeaterOff ? 2 : 1;
         let cmdOk = false;
-        for (let t = 0; t < maxTries; t += 1) {
-          if (!transport.isOpen()) break;
+        for (let t = 0; t < 2; t += 1) {
+          if (!transport.isOpen() || this.transport !== transport) break;
           try {
             const lineNo = this.allocateLineNumber();
             await this.sendSingleCommand(lineNo, cmd, {
@@ -1118,7 +1163,11 @@ export class MarlinPrinterSession {
             break;
           } catch {
             // If a numbered heater-off line was rejected, try re-syncing M110 N0 once
-            if (isHeaterOff && t + 1 < maxTries && transport.isOpen()) {
+            if (
+              t + 1 < 2 &&
+              transport.isOpen() &&
+              this.transport === transport
+            ) {
               try {
                 await this.sendSingleCommand(0, "M110 N0", {
                   timeoutMs: perCommandTimeoutMs,
@@ -1132,7 +1181,7 @@ export class MarlinPrinterSession {
             }
           }
         }
-        if (!cmdOk && isHeaterOff) {
+        if (!cmdOk) {
           heaterOffFailure = true;
         }
       }
@@ -1140,16 +1189,17 @@ export class MarlinPrinterSession {
 
     // 1b. If an in-flight command was forcibly preempted/timed out before its `ok` arrived
     // while heaters were energized, an orphan `ok` from the preempted command or M108 can
-    // falsely acknowledge M110/M104/M140. Require an explicit M105 report proving 0 C targets.
+    // falsely acknowledge M110/M104/M140. Verify explicit 0 C targets via M105 IMMEDIATELY
+    // after M104/M140/M106 S0 and BEFORE park/M84 (Marlin M84 calls planner.synchronize()
+    // and can block for ~5 s, which would otherwise starve M105 and raise false HEATERS_MAY_BE_ON).
     if (
       !heaterOffFailure &&
       this.preemptedDuringCancel &&
-      this.cancelHadEnergizedHeaters &&
-      transport.isOpen()
+      this.cancelHadEnergizedHeaters
     ) {
       let verifiedZeroTargets = false;
       for (let probe = 0; probe < 3; probe += 1) {
-        if (!transport.isOpen()) break;
+        if (!transport.isOpen() || this.transport !== transport) break;
         this.lastOkTemperatures = null;
         try {
           const lineNo = this.allocateLineNumber();
@@ -1162,13 +1212,36 @@ export class MarlinPrinterSession {
           if (
             reported !== null &&
             reported.nozzleTarget === 0 &&
-            (reported.bedTarget === undefined || reported.bedTarget === 0)
+            (reported.bedTarget === 0 ||
+              (reported.bedTarget === undefined && this.temperatures.bedTarget === 0))
           ) {
             verifiedZeroTargets = true;
             break;
           }
-        } catch {
-          break;
+        } catch (err) {
+          if (!transport.isOpen() || this.transport !== transport) {
+            break;
+          }
+          // If Marlin rejected the line number or checksum, re-sync M110 N0 before
+          // the next M105 probe so subsequent attempts do not fail on LastN+1 mismatch.
+          if (
+            probe + 1 < 3 &&
+            err instanceof Error &&
+            err.message.startsWith("MARLIN_PROTOCOL_REJECTED")
+          ) {
+            try {
+              await this.sendSingleCommand(0, "M110 N0", {
+                timeoutMs: perCommandTimeoutMs,
+                allowResend: false,
+                extendWatchdogOnBusy: false,
+              });
+              this.nextLineNumber = 1;
+            } catch {
+              if (!transport.isOpen() || this.transport !== transport) {
+                break;
+              }
+            }
+          }
         }
       }
       if (!verifiedZeroTargets) {
@@ -1176,9 +1249,28 @@ export class MarlinPrinterSession {
       }
     }
 
-    // 2. Unnumbered failsafe: if numbered M110/heater-off sync failed at any point,
+    // 1c. Lift Z, park XY, and disable steppers AFTER heater shutdown (and M105 check) succeeded.
+    if (synced && !heaterOffFailure) {
+      for (const cmd of postCooldownCommands) {
+        if (!transport.isOpen() || this.transport !== transport) {
+          break;
+        }
+        try {
+          const lineNo = this.allocateLineNumber();
+          await this.sendSingleCommand(lineNo, cmd, {
+            timeoutMs: perCommandTimeoutMs,
+            allowResend: false,
+            extendWatchdogOnBusy: false,
+          });
+        } catch {
+          // Non-heater motion/M84 timeout must not negate already-confirmed heater shutdown.
+        }
+      }
+    }
+
+    // 2. Unnumbered failsafe: if numbered M110/heater-off sync or M105 check failed,
     // send raw unnumbered heater-off commands which Marlin executes regardless of LastN.
-    if (heaterOffFailure && transport.isOpen()) {
+    if (heaterOffFailure && transport.isOpen() && this.transport === transport) {
       for (const safeCmd of ["M104 S0\n", "M140 S0\n", "M106 S0\n"]) {
         if (!transport.isOpen() || this.transport !== transport) break;
         const wrote = await this.writeRawWithTimeout(
@@ -1224,6 +1316,7 @@ export class MarlinPrinterSession {
     this.cancelRequested = false;
     this.preemptedDuringCancel = false;
     this.cancelHadEnergizedHeaters = false;
+    this.inFlightAbortedByError = false;
     this.fatalErrorReason = null;
     this.resendQueue = [];
 
@@ -1409,6 +1502,7 @@ export class MarlinPrinterSession {
     this.resendCounts.set(requestedLine, retries);
 
     if (retries > this.config.maxResendRetriesPerLine) {
+      this.inFlightAbortedByError = true;
       this.abortInFlight(
         new Error(
           `MARLIN_RESEND_LIMIT_EXCEEDED: line ${requestedLine} exceeded ${this.config.maxResendRetriesPerLine} retries`,
@@ -1418,6 +1512,7 @@ export class MarlinPrinterSession {
     }
 
     if (!this.history.has(requestedLine)) {
+      this.inFlightAbortedByError = true;
       this.abortInFlight(
         new Error(
           `MARLIN_RESEND_OUT_OF_WINDOW: line ${requestedLine} is not in history buffer`,
@@ -1434,6 +1529,7 @@ export class MarlinPrinterSession {
     for (let n = requestedLine; n <= upperBound; n += 1) {
       const entry = this.history.get(n);
       if (!entry) {
+        this.inFlightAbortedByError = true;
         this.abortInFlight(
           new Error(
             `MARLIN_RESEND_OUT_OF_WINDOW: missing line ${n} during rewind from ${requestedLine}`,
@@ -1465,6 +1561,7 @@ export class MarlinPrinterSession {
     }
 
     if (this.inFlight) {
+      this.inFlightAbortedByError = true;
       this.abortInFlight(err);
       return;
     }
@@ -1542,10 +1639,24 @@ export class MarlinPrinterSession {
       this.abortInFlight(err);
     }
 
+    const energized =
+      this.temperatures.nozzleTarget > 0 ||
+      this.temperatures.bedTarget > 0 ||
+      this.state === "heating";
+
     if (this.activeJobId && !this.cancelRequested) {
-      this.finalizeTerminalJob(this.activeJobId, "failed", reason);
+      const terminalReason = energized
+        ? appendHeatersUnconfirmedSuffix(reason)
+        : reason;
+      if (energized) {
+        this.thermalAlert = terminalReason;
+      }
+      this.finalizeTerminalJob(this.activeJobId, "failed", terminalReason);
     } else if (!this.activeJobId) {
       this.state = "offline";
+      if (energized && this.thermalAlert === null) {
+        this.thermalAlert = appendHeatersUnconfirmedSuffix(reason);
+      }
       // Never let a late transport disconnect/error mask an unconfirmed heater-off safety alert.
       if (!this.message?.startsWith("MARLIN_CANCEL_UNCONFIRMED:")) {
         this.message = reason;
@@ -1632,6 +1743,7 @@ export class MarlinPrinterSession {
       if (this.inFlight === current) {
         this.clearInFlightTimers(current);
         this.inFlight = null;
+        this.inFlightAbortedByError = true;
         current.reject(
           new Error(
             `MARLIN_WATCHDOG_TIMEOUT: no ok/busy within ${timeoutMs}ms for '${current.command}'`,
@@ -1846,6 +1958,23 @@ export class MarlinPrinterSession {
     if (partial.bedTarget !== undefined) {
       this.temperatures.bedTarget = partial.bedTarget;
     }
+    if (
+      this.thermalAlert !== null &&
+      !this.thermalAlert.startsWith("MARLIN_CANCEL_UNCONFIRMED:") &&
+      (this.state === "idle" ||
+        (this.state === "error" &&
+          this.fatalErrorReason === null &&
+          this.message === null)) &&
+      partial.nozzleTarget === 0 &&
+      (partial.bedTarget === 0 ||
+        (partial.bedTarget === undefined && this.temperatures.bedTarget === 0))
+    ) {
+      this.thermalAlert = null;
+      if (this.state === "error" && this.message === null) {
+        this.state = "idle";
+      }
+      this.emitStatus(true);
+    }
   }
 
   private getCommandTimeoutMs(command: string): number {
@@ -1877,11 +2006,16 @@ export class MarlinPrinterSession {
     if (intervalMs <= 0) return;
 
     this.idleTempPollTimer = setInterval(() => {
+      const canPollThermalRecovery =
+        this.state === "error" &&
+        this.thermalAlert !== null &&
+        this.fatalErrorReason === null &&
+        this.message === null;
       if (
         this.disposed ||
         this.idleTempPollPromise !== null ||
         this.hasActiveJob() ||
-        this.state !== "idle" ||
+        (this.state !== "idle" && !canPollThermalRecovery) ||
         !this.transport?.isOpen() ||
         this.inFlight !== null ||
         !this.shouldPollFallbackTemp()
@@ -2120,4 +2254,13 @@ function sanitizeReason(err: unknown, fallback: string): string {
     return err.message.replace(/[\r\n]+/g, " ").slice(0, 160);
   }
   return fallback;
+}
+
+function appendHeatersUnconfirmedSuffix(reason: string): string {
+  if (reason.endsWith(HEATERS_UNCONFIRMED_SUFFIX)) {
+    return reason.length <= 160
+      ? reason
+      : `${reason.slice(0, 160 - HEATERS_UNCONFIRMED_SUFFIX.length)}${HEATERS_UNCONFIRMED_SUFFIX}`;
+  }
+  return `${reason.slice(0, 160 - HEATERS_UNCONFIRMED_SUFFIX.length)}${HEATERS_UNCONFIRMED_SUFFIX}`;
 }

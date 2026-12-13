@@ -5,6 +5,7 @@ import {
   type CreatePrinterInput,
   type CreateUserInput,
   type ErrorCode,
+  type EventCursor,
   type LoginInput,
   type PrintJob,
   type PrinterProfile,
@@ -13,6 +14,7 @@ import {
   type UpdatePrinterInput,
   type UpdateUserInput,
 } from "@lapin/shared";
+import { parseEventCursorHeaders } from "../core/ws-sync.js";
 import {
   HubApiError,
   type AuditEntry,
@@ -37,7 +39,10 @@ interface RequestOptions {
   default413Code?: ErrorCode;
 }
 
-async function requestJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
+async function requestJsonWithCursor<T>(
+  url: string,
+  options: RequestOptions = {},
+): Promise<{ data: T; cursor: EventCursor | null }> {
   const method = options.method ?? "GET";
   const headers: Record<string, string> = {};
   let body: BodyInit | undefined;
@@ -69,8 +74,13 @@ async function requestJson<T>(url: string, options: RequestOptions = {}): Promis
     throw new HubApiError("NETWORK_ERROR", 0);
   }
 
+  const cursor = parseEventCursorHeaders(
+    response.headers.get("x-lapin-boot-id"),
+    response.headers.get("x-lapin-event-seq"),
+  );
+
   if (response.status === 204) {
-    return undefined as T;
+    return { data: undefined as T, cursor };
   }
 
   const text = await response.text();
@@ -109,7 +119,12 @@ async function requestJson<T>(url: string, options: RequestOptions = {}): Promis
     );
   }
 
-  return parsedJson as T;
+  return { data: parsedJson as T, cursor };
+}
+
+async function requestJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
+  const { data } = await requestJsonWithCursor<T>(url, options);
+  return data;
 }
 
 export const hubApi = {
@@ -207,12 +222,18 @@ export const hubApi = {
     return data.user;
   },
 
+  listPrintersWithCursor: async (
+    signal?: AbortSignal,
+  ): Promise<{ printers: PrinterWithStatus[]; cursor: EventCursor | null }> => {
+    const { data, cursor } = await requestJsonWithCursor<{
+      printers: PrinterWithStatus[];
+    }>("/api/printers", { signal });
+    return { printers: data.printers, cursor };
+  },
+
   listPrinters: async (signal?: AbortSignal): Promise<PrinterWithStatus[]> => {
-    const data = await requestJson<{ printers: PrinterWithStatus[] }>(
-      "/api/printers",
-      { signal },
-    );
-    return data.printers;
+    const { printers } = await hubApi.listPrintersWithCursor(signal);
+    return printers;
   },
 
   getPrinter: async (
@@ -309,6 +330,24 @@ export const hubApi = {
     return data.entries;
   },
 
+  listJobsWithCursor: async (
+    params?: {
+      printerId?: string;
+      limit?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ jobs: PrintJob[]; cursor: EventCursor | null }> => {
+    const qs = new URLSearchParams();
+    if (params?.printerId) qs.set("printerId", params.printerId);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
+    const { data, cursor } = await requestJsonWithCursor<{ jobs: PrintJob[] }>(
+      `/api/jobs${suffix}`,
+      { signal },
+    );
+    return { jobs: data.jobs, cursor };
+  },
+
   listJobs: async (
     params?: {
       printerId?: string;
@@ -316,14 +355,8 @@ export const hubApi = {
     },
     signal?: AbortSignal,
   ): Promise<PrintJob[]> => {
-    const qs = new URLSearchParams();
-    if (params?.printerId) qs.set("printerId", params.printerId);
-    if (params?.limit) qs.set("limit", String(params.limit));
-    const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
-    const data = await requestJson<{ jobs: PrintJob[] }>(`/api/jobs${suffix}`, {
-      signal,
-    });
-    return data.jobs;
+    const { jobs } = await hubApi.listJobsWithCursor(params, signal);
+    return jobs;
   },
 
   validateGcode: async (

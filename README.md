@@ -1,8 +1,10 @@
 # LAPIN Print Hub
 
-Hub web próprio e open-source em **TypeScript** para gerenciar múltiplas impressoras 3D a partir de um **Raspberry Pi 4**, desenvolvido para o laboratório **LAPIN (UNIFOR)**.
+Projeto independente de **Thiago Uchoa Gomes** para gerenciar impressoras 3D a partir de um **Raspberry Pi 4**. A instalação principal foi planejada para uso no LAPIN. O projeto não tem vínculo oficial com o laboratório ou com a Universidade de Fortaleza.
 
 Permite escolher a impressora, validar e enviar arquivos `.gcode`, confirmar visualmente que a mesa está livre pela câmera e acompanhar impressões de qualquer lugar (via **Tailscale** / **Tailscale Funnel**), combinando impressoras em rede (Klipper/Moonraker) e impressoras USB sem internet (Marlin).
+
+[Conheça os recursos do Print Hub](./docs/FEATURES.md) por tela, veja o que cada perfil pode fazer e descubra o que dá para configurar na instalação.
 
 ## Impressoras suportadas
 
@@ -45,4 +47,4 @@ npm test
 
 ## Licença
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) · Copyright (c) 2026 Thiago Uchoa Gomes

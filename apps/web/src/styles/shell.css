@@ -474,6 +474,21 @@ main {
   color: var(--text-secondary);
   font-weight: 600;
 }
+.developer-credit {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
+  text-decoration-color: var(--border-control);
+}
+.developer-credit:is(:hover, :focus-visible) {
+  color: var(--text-primary);
+  text-decoration-color: currentColor;
+}
+@media (pointer: coarse), (max-width: 720px) {
+  .developer-credit {
+    min-block-size: 44px;
+  }
+}
 
 /* Mobile bottom navigation (hidden on desktop) */
 .bnav {

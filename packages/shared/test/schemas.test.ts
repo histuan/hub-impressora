@@ -144,12 +144,100 @@ describe("@lapin/shared schemas", () => {
     });
     assert.equal(event.type, "printer.bed_state");
 
+    const stamped = HubEventSchema.parse({
+      type: "hub.hello",
+      serverTime: "2026-12-03T18:00:00.000Z",
+      bootId: "boot-abc",
+      seq: 0,
+    });
+    assert.equal(stamped.type, "hub.hello");
+    assert.equal(stamped.bootId, "boot-abc");
+    assert.equal(stamped.seq, 0);
+
     const changed = HubEventSchema.parse({
       type: "printer.changed",
       printerId: "k1-max",
       action: "updated",
+      bootId: "boot-abc",
+      seq: 7,
     });
     assert.equal(changed.type, "printer.changed");
+    assert.equal(changed.seq, 7);
+
+    // Adversarial: reject invalid cursor fields
+    assert.equal(
+      HubEventSchema.safeParse({
+        type: "hub.hello",
+        serverTime: "2026-12-03T18:00:00.000Z",
+        bootId: "",
+        seq: 1,
+      }).success,
+      false,
+    );
+    assert.equal(
+      HubEventSchema.safeParse({
+        type: "hub.hello",
+        serverTime: "2026-12-03T18:00:00.000Z",
+        bootId: "boot-abc",
+        seq: -1,
+      }).success,
+      false,
+    );
+    assert.equal(
+      HubEventSchema.safeParse({
+        type: "hub.hello",
+        serverTime: "2026-12-03T18:00:00.000Z",
+        bootId: "boot-abc",
+        seq: 1.5,
+      }).success,
+      false,
+    );
+
+    const statusBase = {
+      printerId: "k1-max",
+      state: "printing" as const,
+      temperatures: {
+        nozzleCurrent: 210,
+        nozzleTarget: 210,
+        bedCurrent: 60,
+        bedTarget: 60,
+      },
+      progress: 0.5,
+      currentFilename: "part.gcode",
+      printDurationSec: 120,
+      estimatedTotalSec: 240,
+      message: null,
+      updatedAt: "2026-12-03T18:00:00.000Z",
+    };
+    assert.equal(
+      HubEventSchema.safeParse({
+        type: "printer.status",
+        bootId: "boot-abc",
+        seq: 8,
+        status: { ...statusBase, statusRev: 4 },
+      }).success,
+      true,
+    );
+    assert.equal(
+      HubEventSchema.safeParse({
+        type: "printer.status",
+        bootId: "boot-abc",
+        seq: 8,
+        status: statusBase,
+      }).success,
+      true,
+    );
+    for (const badRev of [-1, 1.5, "4"]) {
+      assert.equal(
+        HubEventSchema.safeParse({
+          type: "printer.status",
+          bootId: "boot-abc",
+          seq: 8,
+          status: { ...statusBase, statusRev: badRev },
+        }).success,
+        false,
+      );
+    }
   });
 
   it("rejects non-HTTP URLs, embedded credentials, and path traversal in Marlin devicePath", () => {

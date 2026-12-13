@@ -142,7 +142,57 @@ describe("hub core guards & password hashing", () => {
       bedConfirmTtlHours: 24,
     });
     assert.equal(maintenance.allowed, false);
-    if (!maintenance.allowed) assert.equal(maintenance.code, "PRINTER_MAINTENANCE");
+    if (!maintenance.allowed) {
+      assert.equal(maintenance.code, "PRINTER_MAINTENANCE");
+      assert.equal(maintenance.statusCode, 409);
+    }
+
+    const offline = evaluatePrintStartGuard({
+      printer: SAMPLE_PRINTER,
+      operationalState: "offline",
+      validation: VALID_GCODE,
+      confirmWarnings: false,
+      hasActiveJob: false,
+      nowMs,
+      bedConfirmTtlHours: 24,
+    });
+    assert.equal(offline.allowed, false);
+    if (!offline.allowed) {
+      assert.equal(offline.code, "PRINTER_OFFLINE");
+      assert.equal(offline.statusCode, 503);
+    }
+
+    for (const busyState of ["printing", "paused", "heating"] as const) {
+      const busy = evaluatePrintStartGuard({
+        printer: SAMPLE_PRINTER,
+        operationalState: busyState,
+        validation: VALID_GCODE,
+        confirmWarnings: false,
+        hasActiveJob: false,
+        nowMs,
+        bedConfirmTtlHours: 24,
+      });
+      assert.equal(busy.allowed, false);
+      if (!busy.allowed) {
+        assert.equal(busy.code, "PRINTER_BUSY");
+        assert.equal(busy.statusCode, 409);
+      }
+    }
+
+    const activeJobBusy = evaluatePrintStartGuard({
+      printer: SAMPLE_PRINTER,
+      operationalState: "idle",
+      validation: VALID_GCODE,
+      confirmWarnings: false,
+      hasActiveJob: true,
+      nowMs,
+      bedConfirmTtlHours: 24,
+    });
+    assert.equal(activeJobBusy.allowed, false);
+    if (!activeJobBusy.allowed) {
+      assert.equal(activeJobBusy.code, "PRINTER_BUSY");
+      assert.equal(activeJobBusy.statusCode, 409);
+    }
 
     const unconfirmedBed = evaluatePrintStartGuard({
       printer: { ...SAMPLE_PRINTER, bedState: "occupied", bedConfirmedAt: null },

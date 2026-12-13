@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AppError } from "@lapin/shared";
+import type { HubEventBus } from "../events/event-bus.js";
 import type { PrintService } from "../services/print.service.js";
 
 export interface JobRoutesDeps {
   printService: PrintService;
+  eventBus: HubEventBus;
   requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 }
 
@@ -19,11 +21,14 @@ export async function registerJobRoutes(
   app.get<{ Querystring: { printerId?: string; limit?: string } }>(
     "/api/jobs",
     { preHandler: deps.requireAuth },
-    async (request) => {
+    async (request, reply) => {
+      const cursor = deps.eventBus.getCursor();
       const limit = parseIntegerLimit(request.query.limit, 50, 200);
-      return {
-        jobs: deps.printService.listJobs(limit, request.query.printerId),
-      };
+      const jobs = deps.printService.listJobs(limit, request.query.printerId);
+      reply
+        .header("x-lapin-boot-id", cursor.bootId)
+        .header("x-lapin-event-seq", String(cursor.seq));
+      return { jobs };
     },
   );
 

@@ -233,6 +233,7 @@ export class AuthService {
 
     this.incrementInFlight(this.inFlightPasswordByUser, actor.id);
     this.activeScryptOps += 1;
+    let passwordHash: string;
     try {
       const valid = await verifyPassword(
         input.currentPassword,
@@ -242,12 +243,12 @@ export class AuthService {
         this.recordFailedAttempt(this.failedPasswordAttemptsByUser, actor.id, true);
         throw new AppError("CURRENT_PASSWORD_INVALID", 400);
       }
+      passwordHash = await hashPassword(input.newPassword);
     } finally {
       this.activeScryptOps = Math.max(0, this.activeScryptOps - 1);
       this.decrementInFlight(this.inFlightPasswordByUser, actor.id);
     }
 
-    const passwordHash = await hashPassword(input.newPassword);
     const token = generateSessionToken();
     const newTokenHash = hashSessionToken(token);
     const maxAgeSec = Math.round(this.config.sessionTtlHours * 3600);
@@ -397,7 +398,7 @@ export class AuthService {
       throw new AppError("USER_EXISTS", 409, { username: input.username });
     }
 
-    const passwordHash = await hashPassword(input.password);
+    const passwordHash = await this.hashPasswordBounded(input.password);
     return withImmediateTransaction(this.db, () => {
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
@@ -457,7 +458,7 @@ export class AuthService {
     assertUserUpdateAuthorized(actor, existingPre, input);
 
     const passwordHash = input.password
-      ? await hashPassword(input.password)
+      ? await this.hashPasswordBounded(input.password)
       : undefined;
 
     const { updated, shouldRevoke } = withImmediateTransaction(this.db, () => {
@@ -644,6 +645,18 @@ export class AuthService {
       map.delete(key);
     } else {
       map.set(key, next);
+    }
+  }
+
+  private async hashPasswordBounded(password: string): Promise<string> {
+    if (this.activeScryptOps >= MAX_CONCURRENT_SCRYPT) {
+      throw new AppError("RATE_LIMITED", 429);
+    }
+    this.activeScryptOps += 1;
+    try {
+      return await hashPassword(password);
+    } finally {
+      this.activeScryptOps = Math.max(0, this.activeScryptOps - 1);
     }
   }
 }

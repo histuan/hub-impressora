@@ -30,7 +30,7 @@ export async function registerCameraRoutes(
           controller.abort();
         }
       };
-      request.raw.once("close", onClose);
+      reply.raw.once("close", onClose);
       try {
         const snapshot = await deps.cameraService.getSnapshot(
           request.params.id,
@@ -43,7 +43,7 @@ export async function registerCameraRoutes(
           .header("cache-control", "no-store")
           .send(snapshot.body);
       } finally {
-        request.raw.off("close", onClose);
+        reply.raw.off("close", onClose);
       }
     },
   );
