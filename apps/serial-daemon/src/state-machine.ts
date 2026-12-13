@@ -1,3 +1,8 @@
+import {
+  parseG28Flags,
+  parseGcodeParams,
+  parseStandardGcodeCommand,
+} from "@lapin/gcode";
 import type {
   PrinterOperationalState,
   PrinterStatus,
@@ -83,17 +88,34 @@ interface DeferredWaiter {
   reject: (err: Error) => void;
 }
 
-const HEAT_WAIT_CMD_RE = /^(?:M109|M190)\b/i;
-const INTERRUPTIBLE_WAIT_CMD_RE = /^(?:M109|M190|M0|M1|G4)\b/i;
-const LONG_MOTION_CMD_RE = /^(?:G28|G29|G34|M48)\b/i;
-const HEAT_SET_NOZZLE_RE = /^M10[49]\b.*\b[SR](\d+(?:\.\d+)?)/i;
-const HEAT_SET_BED_RE = /^M1[49]0\b.*\b[SR](\d+(?:\.\d+)?)/i;
-const MOVE_CMD_RE = /^G0?([0123])\b/i;
-const WORD_X_RE = /\bX(-?\d+(?:\.\d+)?)/i;
-const WORD_Y_RE = /\bY(-?\d+(?:\.\d+)?)/i;
-const WORD_Z_RE = /\bZ(-?\d+(?:\.\d+)?)/i;
-const WORD_F_RE = /\bF(\d+(?:\.\d+)?)/i;
+const HEAT_WAIT_CMDS = new Set(["M109", "M190"]);
+const INTERRUPTIBLE_WAIT_CMDS = new Set(["M109", "M190", "M0", "M1", "G4"]);
+const LONG_MOTION_CMDS = new Set(["G28", "G29", "G34", "M48", "M400"]);
+const MOVE_CMDS = new Set(["G0", "G1", "G2", "G3"]);
 const HEATERS_UNCONFIRMED_SUFFIX = " | HEATERS_MAY_BE_ON";
+
+function getCanonicalBaseCmd(command: string): string | null {
+  const parsed = parseStandardGcodeCommand(command);
+  if (parsed === null || parsed.isOpcodeOutOfRange || parsed.hasDecimalSubcode) {
+    return null;
+  }
+  return parsed.baseCmd;
+}
+
+function isHeatWaitCommand(command: string): boolean {
+  const base = getCanonicalBaseCmd(command);
+  return base !== null && HEAT_WAIT_CMDS.has(base);
+}
+
+function isInterruptibleWaitCommand(command: string): boolean {
+  const base = getCanonicalBaseCmd(command);
+  return base !== null && INTERRUPTIBLE_WAIT_CMDS.has(base);
+}
+
+function isLongMotionCommand(command: string): boolean {
+  const base = getCanonicalBaseCmd(command);
+  return base !== null && LONG_MOTION_CMDS.has(base);
+}
 
 export class MarlinPrinterSession {
   public readonly printerId: string;
@@ -462,12 +484,12 @@ export class MarlinPrinterSession {
           this.temperatures.nozzleTarget > 0 ||
           this.temperatures.bedTarget > 0 ||
           (this.inFlight !== null &&
-            INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command));
+            isInterruptibleWaitCommand(this.inFlight.command));
         if (this.inFlight && this.transport?.isOpen()) {
           // Send M108 ONLY for interruptible wait/heating commands (M109/M190/M0/G4/etc.),
-          // NEVER for motion commands (G28/G29/G1) just because Marlin emitted `busy: processing`.
+          // NEVER for motion commands (G28/G29/G1/M400) just because Marlin emitted `busy: processing`.
           const shouldSendM108 =
-            INTERRUPTIBLE_WAIT_CMD_RE.test(this.inFlight.command) ||
+            isInterruptibleWaitCommand(this.inFlight.command) ||
             this.state === "heating";
 
           if (shouldSendM108) {
@@ -810,7 +832,7 @@ export class MarlinPrinterSession {
           ? this.lineSource.getProgress()
           : this.progress;
 
-        const isHeatWait = HEAT_WAIT_CMD_RE.test(next.command);
+        const isHeatWait = isHeatWaitCommand(next.command);
         this.updatePreCommandTargets(next.command);
         if (isHeatWait && this.state !== "heating") {
           this.state = "heating";
@@ -860,8 +882,11 @@ export class MarlinPrinterSession {
         throw new Error(this.fatalErrorReason);
       }
 
-      this.progress = 1;
       await this.cleanupLineSource();
+
+      // Wait for Marlin's motion planner to finish executing all queued moves before marking completed (R01).
+      await this.sendReliableCommand("M400", this.getCommandTimeoutMs("M400"));
+
       if (
         this.cancelRequested ||
         this.disposed ||
@@ -872,6 +897,8 @@ export class MarlinPrinterSession {
       if (this.fatalErrorReason !== null) {
         throw new Error(this.fatalErrorReason);
       }
+
+      this.progress = 1;
       this.finalizeTerminalJob(jobId, "completed", null);
     } catch (err) {
       if (this.cancelRequested || this.disposed) {
@@ -1043,7 +1070,7 @@ export class MarlinPrinterSession {
           this.resuming = false;
           return;
         }
-        if (HEAT_WAIT_CMD_RE.test(cmd)) {
+        if (isHeatWaitCommand(cmd)) {
           this.updatePreCommandTargets(cmd);
           this.state = "heating";
           this.emitStatus(true);
@@ -1398,7 +1425,7 @@ export class MarlinPrinterSession {
         this.state === "heating" &&
         this.inFlight &&
         this.inFlight.extendWatchdogOnBusy &&
-        HEAT_WAIT_CMD_RE.test(this.inFlight.command)
+        isHeatWaitCommand(this.inFlight.command)
       ) {
         this.resetInFlightWatchdog(this.config.busyTimeoutMs);
       }
@@ -1825,122 +1852,278 @@ export class MarlinPrinterSession {
   }
 
   private updatePreCommandTargets(command: string): void {
-    const nozzleMatch = HEAT_SET_NOZZLE_RE.exec(command);
-    if (nozzleMatch) {
-      const target = Number(nozzleMatch[1]);
-      if (Number.isFinite(target)) {
-        this.temperatures.nozzleTarget = target;
-      }
+    const parsed = parseStandardGcodeCommand(command);
+    if (
+      parsed === null ||
+      parsed.isOpcodeOutOfRange ||
+      parsed.hasDecimalSubcode
+    ) {
+      return;
     }
-    const bedMatch = HEAT_SET_BED_RE.exec(command);
-    if (bedMatch) {
-      const target = Number(bedMatch[1]);
-      if (Number.isFinite(target)) {
-        this.temperatures.bedTarget = target;
+    if (parsed.baseCmd === "M104" || parsed.baseCmd === "M109") {
+      for (const param of parseGcodeParams(parsed.rawArgs)) {
+        if ((param.letter === "S" || param.letter === "R") && param.value >= 0) {
+          this.temperatures.nozzleTarget = param.value;
+        }
+      }
+      return;
+    }
+    if (parsed.baseCmd === "M140" || parsed.baseCmd === "M190") {
+      for (const param of parseGcodeParams(parsed.rawArgs)) {
+        if ((param.letter === "S" || param.letter === "R") && param.value >= 0) {
+          this.temperatures.bedTarget = param.value;
+        }
       }
     }
   }
 
   private updateMotionStateFromCommand(command: string): void {
-    const upper = command.toUpperCase();
+    const parsed = parseStandardGcodeCommand(command);
+    if (
+      parsed === null ||
+      parsed.isOpcodeOutOfRange ||
+      parsed.hasDecimalSubcode
+    ) {
+      return;
+    }
+
+    const hasGluedSuffix =
+      parsed.rawArgs.length > 0 && !/^\s/.test(parsed.rawArgs);
+
     // In Marlin, G90 sets all axes (including E) to absolute and G91 sets all axes (including E) to relative.
-    if (/^G90\b/.test(upper)) {
+    if (parsed.baseCmd === "G90") {
+      if (hasGluedSuffix) return;
       this.motionState.absolutePositioning = true;
       this.motionState.relativeExtrusion = false;
       return;
     }
-    if (/^G91\b/.test(upper)) {
+    if (parsed.baseCmd === "G91") {
+      if (hasGluedSuffix) return;
       this.motionState.absolutePositioning = false;
       this.motionState.relativeExtrusion = true;
       return;
     }
-    if (/^M82\b/.test(upper)) {
+    if (parsed.baseCmd === "M82") {
+      if (hasGluedSuffix) return;
       this.motionState.relativeExtrusion = false;
       return;
     }
-    if (/^M83\b/.test(upper)) {
+    if (parsed.baseCmd === "M83") {
+      if (hasGluedSuffix) return;
       this.motionState.relativeExtrusion = true;
       return;
     }
-    if (/^G28\b/.test(upper)) {
-      const hasX = /\bX\b|\bX-?\d/.test(upper);
-      const hasY = /\bY\b|\bY-?\d/.test(upper);
-      const hasZ = /\bZ\b|\bZ-?\d/.test(upper);
-      const homeAll = !hasX && !hasY && !hasZ;
-      if (homeAll || hasX) {
+    if (parsed.baseCmd === "G28") {
+      const flags = parseG28Flags(parsed.rawArgs);
+      const targetX = !flags.hasExplicitAxis || flags.hasX;
+      const targetY = !flags.hasExplicitAxis || flags.hasY;
+      const targetZ = !flags.hasExplicitAxis || flags.hasZ;
+
+      if (flags.skipIfTrusted) {
+        // Track firmware axis trust (`homed*`) separately from whether the daemon knows the exact
+        // coordinate (`last* !== null`) so a second `G28 O` never fabricates `0,0` for an already-homed
+        // axis whose position became uncertain during a prior partial-trust `G28 O`.
+        const xHomed = this.motionState.homedX;
+        const yHomed = this.motionState.homedY;
+        const zHomed = this.motionState.homedZ;
+        const allTargetsHomed =
+          (!targetX || xHomed) &&
+          (!targetY || yHomed) &&
+          (!targetZ || zHomed);
+        if (allTargetsHomed) {
+          // All requested axes are already trusted by firmware: Marlin G28 O skips homing and preserves state (I03).
+          return;
+        }
+
+        const anyHomed = xHomed || yHomed || zHomed;
+        if (!anyHomed) {
+          if (targetX) {
+            this.motionState.homedX = true;
+            this.motionState.lastX = 0;
+            this.motionState.offsetX = 0;
+          }
+          if (targetY) {
+            this.motionState.homedY = true;
+            this.motionState.lastY = 0;
+            this.motionState.offsetY = 0;
+          }
+          if (targetZ) {
+            this.motionState.homedZ = true;
+            this.motionState.lastZ = 0;
+            this.motionState.offsetZ = 0;
+          }
+          return;
+        }
+
+        // Partial trust on G28 O: home untrusted target axes, while keeping `homed* = true` on
+        // previously homed axes and invalidating uncertain coordinates and non-zero offsets as `null`
+        // (never silently resetting a live G92 offset to 0!).
+        if (targetX) {
+          if (!xHomed) {
+            this.motionState.homedX = true;
+            this.motionState.lastX = 0;
+            this.motionState.offsetX = 0;
+          } else {
+            this.motionState.lastX = null;
+            if (this.motionState.offsetX !== 0) {
+              this.motionState.offsetX = null;
+            }
+          }
+        }
+        if (targetY) {
+          if (!yHomed) {
+            this.motionState.homedY = true;
+            this.motionState.lastY = 0;
+            this.motionState.offsetY = 0;
+          } else {
+            this.motionState.lastY = null;
+            if (this.motionState.offsetY !== 0) {
+              this.motionState.offsetY = null;
+            }
+          }
+        }
+        if (targetZ) {
+          if (!zHomed) {
+            this.motionState.homedZ = true;
+            this.motionState.lastZ = 0;
+            this.motionState.offsetZ = 0;
+            // Z_SAFE_HOMING may move X/Y to bed center while homing Z, leaving X/Y coordinate uncertain.
+            this.motionState.lastX = null;
+            this.motionState.lastY = null;
+            if (this.motionState.offsetX !== 0) {
+              this.motionState.offsetX = null;
+            }
+            if (this.motionState.offsetY !== 0) {
+              this.motionState.offsetY = null;
+            }
+          } else {
+            this.motionState.lastZ = null;
+            if (this.motionState.offsetZ !== 0) {
+              this.motionState.offsetZ = null;
+            }
+          }
+        }
+        return;
+      }
+
+      if (targetX) {
         this.motionState.homedX = true;
         this.motionState.lastX = 0;
+        this.motionState.offsetX = 0;
       }
-      if (homeAll || hasY) {
+      if (targetY) {
         this.motionState.homedY = true;
         this.motionState.lastY = 0;
+        this.motionState.offsetY = 0;
       }
-      if (homeAll || hasZ) {
+      if (targetZ) {
         this.motionState.homedZ = true;
         this.motionState.lastZ = 0;
+        this.motionState.offsetZ = 0;
       }
       return;
     }
-    if (/^G92\b/.test(upper)) {
-      const xm = WORD_X_RE.exec(upper);
-      const ym = WORD_Y_RE.exec(upper);
-      const zm = WORD_Z_RE.exec(upper);
-      if (xm && Number.isFinite(Number(xm[1]))) {
-        this.motionState.lastX = Number(xm[1]);
+    if (parsed.baseCmd === "G92") {
+      const params = parseGcodeParams(parsed.rawArgs);
+      if (params.length === 0 && parsed.rawArgs.trim().length === 0) {
+        // Bare G92 is a no-op in Marlin 2.x (G92.cpp checks parser.seenval per axis) but resets XYZE
+        // in Klipper/older forks. Fail closed whenever any axis is non-zero or offset until G28.
+        if (this.motionState.lastX !== 0 || this.motionState.offsetX !== 0) {
+          this.motionState.lastX = null;
+          this.motionState.offsetX = null;
+        }
+        if (this.motionState.lastY !== 0 || this.motionState.offsetY !== 0) {
+          this.motionState.lastY = null;
+          this.motionState.offsetY = null;
+        }
+        if (this.motionState.lastZ !== 0 || this.motionState.offsetZ !== 0) {
+          this.motionState.lastZ = null;
+          this.motionState.offsetZ = null;
+        }
+        return;
       }
-      if (ym && Number.isFinite(Number(ym[1]))) {
-        this.motionState.lastY = Number(ym[1]);
-      }
-      if (zm && Number.isFinite(Number(zm[1]))) {
-        this.motionState.lastZ = Number(zm[1]);
+
+      for (const param of params) {
+        if (param.letter === "X") {
+          if (
+            this.motionState.lastX !== null &&
+            this.motionState.offsetX !== null
+          ) {
+            const physX = this.motionState.lastX + this.motionState.offsetX;
+            this.motionState.offsetX = physX - param.value;
+            this.motionState.lastX = param.value;
+          } else {
+            // Physical X was unknown before G92: mark offset unknown until unconditional G28 X.
+            this.motionState.offsetX = null;
+            this.motionState.lastX = param.value;
+          }
+        } else if (param.letter === "Y") {
+          if (
+            this.motionState.lastY !== null &&
+            this.motionState.offsetY !== null
+          ) {
+            const physY = this.motionState.lastY + this.motionState.offsetY;
+            this.motionState.offsetY = physY - param.value;
+            this.motionState.lastY = param.value;
+          } else {
+            this.motionState.offsetY = null;
+            this.motionState.lastY = param.value;
+          }
+        } else if (param.letter === "Z") {
+          if (
+            this.motionState.lastZ !== null &&
+            this.motionState.offsetZ !== null
+          ) {
+            const physZ = this.motionState.lastZ + this.motionState.offsetZ;
+            this.motionState.offsetZ = physZ - param.value;
+            this.motionState.lastZ = param.value;
+          } else {
+            this.motionState.offsetZ = null;
+            this.motionState.lastZ = param.value;
+          }
+        }
       }
       return;
     }
 
-    if (MOVE_CMD_RE.test(upper)) {
-      const xm = WORD_X_RE.exec(upper);
-      const ym = WORD_Y_RE.exec(upper);
-      const zm = WORD_Z_RE.exec(upper);
-      const fm = WORD_F_RE.exec(upper);
+    if (MOVE_CMDS.has(parsed.baseCmd)) {
+      const params = parseGcodeParams(parsed.rawArgs);
+      const startX = this.motionState.lastX;
+      const startY = this.motionState.lastY;
+      const startZ = this.motionState.lastZ;
+      let nextX: number | null = null;
+      let nextY: number | null = null;
+      let nextZ: number | null = null;
 
-      if (xm) {
-        const val = Number(xm[1]);
-        if (Number.isFinite(val)) {
+      for (const param of params) {
+        if (param.letter === "X") {
           if (this.motionState.absolutePositioning) {
-            this.motionState.lastX = val;
-          } else if (this.motionState.lastX !== null) {
-            this.motionState.lastX += val;
+            nextX = param.value;
+          } else if (startX !== null) {
+            nextX = startX + param.value;
           }
-        }
-      }
-      if (ym) {
-        const val = Number(ym[1]);
-        if (Number.isFinite(val)) {
+        } else if (param.letter === "Y") {
           if (this.motionState.absolutePositioning) {
-            this.motionState.lastY = val;
-          } else if (this.motionState.lastY !== null) {
-            this.motionState.lastY += val;
+            nextY = param.value;
+          } else if (startY !== null) {
+            nextY = startY + param.value;
           }
-        }
-      }
-      if (zm) {
-        const val = Number(zm[1]);
-        if (Number.isFinite(val)) {
+        } else if (param.letter === "Z") {
           // Never fabricate a known Z coordinate from a relative move (G91 G1 Z...) before G28:
           // keep lastZ = null so unhomed Z-lift protection stays fail-closed (liftZ = 0).
           if (this.motionState.absolutePositioning) {
-            this.motionState.lastZ = val;
-          } else if (this.motionState.lastZ !== null) {
-            this.motionState.lastZ += val;
+            nextZ = param.value;
+          } else if (startZ !== null) {
+            nextZ = startZ + param.value;
           }
+        } else if (param.letter === "F" && param.value > 0) {
+          this.motionState.lastFeedrate = param.value;
         }
       }
-      if (fm) {
-        const val = Number(fm[1]);
-        if (Number.isFinite(val) && val > 0) {
-          this.motionState.lastFeedrate = val;
-        }
-      }
+
+      if (nextX !== null) this.motionState.lastX = nextX;
+      if (nextY !== null) this.motionState.lastY = nextY;
+      if (nextZ !== null) this.motionState.lastZ = nextZ;
     }
   }
 
@@ -1978,7 +2161,7 @@ export class MarlinPrinterSession {
   }
 
   private getCommandTimeoutMs(command: string): number {
-    if (LONG_MOTION_CMD_RE.test(command)) {
+    if (isLongMotionCommand(command)) {
       const longDefault =
         this.config.longCommandTimeoutMs ??
         (this.config.commandTimeoutMs >= 5000
@@ -2242,6 +2425,9 @@ function createInitialMotionState(): SavedMotionState {
     lastX: null,
     lastY: null,
     lastZ: null,
+    offsetX: 0,
+    offsetY: 0,
+    offsetZ: 0,
     lastFeedrate: null,
     zLiftApplied: 0,
     retractedE: 0,

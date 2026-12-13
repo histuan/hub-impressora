@@ -11,6 +11,9 @@ export interface SavedMotionState {
   lastX: number | null;
   lastY: number | null;
   lastZ: number | null;
+  offsetX: number | null;
+  offsetY: number | null;
+  offsetZ: number | null;
   lastFeedrate: number | null;
   zLiftApplied: number;
   retractedE: number;
@@ -32,13 +35,20 @@ export const SAFE_CANCEL_HEATER_OFF_COMMANDS = [
   "M106 S0",
 ] as const;
 
+function finiteOrZero(value: number | null | undefined): number {
+  return value !== undefined && value !== null && Number.isFinite(value)
+    ? value
+    : 0;
+}
+
 function clampNumber(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
 }
 
 function formatCoord(value: number): string {
-  return Number(value.toFixed(3)).toString();
+  const rounded = Number(value.toFixed(3));
+  return (rounded === 0 ? 0 : rounded).toString();
 }
 
 /**
@@ -61,6 +71,14 @@ export function buildSafeCancelMacro(
       ? limits.bedZ
       : DEFAULT_LIMITS.bedZ;
 
+  const xOffsetUnknown = motion !== undefined && motion.offsetX === null;
+  const yOffsetUnknown = motion !== undefined && motion.offsetY === null;
+  const zOffsetUnknown = motion !== undefined && motion.offsetZ === null;
+  const zPosUnknown = motion !== undefined && motion.lastZ === null;
+  const offsetX = finiteOrZero(motion?.offsetX);
+  const offsetY = finiteOrZero(motion?.offsetY);
+  const offsetZ = finiteOrZero(motion?.offsetZ);
+
   const alreadyLifted =
     motion?.zLiftApplied !== undefined &&
     Number.isFinite(motion.zLiftApplied) &&
@@ -68,27 +86,36 @@ export function buildSafeCancelMacro(
       ? motion.zLiftApplied
       : 0;
   const hasKnownZ =
+    !zOffsetUnknown &&
     motion?.lastZ !== undefined &&
     motion.lastZ !== null &&
     Number.isFinite(motion.lastZ);
-  const remainingZ = hasKnownZ
-    ? Math.max(0, bedZ - (motion!.lastZ! + alreadyLifted))
-    : Math.max(0, bedZ - alreadyLifted);
+  const physicalZ = hasKnownZ ? motion!.lastZ! + offsetZ : null;
+  const remainingZ =
+    physicalZ !== null
+      ? Math.max(0, bedZ - (physicalZ + alreadyLifted))
+      : Math.max(0, bedZ - alreadyLifted);
 
-  // Never blind-lift Z when motion context shows Z is unhomed and position is unknown
-  // (prevents crashing gantry into top frame on cancel during preheat before G28).
+  // Never blind-lift Z when motion context shows Z is unhomed, position is unknown, or G92 Z offset is unknown
+  // (prevents crashing gantry into top frame on cancel during preheat or after ambiguous G28 O / G92).
   const canLiftZ =
-    motion === undefined ? true : Boolean(motion.homedZ || hasKnownZ);
+    motion === undefined
+      ? true
+      : !zOffsetUnknown && !zPosUnknown && Boolean(motion.homedZ || hasKnownZ);
   const liftZ = canLiftZ ? clampNumber(10, 0, Math.floor(remainingZ)) : 0;
   // Present bed forward safely: 200 mm on 220+ mm beds, or bedY - 10 mm on smaller beds.
-  const parkY = clampNumber(
+  const physicalParkY = clampNumber(
     bedY >= 210 ? 200 : Math.max(0, Math.floor(bedY - 10)),
     0,
     Math.floor(bedY),
   );
-  // Only park X/Y when axes are homed (or when called standalone without motion context).
+  const logicalParkX = 0 - offsetX;
+  const logicalParkY = physicalParkY - offsetY;
+  // Only park X/Y when axes are homed and their G92 offsets are known (or when called standalone without motion context).
   const canParkXY =
-    motion === undefined ? true : Boolean(motion.homedX && motion.homedY);
+    motion === undefined
+      ? true
+      : !xOffsetUnknown && !yOffsetUnknown && Boolean(motion.homedX && motion.homedY);
 
   const commands: string[] = [...SAFE_CANCEL_HEATER_OFF_COMMANDS];
   if (liftZ > 0) {
@@ -97,7 +124,9 @@ export function buildSafeCancelMacro(
   }
   if (canParkXY) {
     commands.push("G90");
-    commands.push(`G1 X0 Y${formatCoord(parkY)} F3000`);
+    commands.push(
+      `G1 X${formatCoord(logicalParkX)} Y${formatCoord(logicalParkY)} F3000`,
+    );
   }
   // If canceling from a pause that disabled stepper timeout via M84 S0, restore standard 120s timeout
   // before powering off steppers with bare M84.
@@ -129,20 +158,41 @@ export function buildSafePauseMacro(
       ? limits.bedZ
       : DEFAULT_LIMITS.bedZ;
 
+  const zOffsetUnknown = motion !== undefined && motion.offsetZ === null;
+  const zPosUnknown = motion !== undefined && motion.lastZ === null;
+  const offsetX = finiteOrZero(motion?.offsetX);
+  const offsetY = finiteOrZero(motion?.offsetY);
+  const offsetZ = finiteOrZero(motion?.offsetZ);
+
   const hasKnownZ =
+    !zOffsetUnknown &&
     motion?.lastZ !== undefined &&
     motion.lastZ !== null &&
     Number.isFinite(motion.lastZ);
-  const remainingZ = hasKnownZ ? Math.max(0, bedZ - motion!.lastZ!) : bedZ;
+  const physicalZ = hasKnownZ ? motion!.lastZ! + offsetZ : null;
+  const remainingZ = physicalZ !== null ? Math.max(0, bedZ - physicalZ) : bedZ;
   const canLiftZ =
-    motion === undefined ? true : Boolean(motion.homedZ || hasKnownZ);
+    motion === undefined
+      ? true
+      : !zOffsetUnknown && !zPosUnknown && Boolean(motion.homedZ || hasKnownZ);
   const liftZ = canLiftZ ? clampNumber(10, 0, Math.floor(remainingZ)) : 0;
 
   const canRetract = Number.isFinite(nozzleCurrent) && nozzleCurrent >= MIN_EXTRUSION_TEMP_C;
   const retractedE = canRetract ? 2 : 0;
-  // Default to allowing X/Y park only if explicitly homed (or when called standalone without motion context)
+  const xPositionUnknown =
+    motion !== undefined && (motion.lastX === null || motion.offsetX === null);
+  const yPositionUnknown =
+    motion !== undefined && (motion.lastY === null || motion.offsetY === null);
+  // Allow X/Y park only if axes are homed AND both position and G92 offset are known (so resume can safely return)
   const parkedXY =
-    motion === undefined ? true : Boolean(motion.homedX && motion.homedY);
+    motion === undefined
+      ? true
+      : Boolean(
+          motion.homedX &&
+            motion.homedY &&
+            !xPositionUnknown &&
+            !yPositionUnknown,
+        );
 
   const commands: string[] = [];
 
@@ -157,8 +207,12 @@ export function buildSafePauseMacro(
   }
 
   if (parkedXY) {
+    const logicalParkX = 0 - offsetX;
+    const logicalParkY = 0 - offsetY;
     commands.push("G90");
-    commands.push("G1 X0 Y0 F3000");
+    commands.push(
+      `G1 X${formatCoord(logicalParkX)} Y${formatCoord(logicalParkY)} F3000`,
+    );
   }
 
   // Keep steppers energized during pauses > 2 min (Ender-3 V2 stock DEFAULT_STEPPER_DEACTIVE_TIME = 120s)
@@ -246,18 +300,39 @@ export function buildSafeResumeMacro(
     }
   }
 
-  if (saved.parkedXY && saved.lastX !== null && saved.lastY !== null) {
-    const x = clampNumber(saved.lastX, 0, bedX);
-    const y = clampNumber(saved.lastY, 0, bedY);
+  const hasKnownOffsetX =
+    saved.offsetX !== null && Number.isFinite(saved.offsetX);
+  const hasKnownOffsetY =
+    saved.offsetY !== null && Number.isFinite(saved.offsetY);
+  const hasKnownOffsetZ =
+    saved.offsetZ !== null && Number.isFinite(saved.offsetZ);
+  const offsetX = hasKnownOffsetX ? saved.offsetX! : 0;
+  const offsetY = hasKnownOffsetY ? saved.offsetY! : 0;
+  const offsetZ = hasKnownOffsetZ ? saved.offsetZ! : 0;
+
+  if (
+    saved.parkedXY &&
+    saved.lastX !== null &&
+    saved.lastY !== null &&
+    hasKnownOffsetX &&
+    hasKnownOffsetY
+  ) {
+    const physX = clampNumber(saved.lastX + offsetX, 0, bedX);
+    const physY = clampNumber(saved.lastY + offsetY, 0, bedY);
+    const logicalX = physX - offsetX;
+    const logicalY = physY - offsetY;
     commands.push("G90");
-    commands.push(`G1 X${formatCoord(x)} Y${formatCoord(y)} F3000`);
+    commands.push(
+      `G1 X${formatCoord(logicalX)} Y${formatCoord(logicalY)} F3000`,
+    );
   }
 
   if (saved.zLiftApplied > 0) {
-    if (saved.lastZ !== null && Number.isFinite(saved.lastZ)) {
-      const targetZ = clampNumber(saved.lastZ, 0, bedZ);
+    if (saved.lastZ !== null && Number.isFinite(saved.lastZ) && hasKnownOffsetZ) {
+      const physZ = clampNumber(saved.lastZ + offsetZ, 0, bedZ);
+      const logicalZ = physZ - offsetZ;
       commands.push("G90");
-      commands.push(`G1 Z${formatCoord(targetZ)} F600`);
+      commands.push(`G1 Z${formatCoord(logicalZ)} F600`);
     } else {
       commands.push("G91");
       commands.push(`G1 Z-${formatCoord(saved.zLiftApplied)} F600`);

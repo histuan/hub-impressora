@@ -2925,4 +2925,1052 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       await session3.dispose();
     }
   });
+
+  it("I02: tracks glued params (G1 X100Y100Z200, G1X..., M104S210, G001 X+100 Y.5) accurately across pause/resume and HOTEND_IDLE_TIMEOUT", async () => {
+    const { dir, filePath } = await writeTempGcode([
+      "G28",
+      "M140S60",
+      "M104S210",
+      "G001 X+40 Y.5 Z20 F1800",
+      "G1X100Y100Z200",
+      "G1 X120 Y120 Z200",
+      "M84",
+    ]);
+
+    let transport!: FakeMarlinTransport;
+    let pauseRequested = false;
+    let pausePromise: Promise<void> | null = null;
+    let completedJobId: string | null = null;
+
+    const session = new MarlinPrinterSession(
+      "ender-i02",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28") {
+            // Current nozzle temp only (no `/target`), so nozzleTarget=210 and bedTarget=60
+            // MUST come from parsing `M104S210` and `M140S60` directly!
+            t.emitLine("T:210.00 E:0 B:60.00");
+          }
+          if (frame.command === "G1X100Y100Z200" && !pauseRequested) {
+            pauseRequested = true;
+            // Emit ok and request pause immediately so pause runs right after G1X100Y100Z200
+            pausePromise = session.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport;
+      },
+      {
+        onJobCompleted: (_p, jobId) => {
+          completedJobId = jobId;
+        },
+      },
+    );
+
+    try {
+      await session.startPrint({
+        jobId: "job-i02",
+        filename: "glued.gcode",
+        filePath,
+        sha256: await sha256File(filePath),
+      });
+
+      await waitFor(() => pausePromise !== null);
+      await pausePromise!;
+      assert.equal(session.getSnapshot().status.state, "paused");
+
+      // Simulate HOTEND_IDLE_TIMEOUT during pause to verify M104S210 / M140S60 targets were tracked!
+      transport.simulateHotendIdleTimeout(55, 35);
+
+      const countBeforeResume = transport.sentFrames.length;
+      await session.resume();
+      await waitFor(() => completedJobId === "job-i02");
+
+      const resumeCmds = transport.sentFrames
+        .slice(countBeforeResume)
+        .map((f) => f.command);
+      assert.ok(
+        resumeCmds.includes("M190 S60"),
+        `M140S60 target must trigger M190 S60 reheat on resume, got: ${JSON.stringify(resumeCmds)}`,
+      );
+      assert.ok(
+        resumeCmds.includes("M109 S210"),
+        `M104S210 target must trigger M109 S210 reheat on resume, got: ${JSON.stringify(resumeCmds)}`,
+      );
+      assert.ok(
+        resumeCmds.includes("G1 X100 Y100 F3000"),
+        `Resume must return to X100 Y100 (not Y0), got: ${JSON.stringify(resumeCmds)}`,
+      );
+      assert.ok(
+        resumeCmds.includes("G1 Z200 F600"),
+        `Resume must return to Z200 (not Z0), got: ${JSON.stringify(resumeCmds)}`,
+      );
+      assert.ok(
+        resumeCmds.includes("G1 F1800"),
+        `G001 X+40 Y.5 Z20 F1800 feedrate must be restored on resume, got: ${JSON.stringify(resumeCmds)}`,
+      );
+    } finally {
+      await session.dispose();
+    }
+
+    // Subcase 2: Leading-zero + signed + leading-dot params (`G001 X+40 Y.5 Z12.5`) followed by pause/resume
+    const { dir: dir1b, filePath: file1b } = await writeTempGcode([
+      "G28",
+      "G001 X+40 Y.5 Z12.5 F1500",
+      "G1 X50 Y50 Z12.5",
+      "M84",
+    ]);
+
+    let transport1b!: FakeMarlinTransport;
+    let pause1b: Promise<void> | null = null;
+    let completed1b: string | null = null;
+
+    const session1b = new MarlinPrinterSession(
+      "ender-i02-signed",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir1b, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport1b = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G001 X+40 Y.5 Z12.5 F1500" && !pause1b) {
+            pause1b = session1b.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport1b;
+      },
+      { onJobCompleted: (_p, id) => { completed1b = id; } },
+    );
+
+    try {
+      await session1b.startPrint({
+        jobId: "job-i02-signed",
+        filename: "signed.gcode",
+        filePath: file1b,
+        sha256: await sha256File(file1b),
+      });
+      await waitFor(() => pause1b !== null);
+      await pause1b!;
+      const beforeResume1b = transport1b.sentFrames.length;
+      await session1b.resume();
+      await waitFor(() => completed1b === "job-i02-signed");
+
+      const resumeCmds1b = transport1b.sentFrames
+        .slice(beforeResume1b)
+        .map((f) => f.command);
+      assert.ok(
+        resumeCmds1b.includes("G1 X40 Y0.5 F3000"),
+        `G001 X+40 Y.5 must resume at X40 Y0.5, got: ${JSON.stringify(resumeCmds1b)}`,
+      );
+      assert.ok(
+        resumeCmds1b.includes("G1 Z12.5 F600"),
+        `G001 X+40 Y.5 Z12.5 must resume at Z12.5, got: ${JSON.stringify(resumeCmds1b)}`,
+      );
+    } finally {
+      await session1b.dispose();
+    }
+  });
+
+  it("I03: preserves known coordinates on G28 O, zeros only X/Y on G28 XY, and fails closed on partial-trust G28 O", async () => {
+    // Case 1: G28 -> G1 X100 Y100 Z200 -> G28 O -> pause/resume must keep (100, 100, 200)
+    const { dir: dir1, filePath: file1 } = await writeTempGcode([
+      "G28",
+      "G1 X100 Y100 Z200 F1800",
+      "G28 O",
+      "G1 X120 Y120 Z200",
+      "M84",
+    ]);
+
+    let transport1!: FakeMarlinTransport;
+    let pausePromise1: Promise<void> | null = null;
+    let completed1: string | null = null;
+
+    const session1 = new MarlinPrinterSession(
+      "ender-i03-o",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir1, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport1 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28 O" && !pausePromise1) {
+            pausePromise1 = session1.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport1;
+      },
+      { onJobCompleted: (_p, id) => { completed1 = id; } },
+    );
+
+    try {
+      await session1.startPrint({
+        jobId: "job-i03-o",
+        filename: "g28-o.gcode",
+        filePath: file1,
+        sha256: await sha256File(file1),
+      });
+      await waitFor(() => pausePromise1 !== null);
+      await pausePromise1!;
+      const beforeResume1 = transport1.sentFrames.length;
+      await session1.resume();
+      await waitFor(() => completed1 === "job-i03-o");
+
+      const resumeCmds1 = transport1.sentFrames
+        .slice(beforeResume1)
+        .map((f) => f.command);
+      assert.ok(
+        resumeCmds1.includes("G1 X100 Y100 F3000"),
+        `G28 O must preserve X100 Y100, got: ${JSON.stringify(resumeCmds1)}`,
+      );
+      assert.ok(
+        resumeCmds1.includes("G1 Z200 F600"),
+        `G28 O must preserve Z200, got: ${JSON.stringify(resumeCmds1)}`,
+      );
+    } finally {
+      await session1.dispose();
+    }
+
+    // Case 2: G28 -> G1 X100 Y100 Z245 -> G28 XY -> pause/resume zeroes X/Y but preserves Z245 (lift clamped to 5mm)
+    const { dir: dir2, filePath: file2 } = await writeTempGcode([
+      "G28",
+      "G1 X100 Y100 Z245 F1800",
+      "G28 XY",
+      "G1 X50 Y50 Z245",
+      "M84",
+    ]);
+
+    let transport2!: FakeMarlinTransport;
+    let pausePromise2: Promise<void> | null = null;
+    let completed2: string | null = null;
+    let countAtG28Xy = 0;
+
+    const session2 = new MarlinPrinterSession(
+      "ender-i03-xy",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir2, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport2 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28 XY" && !pausePromise2) {
+            countAtG28Xy = t.sentFrames.length;
+            pausePromise2 = session2.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport2;
+      },
+      { onJobCompleted: (_p, id) => { completed2 = id; } },
+    );
+
+    try {
+      await session2.startPrint({
+        jobId: "job-i03-xy",
+        filename: "g28-xy.gcode",
+        filePath: file2,
+        sha256: await sha256File(file2),
+      });
+      await waitFor(() => pausePromise2 !== null);
+      await pausePromise2!;
+      const pauseCmds2 = transport2.sentFrames
+        .slice(countAtG28Xy)
+        .map((f) => f.command);
+      assert.ok(
+        pauseCmds2.includes("G1 Z5 F600"),
+        `G28 XY must preserve Z245 so pause lift clamps to 5mm, got: ${JSON.stringify(pauseCmds2)}`,
+      );
+
+      const beforeResume2 = transport2.sentFrames.length;
+      await session2.resume();
+      await waitFor(() => completed2 === "job-i03-xy");
+
+      const resumeCmds2 = transport2.sentFrames
+        .slice(beforeResume2)
+        .map((f) => f.command);
+      assert.ok(
+        resumeCmds2.includes("G1 X0 Y0 F3000"),
+        `G28 XY must zero X/Y to 0,0, got: ${JSON.stringify(resumeCmds2)}`,
+      );
+      assert.ok(
+        resumeCmds2.includes("G1 Z245 F600"),
+        `G28 XY must preserve Z245 on resume, got: ${JSON.stringify(resumeCmds2)}`,
+      );
+    } finally {
+      await session2.dispose();
+    }
+
+    // Case 3: Partial trust (G28 XY -> G1 X100 Y100 -> G28 O while Z is unhomed) -> must invalidate ambiguous XY
+    const { dir: dir3, filePath: file3 } = await writeTempGcode([
+      "G28 XY",
+      "G1 X100 Y100 F1800",
+      "G28 O",
+      "G1 X50 Y50 Z10",
+      "M84",
+    ]);
+
+    let transport3!: FakeMarlinTransport;
+    let pausePromise3: Promise<void> | null = null;
+    let completed3: string | null = null;
+    let countAtPartialG28O = 0;
+
+    const session3 = new MarlinPrinterSession(
+      "ender-i03-partial",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir3, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport3 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28 O" && !pausePromise3) {
+            countAtPartialG28O = t.sentFrames.length;
+            pausePromise3 = session3.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport3;
+      },
+      { onJobCompleted: (_p, id) => { completed3 = id; } },
+    );
+
+    try {
+      await session3.startPrint({
+        jobId: "job-i03-partial",
+        filename: "g28-o-partial.gcode",
+        filePath: file3,
+        sha256: await sha256File(file3),
+      });
+      await waitFor(() => pausePromise3 !== null);
+      await pausePromise3!;
+      const pauseCmds3 = transport3.sentFrames
+        .slice(countAtPartialG28O)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds3.includes("G1 X0 Y0 F3000"),
+        false,
+        `Partial-trust G28 O must not park XY when post-home XY position is ambiguous, got: ${JSON.stringify(pauseCmds3)}`,
+      );
+      const beforeResume3 = transport3.sentFrames.length;
+      await session3.resume();
+      await waitFor(() => completed3 === "job-i03-partial");
+
+      const resumeCmds3 = transport3.sentFrames
+        .slice(beforeResume3)
+        .map((f) => f.command);
+      assert.equal(
+        resumeCmds3.includes("G1 X100 Y100 F3000"),
+        false,
+        `Partial-trust G28 O must not blindly return to stale X100 Y100, got: ${JSON.stringify(resumeCmds3)}`,
+      );
+    } finally {
+      await session3.dispose();
+    }
+
+    // Case 4: Partial trust followed by second G28 O (G28 XY -> G1 X100 Y100 -> G28 O -> G28 O)
+    // Must keep homedX/homedY = true so 2nd G28 O is no-op and does NOT fabricate lastX=0/lastY=0!
+    const { dir: dir4, filePath: file4 } = await writeTempGcode([
+      "G28 XY",
+      "G1 X100 Y100 F1800",
+      "G28 O",
+      "G28 O",
+      "G1 X50 Y50 Z10",
+      "M84",
+    ]);
+
+    let transport4!: FakeMarlinTransport;
+    let g28OCount4 = 0;
+    let pausePromise4: Promise<void> | null = null;
+    let completed4: string | null = null;
+    let countAtSecondG28O = 0;
+
+    const session4 = new MarlinPrinterSession(
+      "ender-i03-double-o",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir4, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport4 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G28 O") {
+            g28OCount4 += 1;
+            if (g28OCount4 === 2 && !pausePromise4) {
+              countAtSecondG28O = t.sentFrames.length;
+              pausePromise4 = session4.pause();
+            }
+          }
+          t.emitLine("ok");
+        });
+        return transport4;
+      },
+      { onJobCompleted: (_p, id) => { completed4 = id; } },
+    );
+
+    try {
+      await session4.startPrint({
+        jobId: "job-i03-double-o",
+        filename: "g28-o-double.gcode",
+        filePath: file4,
+        sha256: await sha256File(file4),
+      });
+      await waitFor(() => pausePromise4 !== null);
+      await pausePromise4!;
+      const pauseCmds4 = transport4.sentFrames
+        .slice(countAtSecondG28O)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds4.includes("G1 X0 Y0 F3000"),
+        false,
+        `2nd G28 O must NOT fabricate X0 Y0 and park XY, got: ${JSON.stringify(pauseCmds4)}`,
+      );
+      await session4.resume();
+      await waitFor(() => completed4 === "job-i03-double-o");
+    } finally {
+      await session4.dispose();
+    }
+
+    // Case 5: Partial trust G28 O over homed Z with live G92 Z offset (G28 Z -> G1 Z245 -> G92 Z5 -> G28 O -> G1 X50 Y50 Z6)
+    // Must NEVER silently clear offsetZ to 0 (which would think Z=6 instead of 246 and crash top-stop on pause)!
+    const { dir: dir5, filePath: file5 } = await writeTempGcode([
+      "G28 Z",
+      "G1 Z245 F600",
+      "G92 Z5",
+      "G28 O",
+      "G1 X50 Y50 Z6 F1800",
+      "G1 X60 Y60 Z6",
+      "M84",
+    ]);
+
+    let transport5!: FakeMarlinTransport;
+    let pausePromise5: Promise<void> | null = null;
+    let completed5: string | null = null;
+    let countAtMove5 = 0;
+
+    const session5 = new MarlinPrinterSession(
+      "ender-i03-z-offset",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir5, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport5 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X50 Y50 Z6 F1800" && !pausePromise5) {
+            countAtMove5 = t.sentFrames.length;
+            pausePromise5 = session5.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport5;
+      },
+      { onJobCompleted: (_p, id) => { completed5 = id; } },
+    );
+
+    try {
+      await session5.startPrint({
+        jobId: "job-i03-z-offset",
+        filename: "g28-o-z-offset.gcode",
+        filePath: file5,
+        sha256: await sha256File(file5),
+      });
+      await waitFor(() => pausePromise5 !== null);
+      await pausePromise5!;
+      const pauseCmds5 = transport5.sentFrames
+        .slice(countAtMove5)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds5.some((c) => c.startsWith("G1 Z")),
+        false,
+        `Partial-trust G28 O over G92 Z offset must keep offsetZ unknown (no blind Z10 top crash), got: ${JSON.stringify(pauseCmds5)}`,
+      );
+      await session5.resume();
+      await waitFor(() => completed5 === "job-i03-z-offset");
+    } finally {
+      await session5.dispose();
+    }
+  });
+
+  it("R04: tracks G92 X/Y/Z and bare G92 physical offsets across pause, resume, and cancel", async () => {
+    // Case 1: G1 X100 Y100 Z20 -> G92 X-50 Y-50 -> G92 Z5 -> pause/resume returns to exact physical (100, 100, 20)
+    const { dir: dir1, filePath: file1 } = await writeTempGcode([
+      "G28",
+      "G1 X100 Y100 Z20 F1800",
+      "G92 X-50 Y-50",
+      "G92 Z5",
+      "G1 X-40 Y-40 Z5",
+      "M84",
+    ]);
+
+    let transport1!: FakeMarlinTransport;
+    let pausePromise1: Promise<void> | null = null;
+    let completed1: string | null = null;
+    let countAtG92Z = 0;
+
+    const session1 = new MarlinPrinterSession(
+      "ender-r04-pos",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir1, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport1 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G92 Z5" && !pausePromise1) {
+            countAtG92Z = t.sentFrames.length;
+            pausePromise1 = session1.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport1;
+      },
+      { onJobCompleted: (_p, id) => { completed1 = id; } },
+    );
+
+    try {
+      await session1.startPrint({
+        jobId: "job-r04-pos",
+        filename: "g92-offset.gcode",
+        filePath: file1,
+        sha256: await sha256File(file1),
+      });
+      await waitFor(() => pausePromise1 !== null);
+      await pausePromise1!;
+
+      const pauseCmds1 = transport1.sentFrames
+        .slice(countAtG92Z)
+        .map((f) => f.command);
+      // Physical origin (0,0) under offset (+150,+150) is logical (-150,-150)
+      assert.ok(
+        pauseCmds1.includes("G1 X-150 Y-150 F3000"),
+        `Pause park under G92 X-50 Y-50 must target logical X-150 Y-150 (physical 0,0), got: ${JSON.stringify(pauseCmds1)}`,
+      );
+
+      const beforeResume1 = transport1.sentFrames.length;
+      await session1.resume();
+      await waitFor(() => completed1 === "job-r04-pos");
+
+      const resumeCmds1 = transport1.sentFrames
+        .slice(beforeResume1)
+        .map((f) => f.command);
+      // Physical (100,100,20) under offset (+150,+150,+15) is logical (-50,-50,5)
+      assert.ok(
+        resumeCmds1.includes("G1 X-50 Y-50 F3000"),
+        `Resume must return to logical X-50 Y-50 (physical 100,100), got: ${JSON.stringify(resumeCmds1)}`,
+      );
+      assert.ok(
+        resumeCmds1.includes("G1 Z5 F600"),
+        `Resume must return to logical Z5 (physical 20), got: ${JSON.stringify(resumeCmds1)}`,
+      );
+    } finally {
+      await session1.dispose();
+    }
+
+    // Case 2: Explicit G92 X0 Y0 Z0 near Z top (physical 100,100,245 -> logical 0,0,0, offset 100,100,245)
+    const { dir: dir2, filePath: file2 } = await writeTempGcode([
+      "G28",
+      "G1 X100 Y100 Z245 F1800",
+      "G92 X0 Y0 Z0",
+      "G1 X5 Y5 Z0",
+      "M84",
+    ]);
+
+    let transport2!: FakeMarlinTransport;
+    let pausePromise2: Promise<void> | null = null;
+    let completed2: string | null = null;
+    let countAtZeroG92 = 0;
+
+    const session2 = new MarlinPrinterSession(
+      "ender-r04-zero",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir2, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport2 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G92 X0 Y0 Z0" && !pausePromise2) {
+            countAtZeroG92 = t.sentFrames.length;
+            pausePromise2 = session2.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport2;
+      },
+      { onJobCompleted: (_p, id) => { completed2 = id; } },
+    );
+
+    try {
+      await session2.startPrint({
+        jobId: "job-r04-zero",
+        filename: "g92-zero.gcode",
+        filePath: file2,
+        sha256: await sha256File(file2),
+      });
+      await waitFor(() => pausePromise2 !== null);
+      await pausePromise2!;
+
+      const pauseCmds2 = transport2.sentFrames
+        .slice(countAtZeroG92)
+        .map((f) => f.command);
+      assert.ok(
+        pauseCmds2.includes("G1 Z5 F600"),
+        `G92 X0 Y0 Z0 at physical Z245 must clamp pause Z-lift to 5mm, got: ${JSON.stringify(pauseCmds2)}`,
+      );
+      assert.ok(
+        pauseCmds2.includes("G1 X-100 Y-100 F3000"),
+        `G92 X0 Y0 Z0 at physical X100 Y100 must park at logical X-100 Y-100, got: ${JSON.stringify(pauseCmds2)}`,
+      );
+
+      const beforeResume2 = transport2.sentFrames.length;
+      await session2.resume();
+      await waitFor(() => completed2 === "job-r04-zero");
+
+      const resumeCmds2 = transport2.sentFrames
+        .slice(beforeResume2)
+        .map((f) => f.command);
+      assert.ok(
+        resumeCmds2.includes("G1 X0 Y0 F3000"),
+        `Resume after G92 X0 Y0 Z0 must return to logical X0 Y0 (physical 100,100), got: ${JSON.stringify(resumeCmds2)}`,
+      );
+      assert.ok(
+        resumeCmds2.includes("G1 Z0 F600"),
+        `Resume after G92 X0 Y0 Z0 must return to logical Z0 (physical 245), got: ${JSON.stringify(resumeCmds2)}`,
+      );
+    } finally {
+      await session2.dispose();
+    }
+
+    // Case 2b: Bare G92 (Marlin 2.x no-op vs Klipper reset differential) fails closed:
+    // pause/resume MUST NOT plunge Z from 250 to 0 or park XY assuming false offsets.
+    const { dir: dir2b, filePath: file2b } = await writeTempGcode([
+      "G28",
+      "G1 X100 Y100 Z245 F1800",
+      "G92",
+      "G1 X105 Y105 Z245",
+      "M84",
+    ]);
+
+    let transport2b!: FakeMarlinTransport;
+    let pausePromise2b: Promise<void> | null = null;
+    let completed2b: string | null = null;
+    let countAtBareG92 = 0;
+
+    const session2b = new MarlinPrinterSession(
+      "ender-r04-bare-failclosed",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir2b, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport2b = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G92" && !pausePromise2b) {
+            countAtBareG92 = t.sentFrames.length;
+            pausePromise2b = session2b.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport2b;
+      },
+      { onJobCompleted: (_p, id) => { completed2b = id; } },
+    );
+
+    try {
+      await session2b.startPrint({
+        jobId: "job-r04-bare-failclosed",
+        filename: "g92-bare-failclosed.gcode",
+        filePath: file2b,
+        sha256: await sha256File(file2b),
+      });
+      await waitFor(() => pausePromise2b !== null);
+      await pausePromise2b!;
+
+      const pauseCmds2b = transport2b.sentFrames
+        .slice(countAtBareG92)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds2b.some((c) => c.startsWith("G1 X") || c.startsWith("G1 Z")),
+        false,
+        `Bare G92 must fail closed without blind XY park or Z lift, got: ${JSON.stringify(pauseCmds2b)}`,
+      );
+
+      const beforeResume2b = transport2b.sentFrames.length;
+      await session2b.resume();
+      await waitFor(() => completed2b === "job-r04-bare-failclosed");
+
+      const resumeCmds2b = transport2b.sentFrames
+        .slice(beforeResume2b)
+        .map((f) => f.command);
+      assert.equal(
+        resumeCmds2b.includes("G1 Z0 F600"),
+        false,
+        `Bare G92 resume must NEVER plunge Z to 0, got: ${JSON.stringify(resumeCmds2b)}`,
+      );
+    } finally {
+      await session2b.dispose();
+    }
+
+    // Case 2c: G92 on an axis whose physical coordinate is unknown (e.g. after partial G28 O or before G28)
+    // must keep offset unknown even after subsequent G1 moves so pause does not park/lift blindly.
+    const { dir: dir2c, filePath: file2c } = await writeTempGcode([
+      "G92 Z5",
+      "G28 XY",
+      "G1 X100 Y100 F1800",
+      "G28 O",
+      "G92 X-50 Y-50",
+      "G1 X-40 Y-40 Z6",
+      "G1 X-30 Y-30 Z6",
+      "M84",
+    ]);
+
+    let transport2c!: FakeMarlinTransport;
+    let pausePromise2c: Promise<void> | null = null;
+    let completed2c: string | null = null;
+    let countAtMove2c = 0;
+
+    const session2c = new MarlinPrinterSession(
+      "ender-r04-unknown-base",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir2c, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport2c = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X-40 Y-40 Z6" && !pausePromise2c) {
+            countAtMove2c = t.sentFrames.length;
+            pausePromise2c = session2c.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport2c;
+      },
+      { onJobCompleted: (_p, id) => { completed2c = id; } },
+    );
+
+    try {
+      await session2c.startPrint({
+        jobId: "job-r04-unknown-base",
+        filename: "g92-unknown-base.gcode",
+        filePath: file2c,
+        sha256: await sha256File(file2c),
+      });
+      await waitFor(() => pausePromise2c !== null);
+      await pausePromise2c!;
+
+      const pauseCmds2c = transport2c.sentFrames
+        .slice(countAtMove2c)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds2c.some((c) => c.startsWith("G1 X")),
+        false,
+        `G92 X/Y after unknown XY position must keep XY offset unknown (no G1 X0 Y0 park), got: ${JSON.stringify(pauseCmds2c)}`,
+      );
+      await session2c.resume();
+      await waitFor(() => completed2c === "job-r04-unknown-base");
+    } finally {
+      await session2c.dispose();
+    }
+
+    // Case 2d: G92 Z5 before any G28 followed by G1 Z6 must keep Z offset unknown (canLiftZ = false on pause)
+    const { dir: dir2d, filePath: file2d } = await writeTempGcode([
+      "G92 Z5",
+      "G1 Z6 F600",
+      "G1 Z7 F600",
+      "M84",
+    ]);
+
+    let transport2d!: FakeMarlinTransport;
+    let pausePromise2d: Promise<void> | null = null;
+    let completed2d: string | null = null;
+    let countAtMove2d = 0;
+
+    const session2d = new MarlinPrinterSession(
+      "ender-r04-unhomed-g92z",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ gcodeBaseDir: dir2d, commandTimeoutMs: 1000 }),
+      (dev, baud) => {
+        transport2d = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 Z6 F600" && !pausePromise2d) {
+            countAtMove2d = t.sentFrames.length;
+            pausePromise2d = session2d.pause();
+          }
+          t.emitLine("ok");
+        });
+        return transport2d;
+      },
+      { onJobCompleted: (_p, id) => { completed2d = id; } },
+    );
+
+    try {
+      await session2d.startPrint({
+        jobId: "job-r04-unhomed-g92z",
+        filename: "g92-unhomed-z.gcode",
+        filePath: file2d,
+        sha256: await sha256File(file2d),
+      });
+      await waitFor(() => pausePromise2d !== null);
+      await pausePromise2d!;
+
+      const pauseCmds2d = transport2d.sentFrames
+        .slice(countAtMove2d)
+        .map((f) => f.command);
+      assert.equal(
+        pauseCmds2d.some((c) => c.startsWith("G1 Z")),
+        false,
+        `G92 Z5 before G28 + G1 Z6 must keep physical Z unknown (no blind Z lift), got: ${JSON.stringify(pauseCmds2d)}`,
+      );
+      await session2d.resume();
+      await waitFor(() => completed2d === "job-r04-unhomed-g92z");
+    } finally {
+      await session2d.dispose();
+    }
+
+    // Case 3: Negative G92 offset + cancel under G92 offset (parks at physical X0 Y200 = logical X-150 Y50)
+    const { dir: dir3, filePath: file3 } = await writeTempGcode([
+      "G28",
+      "G1 X100 Y100 Z245 F1800",
+      "G92 X-50 Y-50 Z5",
+      "G1 X-40 Y-40 Z5",
+      "M84",
+    ]);
+
+    let transport3!: FakeMarlinTransport;
+    let reachedOffsetMove3 = false;
+    let canceled3: string | null = null;
+    let countBeforeCancel3 = 0;
+
+    const session3 = new MarlinPrinterSession(
+      "ender-r04-cancel",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir3,
+        commandTimeoutMs: 1000,
+        cancelMacroTimeoutMs: 600,
+      }),
+      (dev, baud) => {
+        transport3 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "G1 X-40 Y-40 Z5" && !reachedOffsetMove3) {
+            reachedOffsetMove3 = true;
+            return; // hold to allow cancel() right after G92 X-50 Y-50 Z5
+          }
+          t.emitLine("ok");
+        });
+        return transport3;
+      },
+      { onJobCanceled: (_p, id) => { canceled3 = id; } },
+    );
+
+    try {
+      await session3.startPrint({
+        jobId: "job-r04-cancel",
+        filename: "g92-cancel.gcode",
+        filePath: file3,
+        sha256: await sha256File(file3),
+      });
+      await waitFor(() => reachedOffsetMove3);
+      countBeforeCancel3 = transport3.sentFrames.length;
+      await session3.cancel();
+      assert.equal(canceled3, "job-r04-cancel");
+
+      const cancelCmds3 = transport3.sentFrames
+        .slice(countBeforeCancel3)
+        .map((f) => f.command);
+      assert.ok(
+        cancelCmds3.includes("G1 Z5 F600"),
+        `Cancel under G92 Z5 at physical Z245 must clamp Z-lift to 5mm, got: ${JSON.stringify(cancelCmds3)}`,
+      );
+      assert.ok(
+        cancelCmds3.includes("G1 X-150 Y50 F3000"),
+        `Cancel under G92 X-50 Y-50 (offset +150,+150) must park at logical X-150 Y50 (physical 0,200), got: ${JSON.stringify(cancelCmds3)}`,
+      );
+    } finally {
+      await session3.dispose();
+    }
+  });
+
+  it("R01: sends M400 at EOF before completing, keeps hasActiveJob true until M400 ok, and supports safe cancel without M108 during M400", async () => {
+    // Case 1: File ending in slow G1 without M84; hold M400 ok longer than commandTimeoutMs to verify longCommandTimeoutMs
+    const { dir: dir1, filePath: file1 } = await writeTempGcode([
+      "G28",
+      "G1 X10 Y10 Z1 F1800",
+      "M104 S0",
+      "M140 S0",
+      "G1 X200 Y10 F60",
+    ]);
+
+    let transport1!: FakeMarlinTransport;
+    let m400Received = false;
+    let completed1: string | null = null;
+    let failed1: string | null = null;
+
+    const session1 = new MarlinPrinterSession(
+      "ender-r01-eof",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir1,
+        commandTimeoutMs: 120,
+        longCommandTimeoutMs: 1500,
+      }),
+      (dev, baud) => {
+        transport1 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M400") {
+            m400Received = true;
+            // Hold ok intentionally until test releases it
+            return;
+          }
+          t.emitLine("ok");
+        });
+        return transport1;
+      },
+      {
+        onJobCompleted: (_p, id) => { completed1 = id; },
+        onJobFailed: (_p, _id, reason) => { failed1 = reason; },
+      },
+    );
+
+    try {
+      await session1.startPrint({
+        jobId: "job-r01-eof",
+        filename: "slow-end.gcode",
+        filePath: file1,
+        sha256: await sha256File(file1),
+      });
+
+      await waitFor(() => m400Received, 2000);
+      // Wait past commandTimeoutMs (120ms) to confirm M400 uses longCommandTimeoutMs and stays active
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(session1.hasActiveJob(), true, "hasActiveJob must remain true while M400 waits for planner drain");
+      assert.equal(completed1, null, "Job must not complete before M400 ok");
+      assert.equal(failed1, null, `M400 must not timeout under commandTimeoutMs: ${failed1}`);
+
+      transport1.emitLine("ok");
+      await waitFor(() => completed1 === "job-r01-eof", 2000);
+      assert.equal(session1.hasActiveJob(), false);
+      assert.equal(session1.getSnapshot().lastTerminalJob?.outcome, "completed");
+    } finally {
+      await session1.dispose();
+    }
+
+    // Case 2: cancel() while M400 is pending at EOF cancels safely without sending M108
+    const { dir: dir2, filePath: file2 } = await writeTempGcode([
+      "G28",
+      "G1 X10 Y10 Z1 F1800",
+      "G1 X200 Y10 F60",
+    ]);
+
+    let transport2!: FakeMarlinTransport;
+    let m400Held2 = false;
+    let canceled2: string | null = null;
+    let completed2: string | null = null;
+
+    const session2 = new MarlinPrinterSession(
+      "ender-r01-cancel",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir2,
+        commandTimeoutMs: 250,
+        longCommandTimeoutMs: 2000,
+        cancelMacroTimeoutMs: 400,
+      }),
+      (dev, baud) => {
+        transport2 = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M400" && !m400Held2) {
+            m400Held2 = true;
+            // Hold M400 until cancel preempts or finishes
+            return;
+          }
+          t.emitLine("ok");
+        });
+        return transport2;
+      },
+      {
+        onJobCanceled: (_p, id) => { canceled2 = id; },
+        onJobCompleted: (_p, id) => { completed2 = id; },
+      },
+    );
+
+    try {
+      await session2.startPrint({
+        jobId: "job-r01-cancel",
+        filename: "slow-end-cancel.gcode",
+        filePath: file2,
+        sha256: await sha256File(file2),
+      });
+
+      await waitFor(() => m400Held2, 2000);
+      assert.equal(session2.hasActiveJob(), true);
+
+      await session2.cancel();
+      assert.equal(canceled2, "job-r01-cancel");
+      assert.equal(completed2, null, "Canceled job during M400 must never complete");
+      assert.equal(session2.hasActiveJob(), false);
+
+      const cmds2 = transport2.sentFrames.map((f) => f.command);
+      assert.equal(
+        cmds2.includes("M108"),
+        false,
+        `cancel() during M400 must NOT send M108, got: ${JSON.stringify(cmds2)}`,
+      );
+      assert.ok(cmds2.includes("M104 S0"));
+      assert.ok(cmds2.includes("M140 S0"));
+      assert.ok(cmds2.includes("M84"));
+    } finally {
+      await session2.dispose();
+    }
+
+    // Case 3: dispose() while M400 is pending at EOF aborts cleanly without completing or throwing
+    const { dir: dir3, filePath: file3 } = await writeTempGcode([
+      "G28",
+      "G1 X10 Y10 Z1 F1800",
+      "G1 X200 Y10 F60",
+    ]);
+
+    let m400Held3 = false;
+    let completed3: string | null = null;
+    let failed3: string | null = null;
+
+    const session3 = new MarlinPrinterSession(
+      "ender-r01-dispose",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({
+        gcodeBaseDir: dir3,
+        commandTimeoutMs: 250,
+        longCommandTimeoutMs: 5000,
+      }),
+      (dev, baud) =>
+        new FakeMarlinTransport(dev, baud, (frame, t) => {
+          if (frame.command === "M400") {
+            m400Held3 = true;
+            return;
+          }
+          t.emitLine("ok");
+        }),
+      {
+        onJobCompleted: (_p, id) => { completed3 = id; },
+        onJobFailed: (_p, _id, reason) => { failed3 = reason; },
+      },
+    );
+
+    await session3.startPrint({
+      jobId: "job-r01-dispose",
+      filename: "slow-end-dispose.gcode",
+      filePath: file3,
+      sha256: await sha256File(file3),
+    });
+    await waitFor(() => m400Held3, 2000);
+    await session3.dispose();
+    assert.equal(completed3, null, "Disposed session during M400 must not emit completed");
+    assert.equal(failed3, null, "Disposed session during M400 must not emit failed");
+    assert.equal(session3.getSnapshot().status.state, "offline");
+  });
 });

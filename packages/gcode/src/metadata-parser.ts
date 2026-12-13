@@ -1,4 +1,11 @@
 import type { GcodeMetadata, GcodeThumbnail, SlicerType } from "@lapin/shared";
+import {
+  hasMalformedOrDuplicateAxisParams,
+  parseG28Flags,
+  parseGcodeParams,
+  parseStandardGcodeCommand,
+  type ParsedGcodeParam,
+} from "./gcode-syntax.js";
 
 const END_COMMENT_RE = /^;\s*(EXECUTABLE_BLOCK_END|End of Gcode)/i;
 const LAYER_START_COMMENT_RE = /^;\s*(LAYER\s*:\s*-?\d+|LAYER_CHANGE)\b/i;
@@ -78,18 +85,13 @@ const CHECKSUM_SUFFIX_RE = /\*\d+\s*$/;
 const COMMAND_START_RE = /^[A-Za-z_/]/;
 const VALID_COMMAND_LETTER_START_RE = /^[A-Za-z_]/;
 const VALID_KLIPPER_MACRO_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]+$/;
-const STANDARD_GCODE_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
-const PARAM_RE = /([A-Z])\s*([+-]?(?:\d+\.?\d*|\.\d+))/gi;
 const SCIENTIFIC_NOTATION_RE = /[0-9.][eE][+-]?\d/;
 const HEX_FLOAT_PARAM_RE = /[A-Z]\s*[+-]?0[xX][0-9a-fA-F.]/i;
 const MACRO_HEX_FLOAT_RE = /^[+-]?0[xX][0-9a-fA-F.]/;
 const MAX_SAFE_CHAMBER_TEMP_C = 70;
 const MAX_PARK_MOVES_AFTER_COOLDOWN = 6;
-
-interface ParsedParam {
-  letter: string;
-  value: number;
-}
+const DUPLICATE_DISALLOWED_MOVE_AXES = new Set(["X", "Y", "Z", "I", "J", "R"]);
+const DUPLICATE_DISALLOWED_G92_AXES = new Set(["X", "Y", "Z"]);
 
 class BoundsTracker {
   minX: number | null = null;
@@ -520,19 +522,15 @@ export class MetadataAccumulator {
     this.commandLines += 1;
 
     // 1. Standard G/M/T commands (works with or without spaces and leading zeros: "G01X100", "M0104S220")
-    const stdMatch = STANDARD_GCODE_RE.exec(stripped);
-    if (stdMatch !== null) {
-      const letter = (stdMatch[1] ?? "").toUpperCase();
-      const numPart = stdMatch[2] ?? "";
-      const rawArgs = stdMatch[3] ?? "";
-      const hasDecimalSubcode = numPart.includes(".");
-      const parsedNum = Number(numPart);
-      const normalizedNum = Number.isFinite(parsedNum)
-        ? String(parsedNum)
-        : numPart;
-      const cmd = `${letter}${normalizedNum}`;
-      const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
-      const baseCmd = `${letter}${intPart}`;
+    const parsedStd = parseStandardGcodeCommand(stripped);
+    if (parsedStd !== null) {
+      const { cmd, baseCmd, rawArgs, hasDecimalSubcode, isOpcodeOutOfRange } =
+        parsedStd;
+
+      if (isOpcodeOutOfRange) {
+        this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+        return;
+      }
 
       if (
         DANGEROUS_STANDARD_COMMANDS.has(cmd) ||
@@ -611,17 +609,17 @@ export class MetadataAccumulator {
           return;
         case "G92":
           if (isMalformedCommandSyntax) return;
-          this.handleSetPosition(params);
+          this.handleSetPosition(rawArgs, params);
           return;
         case "G0":
         case "G1":
-          this.handleMove(params, null);
+          this.handleMove(rawArgs, params, null);
           return;
         case "G2":
-          this.handleMove(params, "cw");
+          this.handleMove(rawArgs, params, "cw");
           return;
         case "G3":
-          this.handleMove(params, "ccw");
+          this.handleMove(rawArgs, params, "ccw");
           return;
         case "M104":
         case "M109":
@@ -702,35 +700,33 @@ export class MetadataAccumulator {
   }
 
   private handleHome(rest: string): void {
-    const upper = rest.toUpperCase();
+    const flags = parseG28Flags(rest);
     // Marlin `G28 O` skips homing axes that are already homed (preserving offsets and position).
     // Refuse to zero logical coordinates/offsets when `O` is present so bounds cannot be reset mid-print.
-    if (upper.includes("O")) {
+    if (flags.skipIfTrusted) {
       return;
     }
-    const hasX = upper.includes("X");
-    const hasY = upper.includes("Y");
-    const hasZ = upper.includes("Z");
-    const hasExplicitAxis = hasX || hasY || hasZ;
 
-    if (!hasExplicitAxis || hasX) {
+    if (!flags.hasExplicitAxis || flags.hasX) {
       this.posX = 0;
       this.offsetX = 0;
     }
-    if (!hasExplicitAxis || hasY) {
+    if (!flags.hasExplicitAxis || flags.hasY) {
       this.posY = 0;
       this.offsetY = 0;
     }
-    if (!hasExplicitAxis || hasZ) {
+    if (!flags.hasExplicitAxis || flags.hasZ) {
       this.posZ = 0;
       this.offsetZ = 0;
     }
   }
 
-  private handleSetPosition(params: ParsedParam[]): void {
-    // Only bare `G92` (zero parameters) resets X/Y/Z logically.
-    // `G92 E0` (emitted constantly by all real slicers) must NOT alter X/Y/Z offsets.
-    if (params.length === 0) {
+  private handleSetPosition(rawArgs: string, params: ParsedGcodeParam[]): void {
+    // Reject bare `G92` (zero arguments) because Marlin 2.x (G92.cpp) treats it as a no-op
+    // while Klipper resets XYZE — a firmware parser differential that can shift physical bounds.
+    // Real slicers always emit explicit `G92 E0`. Still apply Klipper-side offset shift for bounds tracking.
+    if (params.length === 0 && rawArgs.trim().length === 0) {
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
       this.offsetX = (this.posX ?? 0) + this.offsetX;
       this.posX = 0;
       this.offsetY = (this.posY ?? 0) + this.offsetY;
@@ -739,6 +735,10 @@ export class MetadataAccumulator {
       this.posZ = 0;
       this.posE = 0;
       return;
+    }
+
+    if (hasMalformedOrDuplicateAxisParams(rawArgs, DUPLICATE_DISALLOWED_G92_AXES)) {
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
     }
 
     for (const param of params) {
@@ -760,8 +760,20 @@ export class MetadataAccumulator {
     }
   }
 
-  private handleMove(params: ParsedParam[], arcDir: "cw" | "ccw" | null): void {
+  private handleMove(
+    rawArgs: string,
+    params: ParsedGcodeParam[],
+    arcDir: "cw" | "ccw" | null,
+  ): void {
     this.movementCommands += 1;
+
+    // Reject duplicate or malformed axis/arc parameters (X/Y/Z/I/J/R, e.g. `X100 X-100`, `X X-100`, `X.`, `X--1`)
+    // because Marlin FASTER_GCODE_PARSER and strtof diverge between first-wins, last-wins, and implicit 0 (R07).
+    if (
+      hasMalformedOrDuplicateAxisParams(rawArgs, DUPLICATE_DISALLOWED_MOVE_AXES)
+    ) {
+      this.addDangerousCommand("MALFORMED_GCODE_COMMAND");
+    }
 
     const hadPosX = this.posX !== null;
     const hadPosY = this.posY !== null;
@@ -785,9 +797,7 @@ export class MetadataAccumulator {
     let nextLogicalY: number | null = null;
     let nextLogicalZ: number | null = null;
 
-    // Both Marlin and Klipper keep the LAST parameter value per axis on a single line.
-    // Record bounds for every candidate parameter (first-wins defense) while advancing
-    // logical state once at line end with the final value (prevents `G91` + `G1 X-100 X100` bypass).
+    // Still record bounds across every candidate parameter for defense-in-depth reporting.
     for (const param of params) {
       if (param.letter === "E") {
         extrudeParam = param.value;
@@ -975,7 +985,7 @@ export class MetadataAccumulator {
   }
 
   private handleTempParams(
-    params: ParsedParam[],
+    params: ParsedGcodeParam[],
     target: "nozzle" | "bed",
     allowEndMark = true,
   ): void {
@@ -1007,7 +1017,10 @@ export class MetadataAccumulator {
     }
   }
 
-  private handleChamberTempCommand(cmd: string, params: ParsedParam[]): void {
+  private handleChamberTempCommand(
+    cmd: string,
+    params: ParsedGcodeParam[],
+  ): void {
     for (const param of params) {
       if (param.letter !== "S" && param.letter !== "R") {
         continue;
@@ -1256,20 +1269,6 @@ function hasMalformedMacroNumber(rawVal: string): boolean {
   return (
     SCIENTIFIC_NOTATION_RE.test(trimmed) || MACRO_HEX_FLOAT_RE.test(trimmed)
   );
-}
-
-function parseGcodeParams(rest: string): ParsedParam[] {
-  const params: ParsedParam[] = [];
-  PARAM_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = PARAM_RE.exec(rest)) !== null) {
-    const letter = (match[1] ?? "").toUpperCase();
-    const value = Number.parseFloat(match[2] ?? "");
-    if (Number.isFinite(value)) {
-      params.push({ letter, value });
-    }
-  }
-  return params;
 }
 
 function mergeMin(a: number | null, b: number | null): number | null {

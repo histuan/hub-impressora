@@ -1,3 +1,8 @@
+import {
+  MAX_MARLIN_GCODE_OPCODE,
+  parseStandardGcodeCommand,
+  type ParsedStandardGcodeCommand,
+} from "@lapin/gcode";
 import type { PrinterTemperatures } from "@lapin/shared";
 
 const LEADING_LINE_NUMBER_RE = /^N\d+\s*/i;
@@ -19,7 +24,7 @@ const BLOCKED_USER_PROTOCOL_CMD_RE = /^M\s*0*(?:110|118|155)(?![0-9])/i;
 const EXCLUDE_OBJECT_CMD_RE = /^EXCLUDE_OBJECT_(?:DEFINE|START|END)(?:\s|$)/i;
 const M117_CMD_RE = /^M117(?:\s|$)/i;
 const M486_CMD_RE = /^M0*486\s/i;
-const STANDARD_GCODE_CMD_RE = /^([GMT])\s*(\d+(?:\.\d+)?)(.*)$/i;
+const SIGNED_OR_MALFORMED_OPCODE_RE = /^[GMT]\s*(?:[+-]|\.)/i;
 // Defense-in-depth aligned with @lapin/gcode against C++ strtof scientific/hex float parsing (`M109 S4e2`, `G1 X10E5`, `M109 S0x1f4`).
 const SCIENTIFIC_NOTATION_RE = /[0-9.][eE][+-]?\d/;
 const HEX_FLOAT_PARAM_RE = /(?:[A-Z]\s*|[\s=])[+-]?0[xX][0-9a-fA-F.]/i;
@@ -144,6 +149,10 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
     return null;
   }
 
+  // Defense-in-depth against block-delete `/`, parenthesized comment/token smuggling outside
+  // M117/M486 A<name>, signed/decimal opcodes (`G+65537`), and uint16-overflow opcodes (I01).
+  const parsedStdCmd = assertSafeMarlinCommandGrammar(cleaned);
+
   // Legitimate slicers occasionally put '*' in M117 LCD messages; strip '*' and truncate text
   // safely to <= 70 UTF-8 bytes on a Unicode codepoint boundary so the frame fits MAX_CMD_SIZE.
   if (M117_CMD_RE.test(cleaned)) {
@@ -187,7 +196,7 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
     }
   }
 
-  const numericArgs = extractNumericArgsForFormatCheck(cleaned);
+  const numericArgs = extractNumericArgsForFormatCheck(cleaned, parsedStdCmd);
   if (SCIENTIFIC_NOTATION_RE.test(numericArgs)) {
     throw new Error(
       "G-code command contains disallowed scientific-notation number",
@@ -204,6 +213,43 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
   }
 
   return cleaned;
+}
+
+function isAllowedParenInMarlinCommand(cmd: string): boolean {
+  if (/^M0*117\s/i.test(cmd)) {
+    return true;
+  }
+  if (/^M0*486\s/i.test(cmd)) {
+    const rawArgs = cmd.replace(/^M0*486/i, "");
+    const aIdx = rawArgs.search(/(?:^|\s)A/i);
+    if (aIdx < 0) {
+      return false;
+    }
+    const beforeName = rawArgs.slice(0, aIdx);
+    return !beforeName.includes("(") && !beforeName.includes(")");
+  }
+  return false;
+}
+
+function assertSafeMarlinCommandGrammar(
+  cmd: string,
+): ParsedStandardGcodeCommand | null {
+  if (cmd.startsWith("/")) {
+    throw new Error("G-code command contains unsupported block-delete '/' prefix");
+  }
+  if ((cmd.includes("(") || cmd.includes(")")) && !isAllowedParenInMarlinCommand(cmd)) {
+    throw new Error("G-code command contains disallowed parenthesized comment/token");
+  }
+  if (SIGNED_OR_MALFORMED_OPCODE_RE.test(cmd)) {
+    throw new Error("G-code command contains malformed signed or decimal opcode");
+  }
+  const parsedCmd = parseStandardGcodeCommand(cmd);
+  if (parsedCmd !== null && parsedCmd.isOpcodeOutOfRange) {
+    throw new Error(
+      `G-code command opcode is outside valid uint16 range (0..${MAX_MARLIN_GCODE_OPCODE})`,
+    );
+  }
+  return parsedCmd;
 }
 
 function truncateUtf8Bytes(input: string, maxBytes: number): string {
@@ -223,14 +269,15 @@ function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return out.trimEnd();
 }
 
-function extractNumericArgsForFormatCheck(cleaned: string): string {
-  const stdMatch = STANDARD_GCODE_CMD_RE.exec(cleaned);
-  if (stdMatch) {
-    const letter = stdMatch[1]!.toUpperCase();
-    const numPart = stdMatch[2]!;
-    const intPart = (numPart.split(".")[0] ?? numPart).replace(/^0+(?=\d)/, "");
-    const baseCmd = `${letter}${intPart}`;
-    const rawArgs = stdMatch[3] ?? "";
+function extractNumericArgsForFormatCheck(
+  cleaned: string,
+  parsedCmd: ParsedStandardGcodeCommand | null,
+): string {
+  if (parsedCmd !== null) {
+    const { baseCmd } = parsedCmd;
+    // Re-slice rawArgs from `cleaned` in case M117/M486 truncation shortened it above.
+    const currentCmd = parseStandardGcodeCommand(cleaned);
+    const rawArgs = currentCmd?.rawArgs ?? parsedCmd.rawArgs;
     if (baseCmd === "M117") {
       return "";
     }
@@ -277,6 +324,8 @@ export function formatMarlinFrame(lineNumber: number, command: string): string {
   ) {
     throw new Error("Invalid Marlin command payload for framing");
   }
+
+  assertSafeMarlinCommandGrammar(normalized);
 
   const payload = `N${lineNumber} ${normalized}`;
   const cs = computeMarlinChecksum(payload);

@@ -306,7 +306,15 @@ describe("@lapin/gcode validator", () => {
     ].join("\n");
     const a2 = await analyzeGcodeStream(Readable.from([bareG92]));
     assert.equal(a2.metadata.bounds.maxZ, 480);
-    assert.equal(validateGcodeForPrinter(a2, ENDER3_V2_PROFILE).ok, false);
+    const r2 = validateGcodeForPrinter(a2, ENDER3_V2_PROFILE);
+    assert.equal(r2.ok, false);
+    assert.ok(
+      r2.errors.some(
+        (e) =>
+          e.code === "GCODE_DANGEROUS_COMMAND" &&
+          e.params?.["command"] === "MALFORMED_GCODE_COMMAND",
+      ),
+    );
 
     // G3 with R=20 from (210, 100) to (210, 140) has center at (210, 120) and bulges to X=230
     const rFormatArc = [
@@ -642,6 +650,13 @@ describe("@lapin/gcode validator", () => {
     assert.equal(rDup.ok, false);
     assert.equal(aDup.metadata.bounds.maxX, 400);
     assert.ok(rDup.errors.some((e) => e.code === "GCODE_BOUNDS_EXCEEDED"));
+    assert.ok(
+      rDup.errors.some(
+        (e) =>
+          e.code === "GCODE_DANGEROUS_COMMAND" &&
+          e.params?.["command"] === "MALFORMED_GCODE_COMMAND",
+      ),
+    );
 
     const parenG92 = [
       "; printer_model = Creality Ender-3 V2",

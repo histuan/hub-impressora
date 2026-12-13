@@ -574,3 +574,129 @@ describe("@lapin/gcode fuzz & property-based grammar suite", () => {
     assert.equal(result.ok, false);
   });
 });
+
+describe("@lapin/gcode Lote A2 regressions (I01 uint16 opcode bounds, R07 duplicate move axes)", () => {
+  it("I01: accepts valid uint16 boundary opcode 65535 and rejects opcodes > 65535 or overflowing integers", async () => {
+    for (const validBoundary of ["G65535", "M65535", "T65535", "G000065535"]) {
+      const analysis = await analyzeGcodeStream(
+        Readable.from([wrapGcode([validBoundary])]),
+      );
+      const result = validateGcodeForPrinter(analysis, ENDER3_V2_PROFILE);
+      assert.equal(
+        result.ok,
+        true,
+        `expected uint16 upper boundary "${validBoundary}" to be allowed, got: ${JSON.stringify(result.errors)}`,
+      );
+    }
+
+    const overflowCases = [
+      "G65536",
+      "G65537 X221",
+      "G 65537 X221",
+      "G000065536",
+      "G131073 X221", // 2*65536 + 1 -> wraps to G1
+      "M65640 S400", // 65536 + 104 -> wraps to M104
+      "M65645 S400", // 65536 + 109 -> wraps to M109
+      "M65646 N0", // 65536 + 110 -> wraps to M110
+      "M65648", // 65536 + 112 -> wraps to M112
+      "M65654 ok", // 65536 + 118 -> wraps to M118
+      "M65691 S0", // 65536 + 155 -> wraps to M155
+      "M65747 S0", // 65536 + 211 -> wraps to M211
+      "T65536",
+      "G999999999999999999999999999999 X10",
+      "M18446744073709551720 S400",
+      "/G65537 X221",
+      "(G65537 X221)",
+    ];
+
+    for (const badLine of overflowCases) {
+      const analysis = await analyzeGcodeStream(
+        Readable.from([wrapGcode([badLine])]),
+      );
+      const result = validateGcodeForPrinter(analysis, ENDER3_V2_PROFILE);
+      assert.equal(result.ok, false, `expected "${badLine}" to be rejected`);
+      assert.ok(
+        dangerousCommandNames(result).includes("MALFORMED_GCODE_COMMAND"),
+        `expected "${badLine}" to flag MALFORMED_GCODE_COMMAND, got: ${JSON.stringify(result.errors)}`,
+      );
+    }
+  });
+
+  it("R07: rejects duplicate axis/arc parameters (X, Y, Z, I, J, R) on G0/G1/G2/G3 as MALFORMED_GCODE_COMMAND", async () => {
+    // Classic Marlin FASTER_GCODE_PARSER divergence: first-wins vs last-wins in G91
+    const r07Relative = wrapGcode([
+      "G1 X100 Y100 Z10",
+      "G91",
+      "G1 X100 X-100",
+      "G90",
+    ]);
+    const aRel = await analyzeGcodeStream(Readable.from([r07Relative]));
+    const rRel = validateGcodeForPrinter(aRel, ENDER3_V2_PROFILE);
+    assert.equal(rRel.ok, false, "G91 + G1 X100 X-100 must be rejected");
+    assert.ok(
+      dangerousCommandNames(rRel).includes("MALFORMED_GCODE_COMMAND"),
+      `expected MALFORMED_GCODE_COMMAND, got: ${JSON.stringify(rRel.errors)}`,
+    );
+
+    const dupCases = [
+      "G0 X10 X20",
+      "G1 X10 X20",
+      "G1 Y10 Y20",
+      "G1 Z1 Z2",
+      "G1 X10Y20X30",
+      "G2 X20 Y20 I5 I10 J0",
+      "G3 X20 Y20 I5 J1 J2",
+      "G2 X20 Y20 R10 R15",
+      "G3 X20 Y20 X25 R10",
+      // Valueless / truncated axis tokens that Marlin FASTER_GCODE_PARSER/strtof diverge on
+      "G1 X X-100",
+      "G1 X.",
+      "G1 X-",
+      "G1 X--100",
+      "G1 X10.20.30",
+      "G1 X100-50",
+      // Duplicate or malformed axis params on G92
+      "G92 X0 X200",
+      "G92 Y0 Y100",
+      "G92 Z0 Z50",
+      "G92 X.",
+      // Bare G92 (Marlin 2.x no-op vs Klipper XYZE reset differential)
+      "G92",
+    ];
+
+    for (const badMove of dupCases) {
+      const analysis = await analyzeGcodeStream(
+        Readable.from([wrapGcode([badMove])]),
+      );
+      const result = validateGcodeForPrinter(analysis, ENDER3_V2_PROFILE);
+      assert.equal(result.ok, false, `expected "${badMove}" to be rejected`);
+      assert.ok(
+        dangerousCommandNames(result).includes("MALFORMED_GCODE_COMMAND"),
+        `expected "${badMove}" to flag MALFORMED_GCODE_COMMAND, got: ${JSON.stringify(result.errors)}`,
+      );
+    }
+
+    // Specific parser-differential bypass proof: G92 X-50 -> bare G92 -> G1 X120 (Marlin keeps +150 -> X=270mm)
+    const bareG92Bypass = wrapGcode([
+      "G1 X100 Y10 Z0.2 E1.0",
+      "G92 X-50",
+      "G92",
+      "G1 X120",
+    ]);
+    const aBareBypass = await analyzeGcodeStream(Readable.from([bareG92Bypass]));
+    const rBareBypass = validateGcodeForPrinter(aBareBypass, ENDER3_V2_PROFILE);
+    assert.equal(rBareBypass.ok, false);
+    assert.ok(dangerousCommandNames(rBareBypass).includes("MALFORMED_GCODE_COMMAND"));
+
+    // Specific parser-differential bypass proof: G1 X200 -> G92 X0 X200 -> G1 X200
+    const dupG92Bypass = wrapGcode([
+      "G1 X200 Y10 Z0.2",
+      "G92 X0 X200",
+      "G1 X200",
+    ]);
+    const aDupG92 = await analyzeGcodeStream(Readable.from([dupG92Bypass]));
+    const rDupG92 = validateGcodeForPrinter(aDupG92, ENDER3_V2_PROFILE);
+    assert.equal(rDupG92.ok, false);
+    assert.ok(dangerousCommandNames(rDupG92).includes("MALFORMED_GCODE_COMMAND"));
+  });
+});

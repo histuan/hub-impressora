@@ -342,6 +342,9 @@ describe("Marlin safety macros", () => {
         lastX: 55.5,
         lastY: 80.25,
         lastZ: 245,
+        offsetX: 0,
+        offsetY: 0,
+        offsetZ: 0,
         lastFeedrate: 2400,
         zLiftApplied: nearTop.zLiftApplied,
         retractedE: nearTop.retractedE,
@@ -368,6 +371,9 @@ describe("Marlin safety macros", () => {
         lastX: 50,
         lastY: 50,
         lastZ: 10,
+        offsetX: 0,
+        offsetY: 0,
+        offsetZ: 0,
         lastFeedrate: 1800,
         zLiftApplied: 10,
         retractedE: 2,
@@ -389,6 +395,9 @@ describe("Marlin safety macros", () => {
         lastX: 50,
         lastY: 50,
         lastZ: 10,
+        offsetX: 0,
+        offsetY: 0,
+        offsetZ: 0,
         lastFeedrate: 1800,
         zLiftApplied: 10,
         retractedE: 2,
@@ -410,6 +419,9 @@ describe("Marlin safety macros", () => {
         lastX: 50,
         lastY: 50,
         lastZ: 10,
+        offsetX: 0,
+        offsetY: 0,
+        offsetZ: 0,
         lastFeedrate: 1800,
         zLiftApplied: 10,
         retractedE: 2,
@@ -439,6 +451,9 @@ describe("Marlin safety macros", () => {
         lastX: 50,
         lastY: 50,
         lastZ: 10,
+        offsetX: 0,
+        offsetY: 0,
+        offsetZ: 0,
         lastFeedrate: 1800,
         zLiftApplied: 10,
         retractedE: 2,
@@ -885,5 +900,197 @@ describe("Marlin M486 long object name truncation (MAX_CMD_SIZE parity)", () => 
       parseMarlinResponse("Error:Thermal Runaway, system stopped!").kind,
       "fatal_error",
     );
+  });
+});
+
+describe("Marlin Lote A2 protocol hardening (I01 uint16 opcode bounds)", () => {
+  it("I01: allows opcode 65535 and rejects opcodes > 65535 or overflowing integers in stripAndCleanGcodeLine and formatMarlinFrame", () => {
+    assert.equal(stripAndCleanGcodeLine("G65535"), "G65535");
+    assert.equal(stripAndCleanGcodeLine("M65535"), "M65535");
+    assert.equal(stripAndCleanGcodeLine("T65535"), "T65535");
+    assert.equal(stripAndCleanGcodeLine("G000065535"), "G000065535");
+    assert.doesNotThrow(() => formatMarlinFrame(1, "G65535"));
+    assert.doesNotThrow(() => formatMarlinFrame(1, "M65535"));
+
+    const overflowCases = [
+      "G65536",
+      "G65537 X221",
+      "G 65537 X221",
+      "G000065536",
+      "G131073 X221",
+      "M65640 S400",
+      "M65645 S400",
+      "M65646 N0",
+      "M65654 ok",
+      "M65691 S0",
+      "M65747 S0",
+      "T65536",
+      "G99999999999999999999999999999 X10",
+    ];
+
+    for (const badCmd of overflowCases) {
+      assert.throws(
+        () => stripAndCleanGcodeLine(badCmd),
+        /opcode|65535|uint16/i,
+        `stripAndCleanGcodeLine must reject "${badCmd}"`,
+      );
+      assert.throws(
+        () => formatMarlinFrame(1, badCmd),
+        /opcode|65535|uint16|invalid/i,
+        `formatMarlinFrame must reject "${badCmd}"`,
+      );
+    }
+
+    assert.throws(
+      () => stripAndCleanGcodeLine("N1 G65537 X221*12"),
+      /opcode|65535|uint16/i,
+    );
+
+    // Defense-in-depth against signed/decimal opcodes, block-delete '/', and paren smuggling
+    const smugglingCases = [
+      "G+65537 X221",
+      "M+104 S500",
+      "G-1 X10",
+      "M.109 S500",
+      "/G65537 X221",
+      "/M118 ok",
+      "(x)G65537 X221",
+      "G(x)65537 X221",
+      "(x)M118 ok",
+      "M486 S4(x)50 Aobj",
+      "G1 X10 (X500)",
+    ];
+    for (const smuggled of smugglingCases) {
+      assert.throws(
+        () => stripAndCleanGcodeLine(smuggled),
+        /opcode|block-delete|parenthesized|blocked/i,
+        `stripAndCleanGcodeLine must reject "${smuggled}"`,
+      );
+      assert.throws(
+        () => formatMarlinFrame(1, smuggled),
+        /opcode|block-delete|parenthesized|invalid/i,
+        `formatMarlinFrame must reject "${smuggled}"`,
+      );
+    }
+
+    // Legitimate M117 and M486 A<name> parentheses still pass framing
+    assert.doesNotThrow(() => formatMarlinFrame(1, "M117 Layer (1/10)"));
+    assert.doesNotThrow(() => formatMarlinFrame(1, "M486 APart_(1).stl"));
+  });
+
+  it("R04: pause, resume, and cancel safety macros respect positive and negative G92 X/Y/Z physical offsets", () => {
+    // Positive offsets: physical (100, 100, 245), logical (-50, -50, 5), offset (+150, +150, +240)
+    const posMotion = {
+      absolutePositioning: true,
+      relativeExtrusion: false,
+      homedX: true,
+      homedY: true,
+      homedZ: true,
+      lastX: -50,
+      lastY: -50,
+      lastZ: 5,
+      offsetX: 150,
+      offsetY: 150,
+      offsetZ: 240,
+      lastFeedrate: 1800,
+      zLiftApplied: 0,
+      retractedE: 0,
+      parkedXY: false,
+    };
+
+    const posPause = buildSafePauseMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      posMotion,
+      205,
+    );
+    assert.equal(posPause.zLiftApplied, 5);
+    assert.equal(posPause.parkedXY, true);
+    assert.ok(posPause.commands.includes("G1 Z5 F600"));
+    assert.ok(posPause.commands.includes("G1 X-150 Y-150 F3000"));
+
+    const posResume = buildSafeResumeMacro(
+      {
+        ...posMotion,
+        zLiftApplied: posPause.zLiftApplied,
+        retractedE: posPause.retractedE,
+        parkedXY: posPause.parkedXY,
+      },
+      { bedX: 220, bedY: 220, bedZ: 250 },
+    );
+    assert.ok(posResume.includes("G1 X-50 Y-50 F3000"));
+    assert.ok(posResume.includes("G1 Z5 F600"));
+
+    // Cancel from paused high position: physicalZ=245 + alreadyLifted=5 = 250 -> liftZ=0, park physical (0,200) -> logical (-150, 50)
+    const posCancel = buildSafeCancelMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      { ...posMotion, zLiftApplied: 5, parkedXY: true },
+    );
+    assert.equal(posCancel.some((c) => c.startsWith("G1 Z")), false);
+    assert.ok(posCancel.includes("G1 X-150 Y50 F3000"));
+
+    // Negative offsets: physical (20, 20, 10), logical (120, 120, 250), offset (-100, -100, -240)
+    const negMotion = {
+      absolutePositioning: true,
+      relativeExtrusion: false,
+      homedX: true,
+      homedY: true,
+      homedZ: true,
+      lastX: 120,
+      lastY: 120,
+      lastZ: 250,
+      offsetX: -100,
+      offsetY: -100,
+      offsetZ: -240,
+      lastFeedrate: 1800,
+      zLiftApplied: 0,
+      retractedE: 0,
+      parkedXY: false,
+    };
+
+    const negPause = buildSafePauseMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      negMotion,
+      205,
+    );
+    assert.equal(negPause.zLiftApplied, 10);
+    assert.ok(negPause.commands.includes("G1 Z10 F600"));
+    assert.ok(negPause.commands.includes("G1 X100 Y100 F3000"));
+
+    const negResume = buildSafeResumeMacro(
+      {
+        ...negMotion,
+        zLiftApplied: negPause.zLiftApplied,
+        retractedE: negPause.retractedE,
+        parkedXY: negPause.parkedXY,
+      },
+      { bedX: 220, bedY: 220, bedZ: 250 },
+    );
+    assert.ok(negResume.includes("G1 X120 Y120 F3000"));
+    assert.ok(negResume.includes("G1 Z250 F600"));
+
+    // Unknown offsets (offsetX/Y/Z === null) must fail closed: skip XY park and Z-lift
+    const unknownOffsetMotion = {
+      ...posMotion,
+      lastX: -40,
+      lastY: -40,
+      lastZ: 6,
+      offsetX: null,
+      offsetY: null,
+      offsetZ: null,
+    };
+    const unkPause = buildSafePauseMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      unknownOffsetMotion,
+      205,
+    );
+    assert.equal(unkPause.zLiftApplied, 0);
+    assert.equal(unkPause.parkedXY, false);
+    assert.deepEqual(unkPause.commands, ["M83", "G1 E-2 F1800"]);
+
+    const unkCancel = buildSafeCancelMacro(
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      unknownOffsetMotion,
+    );
+    assert.deepEqual(unkCancel, ["M104 S0", "M140 S0", "M106 S0", "M84"]);
   });
 });
