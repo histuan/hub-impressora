@@ -20,6 +20,8 @@ import {
 } from "@lapin/gcode";
 import { AppError } from "@lapin/shared";
 
+export const DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS = 30_000;
+
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_THUMBNAIL_BYTES = 512 * 1024;
@@ -50,6 +52,7 @@ export class GcodeStore {
   constructor(
     storageDir: string,
     private readonly maxUploadBytes: number,
+    private readonly chunkIdleTimeoutMs: number = DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS,
   ) {
     // Always store absolute resolved paths so lapin-hub and lapin-serial-daemon never disagree across CWDs.
     this.storageDir = path.resolve(storageDir);
@@ -154,14 +157,18 @@ export class GcodeStore {
       persist: boolean;
       activeUploads?: number;
       onBeforeDiskFull?: () => Promise<number>;
+      chunkIdleTimeoutMs?: number;
     },
   ): Promise<StoredGcodeFile> {
     const maxBytes = this.maxUploadBytes;
+    const idleTimeoutMs = options.chunkIdleTimeoutMs ?? this.chunkIdleTimeoutMs;
     const noopRelease = async (): Promise<void> => undefined;
 
     if (!options.persist) {
-      // Single consumer with native backpressure via async generator.
-      const guardedStream = Readable.from(enforceByteLimit(source, maxBytes));
+      // Single consumer with native backpressure via async generator and per-chunk idle timeout.
+      const guardedStream = Readable.from(
+        enforceByteLimit(source, maxBytes, idleTimeoutMs),
+      );
       const analysis = await analyzeGcodeStream(guardedStream);
       if (isMultipartTruncated(source)) {
         throw new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes });
@@ -186,6 +193,14 @@ export class GcodeStore {
     const tempPath = path.join(this.storageDir, `.tmp-${randomUUID()}.gcode`);
     let totalBytes = 0;
     let limitExceeded = false;
+    let idleTimedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
     const onLimit = () => {
       limitExceeded = true;
     };
@@ -202,6 +217,9 @@ export class GcodeStore {
 
       const sizeGuard = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
+          if (idleTimer !== null) {
+            idleTimer.refresh();
+          }
           totalBytes += chunk.length;
           if (limitExceeded || totalBytes > maxBytes) {
             callback(new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes }));
@@ -211,8 +229,26 @@ export class GcodeStore {
         },
       });
 
+      if (idleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          const timeoutErr = createUploadTimeoutError(idleTimeoutMs);
+          sizeGuard.destroy(timeoutErr);
+          source.destroy(timeoutErr);
+        }, idleTimeoutMs);
+        idleTimer.unref();
+      }
+
       // 1. Stream directly to temp file with full native Node.js backpressure.
-      await pipeline(source, sizeGuard, createWriteStream(tempPath));
+      try {
+        await pipeline(source, sizeGuard, createWriteStream(tempPath));
+      } finally {
+        clearIdleTimer();
+      }
+
+      if (idleTimedOut) {
+        throw createUploadTimeoutError(idleTimeoutMs);
+      }
 
       if (limitExceeded || isMultipartTruncated(source)) {
         throw new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes });
@@ -291,8 +327,12 @@ export class GcodeStore {
       return { analysis, filePath: finalPath, createdNewFile, releaseRef };
     } catch (err) {
       await this.removeFile(tempPath);
+      if (idleTimedOut) {
+        throw createUploadTimeoutError(idleTimeoutMs);
+      }
       throw err;
     } finally {
+      clearIdleTimer();
       source.off("limit", onLimit);
       this.activePersistIngests = Math.max(0, this.activePersistIngests - 1);
     }
@@ -427,18 +467,50 @@ function isMultipartTruncated(source: Readable): boolean {
   return (source as Readable & { truncated?: boolean }).truncated === true;
 }
 
+function createUploadTimeoutError(idleTimeoutMs: number): AppError {
+  return new AppError("VALIDATION_ERROR", 408, {
+    reason: "Upload stream timed out due to inactivity",
+    idleTimeoutMs,
+  });
+}
+
 async function* enforceByteLimit(
   source: Readable,
   maxBytes: number,
+  idleTimeoutMs: number,
 ): AsyncGenerator<Buffer> {
   let totalBytes = 0;
   let limitHit = false;
+  let idleTimedOut = false;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  if (idleTimeoutMs > 0) {
+    idleTimer = setTimeout(() => {
+      idleTimedOut = true;
+      source.destroy(createUploadTimeoutError(idleTimeoutMs));
+    }, idleTimeoutMs);
+    idleTimer.unref();
+  }
+
   const onLimit = () => {
     limitHit = true;
   };
   source.once("limit", onLimit);
   try {
     for await (const rawChunk of source) {
+      if (idleTimer !== null) {
+        idleTimer.refresh();
+      }
+      if (idleTimedOut) {
+        throw createUploadTimeoutError(idleTimeoutMs);
+      }
       if (limitHit || isMultipartTruncated(source)) {
         throw new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes });
       }
@@ -451,10 +523,19 @@ async function* enforceByteLimit(
       }
       yield chunk;
     }
+    if (idleTimedOut) {
+      throw createUploadTimeoutError(idleTimeoutMs);
+    }
     if (limitHit || isMultipartTruncated(source)) {
       throw new AppError("GCODE_UPLOAD_TOO_LARGE", 413, { maxBytes });
     }
+  } catch (err) {
+    if (idleTimedOut) {
+      throw createUploadTimeoutError(idleTimeoutMs);
+    }
+    throw err;
   } finally {
+    clearIdleTimer();
     source.off("limit", onLimit);
   }
 }

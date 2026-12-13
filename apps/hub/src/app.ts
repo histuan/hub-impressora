@@ -49,9 +49,15 @@ export interface HubAppContext {
   close: () => Promise<void>;
 }
 
+export interface CreateHubAppOptions {
+  logger?: boolean;
+  uploadChunkIdleTimeoutMs?: number;
+  avatarUploadTimeoutMs?: number;
+}
+
 export async function createHubApp(
   config: HubConfig,
-  options?: { logger?: boolean },
+  options?: CreateHubAppOptions,
 ): Promise<HubAppContext> {
   const db = openDatabase(config.dbPath);
 
@@ -67,6 +73,7 @@ export async function createHubApp(
   const gcodeStore = new GcodeStore(
     config.gcodeStorageDir,
     config.maxUploadBytes,
+    options?.uploadChunkIdleTimeoutMs,
   );
 
   let printerService!: PrinterService;
@@ -156,10 +163,18 @@ export async function createHubApp(
   const app = Fastify({
     logger: options?.logger ?? false,
     bodyLimit: 1024 * 1024,
+    // Defensive HTTP server timeouts compatible with 150-200 MB Pi Wi-Fi/Tailscale uploads
+    // and long-running POST /print (up to 300 s Moonraker upload) / POST /resume (up to 600 s
+    // Marlin reheat) responses. Keep connectionTimeout at 0 so idle response waits are never
+    // destroyed mid-print; stalled request streams are bounded by headersTimeout, requestTimeout,
+    // and per-chunk/multipart idle timeouts.
+    keepAliveTimeout: 15_000,
+    requestTimeout: 10 * 60 * 1000,
     // Trust X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host only from local loopback
     // (Tailscale Serve/Funnel or local reverse proxy).
     trustProxy: ["127.0.0.1", "::1"],
   });
+  app.server.headersTimeout = 30_000;
 
   if (bootstrappedAdmin) {
     app.log.info(
@@ -206,10 +221,23 @@ export async function createHubApp(
   });
 
   app.setErrorHandler((err, request, reply) => {
+    const closeIfIncompleteOrTimeout = (statusCode: number) => {
+      if (statusCode === 408 || !request.raw.complete) {
+        reply.header("connection", "close");
+        reply.raw.once("finish", () => {
+          if (!request.raw.destroyed) {
+            request.raw.destroy();
+          }
+        });
+      }
+    };
+
     if (err instanceof AppError) {
+      closeIfIncompleteOrTimeout(err.statusCode);
       return reply.code(err.statusCode).send(err.toApiBody());
     }
     if (err instanceof ZodError) {
+      closeIfIncompleteOrTimeout(400);
       return reply.code(400).send({
         error: {
           code: "VALIDATION_ERROR",
@@ -229,11 +257,13 @@ export async function createHubApp(
           : fastifyErr.code === "FST_ERR_CTP_BODY_TOO_LARGE"
             ? "VALIDATION_ERROR"
             : "GCODE_UPLOAD_TOO_LARGE";
+      closeIfIncompleteOrTimeout(413);
       return reply.code(413).send({
         error: { code },
       });
     }
     if (fastifyErr.statusCode === 429) {
+      closeIfIncompleteOrTimeout(429);
       return reply.code(429).send({
         error: { code: "RATE_LIMITED" },
       });
@@ -243,6 +273,7 @@ export async function createHubApp(
       fastifyErr.statusCode >= 400 &&
       fastifyErr.statusCode < 500
     ) {
+      closeIfIncompleteOrTimeout(fastifyErr.statusCode);
       return reply.code(fastifyErr.statusCode).send({
         error: {
           code:
@@ -255,6 +286,7 @@ export async function createHubApp(
       });
     }
     app.log.error(err);
+    closeIfIncompleteOrTimeout(500);
     return reply.code(500).send({
       error: { code: "INTERNAL_ERROR" },
     });
@@ -272,6 +304,7 @@ export async function createHubApp(
     requireAuth,
     requireAdmin,
     requireMasterAdmin,
+    avatarUploadTimeoutMs: options?.avatarUploadTimeoutMs,
   });
   await registerPrinterRoutes(app, {
     printerService,
@@ -281,7 +314,12 @@ export async function createHubApp(
     requireAdmin,
     requireMasterAdmin,
   });
-  await registerJobRoutes(app, { printService, eventBus, requireAuth });
+  await registerJobRoutes(app, {
+    printService,
+    eventBus,
+    requireAuth,
+    uploadChunkIdleTimeoutMs: options?.uploadChunkIdleTimeoutMs,
+  });
   await registerCameraRoutes(app, { cameraService, requireAuth });
   await registerWsRoutes(app, {
     eventBus,

@@ -1,3 +1,5 @@
+import net from "node:net";
+import WsClient from "ws";
 import {
   AppError,
   type AdapterStartPrintRequest,
@@ -8,7 +10,12 @@ import {
   type PrinterStatus,
   type StorageSpaceInfo,
 } from "@lapin/shared";
-import { validateUpstreamUrlWithDnsPinning } from "../core/upstream-network.js";
+import {
+  createPinnedLookup,
+  validateUpstreamUrlWithDnsPinning,
+  type UpstreamDnsLookup,
+  type ValidatedUpstreamTarget,
+} from "../core/upstream-network.js";
 import {
   DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES,
   DEFAULT_MOONRAKER_PAUSE_CANCEL_TIMEOUT_MS,
@@ -54,6 +61,7 @@ export interface MoonrakerWebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
+  terminate?(): void;
   addEventListener(type: string, listener: (event: unknown) => void): void;
   removeEventListener(type: string, listener: (event: unknown) => void): void;
 }
@@ -75,7 +83,11 @@ export interface MoonrakerAdapterOptions {
   maxWsMessageBytes?: number;
   reconnectDelaysMs?: readonly number[];
   autoConnect?: boolean;
-  createWebSocket?: (url: string) => MoonrakerWebSocketLike;
+  createWebSocket?: (
+    url: string,
+    target: ValidatedUpstreamTarget,
+  ) => MoonrakerWebSocketLike;
+  dnsLookup?: UpstreamDnsLookup;
   fallbackCameraUrl?: string | null;
 }
 
@@ -126,7 +138,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private readonly maxResponseBytes: number;
   private readonly maxWsMessageBytes: number;
   private readonly reconnectDelaysMs: readonly number[];
-  private readonly createWebSocket: (url: string) => MoonrakerWebSocketLike;
+  private readonly createWebSocket: (
+    url: string,
+    target: ValidatedUpstreamTarget,
+  ) => MoonrakerWebSocketLike;
+  private readonly dnsLookup: UpstreamDnsLookup | undefined;
   private fallbackCameraUrl: string | null;
   private cachedCameraSource: {
     source: CameraSource | null;
@@ -225,7 +241,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         : DEFAULT_RECONNECT_DELAYS_MS;
     this.createWebSocket =
       options.createWebSocket ??
-      ((url: string) => new globalThis.WebSocket(url) as unknown as MoonrakerWebSocketLike);
+      ((url: string, target: ValidatedUpstreamTarget) =>
+        createPinnedMoonrakerWebSocket(url, target, {
+          handshakeTimeoutMs: this.wsConnectTimeoutMs,
+          maxPayloadBytes: this.maxWsMessageBytes,
+        }));
+    this.dnsLookup = options.dnsLookup;
     this.fallbackCameraUrl =
       options.fallbackCameraUrl !== undefined
         ? options.fallbackCameraUrl
@@ -310,7 +331,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
           }
         }
         this.lastPollFailureMs = Date.now();
-        this.markOffline("Moonraker unavailable");
+        this.markOffline("Moonraker unavailable", this.state !== "offline");
         return;
       }
 
@@ -322,7 +343,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       );
       if (!patch) {
         this.lastPollFailureMs = Date.now();
-        this.markOffline("Invalid Moonraker status");
+        this.markOffline("Invalid Moonraker status", this.state !== "offline");
         return;
       }
 
@@ -342,7 +363,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         return;
       }
       this.lastPollFailureMs = Date.now();
-      this.markOffline("Moonraker unavailable");
+      this.markOffline("Moonraker unavailable", this.state !== "offline");
     }
   }
 
@@ -639,7 +660,10 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.state = "idle";
     this.progress = 0;
     this.currentFilename = null;
-    this.lastObservedFilename = null;
+    // Do NOT clear `lastObservedFilename` on cancel: Klipper preserves `print_stats.filename`
+    // after CANCEL_PRINT until SDCARD_RESET_FILE, firmware_restart, or another file replaces it.
+    // Preserving it prevents a subsequent LCD reprint (whose delta omits `filename`) from being
+    // misclassified as the next Hub upload.
     this.printDurationSec = 0;
     this.message = "Canceled";
     this.updatedAt = new Date().toISOString();
@@ -916,33 +940,21 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.wsSubscribed = false;
     this.pendingSubscribeId = null;
 
-    let oneshotToken: string | undefined;
-    if (this.config.apiKey) {
-      try {
-        oneshotToken = await this.fetchOneshotToken();
-        this.lastOneshotToken = oneshotToken;
-      } catch {
-        if (this.disposed || generation !== this.wsGeneration) {
-          return;
-        }
-        this.markOffline("Moonraker disconnected", true);
-        this.scheduleReconnect(generation);
-        return;
-      }
-    }
-
-    if (this.disposed || generation !== this.wsGeneration) {
-      return;
-    }
-
-    // Enforce upstream SSRF blocklist before opening outbound WebSocket connection
+    // Enforce upstream SSRF blocklist and pin the validated IP(s) ONCE before fetching the
+    // oneshot token and opening the WebSocket so neither step performs a second DNS lookup
+    // (prevents DNS rebinding SSRF and oneshotToken leakage to a rebound IP).
+    let pinnedTarget: ValidatedUpstreamTarget;
     try {
-      await validateUpstreamUrlWithDnsPinning(this.baseUrl.toString(), {
-        allowLoopback: true,
-        label: "Moonraker",
-        timeoutMs: this.wsConnectTimeoutMs,
-        signal: this.disposeController.signal,
-      });
+      pinnedTarget = await validateUpstreamUrlWithDnsPinning(
+        this.baseUrl.toString(),
+        {
+          allowLoopback: true,
+          label: "Moonraker",
+          timeoutMs: this.wsConnectTimeoutMs,
+          signal: this.disposeController.signal,
+          ...(this.dnsLookup ? { lookup: this.dnsLookup } : {}),
+        },
+      );
     } catch (err: unknown) {
       if (this.disposed || generation !== this.wsGeneration) {
         return;
@@ -964,10 +976,29 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
 
+    let oneshotToken: string | undefined;
+    if (this.config.apiKey) {
+      try {
+        oneshotToken = await this.fetchOneshotToken(pinnedTarget);
+        this.lastOneshotToken = oneshotToken;
+      } catch {
+        if (this.disposed || generation !== this.wsGeneration) {
+          return;
+        }
+        this.markOffline("Moonraker disconnected", true);
+        this.scheduleReconnect(generation);
+        return;
+      }
+    }
+
+    if (this.disposed || generation !== this.wsGeneration) {
+      return;
+    }
+
     const wsUrl = buildMoonrakerWsUrl(this.baseUrl, oneshotToken);
     let socket: MoonrakerWebSocketLike;
     try {
-      socket = this.createWebSocket(wsUrl);
+      socket = this.createWebSocket(wsUrl, pinnedTarget);
     } catch {
       this.markOffline("Moonraker disconnected", true);
       this.scheduleReconnect(generation);
@@ -975,14 +1006,6 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     this.ws = socket;
-
-    this.wsConnectTimer = setTimeout(() => {
-      if (this.disposed || generation !== this.wsGeneration) {
-        return;
-      }
-      this.handleWebSocketDisconnected(generation);
-    }, this.wsConnectTimeoutMs);
-    this.wsConnectTimer.unref();
 
     const onOpen = () => {
       if (this.disposed || generation !== this.wsGeneration) {
@@ -1020,9 +1043,19 @@ export class MoonrakerAdapter implements PrinterAdapter {
     socket.addEventListener("message", onMessage);
     socket.addEventListener("error", onError);
     socket.addEventListener("close", onClose);
+
+    this.wsConnectTimer = setTimeout(() => {
+      if (this.disposed || generation !== this.wsGeneration) {
+        return;
+      }
+      this.handleWebSocketDisconnected(generation);
+    }, this.wsConnectTimeoutMs);
+    this.wsConnectTimer.unref();
   }
 
-  private async fetchOneshotToken(): Promise<string> {
+  private async fetchOneshotToken(
+    pinnedTarget: ValidatedUpstreamTarget,
+  ): Promise<string> {
     const url = buildMoonrakerHttpUrl(this.baseUrl, "/access/oneshot_token");
     const response = await requestMoonrakerJson({
       method: "GET",
@@ -1031,6 +1064,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       timeoutMs: this.requestTimeoutMs,
       maxResponseBytes: this.maxResponseBytes,
       signal: this.disposeController.signal,
+      pinnedTarget,
     });
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -1661,7 +1695,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
     try {
-      socket.close();
+      if (socket.readyState === 0 && typeof socket.terminate === "function") {
+        socket.terminate();
+      } else {
+        socket.close();
+      }
     } catch {
       // Ignore close errors on already-closed or connecting sockets.
     }
@@ -1746,4 +1784,29 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.clearWsHandshakeTimers();
     this.clearReconnectTimer();
   }
+}
+
+export function createPinnedMoonrakerWebSocket(
+  wsUrl: string,
+  target: ValidatedUpstreamTarget,
+  options: { handshakeTimeoutMs: number; maxPayloadBytes: number },
+): MoonrakerWebSocketLike {
+  const parsed = new URL(wsUrl);
+  const rawHostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  const isSecure = parsed.protocol === "wss:";
+  const servername =
+    isSecure && rawHostname.length > 0 && net.isIP(rawHostname) === 0
+      ? rawHostname
+      : undefined;
+
+  return new WsClient(wsUrl, {
+    lookup: createPinnedLookup(target),
+    headers: {
+      Host: parsed.host,
+    },
+    ...(servername !== undefined ? { servername } : {}),
+    followRedirects: false,
+    handshakeTimeout: options.handshakeTimeoutMs,
+    maxPayload: options.maxPayloadBytes,
+  }) as unknown as MoonrakerWebSocketLike;
 }

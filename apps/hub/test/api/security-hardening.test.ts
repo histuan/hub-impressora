@@ -10,12 +10,14 @@ import {
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { AppError } from "@lapin/shared";
 import { createHubApp } from "../../dist/app.js";
 import { loadHubConfig } from "../../dist/config.js";
 import { sanitizeFilename } from "../../dist/routes/jobs.routes.js";
 import { validateCameraUpstreamUrl } from "../../dist/services/camera-proxy.service.js";
+import { GcodeStore } from "../../dist/storage/gcode-store.js";
 
 const FIXTURES_DIR = path.resolve(
   import.meta.dirname,
@@ -1921,6 +1923,512 @@ describe("@lapin/hub deep security & reliability hardening", () => {
         "changeMyPassword must release activeScryptOps before entering the SQLite transaction",
       );
       assert.equal(internalAuth.activeScryptOps, 0);
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("I05: revalidates sessionTokenHash inside SQLite transaction after async scrypt/multipart in createUser, updateUser, and uploadMyAvatar", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-i05-session-reval-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_COOKIE_SECURE: "false",
+        LAPIN_LOGIN_RATE_LIMIT_MAX: "50",
+        LAPIN_ADMIN_USERNAME: "master",
+        LAPIN_ADMIN_PASSWORD: "MasterStrongPassword123!",
+      }),
+    );
+
+    try {
+      // Login #1 for createUser revocation test
+      const login1 = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "master", password: "MasterStrongPassword123!" },
+      });
+      assert.equal(login1.statusCode, 200);
+      const cookie1 = extractSessionCookie(login1.headers["set-cookie"]);
+
+      const targetMemberRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/users",
+        headers: { cookie: cookie1 },
+        payload: {
+          username: "target-user",
+          displayName: "Original Target",
+          password: "TargetPassword123!",
+          role: "member",
+        },
+      });
+      assert.equal(targetMemberRes.statusCode, 201);
+      const targetUserId = (targetMemberRes.json() as { user: { id: string } }).user.id;
+
+      // Hook AuthService.hashPasswordBounded so we can revoke the caller session mid-scrypt
+      const internalAuth = ctx.services.auth as unknown as {
+        hashPasswordBounded: (password: string) => Promise<string>;
+      };
+      const origHashBounded = internalAuth.hashPasswordBounded.bind(ctx.services.auth);
+
+      const installHashGate = () => {
+        let onEntered!: () => void;
+        const entered = new Promise<void>((r) => {
+          onEntered = r;
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((r) => {
+          release = r;
+        });
+        internalAuth.hashPasswordBounded = async (pw: string) => {
+          const hashed = await origHashBounded(pw);
+          onEntered();
+          await gate;
+          return hashed;
+        };
+        return { entered, release };
+      };
+
+      // 1. POST /api/users: revoke session via password rotation (keeps user active & master_admin) mid-scrypt -> MUST return 401 and NOT insert user
+      const gate1 = installHashGate();
+      const createPromise = ctx.app.inject({
+        method: "POST",
+        url: "/api/users",
+        headers: { cookie: cookie1 },
+        payload: {
+          username: "ghost-created",
+          displayName: "Ghost User",
+          password: "GhostPassword123!",
+          role: "member",
+        },
+      });
+      await gate1.entered;
+      internalAuth.hashPasswordBounded = origHashBounded;
+
+      const rotateRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/me/password",
+        headers: { cookie: cookie1 },
+        payload: {
+          currentPassword: "MasterStrongPassword123!",
+          newPassword: "MasterRotatedPassword456!",
+        },
+      });
+      assert.equal(rotateRes.statusCode, 200);
+      const cookie2 = extractSessionCookie(rotateRes.headers["set-cookie"]);
+
+      gate1.release();
+      const createRes = await createPromise;
+      assert.equal(createRes.statusCode, 401);
+      assert.equal(createRes.json().error.code, "UNAUTHORIZED");
+
+      const listAfterCreate = await ctx.app.inject({
+        method: "GET",
+        url: "/api/users",
+        headers: { cookie: cookie2 },
+      });
+      const usernames = (
+        listAfterCreate.json().users as Array<{ username: string }>
+      ).map((u) => u.username);
+      assert.equal(
+        usernames.includes("ghost-created"),
+        false,
+        "Revoked session MUST NOT persist a newly created user after scrypt",
+      );
+
+      // 2. PATCH /api/users/:id (with password reset): revoke session via logout mid-scrypt -> MUST return 401 and leave target unchanged
+      const gate2 = installHashGate();
+      const updatePromise = ctx.app.inject({
+        method: "PATCH",
+        url: `/api/users/${targetUserId}`,
+        headers: { cookie: cookie2 },
+        payload: {
+          displayName: "Tampered Target",
+          password: "HijackedPassword999!",
+        },
+      });
+      await gate2.entered;
+      internalAuth.hashPasswordBounded = origHashBounded;
+
+      const logoutRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        headers: { cookie: cookie2 },
+      });
+      assert.equal(logoutRes.statusCode, 200);
+
+      gate2.release();
+      const updateRes = await updatePromise;
+      assert.equal(updateRes.statusCode, 401);
+      assert.equal(updateRes.json().error.code, "UNAUTHORIZED");
+
+      // Confirm target user displayName and password were NOT altered
+      const targetLoginRes = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "target-user", password: "TargetPassword123!" },
+      });
+      assert.equal(targetLoginRes.statusCode, 200);
+      assert.equal(
+        (targetLoginRes.json() as { user: { displayName: string } }).user.displayName,
+        "Original Target",
+      );
+
+      // 3. PUT /api/auth/me/avatar: revoke session mid-multipart upload over real HTTP -> MUST return 401 and NOT persist avatar
+      const targetCookie = extractSessionCookie(targetLoginRes.headers["set-cookie"]);
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const baseUrl = new URL(address);
+      const boundary = "----LapinI05AvatarBoundary";
+      const partHeader = Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="file"; filename="avatar.png"\r\n` +
+          `Content-Type: image/png\r\n\r\n`,
+        "utf8",
+      );
+      const partFooter = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+
+      const avatarStatus = await new Promise<{ statusCode: number; body: string }>(
+        (resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: Number(baseUrl.port),
+              path: "/api/auth/me/avatar",
+              method: "PUT",
+              headers: {
+                cookie: targetCookie,
+                origin: baseUrl.origin,
+                "content-type": `multipart/form-data; boundary=${boundary}`,
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () => {
+                resolve({
+                  statusCode: res.statusCode ?? 0,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+
+          // Send multipart headers + first 8 bytes of PNG so requireAuth passes and stream reading begins
+          req.write(partHeader);
+          req.write(PNG_1X1.subarray(0, 8));
+
+          setTimeout(async () => {
+            try {
+              // Revoke target session while multipart body is still streaming
+              const out = await ctx.app.inject({
+                method: "POST",
+                url: "/api/auth/logout",
+                headers: { cookie: targetCookie },
+              });
+              assert.equal(out.statusCode, 200);
+              req.write(PNG_1X1.subarray(8));
+              req.end(partFooter);
+            } catch (err) {
+              req.destroy(err instanceof Error ? err : new Error(String(err)));
+            }
+          }, 60);
+        },
+      );
+
+      assert.equal(avatarStatus.statusCode, 401);
+      assert.equal(
+        (JSON.parse(avatarStatus.body) as { error: { code: string } }).error.code,
+        "UNAUTHORIZED",
+      );
+
+      // Re-login as master and verify NO avatar was stored for targetUserId
+      const masterRelogin = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "master", password: "MasterRotatedPassword456!" },
+      });
+      assert.equal(masterRelogin.statusCode, 200);
+      const masterCookie = extractSessionCookie(masterRelogin.headers["set-cookie"]);
+      const avatarCheck = await ctx.app.inject({
+        method: "GET",
+        url: `/api/users/${targetUserId}/avatar`,
+        headers: { cookie: masterCookie },
+      });
+      assert.equal(avatarCheck.statusCode, 404);
+      assert.equal(avatarCheck.json().error.code, "AVATAR_NOT_FOUND");
+    } finally {
+      await ctx.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("I11: bounds concurrent validateUpload calls (429), configures Fastify defensive timeouts, and times out stalled G-code and avatar streams releasing slots", async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "lapin-i11-upload-bounds-"));
+    const ctx = await createHubApp(
+      loadHubConfig({
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: tempDir,
+        LAPIN_COOKIE_SECURE: "false",
+        LAPIN_SEED_MOCK_PRINTERS: "true",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: "AdminStrongPassword123!",
+      }),
+      {
+        uploadChunkIdleTimeoutMs: 120,
+        avatarUploadTimeoutMs: 120,
+      },
+    );
+
+    try {
+      // 1. Defensive Fastify HTTP server timeouts must be non-zero and 150 MB-upload compatible
+      assert.ok(ctx.app.server.headersTimeout > 0);
+      assert.ok(ctx.app.server.keepAliveTimeout > 0);
+      assert.ok(
+        ctx.app.server.headersTimeout > ctx.app.server.keepAliveTimeout,
+        "headersTimeout must exceed keepAliveTimeout",
+      );
+      assert.ok(
+        ctx.app.server.requestTimeout >= 5 * 60 * 1000,
+        "requestTimeout must be finite and compatible with large 150 MB uploads",
+      );
+      assert.equal(
+        ctx.app.server.timeout,
+        0,
+        "server.timeout must remain 0 so long POST /print (Moonraker upload) and POST /resume (Marlin reheat) responses are not destroyed",
+      );
+
+      const login = await ctx.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { username: "admin", password: "AdminStrongPassword123!" },
+      });
+      assert.equal(login.statusCode, 200);
+      const cookie = extractSessionCookie(login.headers["set-cookie"]);
+
+      const validGcode =
+        "; printer_model = Creality K1 Max\nG28\nG90\nG1 X40 Y40 Z0.2 E1.0 F1500\nM84\n";
+
+      // 2. Saturate all 4 validateUpload slots -> 5th concurrent /validate MUST fail immediately with 429 RATE_LIMITED
+      const streams = [
+        new PassThrough(),
+        new PassThrough(),
+        new PassThrough(),
+        new PassThrough(),
+      ];
+      const inFlight = streams.map((s, idx) =>
+        ctx.services.prints.validateUpload("mock-k1-max", `part-${idx}.gcode`, s),
+      );
+      for (const s of streams) {
+        s.write("; printer_model = Creality K1 Max\nG28\n");
+      }
+
+      // 5th concurrent call via service
+      const fifthStream = new PassThrough();
+      await assert.rejects(
+        () => ctx.services.prints.validateUpload("mock-k1-max", "fifth.gcode", fifthStream),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 429 &&
+          err.code === "RATE_LIMITED",
+      );
+      assert.equal(fifthStream.destroyed, true);
+
+      // 5th concurrent call via HTTP POST /api/printers/:id/validate
+      const boundary = "----LapinI11ValidateBoundary";
+      const mpBody = Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="file"; filename="fifth-http.gcode"\r\n` +
+          `Content-Type: application/octet-stream\r\n\r\n` +
+          validGcode +
+          `\r\n--${boundary}--\r\n`,
+        "utf8",
+      );
+      const fifthHttp = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/validate",
+        headers: {
+          cookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: mpBody,
+      });
+      assert.equal(fifthHttp.statusCode, 429);
+      assert.equal(fifthHttp.json().error.code, "RATE_LIMITED");
+
+      // 3. Leave the 4 streams stalled without sending more bytes -> ALL 4 MUST time out (408) and release slots!
+      const settled = await Promise.allSettled(inFlight);
+      for (const res of settled) {
+        assert.equal(res.status, "rejected");
+        assert.ok(res.reason instanceof AppError);
+        assert.equal(res.reason.statusCode, 408);
+      }
+
+      // After stalled streams time out, slots are released and a normal /validate returns 200 OK
+      const recoveredHttp = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers/mock-k1-max/validate",
+        headers: {
+          cookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: mpBody,
+      });
+      assert.equal(recoveredHttp.statusCode, 200);
+      assert.equal(recoveredHttp.json().validation.ok, true);
+
+      // 4. Stalled persist:true stream in GcodeStore times out with 408 and leaves zero temp files behind
+      const store = new GcodeStore(tempDir, 1024 * 1024, 100);
+      const stalledPersist = new PassThrough();
+      stalledPersist.write("G28\n");
+      await assert.rejects(
+        () => store.ingestStream(stalledPersist, { persist: true }),
+        (err: unknown) => err instanceof AppError && err.statusCode === 408,
+      );
+      assert.equal(
+        readdirSync(tempDir).filter((f) => f.startsWith(".tmp-")).length,
+        0,
+        "Timed-out persist stream must clean up temporary .tmp-*.gcode files",
+      );
+
+      // 5. Stalled PUT /api/auth/me/avatar over real HTTP times out with 408 instead of hanging forever
+      const address = await ctx.app.listen({ host: "127.0.0.1", port: 0 });
+      const baseUrl = new URL(address);
+      const avatarBoundary = "----LapinI11AvatarTimeout";
+      const avatarResp = await new Promise<{ statusCode: number; connection: string | undefined }>((resolve) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: Number(baseUrl.port),
+            path: "/api/auth/me/avatar",
+            method: "PUT",
+            headers: {
+              cookie,
+              origin: baseUrl.origin,
+              "content-type": `multipart/form-data; boundary=${avatarBoundary}`,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => {
+              req.destroy();
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                connection: res.headers.connection,
+              });
+            });
+          },
+        );
+        req.on("error", () => {
+          // Socket may reset after 408 response is flushed while client body is still open
+        });
+        req.write(
+          `--${avatarBoundary}\r\n` +
+            `Content-Disposition: form-data; name="file"; filename="stalled.png"\r\n` +
+            `Content-Type: image/png\r\n\r\n`,
+        );
+        req.write(PNG_1X1.subarray(0, 8));
+        // Intentionally never finish sending the avatar body
+      });
+      assert.equal(avatarResp.statusCode, 408);
+      assert.equal(avatarResp.connection, "close");
+
+      // 6. POST /api/printers/:id/validate that sends multipart HTTP headers but never sends any body
+      // MUST time out with 408 + Connection: close via multipart part deadline
+      const emptyBodyResp = await new Promise<{ statusCode: number; connection: string | undefined }>((resolve) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: Number(baseUrl.port),
+            path: "/api/printers/mock-k1-max/validate",
+            method: "POST",
+            headers: {
+              cookie,
+              origin: baseUrl.origin,
+              "content-type": `multipart/form-data; boundary=${boundary}`,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => {
+              req.destroy();
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                connection: res.headers.connection,
+              });
+            });
+          },
+        );
+        req.on("error", () => {
+          // Socket may reset after 408 response is flushed while client body is still open
+        });
+        req.flushHeaders();
+        // Intentionally never send multipart part headers or file bytes
+      });
+      assert.equal(emptyBodyResp.statusCode, 408);
+      assert.equal(emptyBodyResp.connection, "close");
+
+      // 7. 429 RATE_LIMITED on an incomplete streaming multipart upload MUST return Connection: close
+      // so the keep-alive TCP socket is closed cleanly rather than hanging subsequent requests.
+      const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      const holdStreams = [
+        new PassThrough(),
+        new PassThrough(),
+        new PassThrough(),
+        new PassThrough(),
+      ];
+      const holdPromises = holdStreams.map((s, idx) =>
+        ctx.services.prints.validateUpload("mock-k1-max", `hold-${idx}.gcode`, s),
+      );
+      try {
+        const rateLimitedHttp = await new Promise<{
+          statusCode: number;
+          connection: string | undefined;
+        }>((resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: Number(baseUrl.port),
+              path: "/api/printers/mock-k1-max/validate",
+              method: "POST",
+              agent: keepAliveAgent,
+              headers: {
+                cookie,
+                origin: baseUrl.origin,
+                "content-type": `multipart/form-data; boundary=${boundary}`,
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on("end", () => {
+                req.destroy();
+                resolve({
+                  statusCode: res.statusCode ?? 0,
+                  connection: res.headers.connection,
+                });
+              });
+            },
+          );
+          req.on("error", () => {});
+          req.write(
+            `--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="file"; filename="stream-429.gcode"\r\n` +
+              `Content-Type: application/octet-stream\r\n\r\n` +
+              "G28\n",
+          );
+          // Leave body open so request.raw.complete === false when 429 is sent
+          setTimeout(() => reject(new Error("Timed out waiting for 429 response")), 3000).unref();
+        });
+        assert.equal(rateLimitedHttp.statusCode, 429);
+        assert.equal(rateLimitedHttp.connection, "close");
+      } finally {
+        for (const s of holdStreams) {
+          s.end(validGcode);
+        }
+        await Promise.allSettled(holdPromises);
+        keepAliveAgent.destroy();
+      }
     } finally {
       await ctx.close();
       rmSync(tempDir, { recursive: true, force: true });

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -612,45 +613,82 @@ describe("@lapin/hub API integration", () => {
   });
 
   it("redacts Moonraker apiKey from all printer responses, cleans rejected uploads, blocks busy edits/deletes, and resets bed to unknown on adapter start failure", async () => {
-    // 1. Moonraker apiKey must never leak to member or admin responses
-    const createMoonraker = await ctx.app.inject({
-      method: "POST",
-      url: "/api/printers",
-      headers: { cookie: adminCookie },
-      payload: {
-        name: "Secret K1 Max",
-        model: "Creality K1 Max",
-        bedX: 300,
-        bedY: 300,
-        bedZ: 300,
-        maxNozzleTemp: 300,
-        maxBedTemp: 100,
-        connectionConfig: {
-          type: "moonraker",
-          baseUrl: "http://192.168.50.10:7125",
-          apiKey: "super-secret-moonraker-key",
+    // 1. Moonraker apiKey must never leak to member or admin responses (strictly loopback mock, zero LAN traffic)
+    const fakeMoonraker = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url?.startsWith("/access/oneshot_token")) {
+        res.end(JSON.stringify({ result: "loopback-oneshot-token" }));
+        return;
+      }
+      if (req.url?.startsWith("/printer/objects/query")) {
+        res.end(
+          JSON.stringify({
+            result: {
+              eventtime: 100,
+              status: {
+                print_stats: { state: "standby", filename: "" },
+                display_status: { progress: 0 },
+                extruder: { temperature: 25, target: 0 },
+                heater_bed: { temperature: 24, target: 0 },
+              },
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ result: {} }));
+    });
+    await new Promise<void>((resolve) =>
+      fakeMoonraker.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const moonrakerAddr = fakeMoonraker.address();
+    assert.ok(moonrakerAddr && typeof moonrakerAddr !== "string");
+    const moonrakerBaseUrl = `http://127.0.0.1:${moonrakerAddr.port}`;
+
+    let moonrakerId: string | null = null;
+    try {
+      const createMoonraker = await ctx.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+        payload: {
+          name: "Secret K1 Max",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: {
+            type: "moonraker",
+            baseUrl: moonrakerBaseUrl,
+            apiKey: "super-secret-moonraker-key",
+          },
         },
-      },
-    });
-    assert.equal(createMoonraker.statusCode, 201);
-    const moonrakerId = createMoonraker.json().printer.id as string;
-    assert.equal(createMoonraker.json().printer.connectionConfig.apiKey, undefined);
+      });
+      assert.equal(createMoonraker.statusCode, 201);
+      moonrakerId = createMoonraker.json().printer.id as string;
+      assert.equal(createMoonraker.json().printer.connectionConfig.apiKey, undefined);
 
-    const listAsMember = await ctx.app.inject({
-      method: "GET",
-      url: "/api/printers",
-      headers: { cookie: memberCookie },
-    });
-    const found = (listAsMember.json().printers as Array<{ profile: { id: string; connectionConfig: Record<string, unknown> } }>)
-      .find((p) => p.profile.id === moonrakerId);
-    assert.ok(found);
-    assert.equal(found.profile.connectionConfig["apiKey"], undefined);
-
-    await ctx.app.inject({
-      method: "DELETE",
-      url: `/api/printers/${moonrakerId}`,
-      headers: { cookie: adminCookie },
-    });
+      const listAsMember = await ctx.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie: memberCookie },
+      });
+      const found = (listAsMember.json().printers as Array<{ profile: { id: string; connectionConfig: Record<string, unknown> } }>)
+        .find((p) => p.profile.id === moonrakerId);
+      assert.ok(found);
+      assert.equal(found.profile.connectionConfig["apiKey"], undefined);
+    } finally {
+      if (moonrakerId) {
+        await ctx.app.inject({
+          method: "DELETE",
+          url: `/api/printers/${moonrakerId}`,
+          headers: { cookie: adminCookie },
+        });
+      }
+      await new Promise<void>((resolve) => fakeMoonraker.close(() => resolve()));
+    }
 
     // 2. Rejected upload must not leave orphan .gcode files on disk
     const beforeFiles = readdirSync(tempDir);

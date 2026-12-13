@@ -14,6 +14,10 @@ out/
 !.env.example
 .deploy-last-good
 .deploy-last-good.tmp
+.deploy-current-good
+.deploy-current-good.tmp
+.deploy.lock
+.deploy.lock.d/
 .dist-staging.*
 .dist-prev.*
 data/

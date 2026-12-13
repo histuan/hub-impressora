@@ -2,11 +2,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AppError } from "@lapin/shared";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { PrintService } from "../services/print.service.js";
+import { DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS } from "../storage/gcode-store.js";
 
 export interface JobRoutesDeps {
   printService: PrintService;
   eventBus: HubEventBus;
   requireAuth: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  uploadChunkIdleTimeoutMs?: number | undefined;
 }
 
 interface PrintQuerystring {
@@ -65,7 +67,12 @@ export async function registerJobRoutes(
       ],
     },
     async (request) => {
-      const filePart = await request.file();
+      const partTimeoutMs =
+        deps.uploadChunkIdleTimeoutMs ?? DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS;
+      const filePart = await withMultipartPartDeadline(
+        request.file(),
+        partTimeoutMs,
+      );
       if (!filePart) {
         throw new AppError("VALIDATION_ERROR", 400, {
           reason: "Missing multipart file field",
@@ -95,7 +102,12 @@ export async function registerJobRoutes(
       ],
     },
     async (request, reply) => {
-      const filePart = await request.file();
+      const partTimeoutMs =
+        deps.uploadChunkIdleTimeoutMs ?? DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS;
+      const filePart = await withMultipartPartDeadline(
+        request.file(),
+        partTimeoutMs,
+      );
       if (!filePart) {
         throw new AppError("VALIDATION_ERROR", 400, {
           reason: "Missing multipart file field",
@@ -164,4 +176,49 @@ function isTruthyField(field: unknown): boolean {
   }
   const value = (field as { value?: unknown }).value;
   return value === "true" || value === "1";
+}
+
+async function withMultipartPartDeadline<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    return promise;
+  }
+  // Prevent unhandledRejection if the underlying multipart parse rejects after timeout teardown.
+  promise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(
+          new AppError("VALIDATION_ERROR", 408, {
+            reason: "Upload stream timed out due to inactivity",
+            idleTimeoutMs: timeoutMs,
+          }),
+        );
+      }, timeoutMs);
+      timer.unref();
+
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        },
+      );
+    });
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }

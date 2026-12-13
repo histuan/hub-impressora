@@ -203,6 +203,16 @@ esac
     `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "${opts.npmLogFile.replace(/\\/g, "/")}"
+if [[ -n "\${FAKE_NPM_BARRIER_ENTER:-}" && -n "\${FAKE_NPM_BARRIER_RELEASE:-}" && "$*" == *"--workspace @lapin/web"* ]]; then
+  printf 'entered\\n' > "\${FAKE_NPM_BARRIER_ENTER}"
+  while [[ ! -f "\${FAKE_NPM_BARRIER_RELEASE}" ]]; do
+    sleep 0.05
+  done
+fi
+if [[ "\${FAKE_NPM_FAIL_BUILD:-0}" == "1" && "$*" == *"--workspace @lapin/web"* ]]; then
+  echo "simulated web build failure" >&2
+  exit 1
+fi
 if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
   out_dir=""
   prev=""
@@ -1473,5 +1483,392 @@ cat "${ssOutputFile.replace(/\\/g, "/")}"
 
     res = await runDeployCheck();
     assert.equal(res.status, 0, `Expected pass after print finished, got: ${res.stderr}`);
+  });
+
+  it("I09: enforces exclusive deploy lock (flock guard + concurrent deploy exclusion) without nesting apps/web/dist", async () => {
+    const scriptContent = readRepoFile("scripts/deploy-pi.sh");
+    assert.match(scriptContent, /acquire_deploy_lock/);
+    assert.match(scriptContent, /flock -n 9/);
+    assert.match(scriptContent, /\.deploy\.lock/);
+
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-deploy-i09-lock-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+      "utf8",
+    );
+
+    const fakeBinDir = createFakeDeployBinDir(tmpDir, {
+      systemctlLogFile,
+      systemctlStateFile,
+      npmLogFile,
+    });
+
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) =>
+      healthServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const healthAddr = healthServer.address();
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+
+    const workDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
+    fs.mkdirSync(path.join(workDir, "apps", "web", "dist"), { recursive: true });
+    fs.writeFileSync(path.join(workDir, ".gitignore"), "dist/\n.env\n");
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v1-locked\n");
+    fs.writeFileSync(
+      path.join(workDir, "apps", "web", "dist", "index.html"),
+      "<!doctype html><title>v0-old</title>\n",
+      "utf8",
+    );
+    runGit(workDir, ["init", "-b", "main"]);
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v1"]);
+
+    const envFile = path.join(workDir, ".env");
+    fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
+
+    // 1. Concurrent deploy test with barrier inside web build/promotion critical section
+    const barrierEnter = path.join(tmpDir, "barrier.entered");
+    const barrierRelease = path.join(tmpDir, "barrier.release");
+
+    const deployA = runBashWithBinDir(
+      bashExe,
+      fakeBinDir,
+      [
+        scriptPath,
+        "--skip-git",
+        "--skip-npm-ci",
+        "--repo-dir",
+        workDir,
+        "--env-file",
+        envFile,
+      ],
+      {
+        ...process.env,
+        LAPIN_HUB_PORT: String(healthAddr.port),
+        FAKE_NPM_BARRIER_ENTER: barrierEnter.replace(/\\/g, "/"),
+        FAKE_NPM_BARRIER_RELEASE: barrierRelease.replace(/\\/g, "/"),
+      },
+    );
+
+    const enterDeadline = Date.now() + 8000;
+    while (!fs.existsSync(barrierEnter) && Date.now() < enterDeadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(
+      fs.existsSync(barrierEnter),
+      true,
+      "Expected first deploy to enter critical section",
+    );
+
+    const npmLinesBeforeB = fs.readFileSync(npmLogFile, "utf8");
+
+    // Launch 2nd concurrent deploy while 1st holds the lock -> MUST fail closed immediately
+    const deployB = await runBashWithBinDir(
+      bashExe,
+      fakeBinDir,
+      [
+        scriptPath,
+        "--skip-git",
+        "--skip-npm-ci",
+        "--repo-dir",
+        workDir,
+        "--env-file",
+        envFile,
+      ],
+      {
+        ...process.env,
+        LAPIN_HUB_PORT: String(healthAddr.port),
+      },
+    );
+    assert.notEqual(
+      deployB.status,
+      0,
+      "Concurrent deploy MUST fail closed while lock is held",
+    );
+    assert.match(deployB.stderr, /Another deploy is already in progress/i);
+    assert.equal(
+      fs.readFileSync(npmLogFile, "utf8"),
+      npmLinesBeforeB,
+      "Blocked concurrent deploy must NOT run npm or touch dist",
+    );
+
+    // Release 1st deploy -> finishes cleanly with no nested staging directory inside apps/web/dist
+    fs.writeFileSync(barrierRelease, "go\n", "utf8");
+    const resA = await deployA;
+    assert.equal(resA.status, 0, `First deploy failed: ${resA.stderr}`);
+    const distDir = path.join(workDir, "apps", "web", "dist");
+    assert.equal(
+      fs.readFileSync(path.join(distDir, "index.html"), "utf8"),
+      "<!doctype html><title>v1-locked</title>\n",
+    );
+    assert.deepEqual(
+      fs.readdirSync(distDir).filter((name) => name.startsWith(".dist-staging.")),
+      [],
+      "No nested .dist-staging.* directory may appear inside apps/web/dist",
+    );
+
+    // 2. Explicitly verify the `flock -n 9` branch fails closed when flock reports contention
+    const flockBinDir = path.join(tmpDir, "fake-bin-flock");
+    fs.cpSync(fakeBinDir, flockBinDir, { recursive: true });
+    const flockLogFile = path.join(tmpDir, "flock.log");
+    fs.writeFileSync(flockLogFile, "", "utf8");
+    writeExecutableScript(
+      path.join(flockBinDir, "flock"),
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${flockLogFile.replace(/\\/g, "/")}"
+exit 1
+`,
+    );
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    const deployFlockContention = await runBashWithBinDir(
+      bashExe,
+      flockBinDir,
+      [
+        scriptPath,
+        "--skip-git",
+        "--skip-npm-ci",
+        "--repo-dir",
+        workDir,
+        "--env-file",
+        envFile,
+      ],
+      {
+        ...process.env,
+        LAPIN_HUB_PORT: String(healthAddr.port),
+      },
+    );
+    assert.notEqual(deployFlockContention.status, 0);
+    assert.match(deployFlockContention.stderr, /Another deploy is already in progress/i);
+    assert.match(fs.readFileSync(flockLogFile, "utf8"), /-n 9/);
+    assert.equal(
+      fs.readFileSync(systemctlLogFile, "utf8").trim(),
+      "",
+      "Contended flock must abort before restarting services",
+    );
+
+    // 3. After lock is released, a sequential deploy succeeds cleanly
+    const deployC = await runBashWithBinDir(
+      bashExe,
+      fakeBinDir,
+      [
+        scriptPath,
+        "--skip-git",
+        "--skip-npm-ci",
+        "--repo-dir",
+        workDir,
+        "--env-file",
+        envFile,
+      ],
+      {
+        ...process.env,
+        LAPIN_HUB_PORT: String(healthAddr.port),
+      },
+    );
+    assert.equal(deployC.status, 0, `Subsequent deploy failed: ${deployC.stderr}`);
+  });
+
+  it("I10: preserves last verified healthy commit v1 across consecutive failed deploys (v2 build failure + v3 health failure) so --rollback returns to v1", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-deploy-i10-lastgood-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+      "utf8",
+    );
+
+    const fakeBinDir = createFakeDeployBinDir(tmpDir, {
+      systemctlLogFile,
+      systemctlStateFile,
+      npmLogFile,
+    });
+
+    let hubHealthStatus = 200;
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(hubHealthStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: hubHealthStatus === 200 ? "ok" : "error" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) =>
+      healthServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const healthAddr = healthServer.address();
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+
+    const originDir = path.join(tmpDir, "origin.git");
+    const workDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(originDir, { recursive: true });
+    runGit(originDir, ["init", "--bare", "-b", "main"]);
+    runGit(tmpDir, ["clone", originDir, workDir]);
+
+    fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
+    fs.writeFileSync(path.join(workDir, ".gitignore"), "dist/\n.env\n");
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v1-spa\n");
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v1"]);
+    runGit(workDir, ["push", "-u", "origin", "main"]);
+    const commitV1 = runGit(workDir, ["rev-parse", "HEAD"]);
+
+    const pusherDir = path.join(tmpDir, "pusher");
+    runGit(tmpDir, ["clone", originDir, pusherDir]);
+
+    const envFile = path.join(workDir, ".env");
+    fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
+
+    const runDeploy = (
+      extraArgs: string[],
+      extraEnv: Record<string, string> = {},
+    ) =>
+      runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [
+          scriptPath,
+          "--skip-npm-ci",
+          "--repo-dir",
+          workDir,
+          "--env-file",
+          envFile,
+          ...extraArgs,
+        ],
+        {
+          ...process.env,
+          LAPIN_HUB_PORT: String(healthAddr.port),
+          ...extraEnv,
+        },
+      );
+
+    // 1. Deploy v1 cleanly -> verified healthy (.deploy-current-good = v1)
+    let res = await runDeploy([]);
+    assert.equal(res.status, 0, `Initial v1 deploy failed: ${res.stderr}`);
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
+      commitV1,
+    );
+    const webDistIndex = path.join(workDir, "apps", "web", "dist", "index.html");
+    assert.equal(
+      fs.readFileSync(webDistIndex, "utf8"),
+      "<!doctype html><title>v1-spa</title>\n",
+    );
+
+    // 2. Push v2 and fail during build -> .deploy-current-good and .deploy-last-good MUST both remain v1
+    fs.writeFileSync(path.join(pusherDir, "apps", "web", "src", "version.txt"), "v2-broken\n");
+    runGit(pusherDir, ["add", "."]);
+    runGit(pusherDir, ["commit", "-m", "v2"]);
+    runGit(pusherDir, ["push", "origin", "main"]);
+    const commitV2 = runGit(pusherDir, ["rev-parse", "HEAD"]);
+
+    res = await runDeploy([], { FAKE_NPM_FAIL_BUILD: "1" });
+    assert.notEqual(res.status, 0, "v2 deploy must fail on build error");
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV2);
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
+      commitV1,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-last-good"), "utf8").trim(),
+      commitV1,
+    );
+
+    // 3. Push v3 and fail during post-restart wait_for_hub_health -> MUST NOT overwrite .deploy-last-good with broken v2!
+    fs.writeFileSync(path.join(pusherDir, "apps", "web", "src", "version.txt"), "v3-unhealthy\n");
+    runGit(pusherDir, ["add", "."]);
+    runGit(pusherDir, ["commit", "-m", "v3"]);
+    runGit(pusherDir, ["push", "origin", "main"]);
+    const commitV3 = runGit(pusherDir, ["rev-parse", "HEAD"]);
+
+    hubHealthStatus = 500;
+    res = await runDeploy([]);
+    assert.notEqual(res.status, 0, "v3 deploy must fail when /api/health returns 500");
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV3);
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
+      commitV1,
+      "Unhealthy v3 must NOT update .deploy-current-good",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-last-good"), "utf8").trim(),
+      commitV1,
+      "Consecutive failed deploy v3 must keep .deploy-last-good pinned at healthy v1 (never broken v2)",
+    );
+
+    // 4. --rollback MUST restore verified healthy v1 (NOT broken v2)
+    hubHealthStatus = 200;
+    res = await runDeploy(["--rollback"]);
+    assert.equal(res.status, 0, `Rollback to v1 failed: ${res.stderr}`);
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV1);
+    assert.equal(
+      fs.readFileSync(webDistIndex, "utf8"),
+      "<!doctype html><title>v1-spa</title>\n",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
+      commitV1,
+    );
+
+    // 5. Fail-closed legacy upgrade guard: if an older script left .deploy-last-good=v1 without
+    // .deploy-current-good and an unverified HEAD (v3) failed before restart (so the old process
+    // still answers 200 on /api/health), deploying v4 MUST NOT overwrite .deploy-last-good with v3.
+    runGit(workDir, ["checkout", "main"]);
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV3);
+    fs.rmSync(path.join(workDir, ".deploy-current-good"), { force: true });
+    fs.writeFileSync(path.join(workDir, ".deploy-last-good"), `${commitV1}\n`, "utf8");
+
+    fs.writeFileSync(path.join(pusherDir, "apps", "web", "src", "version.txt"), "v4-broken\n");
+    runGit(pusherDir, ["add", "."]);
+    runGit(pusherDir, ["commit", "-m", "v4"]);
+    runGit(pusherDir, ["push", "origin", "main"]);
+
+    hubHealthStatus = 200;
+    res = await runDeploy([], { FAKE_NPM_FAIL_BUILD: "1" });
+    assert.notEqual(res.status, 0, "v4 deploy must fail on build error");
+    assert.equal(
+      fs.existsSync(path.join(workDir, ".deploy-current-good")),
+      false,
+      "Unverified HEAD must NOT be seeded into .deploy-current-good when a legacy .deploy-last-good already exists",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-last-good"), "utf8").trim(),
+      commitV1,
+      "Pre-existing legacy .deploy-last-good (v1) must be preserved until a post-restart health check succeeds",
+    );
   });
 });

@@ -6,6 +6,8 @@ import { AppError } from "@lapin/shared";
 import {
   createPinnedLookup,
   validateUpstreamUrlWithDnsPinning,
+  type UpstreamDnsLookup,
+  type ValidatedUpstreamTarget,
 } from "../core/upstream-network.js";
 
 export const DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS = 5_000;
@@ -24,6 +26,8 @@ export interface MoonrakerJsonRequestOptions {
   timeoutMs: number;
   maxResponseBytes: number;
   signal?: AbortSignal;
+  lookup?: UpstreamDnsLookup;
+  pinnedTarget?: ValidatedUpstreamTarget;
 }
 
 export interface MoonrakerJsonResponse {
@@ -44,6 +48,8 @@ export interface MoonrakerUploadStreamOptions {
   idleTimeoutMs: number;
   maxResponseBytes: number;
   signal?: AbortSignal;
+  lookup?: UpstreamDnsLookup;
+  pinnedTarget?: ValidatedUpstreamTarget;
 }
 
 /**
@@ -60,15 +66,27 @@ export async function requestMoonrakerJson(
     });
   }
 
-  const pinnedTarget = await validateUpstreamUrlWithDnsPinning(
-    options.url.toString(),
-    {
-      allowLoopback: true,
-      label: "Moonraker",
-      timeoutMs: Math.min(options.timeoutMs, 5_000),
-      signal: options.signal,
-    },
-  );
+  if (
+    options.pinnedTarget &&
+    options.pinnedTarget.url.origin !== options.url.origin
+  ) {
+    throw new AppError("VALIDATION_ERROR", 400, {
+      reason: "Pinned Moonraker target origin mismatch",
+    });
+  }
+
+  const pinnedTarget = options.pinnedTarget
+    ? {
+        ...options.pinnedTarget,
+        url: options.url,
+      }
+    : await validateUpstreamUrlWithDnsPinning(options.url.toString(), {
+        allowLoopback: true,
+        label: "Moonraker",
+        timeoutMs: Math.min(options.timeoutMs, 5_000),
+        signal: options.signal,
+        ...(options.lookup ? { lookup: options.lookup } : {}),
+      });
 
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -291,15 +309,27 @@ export async function uploadGcodeStreamToMoonraker(
   const totalContentLength =
     prefixBuffer.byteLength + fileSize + suffixBuffer.byteLength;
 
-  const pinnedTarget = await validateUpstreamUrlWithDnsPinning(
-    options.url.toString(),
-    {
-      allowLoopback: true,
-      label: "Moonraker",
-      timeoutMs: Math.min(options.timeoutMs, 5_000),
-      signal: options.signal,
-    },
-  );
+  if (
+    options.pinnedTarget &&
+    options.pinnedTarget.url.origin !== options.url.origin
+  ) {
+    throw new AppError("VALIDATION_ERROR", 400, {
+      reason: "Pinned Moonraker target origin mismatch",
+    });
+  }
+
+  const pinnedTarget = options.pinnedTarget
+    ? {
+        ...options.pinnedTarget,
+        url: options.url,
+      }
+    : await validateUpstreamUrlWithDnsPinning(options.url.toString(), {
+        allowLoopback: true,
+        label: "Moonraker",
+        timeoutMs: Math.min(options.timeoutMs, 5_000),
+        signal: options.signal,
+        ...(options.lookup ? { lookup: options.lookup } : {}),
+      });
 
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {

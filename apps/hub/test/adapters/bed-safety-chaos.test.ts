@@ -2562,6 +2562,202 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
     const confirm3Res = await confirm3Promise;
     assert.equal(confirm3Res.statusCode, 200);
   });
+
+  it("I04: revokes clear_confirmed to unknown on runtime offline transition, emits printer.bed_state, and blocks POST /print after reconnect until re-confirmed", async () => {
+    const server = await startAdversarialMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const { hub, cookie } = await createTestHub();
+    const bedEvents: Array<{
+      printerId: string;
+      bedState: string;
+      bedConfirmedBy: string | null;
+      bedConfirmedAt: string | null;
+    }> = [];
+    hub.eventBus.subscribe((ev) => {
+      if (ev.type === "printer.bed_state") {
+        bedEvents.push({
+          printerId: ev.printerId,
+          bedState: ev.bedState,
+          bedConfirmedBy: ev.bedConfirmedBy,
+          bedConfirmedAt: ev.bedConfirmedAt,
+        });
+      }
+    });
+
+    const createRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 Offline Bed Revoke",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: server.baseUrl,
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const printerId = (createRes.json() as { printer: { id: string } }).printer.id;
+
+    // 1. Online idle -> confirm bed clear
+    const confirmRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(confirmRes.statusCode, 200);
+    await waitFor(() => server.getState().activeWsCount >= 1);
+    assert.equal(
+      hub.services.printers.requirePrinter(printerId).bedState,
+      "clear_confirmed",
+    );
+
+    // 2. Printer goes offline at runtime -> MUST revoke clear_confirmed -> unknown in SQLite & emit printer.bed_state
+    const eventsBeforeDrop = bedEvents.length;
+    server.setQueryStatus({
+      print_stats: {
+        state: "standby",
+        filename: "",
+        total_duration: 0,
+        print_duration: 0,
+        filament_used: 0,
+        message: "",
+      },
+      display_status: { progress: 0 },
+      extruder: { temperature: 28, target: 0 },
+      heater_bed: { temperature: 25, target: 0 },
+    });
+    server.dropAllWsClients();
+
+    await waitFor(
+      () => hub.services.printers.requirePrinter(printerId).bedState === "unknown",
+      2000,
+    );
+    const afterOffline = hub.services.printers.requirePrinter(printerId);
+    assert.equal(afterOffline.bedState, "unknown");
+    assert.equal(afterOffline.bedConfirmedBy, null);
+    assert.equal(afterOffline.bedConfirmedAt, null);
+    assert.ok(
+      bedEvents
+        .slice(eventsBeforeDrop)
+        .some(
+          (ev) =>
+            ev.printerId === printerId &&
+            ev.bedState === "unknown" &&
+            ev.bedConfirmedBy === null &&
+            ev.bedConfirmedAt === null,
+        ),
+      "Offline transition MUST emit printer.bed_state(unknown)",
+    );
+
+    // 3. Printer reconnects in `idle` (simulating an unseen external print completing while offline)
+    await waitFor(() => server.getState().activeWsCount >= 1, 3000);
+    assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "unknown");
+
+    // 4. POST /print MUST fail with 409 BED_NOT_CONFIRMED until explicitly re-confirmed
+    const blockedMp = makeMultipart("after-offline.gcode", SAMPLE_K1_GCODE);
+    const blockedPrint = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": blockedMp.contentType },
+      payload: blockedMp.body,
+    });
+    assert.equal(blockedPrint.statusCode, 409);
+    assert.equal(
+      (blockedPrint.json() as { error: { code: string } }).error.code,
+      "BED_NOT_CONFIRMED",
+    );
+
+    // 5. After explicit re-confirmation while online, POST /print succeeds;
+    // and going offline while a job is actively printing MUST preserve bedState='printing'.
+    const reconfirmRes = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(reconfirmRes.statusCode, 200);
+    assert.equal(
+      hub.services.printers.requirePrinter(printerId).bedState,
+      "clear_confirmed",
+    );
+
+    const allowedMp = makeMultipart("after-reconfirm.gcode", SAMPLE_K1_GCODE);
+    const startedPrint = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/print`,
+      headers: { cookie, "content-type": allowedMp.contentType },
+      payload: allowedMp.body,
+    });
+    assert.equal(startedPrint.statusCode, 201);
+    assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "printing");
+
+    // Simulate telemetry drop during active print -> bedState MUST remain 'printing'
+    hub.eventBus.emit({
+      type: "printer.status",
+      status: makeStatus(printerId, "offline"),
+    });
+    assert.equal(
+      hub.services.printers.requirePrinter(printerId).bedState,
+      "printing",
+      "Offline telemetry drop during an active job must preserve bedState='printing'",
+    );
+
+    // 6. Local in-person bed confirmation while a printer is already offline (without a prior status event)
+    // MUST record lastObservedStates='offline' so a subsequent repeated offline event does NOT revoke it.
+    const createOfflineRes = await hub.app.inject({
+      method: "POST",
+      url: "/api/printers",
+      headers: { cookie },
+      payload: {
+        name: "K1 Offline Local Confirm",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "moonraker",
+          baseUrl: "http://127.0.0.1:1",
+          minFreeStorageMb: 500,
+        },
+        cameraUrl: null,
+      },
+    });
+    assert.equal(createOfflineRes.statusCode, 201);
+    const offlinePrinterId = (createOfflineRes.json() as { printer: { id: string } }).printer.id;
+    const localOfflineConfirm = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${offlinePrinterId}/bed/confirm`,
+      headers: { cookie },
+      payload: { mode: "local", confirmedTwice: true },
+    });
+    assert.equal(localOfflineConfirm.statusCode, 200);
+    assert.equal(
+      hub.services.printers.requirePrinter(offlinePrinterId).bedState,
+      "clear_confirmed",
+    );
+    // Repeated offline status event while still offline MUST NOT revoke the just-performed local confirmation
+    hub.eventBus.emit({
+      type: "printer.status",
+      status: makeStatus(offlinePrinterId, "offline"),
+    });
+    assert.equal(
+      hub.services.printers.requirePrinter(offlinePrinterId).bedState,
+      "clear_confirmed",
+    );
+  });
 });
 
 // Keep helper referenced cleanly for future scenarios

@@ -6,6 +6,7 @@ import {
   type ConfirmBedInput,
   type CreatePrinterInput,
   type PrinterConnectionConfig,
+  type PrinterOperationalState,
   type PrinterProfile,
   type PrinterStatus,
   type SessionUser,
@@ -71,6 +72,7 @@ export class PrinterService {
   private readonly externalEventVersions = new Map<string, number>();
   private readonly activeTransitionVersions = new Map<string, number>();
   private readonly offlineTransitionVersions = new Map<string, number>();
+  private readonly lastObservedStates = new Map<string, PrinterOperationalState>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -87,6 +89,8 @@ export class PrinterService {
         return;
       }
       const { printerId, state } = event.status;
+      const prevState = this.lastObservedStates.get(printerId);
+      this.lastObservedStates.set(printerId, state);
       if (state === "printing" || state === "heating" || state === "paused") {
         this.activeTransitionVersions.set(
           printerId,
@@ -97,6 +101,9 @@ export class PrinterService {
           printerId,
           (this.offlineTransitionVersions.get(printerId) ?? 0) + 1,
         );
+        if (prevState !== "offline") {
+          this.revokeClearConfirmedOnOffline(printerId);
+        }
       }
     });
   }
@@ -388,6 +395,7 @@ export class PrinterService {
       }
 
       if (bedResetToUnknown) {
+        this.lastObservedStates.delete(printerId);
         this.eventBus.emit({
           type: "printer.bed_state",
           printerId,
@@ -450,6 +458,7 @@ export class PrinterService {
       this.externalEventVersions.delete(printerId);
       this.activeTransitionVersions.delete(printerId);
       this.offlineTransitionVersions.delete(printerId);
+      this.lastObservedStates.delete(printerId);
       this.eventBus.clearPrinterStatusRev(printerId);
       this.eventBus.emit({
         type: "printer.changed",
@@ -484,14 +493,14 @@ export class PrinterService {
         });
       }
 
-      const updated = withImmediateTransaction(this.db, () => {
+      const { updated, offlineTransitioned } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor);
         const fresh = this.requirePrinter(printerId);
         const externalChanged =
           (this.externalEventVersions.get(printerId) ?? 0) !== externalVersionBefore;
         const activeTransitioned =
           (this.activeTransitionVersions.get(printerId) ?? 0) !== activeVersionBefore;
-        const offlineTransitioned =
+        const sawOfflineTransition =
           (this.offlineTransitionVersions.get(printerId) ?? 0) !== offlineVersionBefore;
 
         if (
@@ -502,7 +511,7 @@ export class PrinterService {
         ) {
           throw new AppError("PRINTER_BUSY", 409, { printerId });
         }
-        if (input.mode === "remote_camera" && offlineTransitioned) {
+        if (input.mode === "remote_camera" && sawOfflineTransition) {
           throw new AppError("PRINTER_OFFLINE", 503, {
             printerId,
             reason: "Cannot confirm bed remotely while printer is offline",
@@ -527,8 +536,13 @@ export class PrinterService {
           action: "bed.confirmed_clear",
           details: { mode: input.mode, confirmedBy: actor.displayName },
         });
-        return saved;
+        return { updated: saved, offlineTransitioned: sawOfflineTransition };
       });
+
+      this.lastObservedStates.set(
+        printerId,
+        offlineTransitioned ? "offline" : status.state,
+      );
 
       this.eventBus.emit({
         type: "printer.bed_state",
@@ -614,6 +628,48 @@ export class PrinterService {
       bedConfirmedBy: updated.bedConfirmedBy,
       bedConfirmedAt: updated.bedConfirmedAt,
     });
+  }
+
+  private revokeClearConfirmedOnOffline(printerId: string): void {
+    // Fail-closed on runtime disconnect: an unmonitored offline gap can hide a full
+    // external/SD print, so any idle `clear_confirmed` bed lock must be revoked to `unknown`.
+    // Active jobs (`printing`) and `occupied` states are preserved untouched.
+    const revoked = withImmediateTransaction(this.db, () => {
+      const fresh = this.printersRepo.findById(printerId);
+      if (!fresh || fresh.bedState !== "clear_confirmed") {
+        return null;
+      }
+      if (this.jobsRepo.findActiveForPrinter(printerId) !== null) {
+        return null;
+      }
+      const unknown = transitionToUnknown();
+      const saved = this.printersRepo.updateBedState(
+        printerId,
+        unknown.bedState,
+        unknown.bedConfirmedBy,
+        unknown.bedConfirmedAt,
+      );
+      if (!saved) {
+        return null;
+      }
+      this.auditRepo.record({
+        userId: null,
+        printerId,
+        action: "bed.revoked_offline",
+        details: { reason: "printer_went_offline" },
+      });
+      return saved;
+    });
+
+    if (revoked) {
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: revoked.bedState,
+        bedConfirmedBy: revoked.bedConfirmedBy,
+        bedConfirmedAt: revoked.bedConfirmedAt,
+      });
+    }
   }
 
   getAuditLog(

@@ -145,9 +145,8 @@ export function matchesMoonrakerLapinFilename(
   const normalizedReported = reportedFilename
     .replaceAll("\\", "/")
     .replace(/^\/+/, "")
-    .trim()
-    .toLowerCase();
-  const expectedPath = buildMoonrakerLapinPath(expectedFilename).toLowerCase();
+    .trim();
+  const expectedPath = buildMoonrakerLapinPath(expectedFilename);
   return normalizedReported === expectedPath;
 }
 

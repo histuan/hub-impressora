@@ -311,11 +311,16 @@ export class AuthService {
     return { user: updated, token, maxAgeSec, notifyRotatedSockets };
   }
 
-  uploadMyAvatar(actor: SessionUser, bytes: Uint8Array): SessionUser {
+  uploadMyAvatar(
+    actor: SessionUser,
+    bytes: Uint8Array,
+    sessionTokenHash?: string,
+  ): SessionUser {
     const validated = validateAvatarImage(bytes);
     const updatedAt = new Date().toISOString();
 
     return withImmediateTransaction(this.db, () => {
+      this.assertActiveSession(actor.id, sessionTokenHash, updatedAt);
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
         throw new AppError("UNAUTHORIZED", 401);
@@ -383,6 +388,7 @@ export class AuthService {
   async createUser(
     actor: SessionUser,
     input: CreateUserInput,
+    sessionTokenHash?: string,
   ): Promise<SessionUser> {
     if (!isAdminRole(actor.role)) {
       throw new AppError("FORBIDDEN", 403);
@@ -400,6 +406,7 @@ export class AuthService {
 
     const passwordHash = await this.hashPasswordBounded(input.password);
     return withImmediateTransaction(this.db, () => {
+      this.assertActiveSession(actor.id, sessionTokenHash);
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
         throw new AppError("UNAUTHORIZED", 401);
@@ -445,6 +452,7 @@ export class AuthService {
     actor: SessionUser,
     targetUserId: string,
     input: UpdateUserInput,
+    sessionTokenHash?: string,
   ): Promise<SessionUser> {
     if (!isAdminRole(actor.role)) {
       throw new AppError("FORBIDDEN", 403);
@@ -462,6 +470,7 @@ export class AuthService {
       : undefined;
 
     const { updated, shouldRevoke } = withImmediateTransaction(this.db, () => {
+      this.assertActiveSession(actor.id, sessionTokenHash);
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
         throw new AppError("UNAUTHORIZED", 401);
@@ -527,6 +536,26 @@ export class AuthService {
     }
 
     return updated;
+  }
+
+  private assertActiveSession(
+    actorId: string,
+    sessionTokenHash: string | undefined,
+    nowIso = new Date().toISOString(),
+  ): void {
+    if (sessionTokenHash === undefined) {
+      return;
+    }
+    if (!sessionTokenHash) {
+      throw new AppError("UNAUTHORIZED", 401);
+    }
+    const activeSession = this.sessionsRepo.findValidSession(
+      sessionTokenHash,
+      nowIso,
+    );
+    if (!activeSession || activeSession.user.id !== actorId) {
+      throw new AppError("UNAUTHORIZED", 401);
+    }
   }
 
   deleteUser(actor: SessionUser, targetUserId: string): void {

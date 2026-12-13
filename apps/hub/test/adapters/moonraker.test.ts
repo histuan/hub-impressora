@@ -4,12 +4,15 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { afterEach, describe, it } from "node:test";
 import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
 import { AppError, type PrinterStatus } from "@lapin/shared";
+import { matchesMoonrakerLapinFilename } from "../../dist/adapters/moonraker-protocol.js";
 import {
+  createPinnedMoonrakerWebSocket,
   MoonrakerAdapter,
   type MoonrakerWebSocketLike,
 } from "../../dist/adapters/moonraker.adapter.js";
@@ -2172,5 +2175,281 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     server.broadcastStatusUpdate({ print_stats: { state: "complete" } });
     await waitFor(() => completedC.length === 1);
     assert.deepEqual(completedC, ["reattached-no-fn"]);
+  });
+
+  it("R02: preserves lastObservedFilename across cancel() so filename-less LCD reprint during next startPrint aborts upload and fires onExternalPrintDetected", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const gcode = createTempGcodeFile(4 * 1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+
+    const externalEvents: string[] = [];
+    const completedJobs: string[] = [];
+    const adapter = new MoonrakerAdapter(
+      "k1-r02-cancel-reprint",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {
+        onExternalPrintDetected: (_pid, fn) => externalEvents.push(fn),
+        onJobCompleted: (_pid, jobId) => completedJobs.push(jobId),
+      },
+      { reconnectDelaysMs: [40, 80] },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(() => server.getState().subscribeMessages.length >= 1);
+
+    // 1. Hub starts jobA (lapin/a.gcode) and Klipper confirms printing
+    await adapter.startPrint({
+      jobId: "job-a",
+      filename: "a.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/a.gcode" },
+    });
+    await waitFor(
+      () =>
+        (adapter as unknown as { lastObservedFilename: string | null })
+          .lastObservedFilename === "lapin/a.gcode",
+    );
+
+    // 2. Hub cancels jobA — Klipper preserves print_stats.filename = "lapin/a.gcode"
+    await adapter.cancel();
+    assert.equal(
+      (adapter as unknown as { lastObservedFilename: string | null })
+        .lastObservedFilename,
+      "lapin/a.gcode",
+      "cancel() MUST NOT clear lastObservedFilename because Klipper retains print_stats.filename",
+    );
+
+    // 3. Hub starts uploading jobB (lapin/b.gcode); during upload, user hits Reprint on LCD
+    // so Klipper emits { print_stats: { state: "printing" } } WITHOUT `filename`.
+    let releaseUpload!: () => void;
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    server.setUploadHook(async () => {
+      server.broadcastStatusUpdate({
+        print_stats: { state: "printing" },
+      });
+      await Promise.race([
+        uploadGate,
+        new Promise<void>((r) => setTimeout(r, 250)),
+      ]);
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: "job-b",
+            filename: "b.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 409 &&
+          err.code === "BED_NOT_CONFIRMED",
+      );
+    } finally {
+      releaseUpload();
+      server.setUploadHook(null);
+    }
+
+    assert.deepEqual(externalEvents, ["lapin/a.gcode"]);
+    assert.deepEqual(completedJobs, []);
+
+    // Even if the LCD reprint finishes without sending filename, jobB MUST NOT be marked completed
+    server.broadcastStatusUpdate({ print_stats: { state: "complete" } });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(completedJobs, []);
+  });
+
+  it("R03: pins Moonraker WebSocket to the single validated DNS IP without re-resolving and preserves Host and TLS servername", async () => {
+    const app: FastifyInstance = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+
+    const receivedHostHeaders: string[] = [];
+    const receivedOneshotHosts: string[] = [];
+    const receivedTokens: string[] = [];
+    let subscribed = false;
+
+    app.get("/access/oneshot_token", async (req) => {
+      receivedOneshotHosts.push(String(req.headers.host ?? ""));
+      return { result: "pinned-oneshot-token-xyz" };
+    });
+
+    app.get("/websocket", { websocket: true }, (socket, req) => {
+      receivedHostHeaders.push(String(req.headers.host ?? ""));
+      const urlObj = new URL(req.url, "http://127.0.0.1");
+      receivedTokens.push(urlObj.searchParams.get("token") ?? "");
+      socket.on("message", (raw: unknown) => {
+        const parsed = JSON.parse(
+          Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? ""),
+        ) as Record<string, unknown>;
+        if (parsed["method"] === "printer.objects.subscribe") {
+          subscribed = true;
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsed["id"],
+              result: {
+                eventtime: 100,
+                status: {
+                  print_stats: { state: "standby", filename: "" },
+                  display_status: { progress: 0 },
+                  extruder: { temperature: 25, target: 0 },
+                  heater_bed: { temperature: 24, target: 0 },
+                },
+              },
+            }),
+          );
+        }
+      });
+    });
+
+    const addr = await app.listen({ host: "127.0.0.1", port: 0 });
+    disposables.push(() => app.close());
+    const port = new URL(addr).port;
+
+    // Stub DNS returning approved 127.0.0.1 on 1st call and blocked/rebound IP on 2nd call.
+    // Hostname `.invalid` (RFC 2606) can NEVER resolve via real OS DNS, proving zero 2nd lookup.
+    let dnsCalls = 0;
+    const rebindingDns = async () => {
+      dnsCalls += 1;
+      if (dnsCalls === 1) {
+        return [{ address: "127.0.0.1", family: 4 }];
+      }
+      return [{ address: "169.254.169.254", family: 4 }];
+    };
+
+    const adapter = new MoonrakerAdapter(
+      "k1-r03-dns-pin",
+      {
+        type: "moonraker",
+        baseUrl: `http://k1max-rebind.invalid:${port}`,
+        apiKey: "r03-api-secret",
+        minFreeStorageMb: 500,
+      },
+      {},
+      {
+        dnsLookup: rebindingDns,
+        reconnectDelaysMs: [10_000],
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(() => subscribed, 3000);
+    assert.equal(
+      dnsCalls,
+      1,
+      "connectWebSocket (including oneshot_token + WS Upgrade) MUST resolve DNS strictly once",
+    );
+    assert.deepEqual(receivedOneshotHosts, [`k1max-rebind.invalid:${port}`]);
+    assert.deepEqual(receivedHostHeaders, [`k1max-rebind.invalid:${port}`]);
+    assert.deepEqual(receivedTokens, ["pinned-oneshot-token-xyz"]);
+
+    // Verify wss:// preserves original hostname as TLS SNI `servername` over pinned 127.0.0.1
+    let observedSni: string | null = null;
+    const tlsServer = tls.createServer(
+      {
+        SNICallback: (servername, cb) => {
+          observedSni = servername;
+          // Abort handshake immediately after capturing SNI — no cert needed
+          cb(new Error("SNI captured"));
+        },
+      },
+      () => {},
+    );
+    await new Promise<void>((resolve) =>
+      tlsServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    disposables.push(
+      () => new Promise<void>((resolve) => tlsServer.close(() => resolve())),
+    );
+    const tlsAddr = tlsServer.address();
+    assert.ok(tlsAddr && typeof tlsAddr !== "string");
+
+    const wssUrl = `wss://k1max-tls.invalid:${tlsAddr.port}/websocket`;
+    const wsSocket = createPinnedMoonrakerWebSocket(
+      wssUrl,
+      {
+        url: new URL(`https://k1max-tls.invalid:${tlsAddr.port}`),
+        resolvedAddress: "127.0.0.1",
+        family: 4,
+        resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
+      },
+      { handshakeTimeoutMs: 2000, maxPayloadBytes: 64 * 1024 },
+    );
+    const closedPromise = new Promise<void>((resolve) => {
+      wsSocket.addEventListener("error", () => {});
+      wsSocket.addEventListener("close", () => resolve());
+    });
+    await waitFor(() => observedSni !== null, 2000);
+    assert.equal(observedSni, "k1max-tls.invalid");
+    await closedPromise;
+  });
+
+  it("R05: compares Moonraker lapin/ filenames case-sensitively and rejects sibling uppercase/lowercase files", async () => {
+    assert.equal(
+      matchesMoonrakerLapinFilename("lapin/PART.gcode", "part.gcode"),
+      false,
+    );
+    assert.equal(
+      matchesMoonrakerLapinFilename("lapin/part.gcode", "PART.gcode"),
+      false,
+    );
+    assert.equal(
+      matchesMoonrakerLapinFilename("lapin/PART.gcode", "PART.gcode"),
+      true,
+    );
+    assert.equal(
+      matchesMoonrakerLapinFilename("/lapin\\PART.gcode", "PART.gcode"),
+      true,
+    );
+
+    // End-to-end adapter check: job attached for `part.gcode` MUST NOT complete on `lapin/PART.gcode`
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const completedJobs: string[] = [];
+    const adapter = new MoonrakerAdapter(
+      "k1-r05-case",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {
+        onJobCompleted: (_pid, jobId) => completedJobs.push(jobId),
+      },
+      { reconnectDelaysMs: [40, 80] },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(() => server.getState().activeWsCount >= 1);
+    adapter.attachActiveJob("job-lowercase", "part.gcode");
+
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/PART.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/PART.gcode" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(
+      completedJobs,
+      [],
+      "Sibling file differing only in case MUST NOT complete the Hub job",
+    );
+
+    // Matching exact case completes cleanly
+    server.broadcastStatusUpdate({
+      print_stats: { state: "printing", filename: "lapin/part.gcode" },
+    });
+    server.broadcastStatusUpdate({
+      print_stats: { state: "complete", filename: "lapin/part.gcode" },
+    });
+    await waitFor(() => completedJobs.length === 1);
+    assert.deepEqual(completedJobs, ["job-lowercase"]);
   });
 });

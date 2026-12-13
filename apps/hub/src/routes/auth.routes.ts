@@ -16,6 +16,8 @@ import type { HubConfig } from "../config.js";
 import { MAX_AVATAR_BYTES } from "../core/avatar-image.js";
 import type { AuthService } from "../services/auth.service.js";
 
+export const DEFAULT_AVATAR_UPLOAD_TIMEOUT_MS = 15_000;
+
 export interface AuthRoutesDeps {
   authService: AuthService;
   config: HubConfig;
@@ -25,6 +27,7 @@ export interface AuthRoutesDeps {
     request: FastifyRequest,
     reply: FastifyReply,
   ) => Promise<void>;
+  avatarUploadTimeoutMs?: number | undefined;
 }
 
 export async function registerAuthRoutes(
@@ -126,26 +129,36 @@ export async function registerAuthRoutes(
       ],
     },
     async (request) => {
+      if (!request.sessionTokenHash) {
+        throw new AppError("UNAUTHORIZED", 401);
+      }
       if (!request.isMultipart()) {
         throw new AppError("VALIDATION_ERROR", 400, {
           reason: "Expected multipart/form-data upload",
         });
       }
+      const uploadTimeoutMs =
+        deps.avatarUploadTimeoutMs ?? DEFAULT_AVATAR_UPLOAD_TIMEOUT_MS;
+      const deadlineMs = Date.now() + uploadTimeoutMs;
       let bytes: Buffer;
       try {
-        const filePart = await request.file({
-          limits: {
-            fileSize: MAX_AVATAR_BYTES,
-            files: 1,
-            fields: 0,
-          },
-        });
+        const filePart = await withAvatarDeadline(
+          request.file({
+            limits: {
+              fileSize: MAX_AVATAR_BYTES,
+              files: 1,
+              fields: 0,
+            },
+          }),
+          uploadTimeoutMs,
+        );
         if (!filePart) {
           throw new AppError("VALIDATION_ERROR", 400, {
             reason: "Missing multipart file field",
           });
         }
-        bytes = await readBoundedAvatarStream(filePart.file);
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        bytes = await readBoundedAvatarStream(filePart.file, remainingMs);
       } catch (err) {
         const fastifyErr = err as { code?: string };
         if (fastifyErr.code === "FST_REQ_FILE_TOO_LARGE") {
@@ -156,7 +169,11 @@ export async function registerAuthRoutes(
         throw err;
       }
 
-      const user = deps.authService.uploadMyAvatar(request.sessionUser!, bytes);
+      const user = deps.authService.uploadMyAvatar(
+        request.sessionUser!,
+        bytes,
+        request.sessionTokenHash,
+      );
       return { user };
     },
   );
@@ -203,10 +220,14 @@ export async function registerAuthRoutes(
     "/api/users",
     { preHandler: deps.requireAdmin },
     async (request, reply) => {
+      if (!request.sessionTokenHash) {
+        throw new AppError("UNAUTHORIZED", 401);
+      }
       const input = CreateUserInputSchema.parse(request.body);
       const user = await deps.authService.createUser(
         request.sessionUser!,
         input,
+        request.sessionTokenHash,
       );
       return reply.code(201).send({ user });
     },
@@ -216,11 +237,15 @@ export async function registerAuthRoutes(
     "/api/users/:id",
     { preHandler: deps.requireAdmin },
     async (request) => {
+      if (!request.sessionTokenHash) {
+        throw new AppError("UNAUTHORIZED", 401);
+      }
       const input = UpdateUserInputSchema.parse(request.body);
       const user = await deps.authService.updateUser(
         request.sessionUser!,
         request.params.id,
         input,
+        request.sessionTokenHash,
       );
       return { user };
     },
@@ -236,29 +261,125 @@ export async function registerAuthRoutes(
   );
 }
 
+async function withAvatarDeadline<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  if (timeoutMs <= 0) {
+    return promise;
+  }
+  // Prevent unhandledRejection if the underlying multipart parse rejects after timeout teardown.
+  promise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(
+          new AppError("VALIDATION_ERROR", 408, {
+            reason: "Avatar upload timed out",
+            timeoutMs,
+          }),
+        );
+      }, timeoutMs);
+      timer.unref();
+
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        },
+      );
+    });
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function readBoundedAvatarStream(
-  stream: NodeJS.ReadableStream & { truncated?: boolean; resume?: () => void },
+  stream: NodeJS.ReadableStream & {
+    truncated?: boolean;
+    resume?: () => void;
+    destroy?: (err?: Error) => void;
+  },
+  timeoutMs = DEFAULT_AVATAR_UPLOAD_TIMEOUT_MS,
 ): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
 
-  for await (const rawChunk of stream) {
-    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-    total += chunk.byteLength;
-    if (total > MAX_AVATAR_BYTES) {
-      stream.resume?.();
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = new AppError("VALIDATION_ERROR", 408, {
+        reason: "Avatar upload timed out",
+        timeoutMs,
+      });
+      stream.destroy?.(err);
+    }, timeoutMs);
+    timer.unref();
+  }
+
+  try {
+    for await (const rawChunk of stream) {
+      if (timedOut) {
+        throw new AppError("VALIDATION_ERROR", 408, {
+          reason: "Avatar upload timed out",
+          timeoutMs,
+        });
+      }
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      total += chunk.byteLength;
+      if (total > MAX_AVATAR_BYTES) {
+        stream.resume?.();
+        throw new AppError("AVATAR_TOO_LARGE", 413, {
+          maxBytes: MAX_AVATAR_BYTES,
+        });
+      }
+      chunks.push(chunk);
+    }
+
+    if (timedOut) {
+      throw new AppError("VALIDATION_ERROR", 408, {
+        reason: "Avatar upload timed out",
+        timeoutMs,
+      });
+    }
+
+    if (stream.truncated) {
       throw new AppError("AVATAR_TOO_LARGE", 413, {
         maxBytes: MAX_AVATAR_BYTES,
       });
     }
-    chunks.push(chunk);
-  }
 
-  if (stream.truncated) {
-    throw new AppError("AVATAR_TOO_LARGE", 413, {
-      maxBytes: MAX_AVATAR_BYTES,
-    });
+    return Buffer.concat(chunks, total);
+  } catch (err) {
+    if (timedOut) {
+      throw new AppError("VALIDATION_ERROR", 408, {
+        reason: "Avatar upload timed out",
+        timeoutMs,
+      });
+    }
+    throw err;
+  } finally {
+    clearTimer();
   }
-
-  return Buffer.concat(chunks, total);
 }

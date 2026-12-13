@@ -34,6 +34,7 @@ import type { GcodeStore } from "../storage/gcode-store.js";
 import type { PrinterService } from "./printer.service.js";
 
 const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
+const MAX_CONCURRENT_VALIDATE_UPLOADS = 4;
 
 export interface StartPrintOptions {
   confirmWarnings: boolean;
@@ -43,6 +44,7 @@ export interface StartPrintOptions {
 
 export class PrintService {
   private activePersistUploads = 0;
+  private activeValidateUploads = 0;
   private readonly pauseResumeLocks = new Set<string>();
   private readonly cancelingPrinters = new Set<string>();
   private readonly cancelEpochs = new Map<string, number>();
@@ -283,19 +285,36 @@ export class PrintService {
     stream: Readable,
   ): Promise<{ filename: string; sha256: string; validation: GcodeValidationResult }> {
     const profile = this.printerService.requirePrinter(printerId);
-    const { analysis } = await this.gcodeStore.ingestStream(stream, {
-      persist: false,
-    });
-    const validation = validateGcodeForPrinter(analysis, {
-      model: profile.model,
-      bedX: profile.bedX,
-      bedY: profile.bedY,
-      bedZ: profile.bedZ,
-      maxNozzleTemp: profile.maxNozzleTemp,
-      maxBedTemp: profile.maxBedTemp,
-    });
+    if (this.activeValidateUploads >= MAX_CONCURRENT_VALIDATE_UPLOADS) {
+      stream.destroy();
+      throw new AppError("RATE_LIMITED", 429, {
+        reason: "Too many concurrent G-code validations in progress",
+      });
+    }
 
-    return { filename, sha256: analysis.sha256, validation };
+    this.activeValidateUploads += 1;
+    try {
+      const { analysis } = await this.gcodeStore.ingestStream(stream, {
+        persist: false,
+      });
+      const validation = validateGcodeForPrinter(analysis, {
+        model: profile.model,
+        bedX: profile.bedX,
+        bedY: profile.bedY,
+        bedZ: profile.bedZ,
+        maxNozzleTemp: profile.maxNozzleTemp,
+        maxBedTemp: profile.maxBedTemp,
+      });
+
+      return { filename, sha256: analysis.sha256, validation };
+    } catch (err) {
+      if (!stream.readableEnded && !stream.destroyed) {
+        stream.destroy();
+      }
+      throw err;
+    } finally {
+      this.activeValidateUploads = Math.max(0, this.activeValidateUploads - 1);
+    }
   }
 
   async startUploadedPrint(
