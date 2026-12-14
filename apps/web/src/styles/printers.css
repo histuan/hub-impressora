@@ -736,12 +736,19 @@ progress.lab-progress::-moz-progress-bar {
   }
   .ph-dashboard .ph-row {
     align-items: center;
-    flex-wrap: nowrap;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
   }
   .ph-dashboard .ph-head-copy {
     min-width: 0;
-    flex: 1;
+    max-width: 100%;
+    flex: 1 0 max-content;
+  }
+  .ph-dashboard .ph-head-acts {
+    max-width: 100%;
+  }
+  .ph-dashboard .ph-head-acts .btn {
+    min-block-size: 44px;
   }
   .ph-dashboard p {
     display: none;
