@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import {
   buildDevFixturesClientModule,
   createDevFixturesPlugin,
@@ -155,6 +156,19 @@ describe("dev-fixtures Vite plugin", () => {
     ]);
     assert.equal(code.includes("</script>"), false);
     assert.ok(code.includes("\\u003c/script\\u003e"));
+  });
+
+  it("emits syntactically valid JavaScript for the virtual client module", () => {
+    const fixtures = loadDevFixtures(DEFAULT_FIXTURES_DIR);
+    const code = buildDevFixturesClientModule(fixtures);
+    assert.doesNotThrow(
+      () => new vm.Script(code, { filename: DEV_FIXTURES_VIRTUAL_URL }),
+      "Virtual dev-fixtures client module must parse as valid JavaScript",
+    );
+    assert.ok(
+      code.includes("/\\/+$/"),
+      "Route matcher regex must escape trailing slash inside generated JS",
+    );
   });
 
   it("never leaks dev fixtures client or markers into production apps/web/dist", () => {

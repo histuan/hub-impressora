@@ -138,7 +138,7 @@ if (!window[GUARD_KEY]) {
   let syncQueued = false;
 
   function isUploadRoute() {
-    return window.location.pathname.replace(/\/+$/, "") === "/upload";
+    return window.location.pathname.replace(/\\/+$/, "") === "/upload";
   }
 
   function findDropTarget() {
