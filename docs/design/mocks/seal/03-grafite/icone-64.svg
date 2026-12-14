@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Seal Print Hub, foca grafite com cubo amarelo">
+<g transform="scale(0.22857142857142856)"><g transform="translate(4 12)"><g stroke="#141922" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+ <path fill="#3C4758" d="M70 174C78 148 61 126 65 88C69 45 104 14 150 14C199 14 235 49 235 95C235 118 222 127 228 164C231 199 194 233 143 230C106 231 80 224 54 205C29 205 15 191 9 174C5 163 11 160 21 161C30 162 39 166 46 173C36 153 39 139 46 139C56 139 65 155 70 174Z"/>
+ <path fill="#71DFF5" stroke="none" d="M102 179C110 145 121 120 158 120C178 120 200 137 207 156L169 202L129 192Z"/>
+ <g transform="rotate(-6 154 90)">
+  <path fill="#71DFF5" stroke="none" d="M88 101C88 65 106 52 134 59C154 64 164 64 184 59C210 52 226 69 226 101C226 127 199 143 157 143C105 143 88 126 88 101Z"/>
+  <path fill="#FFFFFF" stroke="none" d="M110 108C110 91 131 92 142 81Q157 66 172 81C183 92 204 91 204 108C204 125 179 134 157 134C135 134 110 125 110 108Z"/>
+  <g fill="#141922" stroke="none">
+    <ellipse cx="112" cy="79" rx="9.5" ry="11"/><ellipse cx="202" cy="79" rx="9.5" ry="11"/>
+    <path fill="#141922" d="M142 91C141 83 172 83 172 91C172 97 161 104 157 104C152 104 142 97 142 91Z"/>
+    
+    
+  </g>
+  <path fill="none" stroke-width="7" d="M157 101V108M137 109Q146 122 157 108Q168 122 177 109"/>
+  <path fill="none" stroke-width="8" d="M108 102L45 88M108 114L44 115M206 102L261 89M207 114L264 118"/>
+ </g>
+ <path fill="#3C4758" stroke="none" d="M216 141C236 141 251 151 251 167L227 180L216 167Z"/>
+ <path fill="none" d="M216 141C236 141 251 151 251 167"/>
+ <g>
+  <path fill="#ffcc3d" d="M171 136L227 163V216L171 244L115 216V163Z"/>
+  <path fill="#f4a91d" stroke="none" d="M171 190L222.5 165V213.3L171 239Z"/>
+  <path fill="#ffeb98" stroke="none" d="M171 141L222 165L171 190L120 165Z"/>
+  <path fill="none" stroke-width="7" d="M117 164L171 190L225 164M171 190V241"/>
+  <path fill="none" stroke-width="5" d="M189 219L210 208.5M189 207L210 196.5"/>
+ </g>
+ <path fill="#3C4758" d="M102 150C121 154 154 173 150 187C146 205 107 196 87 177"/>
+ <path fill="#3C4758" d="M241 149C230 150 204 171 206 179C209 193 234 187 246 179C258 171 249 148 241 149Z"/>
+</g></g></g>
+</svg>

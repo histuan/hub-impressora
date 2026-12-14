@@ -84,6 +84,14 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ---
 
+## PC work before Phase 5
+
+Phases 0 to 4 established the PC baseline. The [print queue plan](./plans/print-queue.md) describes Q1 to Q4, implemented in the local checkout. See [current status](./STATUS.md) for verification and open items. Before changing a queue flow, review [its failure cases](./plans/print-queue.md#queue-risks) and the effect of a stale client, competing start, interrupted upload or lost response on the persisted job, queue item and bed state.
+
+The [pre-lab roadmap](./plans/roteiro-antes-da-bancada.md#sequencia) covers the proposed work on installation profiles, interface, refactoring and simulator tests. Its sequence and indicative weeks do not renumber the physical phases or satisfy their acceptance criteria.
+
+---
+
 ## Phase 5 — Raspberry Pi 4 Setup, LAPIN Network & Tailscale (`v0.6.0`)
 
 **Goal:** Provision the physical Raspberry Pi 4 (`Relay-Impressora`) and deploy the Hub in mock mode on the LAPIN network.

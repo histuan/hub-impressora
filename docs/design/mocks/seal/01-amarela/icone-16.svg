@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Seal Print Hub, foca amarela com cubo grafite">
+<g fill="#FFCC3D" stroke="#141922" stroke-width="1.2" stroke-linecap="round">
+ <path d="M1.5 9C1.5 4.5 4 1.5 8 1.5S14.5 4.5 14.5 9C14.5 12.5 12 14.5 8 14.5S1.5 12.5 1.5 9Z"/>
+ <ellipse fill="white" stroke="none" cx="8" cy="10.75" rx="4.35" ry="3.05"/>
+ <path fill="#141922" stroke="none" d="M6.4 9Q6.4 8.45 8 8.45T9.6 9Q9.6 9.7 8 10.6Q6.4 9.7 6.4 9Z"/>
+ <path fill="none" stroke-width="1" d="M.6 9.5L4.5 10M.6 12L4.5 11.5M11.5 10L15.4 9.5M11.5 11.5L15.4 12M6.5 11.6Q7.3 12.2 8 11.1Q8.7 12.2 9.5 11.6"/>
+ <path stroke="#141922" stroke-width="1.8" d="M5 7V7.4M11 7V7.4"/>
+</g>
+</svg>

@@ -1,8 +1,8 @@
 # Blueprint Final de Implementação: Sistema de Fila de Impressão (Print Queue)
 
-> **Status:** Especificação consolidada, protótipo visual aprovado e auditoria de riscos concluída (implementação planejada para sessão futura).
+> **Estado em 14/12/2026.** Q1 a Q4 estão implementadas na cópia local. Consulte a [conferência dos cinco ajustes](roteiro-antes-da-bancada.md#resultado-neon) e o [STATUS](../STATUS.md) antes de retomar. A revisão final e os testes físicos continuam pendentes.
 > **Protótipo visual oficial aprovado:** [`docs/design/queue-proposals-mock.html`](../design/queue-proposals-mock.html) (**Proposta B: Gaveta Direita Melhorada**, verificada em navegador real em `1440x900`, `390x844` e `320x568` com `0` erros e `0` achados no `impeccable detect`).
-> **Como usar na próxima sessão:** Abrir este arquivo e implementar na ordem das Etapas `Q1` -> `Q2` -> `Q3` -> `Q4` seguindo o layout da **Proposta B** em `queue-proposals-mock.html`. Antes de fechar cada etapa, conferir item a item a Seção 9 (Auditoria Pré-Implementação de Riscos Altos e Bugs Silenciosos).
+> **Como usar.** Este plano preserva os critérios de implementação e risco. Os pontos de criação de arquivos e as referências de linha refletem o desenho original. Para a execução atual, consulte o [fluxo de partida](../ARCHITECTURE.md#31-print-start-guard-flow) e o [catálogo](../FEATURES.md). [Quantidade livre e notas individuais por cópia](#quantidade-e-notas-por-cópia) continuam propostas.
 
 ---
 
@@ -50,7 +50,7 @@ Usar uma tabela separada `print_queue` (`005_print_queue.ts`) garante:
 
 ### 2.1. Upload arquivo-primeiro com prévia multi-impressora ordenada por menor ETA
 1. Na `UploadPage`, o usuário escolhe o `.gcode` primeiro (se veio de uma impressora específica, ela continua destacada, mas todas as compatíveis aparecem).
-2. `POST /api/gcode/analyze` faz **1 único streaming** (`ingestStream(..., { persist: false })`) e executa `validateGcodeForPrinter` em memória contra **todas as impressoras cadastradas** (`packages/gcode/src/validator.ts:20-120`).
+2. `POST /api/gcode/analyze` recebe o arquivo por streaming, compara os perfis cadastrados e pode devolver um `stagedUploadId`. O [serviço](../../apps/hub/src/services/queue.service.ts) usa `persist: true` com deduplicação em disco. A [referência temporária](../../apps/hub/src/storage/staged-upload.store.ts) pertence ao usuário e fica em memória. Com prévia válida, o envio final usa JSON. Se o limite impedir a prévia, a tela avisa sobre o segundo multipart. Depois de confirmar por JSON, só o erro determinístico `409 STAGED_UPLOAD_EXPIRED` permite a repetição por multipart.
 3. As impressoras aparecem ordenadas do **menor para o maior ETA**:
    - **1º:** compatíveis + `idle` + `clear_confirmed` + sem fila elegível (ETA `0`, **Imprimir agora**).
    - **2º:** compatíveis + `idle` precisando apenas confirmar `Mesa livre` + sem fila elegível.
@@ -62,6 +62,15 @@ Usar uma tabela separada `print_queue` (`005_print_queue.ts`) garante:
    - O membro também pode travar opcionalmente em uma impressora específica (ex.: cor/filamento carregado).
    - **Campos opcionais na entrada:** `copies` (`1..10`, padrão `1`) e `note` (até `140` caracteres).
    - **Alerta de duplicata na fila (QOL-2):** se o mesmo `sha256` já estiver ativo na fila (fora do fluxo explícito de múltiplas cópias), exibe aviso suave *"Este arquivo já está na fila (posição #N). Adicionar outra cópia mesmo assim?"* para evitar cliques duplos no celular.
+
+#### Quantidade e notas por cópia
+
+**Pendente, 13/12/2026.** Complemento ao fluxo de envio para uma rodada posterior aos 13 achados da revisão. Ver também [V07](melhorias-visuais.md#v07-envio-e-validação).
+
+- **Digitar a quantidade.** Em “Cópias na fila”, permitir substituir o 1 inicial ao focar e digitar, apagar todo o conteúdo e escrever outro valor. Hoje o [campo](../../apps/web/src/pages/upload/ValidationReportCard.tsx) limita o número a cada tecla e ignora o vazio. Quem tenta escrever 7 pode acabar com 17 convertido em 10. Manter as setas e o teclado numérico no celular. Aceitar somente inteiros de 1 a 10 ao confirmar. Se o valor for inválido, explicar o limite e impedir o envio sem trocar a quantidade silenciosamente.
+- **Notas individuais antes de enfileirar.** Manter a nota comum como padrão. Com duas ou mais cópias, oferecer “Personalizar notas por cópia” e identificar cada campo como “Cópia 1/5”, “Cópia 2/5” etc. Preencher inicialmente com a nota comum e permitir editar ou deixar em branco cada nota, até 140 caracteres. Ao mudar a quantidade, preservar as notas das cópias mantidas.
+- **Vínculo com a peça.** Hoje o [serviço](../../apps/hub/src/services/queue.service.ts) recebe uma nota para o lote. Prever notas individuais tanto no envio com prévia quanto no envio direto do arquivo. Validar o lote inteiro antes de criar os itens e compartilhar o mesmo G-code. Ao reordenar a fila, a nota acompanha a cópia, inclusive no resumo de confirmação da mesa.
+- **Teste de aceitação.** No computador e no celular, trocar 1 por 7 sem usar as setas e digitar 10 em duas teclas. Conferir que vazio, 0 e 11 não criam itens. Criar cinco cópias com notas diferentes, uma delas em branco. Promover a cópia 3/5, recarregar e conferir a identificação e a nota na gaveta e na confirmação.
 
 ### 2.2. Três tempos por item + horário humano + tempo total da fila
 Função pura `estimateQueueTimeline(items, printersWithStatus, nowMs)` em `apps/hub/src/core/queue-policy.ts`:
@@ -205,12 +214,13 @@ Todas as rotas exigem `requireAuth`, CSRF/Fetch Metadata e rate limit por usuár
 
 | Método e Rota | Permissão | Ação e Regras |
 | :--- | :--- | :--- |
-| `POST /api/gcode/analyze` | Membro / Admin | Multipart `.gcode` -> 1 streaming sem persistir -> `GcodeMultiAnalyzeResponse` ordenado por menor ETA + aviso de duplicata na fila. |
+| `POST /api/gcode/analyze` | Membro / Admin | Um multipart. Retorna destinos, duplicidade e, quando disponível, o identificador da prévia. Os cabeçalhos de versão permitem comparar a análise com a fila. |
+| `DELETE /api/gcode/staged/:id` | Titular da prévia | Solicita a liberação da prévia do usuário e retorna 204. |
 | `GET /api/queue` | Membro / Admin | Retorna `{ items, modelSummaries, nextByPrinterId }` + headers `x-lapin-boot-id` e `x-lapin-event-seq`. |
 | `GET /api/queue/:id/thumbnail` | Membro / Admin | Serve miniatura PNG por `sha256` (`nosniff`, `sandbox` CSP, `private` cache). |
-| `POST /api/queue` | Membro / Admin | Multipart `.gcode` + `targetScope`, `targetPrinterId?`, `copies?` (`1..10`), `note?`, `confirmWarnings?` -> `201 { items }`. |
+| `POST /api/queue` | Membro / Admin | JSON com `stagedUploadId` ou multipart com `.gcode`. Inclui escopo, destino, 1 a 10 cópias, nota e confirmação de avisos conforme o caso. Retorna `201 { items }`. |
 | `POST /api/queue/from-job/:jobId` | Dono do job ou Admin | Revalida `.gcode` no disco (`sha256` + `validateGcodeForPrinter`) e enfileira (`201 { items }`). |
-| `POST /api/queue/:id/start` | Membro / Admin | Body `{ printerId, confirmWarnings? }` -> disparo assistido após `clear_confirmed` -> `201 { job, item }`. |
+| `POST /api/queue/:id/start` | Membro / Admin | Confere mesa válida e próximo item elegível para todos os papéis na transação. Uma promoção concorrente pode gerar `409 QUEUE_NOT_HEAD`. A exceção `overrideQueue` é do envio direto administrativo. |
 | `PATCH /api/queue/:id/note` | Dono (membro) ou Admin | Edita apenas `note` (schema estrito, zero mass assignment) -> `200 { item }`. |
 | `DELETE /api/queue/:id` | Dono (membro) ou Admin | Cancela (`canceled`) ou remove (`removed`) 1 item -> `200 { item }`. |
 | `POST /api/queue/bulk-delete` | Membro (só próprios) ou Admin | **Fail-closed atômico:** se membro incluir 1 ID de terceiro, aborta tudo (`403 FORBIDDEN`) sem deletar nada -> `200 { removedIds }`. |
@@ -226,7 +236,7 @@ Todas as rotas exigem `requireAuth`, CSRF/Fetch Metadata e rate limit por usuár
 - `apps/hub/src/db/queue.repo.ts` (novo).
 - `apps/hub/src/core/queue-policy.ts`: expandir com `doesQueueItemMatchPrinter`, `sortActiveQueueItems`, `findNextEligibleItemForPrinter`, `shouldBlockDirectPrintForQueue`, `estimateQueueTimeline`, `rankPrintersForGcodeAnalysis`.
 - `apps/hub/src/services/print.service.ts`:
-  - `reconcileInterruptedJobsOnStartup()` (linha 69): resetar `dispatching` órfão (sem `dispatched_job_id`) para `queued` + rodar `expireStaleItems()` antes do prune.
+  - `reconcileInterruptedJobsOnStartup()` resolve `dispatching` com `dispatched_job_id` como `dispatched`. Sem vínculo, devolve a `queued`. Confira também `expireStaleItems` no repositório.
   - `pruneStoredGcodeFiles()` (linha 269) e `cleanupOrphanFile()` (linha 345): proteger `sha256` ativos da `print_queue`.
   - Extrair `dispatchPreparedGcode()` a partir de `startUploadedPrint()` (linhas 353+) para reuso completo.
   - Em `startUploadedPrint()`: aplicar `shouldBlockDirectPrintForQueue` (`overrideQueue` proibido para `member` -> `403 FORBIDDEN`).
@@ -275,6 +285,8 @@ Todas as rotas exigem `requireAuth`, CSRF/Fetch Metadata e rate limit por usuár
 
 ---
 
+<a id="queue-risks"></a>
+
 ## 9. Auditoria Pré-Implementação: Riscos Altos, Bugs Silenciosos e O Que Certificar
 
 Esta lista é **obrigatória** na implementação e nos testes adversariais 1-para-1 da Etapa Q2 e Q3:
@@ -283,7 +295,7 @@ Esta lista é **obrigatória** na implementação e nos testes adversariais 1-pa
 - **Falha possível:** (a) 2 operadores clicam "Iniciar próximo" simultaneamente na mesma máquina ou em 2 máquinas do mesmo modelo puxando o mesmo item; (b) `adapter.startPrint()` dá timeout após enviar comando à K1 Max / serial-daemon e o sistema devolve o item para `queued`, causando **dupla impressão / colisão física**.
 - **Certificar obrigatoriamente:**
   - `claimForDispatch()` roda dentro do mesmo `withImmediateTransaction` que valida `freshActor`, `evaluateBedForPrint`, `evaluatePrintStartGuard` e `!queuePaused`.
-  - Somente erros **determinísticos pré-início** (`BED_NOT_CONFIRMED`, `PRINTER_STORAGE_LOW`, `PRINTER_OFFLINE`, `PRINTER_BUSY`, `GCODE_CHECKSUM_MISMATCH`, rejeição HTTP `4xx` pré-start) revertem `dispatching -> queued`. Timeout ou erro ambíguo **nunca** devolve automaticamente para `queued` (fica associado ao job `failed` + mesa fail-closed `unknown`/`occupied`).
+  - Depois da reserva, só uma recusa comprovadamente anterior à partida devolve o item a `queued`. O código HTTP isolado é insuficiente. Resposta ambígua, ausência de confirmação ou fila remota preservam a tentativa como `dispatched` para impedir repetição automática. Ver [testes de M02](../../apps/hub/test/api/print-queue.test.ts#L1725).
   - Teste automatizado: 2 promessas simultâneas em `/start` (mesma máquina e 2 máquinas iguais) -> exatamente 1x `201` e 1x `409`.
 
 ### R2. Divergência de perfil / arquivo corrompido / destravamento indevido de `GCODE_MODEL_UNKNOWN` (**Crítico / Segurança Física**)

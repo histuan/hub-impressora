@@ -23,7 +23,7 @@ flowchart LR
 1. **`lapin-hub` (`apps/hub` + built `apps/web`):**
    - Serves the React SPA and REST/WebSocket API via Fastify.
    - Owns SQLite (`node:sqlite`, `WAL` mode, `foreign_keys = ON`).
-   - Enforces authentication (`scrypt` + `HttpOnly` session cookies + roles `admin` / `member`).
+   - Enforces authentication (`scrypt` + `HttpOnly` session cookies + roles `master_admin`, `admin`, `member`).
    - Enforces physical safety locks (bed-state machine, streaming G-code validation, print start mutex).
    - Connects directly to network printers (`MoonrakerAdapter`), delegates USB printers to `lapin-serial-daemon` (`MarlinIpcAdapter`), or simulates printers in development (`MockPrinterAdapter`).
    - Proxies camera MJPEG streams and snapshots behind session authentication.
@@ -63,14 +63,14 @@ apps/web            ← React + Vite SPA, pt-BR strings (depends only on shared)
 
 ### 3.1 Print Start Guard Flow
 
-1. Authenticated user uploads `.gcode` via multipart stream (`@fastify/multipart`) directly to a temp file while computing `SHA-256` on the fly (never loading the file into RAM).
-2. `packages/gcode` streams through the file to extract metadata, thumbnail, coordinate bounds (`X/Y/Z`), and temperature targets (`M104`/`M109`/`M140`/`M190`), validating them against the target `PrinterProfile`.
-3. Hard physical/thermal violations or binary/truncated files reject immediately with a structured `ErrorCode`. Missing slicer model metadata requires explicit user confirmation.
-4. `print.service.ts` acquires an in-memory per-printer mutex + SQLite `BEGIN IMMEDIATE` transaction, verifying:
-   - Printer is online and idle.
-   - Bed state is `clear_confirmed` (and not expired).
-   - No concurrent start is in progress (otherwise returns HTTP `409 Conflict`).
-5. Hub dispatches the job through the registered `PrinterAdapter`, transitions bed state to `printing`, and writes an entry to `audit_log`.
+1. **Analyze.** [Queue routes](../apps/hub/src/routes/queue.routes.ts) accept an authenticated multipart request at `POST /api/gcode/analyze`. [QueueService](../apps/hub/src/services/queue.service.ts) streams into G-code storage, validates against printer profiles and returns a ranked preview. Each multipart transfer writes temporary bytes even if the SHA-256 already exists. The [staging store](../apps/hub/src/storage/staged-upload.store.ts) holds expiring user-scoped references in memory. The underlying file is on disk.
+2. **Confirm.** A valid `stagedUploadId` lets the client submit JSON to print or enqueue. If staging was unavailable, the client warns before another multipart upload. After submitting a staged request, the client can fall back to multipart only on the explicit pre-start `409 STAGED_UPLOAD_EXPIRED`. A lost response does not authorize a second print request.
+3. **Choose the next job.** [Queue policy](../apps/hub/src/core/queue-policy.ts) applies the current printer profile, queue order and eligibility. A queued item still requires a human start. Four UI callers use the [web queue model](../apps/web/src/core/queue-view-model.ts) to block queue starts after a failed refresh. The [Hub context](../apps/web/src/context/HubContext.tsx) sends the request and refreshes the queue after success or conflict. In the upload view, the analysis and queue snapshot carry boot IDs and event sequences. The client compares sequences within the same boot and uses receipt times when versions cannot be compared.
+4. **Reserve.** [PrintService](../apps/hub/src/services/print.service.ts) funnels direct and queue starts through `dispatchPreparedGcode`. It revalidates the stored G-code and current profile. Hard physical and thermal limits remain mandatory. Binary or truncated files are rejected. Missing model information requires explicit confirmation. Under the per-printer lock it checks the guards again inside `BEGIN IMMEDIATE`, including the actor, printer, bed confirmation and active job. Queue starts require the current eligible head for every role. An administrator's explicit direct-print override is a separate path.
+5. **Persist before I/O.** The transaction creates a `starting` job, sets the bed to `printing` and, for a queue start, [claims the item](../apps/hub/src/db/queue.repo.ts) as `dispatching` with a `dispatched_job_id`. The adapter runs after commit. A terminal event received while waiting must not be overwritten by a late success response.
+6. **Reconcile.** A proven pre-start rejection can return the item to `queued`. Success, an ambiguous response or a remote queue acknowledgement consumes the local attempt. The latter two require operator attention. `dispatched` means the local queue must not automatically retry this item. It does not establish that the machine started. At boot, a pending claim with a job ID becomes `dispatched`. A claim without an ID returns to `queued`.
+
+For examples, see the [queue integration tests](../apps/hub/test/api/print-queue.test.ts), [Moonraker tests](../apps/hub/test/adapters/moonraker.test.ts) and [web model tests](../apps/web/test/web-core.test.ts).
 
 ### 3.2 Bed-State Safety Machine
 
@@ -80,11 +80,18 @@ stateDiagram-v2
     unknown --> clear_confirmed : Authenticated user checks camera + double confirmation
     occupied --> clear_confirmed : Part removed + confirmation (local or remote w/ camera)
     clear_confirmed --> printing : Validated G-code + Start Print
-    printing --> occupied : Print finished / canceled / failed
-    clear_confirmed --> unknown : Confirmation TTL expired (24h) or external activity
+    printing --> occupied : Print finished / canceled / failed during execution
+    printing --> unknown : Adapter start failed
+    clear_confirmed --> unknown : Confirmation revoked or connection lost
 ```
 
 If an adapter observes a printer entering `printing` outside the Hub (e.g., started from the K1 touchscreen or SD card), the Hub transitions its bed state to `occupied` automatically.
+
+The default confirmation lifetime is 24 hours (`LAPIN_BED_CONFIRM_TTL_HOURS`). [Bed checks](../apps/hub/src/core/bed-state.ts) reject expired confirmations even if the stored state still reads `clear_confirmed`. The server supplies the expiration time to the UI.
+
+### 3.3 Temperature freshness
+
+[Marlin](../apps/serial-daemon/src/state-machine.ts) and [Moonraker](../apps/hub/src/adapters/moonraker.adapter.ts) report availability and sample time per sensor. Polling the status does not make an old sample new. The web [printer model](../apps/web/src/core/printer-view-model.ts) distinguishes an absent sample, a measured zero and an old reading. The camera modal and printer strip use the same classification. For reconnect coverage see [daemon tests](../apps/serial-daemon/test/state-machine.test.ts) and [IPC tests](../apps/hub/test/adapters/marlin-ipc.test.ts).
 
 ---
 
@@ -95,6 +102,8 @@ If an adapter observes a printer entering `printing` outside the Hub (e.g., star
 - `printers`: `id`, `name`, `adapter_type` (`mock` | `moonraker` | `marlin-serial`), `connection_config` (JSON), `bed_x`, `bed_y`, `bed_z`, `max_nozzle_temp`, `max_bed_temp`, `camera_url`, `bed_state`, `bed_confirmed_by`, `bed_confirmed_at`, `maintenance_mode`, `created_at`.
 - `jobs`: `id`, `printer_id`, `user_id`, `filename`, `sha256`, `file_path`, `state`, `metadata_json`, `thumbnail_base64`, `started_at`, `finished_at`, `error_code`, `created_at`.
 - `audit_log`: `id`, `user_id`, `printer_id`, `action`, `details_json`, `created_at`.
+
+The list above describes the initial layout. See [migrations](../apps/hub/src/db/migrations/) for the current schema. Later migrations added the `master_admin` role and [migration 005](../apps/hub/src/db/migrations/005_print_queue.ts) added `printers.queue_paused` and `print_queue`. Queue items represent requests. A job records a specific attempt on a printer. A history record can outlive its stored G-code file.
 
 ---
 

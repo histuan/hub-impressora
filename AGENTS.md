@@ -5,13 +5,13 @@ Controls network Klipper printers (Creality K1 Max via Moonraker) and USB Marlin
 
 ## Read Only What You Need (Router)
 
-Start every coding session by reading **only**:
-1. `docs/STATUS.md` — current state, verified facts, active decisions.
-2. The current phase section in `docs/PHASES.md`.
+Start with the summary in `docs/STATUS.md` and the active section of `docs/PHASES.md`. Read the relevant details for the task. A plan or dated review describes its own snapshot. Check the current branch, diff and untracked files before assuming work is missing or integrated.
 
 Read other docs **only when the task touches their domain**:
-- System boundaries, data flow, state machines → `docs/ARCHITECTURE.md`
-- Visual identity, UI tokens, and HTML prototype → `docs/design/VISUAL_IDENTITY.md`, `docs/design/prototype-v2.html`, and `docs/design/UNIFOR_PROPOSALS.md`
+- System boundaries, data flow and state machines → `docs/ARCHITECTURE.md`
+- Current product priorities and work before the lab → `docs/plans/central-de-planejamento.md` and the relevant section of `docs/plans/roteiro-antes-da-bancada.md`
+- Current user flows → `docs/FEATURES.md`. Queue acceptance criteria and proposed extensions → `docs/plans/print-queue.md`
+- Visual decisions → `docs/design/mocks/decisoes.md` and `docs/plans/identidade-print-hub.md`. For the existing LAPIN design, see `docs/design/VISUAL_IDENTITY.md`, `docs/design/prototype-v2.html` and `docs/design/UNIFOR_PROPOSALS.md`
 - Known pitfalls and hardware/network risks → `docs/EDGE_CASES.md` and `docs/GOTCHAS.md`
 - Structural bug-class prevention, fail-closed invariants, and rollback guardrails (before critical changes/hardening) → `docs/ops/prevencao-de-falhas.md`
 - Creality K1 Max / Moonraker integration → `docs/protocols/moonraker.md`
@@ -42,13 +42,14 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
 
 - `packages/shared/` — pure TypeScript types, Zod schemas, error codes, and the `PrinterAdapter` contract (zero I/O).
 - `packages/gcode/` — streaming `.gcode` parser, thumbnail extractor, and safety validator against `PrinterProfile` (zero server deps).
-- `apps/hub/` — **Service 1 (`lapin-hub`)**: Fastify API, static frontend serving, `node:sqlite` (WAL), auth (`scrypt` + `HttpOnly` cookie), bed-state lock, queue, `MoonrakerAdapter`, `MarlinIpcAdapter`, `MockPrinterAdapter`, authenticated camera proxy.
+- `apps/hub/` — **Service 1 (`lapin-hub`)**: Fastify API, static frontend serving, `node:sqlite` (WAL), auth (`scrypt` + `HttpOnly` cookie), bed-state lock, persistent print queue (`print_queue`, Migration 005), ephemeral single-upload staging (`StagedUploadStore`), `MoonrakerAdapter`, `MarlinIpcAdapter`, `MockPrinterAdapter`, authenticated camera proxy.
 - `apps/serial-daemon/` — **Service 2 (`lapin-serial-daemon`)**: isolated owner of `/dev/serial/by-path/*` USB ports, Marlin line/checksum/Resend state machine, safe pause/cancel macros, local loopback/UNIX socket IPC.
 - `apps/web/` — React + Vite + TypeScript mobile-first SPA (Portuguese UI strings in `apps/web/src/strings/pt-br.ts`).
 
 ## Organization and Cohesion Rules
 
 - **Separate by responsibility, not by arbitrary line caps.** A cohesive module focused on one domain may grow naturally; dumping unrelated concerns (HTTP routing + SQL + domain logic + hardware I/O) into one file is forbidden.
+- **Trace a shared rule through its callers.** Identify where the decision is made, where it is enforced and which screens or adapters consume it. For state that can change during an async operation, check the final effect after the state changes. Keep the authoritative check at the point of action.
 - **Layer boundaries:**
   - `routes/` — HTTP parsing, schema validation, call service, return response. No SQL, no business logic.
   - `services/` — orchestrate use cases, transactions, and adapters.
@@ -57,9 +58,9 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
   - `adapters/` — the only layer talking to Moonraker, the serial daemon, or mocks.
 - **UI strings:** keep all user-facing labels (including `aria-label` and `alt`) in `apps/web/src/strings/pt-br.ts`. The backend returns structured error codes (`ErrorCode`), never localized UI prose.
 - **Frontend module map (`apps/web/src/`):**
-  - `styles/`: modular domain CSS imported in deterministic cascade order in `main.tsx` (`tokens.css` -> `primitives.css` -> `shell.css` -> `login.css` -> `camera.css` -> `printers.css` -> `tables.css` -> `detail.css` -> `upload.css` -> `admin.css` -> `profile.css` -> `modals.css`). Keep `tokens.css` component-agnostic and co-locate all responsive, `@container`, `pointer: coarse`, and `forced-colors` rules inside their owning domain stylesheet. Never use raw hex/`rgba()` outside `tokens.css`.
-  - `components/` and `hooks/`: reusable UI primitives (`PrinterStatusBadge`, `ThermalStrip`, `PrinterStateCallout`, `PrintProgressBlock`, `RoleBadge`, `UserAvatar`, `FontScaleControl`, `PrinterSearchBox`, `JobThumbnail`, `StateFeedback`, `ConfirmDangerModal`, `PasswordInput`, `CancelPrintModal`, `BedConfirmModal`, `CameraView`, `CameraModal`, `ModalDialog`) and `hooks/usePrinterJobControls.ts`. Use direct file imports (no barrel `index.ts`).
-  - `pages/`: concise route orchestrators (`DashboardPage`, `HistoryPage`, `LoginPage`, `PrinterDetailPage`, `ProfilePage`, `UploadPage`, `AdminPage`) delegating domain sections/modals/view-models to `pages/admin/`, `pages/upload/`, and `pages/printer-detail/` (pure view-models including `core/font-scale.ts` and `core/printer-view-model.ts` covered in `apps/web/test/web-core.test.ts`).
+  - `styles/`: modular domain CSS imported in deterministic cascade order in `main.tsx` (`tokens.css` -> `primitives.css` -> `shell.css` -> `login.css` -> `camera.css` -> `printers.css` -> `tables.css` -> `detail.css` -> `upload.css` -> `admin.css` -> `profile.css` -> `queue.css` -> `modals.css`). Keep `tokens.css` component-agnostic and co-locate all responsive, `@container`, `pointer: coarse`, and `forced-colors` rules inside their owning domain stylesheet. Never use raw hex/`rgba()` outside `tokens.css`.
+  - `components/` and `hooks/`: reusable UI primitives (`PrinterStatusBadge`, `ThermalStrip`, `PrinterStateCallout`, `PrintProgressBlock`, `RoleBadge`, `UserAvatar`, `FontScaleControl`, `PrinterSearchBox`, `JobThumbnail`, `StateFeedback`, `ConfirmDangerModal`, `PasswordInput`, `CancelPrintModal`, `BedConfirmModal`, `CameraView`, `CameraModal`, `QueueDrawer`, `ModalDialog`) and `hooks/usePrinterJobControls.ts`. Use direct file imports (no barrel `index.ts`).
+  - `pages/`: concise route orchestrators (`DashboardPage`, `HistoryPage`, `LoginPage`, `PrinterDetailPage`, `ProfilePage`, `UploadPage`, `AdminPage`) delegating domain sections/modals/view-models to `pages/admin/`, `pages/upload/`, and `pages/printer-detail/` (pure view-models including `core/font-scale.ts`, `core/printer-view-model.ts`, and `core/queue-view-model.ts` covered in `apps/web/test/web-core.test.ts`).
 - **Dependencies:** justify every new runtime dependency in one line. Prefer Node 24 built-ins (`node:sqlite`, `node:test`, `node:crypto`) to avoid ARM64 native compilation overhead.
 
 ## Rules That Must Never Be Broken
@@ -90,4 +91,4 @@ To prevent security, data-loss, and UI regressions from reaching late-stage revi
 
 - **Commits:** Conventional Commits in English (`feat(hub): ...`, `fix(gcode): ...`, `docs: ...`). Never add AI co-author trailers.
 - **Public texts (README, CHANGELOG, PRs, commits, docs):** direct, factual voice. Use generic names in examples (e.g. `John Doe`, `john.doe@example.com`).
-- **Keep docs accurate:** update `docs/STATUS.md` and `CHANGELOG.md` at the end of each phase; log new hardware/network lessons in `docs/GOTCHAS.md` rather than bloating `AGENTS.md`.
+- **Keep docs accurate.** Record the version and distinguish local changes, integrated commits, simulated checks and physical verification in `docs/STATUS.md`. Update it and `CHANGELOG.md` at the end of each phase. Point superseded task prompts to the current plan. Keep hardware and network lessons in `docs/GOTCHAS.md`.
