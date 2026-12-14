@@ -1,4 +1,4 @@
-# LAPIN Print Hub
+# SEAL Print Hub
 
 Projeto independente de **Thiago Uchoa Gomes** para gerenciar impressoras 3D a partir de um **Raspberry Pi 4**. A instalação principal foi planejada para uso no LAPIN. O projeto não tem vínculo oficial com o laboratório ou com a Universidade de Fortaleza.
 
