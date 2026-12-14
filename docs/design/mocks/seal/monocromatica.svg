@@ -8,7 +8,7 @@
     <ellipse cx="112" cy="79" rx="8" ry="10"/><ellipse cx="202" cy="79" rx="8" ry="10"/>
     <path fill="#141922" d="M142 91C141 83 172 83 172 91C172 97 161 104 157 104C152 104 142 97 142 91Z"/>
     <g fill="#ffffff"><circle cx="114" cy="76" r="2.6"/><circle cx="204" cy="76" r="2.6"/></g>
-    
+
   </g>
   <path fill="none" stroke-width="6" d="M157 101V108M137 109Q146 122 157 108Q168 122 177 109"/>
   <path fill="none" stroke-width="6.5" d="M108 102L45 88M108 114L44 115M206 102L261 89M207 114L264 118"/>

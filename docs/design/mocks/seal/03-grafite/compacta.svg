@@ -8,8 +8,8 @@
   <g fill="#141922" stroke="none">
     <ellipse cx="112" cy="79" rx="9.5" ry="11"/><ellipse cx="202" cy="79" rx="9.5" ry="11"/>
     <path fill="#141922" d="M142 91C141 83 172 83 172 91C172 97 161 104 157 104C152 104 142 97 142 91Z"/>
-    
-    
+
+
   </g>
   <path fill="none" stroke-width="7" d="M157 101V108M137 109Q146 122 157 108Q168 122 177 109"/>
   <path fill="none" stroke-width="8" d="M108 102L45 88M108 114L44 115M206 102L261 89M207 114L264 118"/>
@@ -21,7 +21,7 @@
   <path fill="#f4a91d" stroke="none" d="M171 190L222.5 165V213.3L171 239Z"/>
   <path fill="#ffeb98" stroke="none" d="M171 141L222 165L171 190L120 165Z"/>
   <path fill="none" stroke-width="9" d="M117 164L171 190L225 164M171 190V241"/>
-  
+
  </g>
  <path fill="#3C4758" d="M102 150C121 154 154 173 150 187C146 205 107 196 87 177"/>
  <path fill="#3C4758" d="M241 149C230 150 204 171 206 179C209 193 234 187 246 179C258 171 249 148 241 149Z"/>
