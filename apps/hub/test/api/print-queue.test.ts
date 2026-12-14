@@ -2345,4 +2345,862 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       `Expected x-lapin-event-seq to advance after queue note update (${seq3} > ${seq2})`,
     );
   });
+
+  it("PR1 regression (Moonraker): preserves queue item ID and [1, 2] order when the second checkStorage fails before upload", async () => {
+    type StorageFailSpec =
+      | { kind: "ok" }
+      | { kind: "json"; status: number; body: unknown };
+
+    let storageCheckCalls = 0;
+    let uploadCalls = 0;
+    let failSecondStorageCheck: StorageFailSpec = { kind: "ok" };
+    let storageChecksInCurrentAttempt = 0;
+    let nextUploadResponse: { status: number; body: unknown } = {
+      status: 201,
+      body: { result: { print_started: true, print_queued: false } },
+    };
+
+    const moonrakerServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/server/files/directory") {
+        storageCheckCalls += 1;
+        storageChecksInCurrentAttempt += 1;
+        if (
+          storageChecksInCurrentAttempt === 2 &&
+          failSecondStorageCheck.kind === "json"
+        ) {
+          res.writeHead(failSecondStorageCheck.status, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify(failSecondStorageCheck.body));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              disk_usage: {
+                total: 8 * 1024 * 1024 * 1024,
+                used: 1 * 1024 * 1024 * 1024,
+                free: 7 * 1024 * 1024 * 1024,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/printer/objects/query") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              status: {
+                print_stats: {
+                  state: "standby",
+                  filename: "",
+                  total_duration: 0,
+                  print_duration: 0,
+                  message: "",
+                },
+                display_status: { progress: 0 },
+                extruder: { temperature: 27, target: 0 },
+                heater_bed: { temperature: 25, target: 0 },
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/printer/print/cancel") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ result: "ok" }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/server/files/upload") {
+        uploadCalls += 1;
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(nextUploadResponse.status, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify(nextUploadResponse.body));
+        });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Not found" } }));
+    });
+
+    await new Promise<void>((resolve) =>
+      moonrakerServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = moonrakerServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const { hub, adminCookie } = await bootHub({
+        LAPIN_SEED_MOCK_PRINTERS: "false",
+      });
+      const createRes = await hub.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+        payload: {
+          name: "K1 Max PR1",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: {
+            type: "moonraker",
+            baseUrl,
+            minFreeStorageMb: 500,
+          },
+          cameraUrl: null,
+        },
+      });
+      assert.equal(createRes.statusCode, 201, createRes.body);
+      const printerId = createRes.json().printer.id as string;
+
+      const enqueuePiece = async (
+        filename: string,
+        gcode: string,
+      ): Promise<{ id: string; sortOrder: number }> => {
+        const mp = buildMultipart(filename, gcode);
+        const res = await hub.app.inject({
+          method: "POST",
+          url: "/api/queue?targetScope=model",
+          headers: { cookie: adminCookie, "content-type": mp.contentType },
+          payload: mp.body,
+        });
+        assert.equal(res.statusCode, 201, res.body);
+        return res.json().items[0] as { id: string; sortOrder: number };
+      };
+
+      const piece1 = await enqueuePiece(
+        "peca-1-moonraker.gcode",
+        `${VALID_K1_GCODE}\n; peca-1-moonraker\n`,
+      );
+      const piece2 = await enqueuePiece(
+        "peca-2-moonraker.gcode",
+        `${VALID_K1_GCODE_B}\n; peca-2-moonraker\n`,
+      );
+      assert.ok(piece1.sortOrder < piece2.sortOrder);
+
+      const secondCheckFailures: Array<{
+        label: string;
+        spec: StorageFailSpec;
+        expectedStatus: number;
+        expectedCode: string;
+        expectedReason: string;
+      }> = [
+        {
+          label: "HTTP 503 on second storage check",
+          spec: {
+            kind: "json",
+            status: 503,
+            body: { error: { message: "Temporary storage check error" } },
+          },
+          expectedStatus: 502,
+          expectedCode: "ADAPTER_ERROR",
+          expectedReason: "Moonraker storage check failed",
+        },
+        {
+          label: "HTTP 403 on second storage check",
+          spec: {
+            kind: "json",
+            status: 403,
+            body: { error: { message: "Forbidden" } },
+          },
+          expectedStatus: 502,
+          expectedCode: "ADAPTER_ERROR",
+          expectedReason: "Moonraker authentication failed",
+        },
+        {
+          label: "Malformed storage payload on second storage check",
+          spec: {
+            kind: "json",
+            status: 200,
+            body: { result: {} },
+          },
+          expectedStatus: 502,
+          expectedCode: "ADAPTER_ERROR",
+          expectedReason: "Malformed Moonraker storage response",
+        },
+      ];
+
+      for (const tc of secondCheckFailures) {
+        await confirmBed(hub, adminCookie, printerId);
+        storageChecksInCurrentAttempt = 0;
+        const storageCallsBefore = storageCheckCalls;
+        failSecondStorageCheck = tc.spec;
+
+        const startRes = await hub.app.inject({
+          method: "POST",
+          url: `/api/queue/${piece1.id}/start`,
+          headers: { cookie: adminCookie },
+          payload: { printerId },
+        });
+        assert.equal(
+          storageCheckCalls - storageChecksInCurrentAttempt,
+          storageCallsBefore,
+        );
+        assert.equal(
+          storageChecksInCurrentAttempt,
+          2,
+          `${tc.label}: expected both pre-tx and in-adapter storage checks to run`,
+        );
+        assert.equal(
+          uploadCalls,
+          0,
+          `${tc.label}: zero print upload requests must be sent`,
+        );
+        assert.equal(startRes.statusCode, tc.expectedStatus, tc.label);
+        const errBody = startRes.json().error as {
+          code: string;
+          details?: Record<string, unknown>;
+        };
+        assert.equal(errBody.code, tc.expectedCode, tc.label);
+        assert.equal(errBody.details?.["reason"], tc.expectedReason, tc.label);
+
+        const row1 = hub.db
+          .prepare(
+            "SELECT id, status, sort_order, dispatched_job_id, dispatched_printer_id FROM print_queue WHERE id = ?",
+          )
+          .get(piece1.id) as {
+          id: string;
+          status: string;
+          sort_order: number;
+          dispatched_job_id: string | null;
+          dispatched_printer_id: string | null;
+        };
+        assert.equal(row1.id, piece1.id, tc.label);
+        assert.equal(
+          row1.status,
+          "queued",
+          `${tc.label}: piece 1 must remain queued when zero print requests were sent`,
+        );
+        assert.equal(row1.sort_order, piece1.sortOrder, tc.label);
+        assert.equal(row1.dispatched_job_id, null, tc.label);
+        assert.equal(row1.dispatched_printer_id, null, tc.label);
+        assert.equal(
+          errBody.details?.["preStartConfirmedNotStarted"],
+          true,
+          `${tc.label}: pre-upload failure must signal preStartConfirmedNotStarted: true`,
+        );
+
+        const snap = (
+          await hub.app.inject({
+            method: "GET",
+            url: "/api/queue",
+            headers: { cookie: adminCookie },
+          })
+        ).json() as {
+          items: Array<{ id: string; sortOrder: number; status: string }>;
+          nextByPrinterId: Record<string, { itemId: string } | null>;
+        };
+        assert.deepEqual(
+          snap.items.map((item) => item.id),
+          [piece1.id, piece2.id],
+          `${tc.label}: original [1, 2] queue order must stay intact`,
+        );
+        assert.equal(snap.nextByPrinterId[printerId]?.itemId, piece1.id, tc.label);
+
+        const auditRow = hub.db
+          .prepare(
+            "SELECT details_json FROM audit_log WHERE action = 'print.start_failed' ORDER BY rowid DESC LIMIT 1",
+          )
+          .get() as { details_json: string };
+        const auditDetails = JSON.parse(auditRow.details_json) as Record<
+          string,
+          unknown
+        >;
+        assert.equal(auditDetails["queueItemId"], piece1.id);
+        assert.equal(auditDetails["requeuedPreStart"], true);
+
+        // Bed confirmation must be revoked so a retry without reconfirming is blocked
+        assert.equal(
+          hub.services.printers.requirePrinter(printerId).bedState,
+          "unknown",
+          `${tc.label}: bed must be revoked to unknown`,
+        );
+        const retryWithoutConfirm = await hub.app.inject({
+          method: "POST",
+          url: `/api/queue/${piece1.id}/start`,
+          headers: { cookie: adminCookie },
+          payload: { printerId },
+        });
+        assert.equal(retryWithoutConfirm.statusCode, 409, tc.label);
+        assert.equal(retryWithoutConfirm.json().error.code, "BED_NOT_CONFIRMED");
+        assert.equal(uploadCalls, 0, `${tc.label}: blocked retry must send zero uploads`);
+      }
+
+      // After bed reconfirmation and healthy storage check, piece 1 dispatches normally
+      failSecondStorageCheck = { kind: "ok" };
+      storageChecksInCurrentAttempt = 0;
+      await confirmBed(hub, adminCookie, printerId);
+      const okStart = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece1.id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId },
+      });
+      assert.equal(okStart.statusCode, 201, okStart.body);
+      assert.equal(uploadCalls, 1);
+      const snapAfterPiece1 = (
+        await hub.app.inject({
+          method: "GET",
+          url: "/api/queue",
+          headers: { cookie: adminCookie },
+        })
+      ).json() as { items: Array<{ id: string }> };
+      assert.deepEqual(
+        snapAfterPiece1.items.map((item) => item.id),
+        [piece2.id],
+      );
+
+      // Cancel piece 1, reconfirm bed, and verify remote-queued (print_queued: true) stays dispatched
+      await hub.app.inject({
+        method: "POST",
+        url: `/api/printers/${printerId}/cancel`,
+        headers: { cookie: adminCookie },
+      });
+      await confirmBed(hub, adminCookie, printerId);
+      storageChecksInCurrentAttempt = 0;
+      nextUploadResponse = {
+        status: 201,
+        body: { result: { print_started: false, print_queued: true } },
+      };
+      const queuedRemotely = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece2.id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId },
+      });
+      assert.equal(queuedRemotely.statusCode, 502);
+      assert.equal(queuedRemotely.json().error.details?.["moonrakerPrintQueued"], true);
+      assert.equal(uploadCalls, 2);
+      const row2 = hub.db
+        .prepare("SELECT status FROM print_queue WHERE id = ?")
+        .get(piece2.id) as { status: string };
+      assert.equal(row2.status, "dispatched");
+      await confirmBed(hub, adminCookie, printerId);
+      const blockedLocalRetry = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece2.id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId },
+      });
+      assert.equal(blockedLocalRetry.statusCode, 409);
+      assert.equal(blockedLocalRetry.json().error.code, "QUEUE_ITEM_NOT_ACTIVE");
+      assert.equal(uploadCalls, 2);
+    } finally {
+      if (activeHub) {
+        await activeHub.close();
+        activeHub = null;
+      }
+      moonrakerServer.closeAllConnections?.();
+      await new Promise<void>((resolve) =>
+        moonrakerServer.close(() => resolve()),
+      );
+    }
+  });
+
+  it("PR1 regression (Marlin): preserves queue item ID and [1, 2] order when /ensure fails before /print and stays conservative after /print", async () => {
+    type EnsureMode =
+      | { kind: "ok" }
+      | { kind: "http"; status: number; body: Record<string, unknown> }
+      | { kind: "drop" };
+    type PrintMode =
+      | { kind: "ok" }
+      | { kind: "http"; status: number; body: Record<string, unknown> };
+
+    const ipcToken = "pr1-marlin-ipc-token-0123456789";
+    let ensureMode: EnsureMode = { kind: "ok" };
+    let printMode: PrintMode = { kind: "ok" };
+    let ensureCalls = 0;
+    let printCalls = 0;
+    let activeJobId: string | null = null;
+    let activeFilename: string | null = null;
+    const sseClients = new Set<http.ServerResponse>();
+
+    const makeMarlinSnapshot = (printerId: string) => ({
+      printerId,
+      activeJobId,
+      lastTerminalJob: null,
+      status: {
+        printerId,
+        state: activeJobId ? "printing" : "idle",
+        temperatures: {
+          nozzleCurrent: 25,
+          nozzleTarget: activeJobId ? 205 : 0,
+          bedCurrent: 24,
+          bedTarget: activeJobId ? 60 : 0,
+        },
+        progress: activeJobId ? 0.05 : 0,
+        currentFilename: activeFilename,
+        printDurationSec: 0,
+        estimatedTotalSec: null,
+        message: null,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+
+    const daemonServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.headers["x-lapin-ipc-token"] !== ipcToken) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "UNAUTHORIZED" }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/v1/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawText = Buffer.concat(chunks).toString("utf8");
+        const body = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+        const segs = url.pathname.split("/").filter(Boolean);
+        if (segs[0] === "v1" && segs[1] === "printers" && segs.length === 4) {
+          const printerId = decodeURIComponent(segs[2]!);
+          const action = segs[3]!;
+
+          if (req.method === "GET" && action === "status") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, snapshot: makeMarlinSnapshot(printerId) }));
+            return;
+          }
+
+          if (req.method === "POST" && action === "ensure") {
+            ensureCalls += 1;
+            if (ensureMode.kind === "drop") {
+              req.socket.destroy();
+              return;
+            }
+            if (ensureMode.kind === "http") {
+              res.writeHead(ensureMode.status, { "content-type": "application/json" });
+              res.end(JSON.stringify(ensureMode.body));
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, snapshot: makeMarlinSnapshot(printerId) }));
+            return;
+          }
+
+          if (req.method === "POST" && action === "print") {
+            printCalls += 1;
+            if (printMode.kind === "http") {
+              res.writeHead(printMode.status, { "content-type": "application/json" });
+              res.end(JSON.stringify(printMode.body));
+              return;
+            }
+            activeJobId = String(body["jobId"]);
+            activeFilename = String(body["filename"]);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, snapshot: makeMarlinSnapshot(printerId) }));
+            return;
+          }
+
+          if (req.method === "POST" && action === "cancel") {
+            activeJobId = null;
+            activeFilename = null;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, snapshot: makeMarlinSnapshot(printerId) }));
+            return;
+          }
+        }
+
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "NOT_FOUND" }));
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      daemonServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = daemonServer.address() as AddressInfo;
+    const daemonUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const { hub, adminCookie } = await bootHub({
+        LAPIN_SEED_MOCK_PRINTERS: "false",
+        LAPIN_SERIAL_DAEMON_URL: daemonUrl,
+        LAPIN_SERIAL_IPC_TOKEN: ipcToken,
+      });
+
+      const createRes = await hub.app.inject({
+        method: "POST",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+        payload: {
+          name: "Ender-3 V2 PR1",
+          model: "Creality Ender-3 V2",
+          bedX: 220,
+          bedY: 220,
+          bedZ: 250,
+          maxNozzleTemp: 250,
+          maxBedTemp: 100,
+          connectionConfig: {
+            type: "marlin-serial",
+            devicePath: "/dev/lapin-ender-pr1",
+            baudRate: 115200,
+          },
+          cameraUrl: null,
+        },
+      });
+      assert.equal(createRes.statusCode, 201, createRes.body);
+      const printerId = createRes.json().printer.id as string;
+
+      // Register adapter via initial status poll so PrintService pre-check uses GET /status -> idle
+      const listRes = await hub.app.inject({
+        method: "GET",
+        url: "/api/printers",
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(listRes.statusCode, 200);
+      assert.ok(ensureCalls >= 1, "Expected initial printer status poll to register via /ensure");
+
+      const enqueuePiece = async (
+        filename: string,
+        tag: string,
+      ): Promise<{ id: string; sortOrder: number }> => {
+        const mp = buildMultipart(filename, `${VALID_ENDER_GCODE}\n; ${tag}\n`);
+        const res = await hub.app.inject({
+          method: "POST",
+          url: "/api/queue?targetScope=model",
+          headers: { cookie: adminCookie, "content-type": mp.contentType },
+          payload: mp.body,
+        });
+        assert.equal(res.statusCode, 201, res.body);
+        return res.json().items[0] as { id: string; sortOrder: number };
+      };
+
+      const piece1 = await enqueuePiece("peca-1-marlin.gcode", "marlin-1");
+      const piece2 = await enqueuePiece("peca-2-marlin.gcode", "marlin-2");
+      assert.ok(piece1.sortOrder < piece2.sortOrder);
+
+      const ensureFailureCases: Array<{
+        label: string;
+        mode: EnsureMode;
+        expectedStatus: number;
+        expectedCode: string;
+        expectedReason?: string;
+      }> = [
+        {
+          label: "/ensure 503 DAEMON_SHUTTING_DOWN",
+          mode: {
+            kind: "http",
+            status: 503,
+            body: { ok: false, error: "DAEMON_SHUTTING_DOWN" },
+          },
+          expectedStatus: 503,
+          expectedCode: "SERIAL_DAEMON_UNAVAILABLE",
+          expectedReason: "daemon_shutting_down",
+        },
+        {
+          label: "/ensure 500 SERIAL_OPEN_FAILED",
+          mode: {
+            kind: "http",
+            status: 500,
+            body: { ok: false, error: "SERIAL_OPEN_FAILED" },
+          },
+          expectedStatus: 502,
+          expectedCode: "ADAPTER_ERROR",
+          expectedReason: "SERIAL_OPEN_FAILED",
+        },
+        {
+          label: "/ensure connection drop",
+          mode: { kind: "drop" },
+          expectedStatus: 503,
+          expectedCode: "SERIAL_DAEMON_UNAVAILABLE",
+        },
+      ];
+
+      for (const tc of ensureFailureCases) {
+        await confirmBed(hub, adminCookie, printerId);
+        const ensureBefore = ensureCalls;
+        ensureMode = tc.mode;
+
+        const startRes = await hub.app.inject({
+          method: "POST",
+          url: `/api/queue/${piece1.id}/start`,
+          headers: { cookie: adminCookie },
+          payload: { printerId },
+        });
+        assert.equal(
+          ensureCalls,
+          ensureBefore + 1,
+          `${tc.label}: expected /ensure to be called inside startPrint`,
+        );
+        assert.equal(
+          printCalls,
+          0,
+          `${tc.label}: zero /print requests must be sent when /ensure fails`,
+        );
+        assert.equal(startRes.statusCode, tc.expectedStatus, tc.label);
+        const errBody = startRes.json().error as {
+          code: string;
+          details?: Record<string, unknown>;
+        };
+        assert.equal(errBody.code, tc.expectedCode, tc.label);
+        if (tc.expectedReason !== undefined) {
+          assert.equal(errBody.details?.["reason"], tc.expectedReason, tc.label);
+        }
+
+        const row1 = hub.db
+          .prepare(
+            "SELECT id, status, sort_order, dispatched_job_id, dispatched_printer_id FROM print_queue WHERE id = ?",
+          )
+          .get(piece1.id) as {
+          id: string;
+          status: string;
+          sort_order: number;
+          dispatched_job_id: string | null;
+          dispatched_printer_id: string | null;
+        };
+        assert.equal(row1.id, piece1.id, tc.label);
+        assert.equal(
+          row1.status,
+          "queued",
+          `${tc.label}: piece 1 must remain queued when zero /print requests were sent`,
+        );
+        assert.equal(row1.sort_order, piece1.sortOrder, tc.label);
+        assert.equal(row1.dispatched_job_id, null, tc.label);
+        assert.equal(row1.dispatched_printer_id, null, tc.label);
+        assert.equal(
+          errBody.details?.["preStartConfirmedNotStarted"],
+          true,
+          `${tc.label}: /ensure failure must signal preStartConfirmedNotStarted: true`,
+        );
+
+        const snap = (
+          await hub.app.inject({
+            method: "GET",
+            url: "/api/queue",
+            headers: { cookie: adminCookie },
+          })
+        ).json() as {
+          items: Array<{ id: string }>;
+          nextByPrinterId: Record<string, { itemId: string } | null>;
+        };
+        assert.deepEqual(
+          snap.items.map((item) => item.id),
+          [piece1.id, piece2.id],
+          `${tc.label}: original [1, 2] queue order must stay intact`,
+        );
+        assert.equal(snap.nextByPrinterId[printerId]?.itemId, piece1.id, tc.label);
+
+        const auditRow = hub.db
+          .prepare(
+            "SELECT details_json FROM audit_log WHERE action = 'print.start_failed' ORDER BY rowid DESC LIMIT 1",
+          )
+          .get() as { details_json: string };
+        const auditDetails = JSON.parse(auditRow.details_json) as Record<
+          string,
+          unknown
+        >;
+        assert.equal(auditDetails["queueItemId"], piece1.id);
+        assert.equal(auditDetails["requeuedPreStart"], true);
+
+        // Bed confirmation must be revoked so a retry without reconfirming is blocked
+        assert.equal(
+          hub.services.printers.requirePrinter(printerId).bedState,
+          "unknown",
+          `${tc.label}: bed must be revoked to unknown`,
+        );
+        const retryWithoutConfirm = await hub.app.inject({
+          method: "POST",
+          url: `/api/queue/${piece1.id}/start`,
+          headers: { cookie: adminCookie },
+          payload: { printerId },
+        });
+        assert.equal(retryWithoutConfirm.statusCode, 409, tc.label);
+        assert.equal(retryWithoutConfirm.json().error.code, "BED_NOT_CONFIRMED");
+        assert.equal(printCalls, 0, `${tc.label}: blocked retry must send zero /print calls`);
+      }
+
+      // After bed reconfirmation and healthy /ensure, piece 1 starts normally
+      ensureMode = { kind: "ok" };
+      printMode = { kind: "ok" };
+      await confirmBed(hub, adminCookie, printerId);
+      const okStart = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece1.id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId },
+      });
+      assert.equal(okStart.statusCode, 201, okStart.body);
+      assert.equal(printCalls, 1);
+
+      // Cancel piece 1, reconfirm bed, and verify inconclusive post-/print failure stays conservative
+      await hub.app.inject({
+        method: "POST",
+        url: `/api/printers/${printerId}/cancel`,
+        headers: { cookie: adminCookie },
+      });
+      await confirmBed(hub, adminCookie, printerId);
+      printMode = {
+        kind: "http",
+        status: 500,
+        body: { ok: false, error: "INTERNAL_PRINT_ERROR" },
+      };
+      const postPrintFail = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece2.id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId },
+      });
+      assert.equal(printCalls, 2);
+      assert.equal(postPrintFail.statusCode, 502);
+      const postErr = postPrintFail.json().error as {
+        code: string;
+        details?: Record<string, unknown>;
+      };
+      assert.equal(postErr.code, "ADAPTER_ERROR");
+      assert.equal(postErr.details?.["reason"], "INTERNAL_PRINT_ERROR");
+      assert.notEqual(
+        postErr.details?.["preStartConfirmedNotStarted"],
+        true,
+        "Inconclusive failure after /print must NOT set preStartConfirmedNotStarted",
+      );
+      const row2 = hub.db
+        .prepare("SELECT status, dispatched_job_id FROM print_queue WHERE id = ?")
+        .get(piece2.id) as { status: string; dispatched_job_id: string | null };
+      assert.equal(row2.status, "dispatched");
+      assert.ok(row2.dispatched_job_id);
+      const postAudit = JSON.parse(
+        (
+          hub.db
+            .prepare(
+              "SELECT details_json FROM audit_log WHERE action = 'print.start_failed' ORDER BY rowid DESC LIMIT 1",
+            )
+            .get() as { details_json: string }
+        ).details_json,
+      ) as Record<string, unknown>;
+      assert.equal(postAudit["requeuedPreStart"], false);
+      assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "unknown");
+      await confirmBed(hub, adminCookie, printerId);
+      const blockedPostPrintRetry = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece2.id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId },
+      });
+      assert.equal(blockedPostPrintRetry.statusCode, 409);
+      assert.equal(blockedPostPrintRetry.json().error.code, "QUEUE_ITEM_NOT_ACTIVE");
+      assert.equal(printCalls, 2);
+    } finally {
+      if (activeHub) {
+        await activeHub.close();
+        activeHub = null;
+      }
+      for (const client of sseClients) {
+        client.end();
+        client.destroy();
+      }
+      sseClients.clear();
+      daemonServer.closeAllConnections?.();
+      await new Promise<void>((resolve) =>
+        daemonServer.close(() => resolve()),
+      );
+    }
+  });
+
+  it("PR1 guard: preserves early terminal job state and bed occupied when startPrint rejects after terminal event", async () => {
+    const { hub, adminCookie } = await bootHub();
+    const mp1 = buildMultipart("terminal-1.gcode", `${VALID_K1_GCODE}\n; term-1\n`);
+    const mp2 = buildMultipart("terminal-2.gcode", `${VALID_K1_GCODE_B}\n; term-2\n`);
+    const enq1 = await hub.app.inject({
+      method: "POST",
+      url: "/api/queue?targetScope=model",
+      headers: { cookie: adminCookie, "content-type": mp1.contentType },
+      payload: mp1.body,
+    });
+    const enq2 = await hub.app.inject({
+      method: "POST",
+      url: "/api/queue?targetScope=model",
+      headers: { cookie: adminCookie, "content-type": mp2.contentType },
+      payload: mp2.body,
+    });
+    assert.equal(enq1.statusCode, 201);
+    assert.equal(enq2.statusCode, 201);
+    const piece1Id = enq1.json().items[0].id as string;
+    const piece2Id = enq2.json().items[0].id as string;
+
+    await confirmBed(hub, adminCookie, "mock-k1-max");
+    const adapter = hub.registry.getMockAdapter("mock-k1-max")!;
+    const origStart = adapter.startPrint.bind(adapter);
+    let capturedJobId = "";
+    adapter.startPrint = async (req) => {
+      capturedJobId = req.jobId;
+      hub.services.prints.handleAdapterJobCompleted("mock-k1-max", req.jobId);
+      const { AppError } = await import("@lapin/shared");
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "post_terminal_error",
+        preStartConfirmedNotStarted: true,
+      });
+    };
+
+    try {
+      const startRes = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue/${piece1Id}/start`,
+        headers: { cookie: adminCookie },
+        payload: { printerId: "mock-k1-max" },
+      });
+      assert.equal(startRes.statusCode, 502);
+      assert.ok(capturedJobId);
+
+      const jobRow = hub.db
+        .prepare("SELECT state FROM jobs WHERE id = ?")
+        .get(capturedJobId) as { state: string };
+      assert.equal(
+        jobRow.state,
+        "completed",
+        "Early terminal completed state must not be overwritten with failed",
+      );
+
+      assert.equal(
+        hub.services.printers.requirePrinter("mock-k1-max").bedState,
+        "occupied",
+        "Bed occupied from early terminal completion must be preserved",
+      );
+
+      const row1 = hub.db
+        .prepare("SELECT status, dispatched_job_id FROM print_queue WHERE id = ?")
+        .get(piece1Id) as { status: string; dispatched_job_id: string | null };
+      assert.equal(
+        row1.status,
+        "dispatched",
+        "Item whose job already terminated must never be reverted to queued",
+      );
+      assert.equal(row1.dispatched_job_id, capturedJobId);
+
+      const snap = (
+        await hub.app.inject({
+          method: "GET",
+          url: "/api/queue",
+          headers: { cookie: adminCookie },
+        })
+      ).json() as { items: Array<{ id: string }> };
+      assert.deepEqual(
+        snap.items.map((item) => item.id),
+        [piece2Id],
+      );
+    } finally {
+      adapter.startPrint = origStart;
+    }
+  });
 });
