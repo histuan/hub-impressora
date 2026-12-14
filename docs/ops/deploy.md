@@ -19,7 +19,8 @@ cd /opt/lapin-print-hub
 ./scripts/pi-preflight.sh
 ```
 
-- Por padrão, o script salva o commit anterior em `.deploy-last-good` antes do `git pull --ff-only`, compila os workspaces com `apps/web` em diretório temporário (troca atômica de `apps/web/dist` somente após todas as checagens fail-closed passarem, evitando skew caso `/v1/shutdown` retorne `409`), cria backup consistente do SQLite se houver nova migração em `apps/hub/src/db/migrations/` e reinicia **somente** `lapin-hub.service`.
+- O script compila os workspaces e prepara a interface em um diretório temporário. Só substitui `apps/web/dist` após as verificações do daemon. Se houver uma nova migração em `apps/hub/src/db/migrations/`, cria um backup consistente do SQLite. Por padrão, reinicia **somente** `lapin-hub.service`.
+- O script grava o commit em `.deploy-current-good` após reiniciar o Hub e confirmar que `/api/health` responde. Ao atualizar para outro commit, copia a versão verificada para `.deploy-last-good`. Em um Pi sem marcadores, o primeiro upgrade continua disponível, mas não há rollback automático para a versão anterior. Para preservar essa opção, execute `./scripts/deploy-pi.sh --skip-git` com a versão atual limpa antes de atualizar e confira se o deploy terminou com sucesso.
 - Se `lapin-serial-daemon.service` estiver comprovadamente parado (`MainPID=0` e `ActiveState` igual a `inactive` ou `failed`), o deploy prossegue sem exigir `ipc.sock` ativo e mantém o daemon parado (a menos que `--restart-serial-daemon` seja informado).
 - Para reiniciar também `lapin-serial-daemon.service` (quando nenhuma impressão USB estiver ativa), use `./scripts/deploy-pi.sh --restart-serial-daemon`.
 - Para reverter rapidamente `lapin-hub.service` ao commit anterior registrado em `.deploy-last-good` sem interromper impressões USB ativas no `lapin-serial-daemon.service`, use `./scripts/deploy-pi.sh --rollback`.

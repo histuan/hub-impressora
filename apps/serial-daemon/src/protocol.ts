@@ -24,7 +24,7 @@ export const MAX_M486_COMMAND_BYTES = 75;
 // Matches Marlin's integer codenum parser: leading zeros, optional spaces, decimal subcodes, and spaceless args.
 const BLOCKED_USER_PROTOCOL_CMD_RE = /^M\s*0*(?:110|118|155)(?![0-9])/i;
 const EXCLUDE_OBJECT_CMD_RE = /^EXCLUDE_OBJECT_(?:DEFINE|START|END)(?:\s|$)/i;
-const M117_CMD_RE = /^M117(?:\s|$)/i;
+const M117_CMD_RE = /^M0*117(?:\s|$)/i;
 const M486_CMD_RE = /^M0*486\s/i;
 const SIGNED_OR_MALFORMED_OPCODE_RE = /^[GMT]\s*(?:[+-]|\.)/i;
 // Defense-in-depth aligned with @lapin/gcode against C++ strtof scientific/hex float parsing (`M109 S4e2`, `G1 X10E5`, `M109 S0x1f4`).
@@ -158,20 +158,11 @@ export function stripAndCleanGcodeLine(rawLine: string): string | null {
   // Legitimate slicers occasionally put '*' in M117 LCD messages; strip '*' and truncate text
   // safely to <= 70 UTF-8 bytes on a Unicode codepoint boundary so the frame fits MAX_CMD_SIZE.
   if (M117_CMD_RE.test(cleaned)) {
-    const stripped = cleaned.replace(/\*/g, "").trim();
-    const spaceIdx = stripped.search(/\s/);
-    if (spaceIdx >= 0) {
-      const prefix = stripped.slice(0, spaceIdx);
-      const message = stripTrailingUnclosedParens(
-        truncateUtf8Bytes(
-          stripped.slice(spaceIdx + 1).trim(),
-          MAX_M117_MESSAGE_BYTES,
-        ),
-      );
-      cleaned = message.length > 0 ? `${prefix} ${message}` : prefix;
-    } else {
-      cleaned = stripped;
-    }
+    const text = cleaned.replace(M117_CMD_RE, "").replace(/\*/g, "").trim();
+    const message = stripTrailingUnclosedParens(
+      truncateUtf8Bytes(text, MAX_M117_MESSAGE_BYTES),
+    );
+    cleaned = message ? `M117 ${message}` : "M117";
   } else if (cleaned.includes("*")) {
     throw new Error("G-code command contains reserved checksum delimiter '*'");
   }

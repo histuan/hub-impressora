@@ -740,16 +740,6 @@ main() {
     prev_head="$(git rev-parse HEAD)"
     current_good="$(read_current_good_commit_if_valid)"
 
-    # Initial bootstrap only: when neither .deploy-current-good nor .deploy-last-good exists yet,
-    # seed .deploy-current-good if the running Hub responds healthy before pulling. When a legacy
-    # .deploy-last-good already exists without .deploy-current-good, stay fail-closed and preserve
-    # it intact (an old failed build could leave HEAD broken while the previous process still serves /api/health)
-    # until a post-restart wait_for_hub_health proves a commit healthy.
-    if [[ -z "$current_good" && ! -f "${REPO_DIR}/.deploy-last-good" ]] && check_hub_health_once; then
-      record_current_good_commit "$prev_head"
-      current_good="$prev_head"
-    fi
-
     # Inspect incoming daemon/shared/lockfile changes BEFORE pulling or modifying node_modules.
     if upstream_ref="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
       log "Fetching latest commits from ${upstream_ref}..."
@@ -760,21 +750,12 @@ main() {
         log "Incoming changes affect serial-daemon/shared/dependencies; checking ${SERIAL_SERVICE} safety before pull..."
         ensure_serial_daemon_safe_to_restart
       fi
-      # Never overwrite .deploy-last-good with an unverified/broken HEAD after a previous failed deploy:
-      # always promote the last verified healthy commit (.deploy-current-good) into .deploy-last-good,
-      # or seed .deploy-last-good only on the initial bootstrap when neither marker exists yet.
-      if [[ -n "$current_good" ]]; then
-        if [[ "$remote_head" != "$current_good" ]]; then
-          record_last_good_commit "$current_good"
-          recorded_last_good=1
-        fi
-      elif [[ ! -f "${REPO_DIR}/.deploy-last-good" && "$prev_head" != "$remote_head" ]]; then
-        record_last_good_commit "$prev_head"
+      # A healthy process before restart may still serve an older build than HEAD.
+      # Only promote a commit verified after restart, even on a legacy installation.
+      if [[ -n "$current_good" && "$remote_head" != "$current_good" ]]; then
+        record_last_good_commit "$current_good"
         recorded_last_good=1
       fi
-    elif [[ -z "$current_good" && ! -f "${REPO_DIR}/.deploy-last-good" ]]; then
-      record_last_good_commit "$prev_head"
-      recorded_last_good=1
     fi
 
     log "Pulling latest commits (fast-forward only)..."
@@ -782,12 +763,8 @@ main() {
     new_head="$(git rev-parse HEAD)"
 
     if [[ "$prev_head" != "$new_head" ]]; then
-      if [[ "$recorded_last_good" -eq 0 ]]; then
-        if [[ -n "$current_good" && "$new_head" != "$current_good" ]]; then
-          record_last_good_commit "$current_good"
-        elif [[ -z "$current_good" && ! -f "${REPO_DIR}/.deploy-last-good" ]]; then
-          record_last_good_commit "$prev_head"
-        fi
+      if [[ "$recorded_last_good" -eq 0 && -n "$current_good" && "$new_head" != "$current_good" ]]; then
+        record_last_good_commit "$current_good"
       fi
       if [[ "$SERIAL_DAEMON_CHANGED" -eq 0 ]]; then
         if [[ -n "$(git diff --name-only "$prev_head" "$new_head" -- apps/serial-daemon packages/shared package-lock.json)" ]]; then

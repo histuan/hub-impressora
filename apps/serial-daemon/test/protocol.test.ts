@@ -43,6 +43,17 @@ describe("Marlin protocol engine", () => {
     assert.equal(stripAndCleanGcodeLine("M117 *Layer 1*"), "M117 Layer 1");
   });
 
+  it("normalizes zero-padded M117 before cleaning and truncating LCD text", () => {
+    assert.equal(stripAndCleanGcodeLine("M0117 *Layer (1/2)*"), "M117 Layer (1/2)");
+    assert.equal(stripAndCleanGcodeLine("m00117"), "M117");
+    const text = "é".repeat(33);
+    const cleaned = stripAndCleanGcodeLine("M000000000117 " + text + " (12/100)");
+    assert.equal(cleaned, "M117 " + text);
+    assert.doesNotThrow(() => formatMarlinFrame(9999999, cleaned!));
+    assert.throws(() => stripAndCleanGcodeLine("M01170 *Layer*"));
+    assert.throws(() => stripAndCleanGcodeLine("M0117 Layer ("));
+  });
+
   it("rejects scientific notation and hex floats in numeric args while allowing M117/M486 names, ignores EXCLUDE_OBJECT_*, truncates long M117, and enforces Marlin 95B frame cap", () => {
     // Defense-in-depth against Marlin C++ strtof scientific/hex float parsing (C1-2)
     assert.throws(() => stripAndCleanGcodeLine("M109 S4e2"), /scientific|number/i);

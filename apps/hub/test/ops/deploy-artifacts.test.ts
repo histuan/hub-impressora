@@ -967,6 +967,12 @@ describe("Raspberry Pi production deploy artifacts", () => {
         },
       );
 
+    // Establish v1 with a verified restart before testing the v2 rollback path.
+    const bootstrap = await runDeploy(["--skip-git"]);
+    assert.equal(bootstrap.status, 0, bootstrap.stderr);
+    assert.equal(fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(), commitV1);
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+
     // 1. Mid-deploy 409 on POST /v1/shutdown -> MUST abort WITHOUT modifying apps/web/dist or restarting hub
     daemonHasActiveJobs = false;
     shutdownStatus = 409;
@@ -1932,7 +1938,7 @@ exit 1
     const envFile = path.join(workDir, ".env");
     fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
 
-    const runDeploy = (extraArgs: string[]) =>
+    const runDeploy = (extraArgs: string[], extraEnv: Record<string, string> = {}) =>
       runBashWithBinDir(
         bashExe,
         fakeBinDir,
@@ -1947,6 +1953,7 @@ exit 1
         ],
         {
           ...process.env,
+          ...extraEnv,
           LAPIN_HUB_PORT: String(healthAddr.port),
         },
       );
@@ -2000,7 +2007,24 @@ exit 1
       "Failed --rollback must not run npm",
     );
 
-    // 3. Once Hub becomes healthy, re-running deploy succeeds and records .deploy-current-good = v1
+    // A real fast-forward without markers must never promote an unverified HEAD.
+    // Even a healthy process could still be serving a previous build.
+    const pusher = path.join(tmpDir, "pusher");
+    runGit(tmpDir, ["clone", originDir, pusher]);
+    for (const status of [500, 200]) {
+      hubHealthStatus = status;
+      runGit(pusher, ["commit", "--allow-empty", "-m", `upgrade-${status}`]);
+      runGit(pusher, ["push", "origin", "main"]);
+      const failedBuild = await runDeploy([], { FAKE_NPM_FAIL_BUILD: "1" });
+      assert.notEqual(failedBuild.status, 0);
+      assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), runGit(pusher, ["rev-parse", "HEAD"]));
+      assert.equal(fs.existsSync(path.join(workDir, ".deploy-current-good")), false);
+      assert.equal(fs.existsSync(path.join(workDir, ".deploy-last-good")), false);
+    }
+
+    // A healthy legacy installation can still upgrade without a rollback marker.
+    runGit(pusher, ["commit", "--allow-empty", "-m", "recovery"]);
+    runGit(pusher, ["push", "origin", "main"]);
     hubHealthStatus = 200;
     const recoveryRes = await runDeploy([]);
     assert.equal(
@@ -2010,7 +2034,8 @@ exit 1
     );
     assert.equal(
       fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
-      commitV1,
+      runGit(pusher, ["rev-parse", "HEAD"]),
     );
+    assert.equal(fs.existsSync(path.join(workDir, ".deploy-last-good")), false);
   });
 });
