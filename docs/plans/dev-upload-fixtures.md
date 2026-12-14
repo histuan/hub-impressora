@@ -1,6 +1,6 @@
 # Plano: Fixtures de G-code em Memória para Testes Locais (`npm run dev:upload`)
 
-**Status:** Planejado e fechado (aguardando encerramento da frente atual para executar o Passo 0 e implementar).
+**Status:** Integrado e verificado na branch local `feat/queue-and-dev-upload-fixtures` (14 de dezembro de 2026; cherry-pick de `d875c85` + correção de escape de regex no cliente virtual, 0 alterações em runtime de produção). Verificado com `npm run check` (`332/332` testes) e navegador real em `:5173` (cinco fixtures, `replaceStagedId`, `POST /api/queue` JSON, `DELETE /api/gcode/staged/:id`, confirmação de mesa e impressão simulada) + auditoria separada de layout/CSP na versão compilada `:3000`.
 
 ## 1. Problema e objetivo
 
