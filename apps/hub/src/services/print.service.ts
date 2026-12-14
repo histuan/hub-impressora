@@ -1,10 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Readable } from "node:stream";
-import { validateGcodeForPrinter } from "@lapin/gcode";
+import { analyzeGcodeFile, validateGcodeForPrinter, type GcodeAnalysis } from "@lapin/gcode";
 import {
   AppError,
+  isAdminRole,
   type GcodeValidationResult,
   type PrintJob,
+  type QueueItem,
   type SessionUser,
 } from "@lapin/shared";
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
@@ -13,6 +15,7 @@ import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
 import {
+  computeBedConfirmExpiresAt,
   evaluateBedForPrint,
   transitionToOccupied,
   transitionToPrinting,
@@ -21,16 +24,25 @@ import {
 import { evaluatePrintStartGuard } from "../core/print-guard.js";
 import {
   computeDedupCutoffIso,
+  doesQueueItemMatchPrinter,
+  findNextEligibleItemForPrinter,
+  shouldBlockDirectPrintForQueue,
   shouldRejectDuplicate,
 } from "../core/queue-policy.js";
 import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
 import { toPublicJob, type JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
+import {
+  toPublicQueueItem,
+  type QueueRepository,
+  type StoredQueueItem,
+} from "../db/queue.repo.js";
 import type { SessionsRepository } from "../db/sessions.repo.js";
 import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
+import type { StagedUploadStore } from "../storage/staged-upload.store.js";
 import type { PrinterService } from "./printer.service.js";
 
 const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
@@ -39,7 +51,27 @@ const MAX_CONCURRENT_VALIDATE_UPLOADS = 4;
 export interface StartPrintOptions {
   confirmWarnings: boolean;
   allowDuplicate: boolean;
-  sessionTokenHash?: string;
+  overrideQueue?: boolean | undefined;
+  sessionTokenHash?: string | undefined;
+}
+
+export interface DispatchPreparedGcodeInput {
+  actor: SessionUser;
+  printerId: string;
+  filename: string;
+  filePath: string;
+  analysis: GcodeAnalysis;
+  confirmWarnings: boolean;
+  allowDuplicate: boolean;
+  overrideQueue?: boolean | undefined;
+  sessionTokenHash?: string | undefined;
+  queueItemId?: string | undefined;
+}
+
+export interface DispatchPreparedGcodeResult {
+  job: PrintJob;
+  validation: GcodeValidationResult;
+  queueItem?: QueueItem | undefined;
 }
 
 export class PrintService {
@@ -62,6 +94,8 @@ export class PrintService {
     private readonly printerLocks: Set<string>,
     private readonly usersRepo?: UsersRepository,
     private readonly sessionsRepo?: SessionsRepository,
+    private readonly queueRepo?: QueueRepository,
+    private readonly stagedUploadStore?: StagedUploadStore,
   ) {}
 
   /**
@@ -265,17 +299,88 @@ export class PrintService {
       }
     }
 
+    // Fail-closed on Hub boot: reset any orphan `dispatching` queue rows (without a linked job)
+    // back to `queued`, and expire stale queued items before pruning stored `.gcode` files.
+    if (this.queueRepo) {
+      this.queueRepo.resetOrphanDispatchingOnStartup();
+      this.expireStaleQueueItems();
+    }
+
     await this.pruneStoredGcodeFiles();
   }
 
+  expireStaleQueueItems(nowIso = new Date().toISOString()): StoredQueueItem[] {
+    if (!this.queueRepo) {
+      return [];
+    }
+    const expired = withImmediateTransaction(this.db, () => {
+      const rows = this.queueRepo!.expireStaleItems(nowIso);
+      for (const item of rows) {
+        this.auditRepo.record({
+          userId: null,
+          printerId: item.targetPrinterId,
+          action: "queue.expired",
+          details: {
+            queueItemId: item.id,
+            filename: item.filename,
+            targetModel: item.targetModel,
+          },
+        });
+      }
+      return rows;
+    });
+    if (expired.length > 0) {
+      this.eventBus.emit({ type: "queue.updated", action: "expired" });
+    }
+    return expired;
+  }
+
+  isSha256ReferencedAnywhere(sha: string): boolean {
+    if (this.jobsRepo.countBySha256(sha) > 0) {
+      return true;
+    }
+    if (this.queueRepo?.hasActiveSha256(sha)) {
+      return true;
+    }
+    if (this.stagedUploadStore?.hasActiveSha256(sha)) {
+      return true;
+    }
+    return false;
+  }
+
+  async runWithPersistUploadSlot<T>(
+    fn: (activeUploads: number) => Promise<T>,
+  ): Promise<T> {
+    if (this.activePersistUploads >= MAX_CONCURRENT_PERSIST_UPLOADS) {
+      throw new AppError("RATE_LIMITED", 429, {
+        reason: "Too many concurrent G-code uploads in progress",
+      });
+    }
+    this.activePersistUploads += 1;
+    const activeUploads = this.activePersistUploads;
+    try {
+      return await fn(activeUploads);
+    } finally {
+      this.activePersistUploads = Math.max(0, this.activePersistUploads - 1);
+    }
+  }
+
   async pruneStoredGcodeFiles(keepRecentCount = 25): Promise<number> {
+    this.expireStaleQueueItems();
+    if (this.stagedUploadStore) {
+      await this.stagedUploadStore.sweepExpired();
+    }
+    const dedupCutoff = computeDedupCutoffIso(
+      Date.now(),
+      this.config.dedupWindowSec,
+    );
     return this.gcodeStore.pruneOldGcodeFiles(
       (sha) =>
-        this.jobsRepo.isSha256Protected(
-          sha,
-          computeDedupCutoffIso(Date.now(), this.config.dedupWindowSec),
-        ),
+        this.jobsRepo.isSha256Protected(sha, dedupCutoff) ||
+        (this.queueRepo?.hasActiveSha256(sha) ?? false) ||
+        (this.stagedUploadStore?.hasActiveSha256(sha) ?? false),
       keepRecentCount,
+      (sha) => this.jobsRepo.countBySha256(sha) > 0,
     );
   }
 
@@ -335,37 +440,35 @@ export class PrintService {
       await drainStreamQuietly(stream);
       throw err;
     }
-    const preFailure = this.checkFastPreconditions(preProfile);
+    const preFailure = this.checkFastPreconditions(preProfile, actor, options);
     if (preFailure) {
       await drainStreamQuietly(stream);
       throw preFailure;
     }
 
-    if (this.activePersistUploads >= MAX_CONCURRENT_PERSIST_UPLOADS) {
-      await drainStreamQuietly(stream);
-      throw new AppError("RATE_LIMITED", 429, {
-        reason: "Too many concurrent G-code uploads in progress",
-      });
-    }
-
-    // Stream upload to disk with native backpressure, then stream-analyze from disk.
-    this.activePersistUploads += 1;
-    const activeUploads = this.activePersistUploads;
     let stored: Awaited<ReturnType<GcodeStore["ingestStream"]>>;
     try {
-      stored = await this.gcodeStore.ingestStream(stream, {
-        persist: true,
-        activeUploads,
-        onBeforeDiskFull: () => this.pruneStoredGcodeFiles(0),
+      stored = await this.runWithPersistUploadSlot(async (activeUploads) => {
+        try {
+          return await this.gcodeStore.ingestStream(stream, {
+            persist: true,
+            activeUploads,
+            onBeforeDiskFull: () => this.pruneStoredGcodeFiles(0),
+          });
+        } catch (err) {
+          if (!stream.readableEnded && !stream.destroyed) {
+            stream.resume();
+          }
+          throw err;
+        }
       });
     } catch (err) {
-      if (!stream.readableEnded && !stream.destroyed) {
-        stream.resume();
+      if (err instanceof AppError && err.code === "RATE_LIMITED") {
+        await drainStreamQuietly(stream);
       }
       throw err;
-    } finally {
-      this.activePersistUploads = Math.max(0, this.activePersistUploads - 1);
     }
+
     const { analysis, filePath, releaseRef } = stored;
     const sha = analysis.sha256;
 
@@ -373,18 +476,129 @@ export class PrintService {
       await releaseRef({
         cleanupIfOrphan: true,
         cleanupThumbnail: true,
-        isReferencedInDb: () => this.jobsRepo.countBySha256(sha) > 0,
+        isReferencedInDb: () => this.isSha256ReferencedAnywhere(sha),
       });
     };
 
-    if (this.printerLocks.has(printerId)) {
+    if (!filePath) {
       await cleanupOrphanFile();
+      // Binary G-code returns filePath: null from ingestStream; run validation to emit GCODE_BINARY_UNSUPPORTED.
+      const validation = validateGcodeForPrinter(analysis, {
+        model: preProfile.model,
+        bedX: preProfile.bedX,
+        bedY: preProfile.bedY,
+        bedZ: preProfile.bedZ,
+        maxNozzleTemp: preProfile.maxNozzleTemp,
+        maxBedTemp: preProfile.maxBedTemp,
+      });
+      const firstError = validation.errors[0];
+      throw new AppError(firstError?.code ?? "GCODE_BINARY_UNSUPPORTED", 422, {
+        errors: validation.errors,
+        warnings: validation.warnings,
+      });
+    }
+
+    let dispatched = false;
+    try {
+      const result = await this.dispatchPreparedGcode({
+        actor,
+        printerId,
+        filename,
+        filePath,
+        analysis,
+        confirmWarnings: options.confirmWarnings,
+        allowDuplicate: options.allowDuplicate,
+        overrideQueue: options.overrideQueue,
+        sessionTokenHash: options.sessionTokenHash,
+      });
+      dispatched = true;
+      return { job: result.job, validation: result.validation };
+    } catch (err) {
+      if (!dispatched) {
+        await cleanupOrphanFile();
+      }
+      throw err;
+    } finally {
+      await releaseRef();
+    }
+  }
+
+  async startStagedPrint(
+    actor: SessionUser,
+    printerId: string,
+    stagedUploadId: string,
+    options: StartPrintOptions,
+  ): Promise<{ job: PrintJob; validation: GcodeValidationResult }> {
+    if (!this.stagedUploadStore) {
+      throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId });
+    }
+
+    // Acquire staged ref synchronously BEFORE touching printer locks or disk.
+    // Missing/expired throws deterministic 409 STAGED_UPLOAD_EXPIRED before any printer mutation.
+    const acquired = this.stagedUploadStore.acquireForConsume(
+      stagedUploadId,
+      actor.id,
+    );
+    let consumeStaged = false;
+    try {
+      let analysis: GcodeAnalysis;
+      try {
+        analysis = await analyzeGcodeFile(acquired.entry.filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+          consumeStaged = true;
+          throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId });
+        }
+        throw err;
+      }
+
+      if (analysis.sha256 !== acquired.entry.sha256) {
+        consumeStaged = true;
+        throw new AppError("GCODE_CHECKSUM_MISMATCH", 409, { stagedUploadId });
+      }
+
+      const result = await this.dispatchPreparedGcode({
+        actor,
+        printerId,
+        filename: acquired.entry.filename,
+        filePath: acquired.entry.filePath,
+        analysis,
+        confirmWarnings: options.confirmWarnings,
+        allowDuplicate: options.allowDuplicate,
+        overrideQueue: options.overrideQueue,
+        sessionTokenHash: options.sessionTokenHash,
+      });
+      consumeStaged = true;
+      return { job: result.job, validation: result.validation };
+    } finally {
+      await acquired.release({ consume: consumeStaged });
+    }
+  }
+
+  async dispatchPreparedGcode(
+    input: DispatchPreparedGcodeInput,
+  ): Promise<DispatchPreparedGcodeResult> {
+    const {
+      actor,
+      printerId,
+      filename,
+      filePath,
+      analysis,
+      confirmWarnings,
+      allowDuplicate,
+      overrideQueue,
+      sessionTokenHash,
+      queueItemId,
+    } = input;
+    const sha = analysis.sha256;
+
+    if (this.printerLocks.has(printerId)) {
       throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
     }
 
     this.printerLocks.add(printerId);
-    let jobPersisted = false;
     try {
+      this.printerService.flushPendingOfflineBedRevocation(printerId);
       const latestBeforeAdapter = this.printerService.requirePrinter(printerId);
       const adapter = this.registry.getOrCreate(latestBeforeAdapter);
       let status: Awaited<ReturnType<typeof adapter.getStatus>>;
@@ -414,9 +628,8 @@ export class PrintService {
         }
       }
 
-      // Pre-validate G-code bounds, print guards, and dedup BEFORE writing thumbnail PNG
-      // so 422/409 rejections never leave orphan files or waste Pi 4 microSD writes.
-      // Flush any offline bed revocation triggered during upload/status poll first.
+      // Pre-validate G-code bounds, print guards, queue guards, and dedup BEFORE writing
+      // thumbnail PNG so 422/409 rejections never leave orphan files or waste Pi 4 microSD writes.
       this.printerService.flushPendingOfflineBedRevocation(printerId);
       const latestAfterStatus = this.printerService.requirePrinter(printerId);
       const preCheckNowMs = Date.now();
@@ -425,11 +638,18 @@ export class PrintService {
         latestAfterStatus,
         status.state,
         analysis,
-        options,
+        {
+          confirmWarnings,
+          allowDuplicate: queueItemId ? true : allowDuplicate,
+          overrideQueue,
+          sessionTokenHash,
+        },
         preCheckNowMs,
+        queueItemId,
       );
 
-      const candidateThumbnailBase64 = analysis.metadata.thumbnail?.dataBase64 ?? null;
+      const candidateThumbnailBase64 =
+        analysis.metadata.thumbnail?.dataBase64 ?? null;
       const thumbnailSaved =
         candidateThumbnailBase64 !== null
           ? await this.gcodeStore.saveThumbnail(sha, candidateThumbnailBase64)
@@ -442,18 +662,28 @@ export class PrintService {
       const reserved = withImmediateTransaction(this.db, () => {
         const profile = this.printerService.requirePrinter(printerId);
         // Re-validate against the FRESH printer profile & actor inside the transaction so
-        // concurrent admin limit/model/user changes can never be bypassed.
+        // concurrent admin limit/model/user/queue changes can never be bypassed.
         const validation = this.assertStartGuardsOrThrow(
           actor,
           profile,
           status.state,
           analysis,
-          options,
+          {
+            confirmWarnings,
+            allowDuplicate: queueItemId ? true : allowDuplicate,
+            overrideQueue,
+            sessionTokenHash,
+          },
           nowMs,
+          queueItemId,
         );
 
-        if (!filePath) {
-          throw new AppError("INTERNAL_ERROR", 500);
+        const existingQueueItem =
+          queueItemId && this.queueRepo
+            ? this.queueRepo.findById(queueItemId)
+            : null;
+        if (queueItemId && (!existingQueueItem || existingQueueItem.status !== "queued" || existingQueueItem.skipped)) {
+          throw new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId });
         }
 
         const previousBed = {
@@ -479,12 +709,27 @@ export class PrintService {
           filePath,
           state: "starting",
           metadata: validation.metadata,
-          hasThumbnail: thumbnailSaved,
+          hasThumbnail: thumbnailSaved || Boolean(existingQueueItem?.hasThumbnail),
         });
 
-        return { job, previousBed, validation };
+        let claimedQueueItem: StoredQueueItem | null = null;
+        if (queueItemId) {
+          if (!this.queueRepo) {
+            throw new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId });
+          }
+          claimedQueueItem = this.queueRepo.claimForDispatch(
+            queueItemId,
+            printerId,
+            job.id,
+            new Date(nowMs).toISOString(),
+          );
+          if (!claimedQueueItem) {
+            throw new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId });
+          }
+        }
+
+        return { job, previousBed, validation, claimedQueueItem };
       });
-      jobPersisted = true;
 
       try {
         await adapter.startPrint({
@@ -498,18 +743,15 @@ export class PrintService {
         const failedAt = new Date().toISOString();
         const errorCode =
           adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
+        const deterministicPreStart = isDeterministicPreStartError(adapterErr);
 
-        // Use updateStateIfActive (not updateStateIfCurrent("starting")) so if an early WS
-        // `paused` event arrived before adapter.startPrint threw, the job still transitions to failed
-        // instead of staying permanently stuck in "paused" / PRINTER_BUSY.
         const failedJob =
           this.jobsRepo.updateStateIfActive(reserved.job.id, "failed", {
             finishedAt: failedAt,
             errorCode,
           }) ?? this.jobsRepo.findById(reserved.job.id);
 
-        // Adapter failures are ambiguous (e.g., network timeout after printer started):
-        // move bed to `unknown` so a human must re-confirm before retrying.
+        // Adapter failures are ambiguous unless proven pre-start; always fail-closed on bed state.
         const unknownBed = transitionToUnknown();
         const updatedPrinter = this.printersRepo.updateBedState(
           printerId,
@@ -518,11 +760,40 @@ export class PrintService {
           unknownBed.bedConfirmedAt,
         );
 
+        // R1: Revert dispatching -> queued ONLY on deterministic pre-start failures.
+        // Ambiguous timeouts / 5xx / ADAPTER_ERROR NEVER auto-requeue (fail-closed against
+        // double physical print); instead associate with the failed job for human inspection.
+        if (queueItemId && this.queueRepo) {
+          if (deterministicPreStart) {
+            this.queueRepo.revertDispatchToQueued(queueItemId, failedAt);
+          } else {
+            this.queueRepo.markDispatched(
+              queueItemId,
+              printerId,
+              reserved.job.id,
+              failedAt,
+            );
+          }
+        }
+
         this.auditRepo.record({
           userId: actor.id,
           printerId,
           action: "print.start_failed",
-          details: { jobId: reserved.job.id, errorCode },
+          details: {
+            jobId: reserved.job.id,
+            errorCode,
+            ...(adapterErr instanceof AppError &&
+            adapterErr.details?.["moonrakerPrintQueued"] === true
+              ? { moonrakerPrintQueued: true }
+              : {}),
+            ...(queueItemId
+              ? {
+                  queueItemId,
+                  requeuedPreStart: deterministicPreStart,
+                }
+              : {}),
+          },
         });
 
         if (failedJob) {
@@ -538,10 +809,30 @@ export class PrintService {
             bedState: updatedPrinter.bedState,
             bedConfirmedBy: updatedPrinter.bedConfirmedBy,
             bedConfirmedAt: updatedPrinter.bedConfirmedAt,
+            bedConfirmExpiresAt: null,
+          });
+        }
+        if (queueItemId) {
+          this.eventBus.emit({
+            type: "queue.updated",
+            action: deterministicPreStart ? "updated" : "dispatched",
+            itemId: queueItemId,
+            printerId,
           });
         }
         void this.pruneStoredGcodeFiles();
         throw adapterErr;
+      }
+
+      let dispatchedQueueItem: StoredQueueItem | null = null;
+      const startedIso = new Date().toISOString();
+      if (queueItemId && this.queueRepo) {
+        dispatchedQueueItem = this.queueRepo.markDispatched(
+          queueItemId,
+          printerId,
+          reserved.job.id,
+          startedIso,
+        );
       }
 
       // Only transition `starting -> printing` if not already canceled/completed/failed concurrently.
@@ -550,7 +841,7 @@ export class PrintService {
           reserved.job.id,
           "starting",
           "printing",
-          { startedAt: new Date().toISOString() },
+          { startedAt: startedIso },
         ) ??
         this.jobsRepo.findById(reserved.job.id) ??
         reserved.job;
@@ -561,11 +852,12 @@ export class PrintService {
         this.auditRepo.record({
           userId: actor.id,
           printerId,
-          action: "print.started",
+          action: queueItemId ? "queue.dispatched" : "print.started",
           details: {
             jobId: printingJob.id,
             filename,
             sha256: printingJob.sha256,
+            ...(queueItemId ? { queueItemId } : {}),
           },
         });
         this.eventBus.emit({
@@ -574,17 +866,26 @@ export class PrintService {
           bedState: "printing",
           bedConfirmedBy: reserved.previousBed.bedConfirmedBy,
           bedConfirmedAt: reserved.previousBed.bedConfirmedAt,
+          bedConfirmExpiresAt: null,
+        });
+      }
+      if (queueItemId) {
+        this.eventBus.emit({
+          type: "queue.updated",
+          action: "dispatched",
+          itemId: queueItemId,
+          printerId,
         });
       }
 
-      return { job: publicJob, validation: reserved.validation };
-    } catch (err) {
-      if (!jobPersisted) {
-        await cleanupOrphanFile();
-      }
-      throw err;
+      return {
+        job: publicJob,
+        validation: reserved.validation,
+        ...(dispatchedQueueItem
+          ? { queueItem: toPublicQueueItem(dispatchedQueueItem) }
+          : {}),
+      };
     } finally {
-      await releaseRef();
       this.printerLocks.delete(printerId);
     }
   }
@@ -749,6 +1050,10 @@ export class PrintService {
           bedState: updatedPrinter.bedState,
           bedConfirmedBy: updatedPrinter.bedConfirmedBy,
           bedConfirmedAt: updatedPrinter.bedConfirmedAt,
+          bedConfirmExpiresAt: computeBedConfirmExpiresAt(
+            updatedPrinter,
+            this.config.bedConfirmTtlHours,
+          ),
         });
       }
       void this.pruneStoredGcodeFiles();
@@ -871,6 +1176,10 @@ export class PrintService {
         bedState: result.updatedPrinter.bedState,
         bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
         bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
+          result.updatedPrinter,
+          this.config.bedConfirmTtlHours,
+        ),
       });
     }
     void this.pruneStoredGcodeFiles();
@@ -912,6 +1221,10 @@ export class PrintService {
         bedState: result.updatedPrinter.bedState,
         bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
         bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
+          result.updatedPrinter,
+          this.config.bedConfirmTtlHours,
+        ),
       });
     }
     void this.pruneStoredGcodeFiles();
@@ -958,6 +1271,10 @@ export class PrintService {
         bedState: result.updatedPrinter.bedState,
         bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
         bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
+          result.updatedPrinter,
+          this.config.bedConfirmTtlHours,
+        ),
       });
     }
     void this.pruneStoredGcodeFiles();
@@ -970,12 +1287,15 @@ export class PrintService {
     analysis: Awaited<ReturnType<GcodeStore["ingestStream"]>>["analysis"],
     options: StartPrintOptions,
     nowMs: number,
+    queueItemId?: string | undefined,
   ): GcodeValidationResult {
+    let actorRole = actor.role;
     if (this.usersRepo) {
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
         throw new AppError("UNAUTHORIZED", 401);
       }
+      actorRole = freshActor.role;
     }
     // Re-check session validity after streaming upload (which can take 30-180s over Wi-Fi)
     // so logout, password change, or TTL expiration mid-upload NEVER starts a physical print.
@@ -986,6 +1306,50 @@ export class PrintService {
       );
       if (!validSession || validSession.user.id !== actor.id) {
         throw new AppError("UNAUTHORIZED", 401);
+      }
+    }
+
+    if (queueItemId && this.queueRepo) {
+      if (profile.queuePaused) {
+        throw new AppError("QUEUE_PAUSED", 409, { printerId: profile.id });
+      }
+      const item = this.queueRepo.findById(queueItemId);
+      if (!item) {
+        throw new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId });
+      }
+      if (item.status !== "queued" || item.skipped) {
+        throw new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId });
+      }
+      if (!doesQueueItemMatchPrinter(item, profile)) {
+        throw new AppError("QUEUE_PRINTER_INCOMPATIBLE", 422, {
+          queueItemId,
+          printerId: profile.id,
+        });
+      }
+      const headItem = findNextEligibleItemForPrinter(
+        this.queueRepo.listActive(),
+        profile,
+      );
+      if (!headItem || headItem.id !== queueItemId) {
+        throw new AppError("QUEUE_NOT_HEAD", 409, {
+          nextQueueItemId: headItem?.id ?? null,
+          nextFilename: headItem?.filename ?? null,
+          requestedQueueItemId: queueItemId,
+        });
+      }
+    } else if (this.queueRepo) {
+      const queueDecision = shouldBlockDirectPrintForQueue({
+        printer: profile,
+        activeQueueItems: this.queueRepo.listActive(),
+        overrideQueue: Boolean(options.overrideQueue),
+        actorIsAdmin: isAdminRole(actorRole),
+      });
+      if (queueDecision.blocked) {
+        throw new AppError(
+          queueDecision.code ?? "QUEUE_NOT_HEAD",
+          queueDecision.statusCode ?? 409,
+          queueDecision.details,
+        );
       }
     }
 
@@ -1036,7 +1400,14 @@ export class PrintService {
 
   private checkFastPreconditions(
     profile: ReturnType<PrinterService["requirePrinter"]>,
+    actor: SessionUser,
+    options: StartPrintOptions,
   ): AppError | null {
+    if (options.overrideQueue && !isAdminRole(actor.role)) {
+      return new AppError("FORBIDDEN", 403, {
+        reason: "Only admins may override active print queue",
+      });
+    }
     if (profile.maintenanceMode) {
       return new AppError("PRINTER_MAINTENANCE", 409, { printerId: profile.id });
     }
@@ -1064,6 +1435,21 @@ export class PrintService {
         bedConfirmedAt: profile.bedConfirmedAt,
       });
     }
+    if (this.queueRepo) {
+      const queueDecision = shouldBlockDirectPrintForQueue({
+        printer: profile,
+        activeQueueItems: this.queueRepo.listActive(),
+        overrideQueue: Boolean(options.overrideQueue),
+        actorIsAdmin: isAdminRole(actor.role),
+      });
+      if (queueDecision.blocked) {
+        return new AppError(
+          queueDecision.code ?? "QUEUE_NOT_HEAD",
+          queueDecision.statusCode ?? 409,
+          queueDecision.details,
+        );
+      }
+    }
     return null;
   }
 
@@ -1082,9 +1468,36 @@ export class PrintService {
         bedState: updated.bedState,
         bedConfirmedBy: updated.bedConfirmedBy,
         bedConfirmedAt: updated.bedConfirmedAt,
+        bedConfirmExpiresAt: null,
       });
     }
   }
+}
+
+const DETERMINISTIC_PRE_START_ERROR_CODES = new Set([
+  "BED_NOT_CONFIRMED",
+  "BED_CONFIRMATION_EXPIRED",
+  "PRINTER_STORAGE_LOW",
+  "PRINTER_OFFLINE",
+  "PRINTER_BUSY",
+  "PRINTER_MAINTENANCE",
+  "GCODE_CHECKSUM_MISMATCH",
+]);
+
+function isDeterministicPreStartError(err: unknown): boolean {
+  if (!(err instanceof AppError)) {
+    return false;
+  }
+  if (err.details?.["preStartConfirmedNotStarted"] === false) {
+    return false;
+  }
+  if (DETERMINISTIC_PRE_START_ERROR_CODES.has(err.code)) {
+    return true;
+  }
+  // Only revert to queued when the adapter explicitly confirmed the print was neither
+  // started nor queued (e.g. Moonraker 401/403 auth rejection or print_started:false + print_queued:false).
+  // Arbitrary 4xx (such as 408/409), 5xx, network errors, and print_queued:true/missing stay conservative.
+  return err.details?.["preStartConfirmedNotStarted"] === true;
 }
 
 const ACTIVE_JOB_STATES = new Set(["queued", "starting", "printing", "paused"]);

@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   ConfirmBedInputSchema,
   CreatePrinterInputSchema,
+  QueuePauseSchema,
   UpdatePrinterInputSchema,
 } from "@lapin/shared";
 import type { HubEventBus } from "../events/event-bus.js";
@@ -98,6 +99,20 @@ export async function registerPrinterRoutes(
         request.sessionUser!,
         request.params.id,
         input,
+      );
+      return { printer: profile };
+    },
+  );
+
+  app.patch<{ Params: { id: string } }>(
+    "/api/printers/:id/queue-pause",
+    { preHandler: deps.requireAdmin },
+    async (request) => {
+      const input = QueuePauseSchema.parse(request.body);
+      const profile = deps.printerService.setQueuePaused(
+        request.sessionUser!,
+        request.params.id,
+        input.paused,
       );
       return { printer: profile };
     },

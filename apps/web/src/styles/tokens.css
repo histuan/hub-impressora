@@ -162,6 +162,9 @@
   --shadow-dialog:
     0 8px 20px color-mix(in srgb, var(--lapin-ink) 16%, transparent),
     0 28px 64px -10px color-mix(in srgb, var(--lapin-ink) 28%, transparent);
+  --shadow-drawer:
+    -6px 0 24px color-mix(in srgb, var(--lapin-ink) 14%, transparent),
+    -20px 0 56px -12px color-mix(in srgb, var(--lapin-ink) 24%, transparent);
 
   accent-color: var(--text-primary);
 }

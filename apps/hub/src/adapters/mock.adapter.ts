@@ -37,6 +37,8 @@ export class MockPrinterAdapter implements PrinterAdapter {
   private printDurationSec = 0;
   private estimatedTotalSec: number | null = null;
   private message: string | null = null;
+  private temperaturesUpdatedAt: string | null = new Date().toISOString();
+  private temperaturesUpdatedAtMs = Date.now();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private localStatusRev = 0;
   private cachedStatus: PrinterStatus;
@@ -54,6 +56,12 @@ export class MockPrinterAdapter implements PrinterAdapter {
   }
 
   async getStatus(): Promise<PrinterStatus> {
+    if (
+      this.state !== "offline" &&
+      Date.now() - this.temperaturesUpdatedAtMs >= 15_000
+    ) {
+      this.cachedStatus = this.stampObserved(this.buildRawStatus());
+    }
     return this.cloneStatus(this.cachedStatus);
   }
 
@@ -170,6 +178,8 @@ export class MockPrinterAdapter implements PrinterAdapter {
     } else if (this.state === "offline") {
       this.state = "idle";
       this.message = null;
+      this.temperaturesUpdatedAtMs = Date.now();
+      this.temperaturesUpdatedAt = new Date(this.temperaturesUpdatedAtMs).toISOString();
     }
     this.emitStatus();
   }
@@ -232,6 +242,12 @@ export class MockPrinterAdapter implements PrinterAdapter {
   }
 
   private buildRawStatus(): PrinterStatus {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    if (this.state !== "offline") {
+      this.temperaturesUpdatedAtMs = nowMs;
+      this.temperaturesUpdatedAt = nowIso;
+    }
     return {
       printerId: this.printerId,
       state: this.state,
@@ -241,12 +257,18 @@ export class MockPrinterAdapter implements PrinterAdapter {
         bedCurrent: this.bedCurrent,
         bedTarget: this.bedTarget,
       },
+      temperaturesAvailable: this.temperaturesUpdatedAt !== null,
+      temperaturesUpdatedAt: this.temperaturesUpdatedAt,
+      nozzleTempAvailable: this.temperaturesUpdatedAt !== null,
+      bedTempAvailable: this.temperaturesUpdatedAt !== null,
+      nozzleTempUpdatedAt: this.temperaturesUpdatedAt,
+      bedTempUpdatedAt: this.temperaturesUpdatedAt,
       progress: this.progress,
       currentFilename: this.currentFilename,
       printDurationSec: this.printDurationSec,
       estimatedTotalSec: this.estimatedTotalSec,
       message: this.message,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     };
   }
 

@@ -1,10 +1,18 @@
 import type { PrinterProfile, PrinterStatus } from "@lapin/shared";
+import {
+  isBedConfirmationExpired,
+  isBedConfirmationValid,
+} from "../core/printer-view-model.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { Icon } from "./Icon.js";
 
 export interface PrinterStatusBadgeProps {
-  profile: Pick<PrinterProfile, "maintenanceMode" | "bedState">;
+  profile: Pick<
+    PrinterProfile,
+    "maintenanceMode" | "bedState" | "bedConfirmedAt" | "bedConfirmExpiresAt"
+  >;
   status: Pick<PrinterStatus, "state">;
+  nowMs?: number | undefined;
 }
 
 /**
@@ -14,6 +22,7 @@ export interface PrinterStatusBadgeProps {
 export function PrinterStatusBadge({
   profile,
   status,
+  nowMs = Date.now(),
 }: PrinterStatusBadgeProps) {
   if (status.state === "offline") {
     return (
@@ -55,11 +64,19 @@ export function PrinterStatusBadge({
       </span>
     );
   }
-  if (profile.bedState === "clear_confirmed") {
+  if (isBedConfirmationValid(profile, nowMs)) {
     return (
       <span className="badge b-ok">
         <Icon name="check" size="sm" />
         {STRINGS.labels.bedState.clear_confirmed}
+      </span>
+    );
+  }
+  if (isBedConfirmationExpired(profile, nowMs)) {
+    return (
+      <span className="badge b-warn">
+        <Icon name="lock" size="sm" />
+        {STRINGS.printerCard.bedExpiredBadge}
       </span>
     );
   }

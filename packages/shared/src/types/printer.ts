@@ -165,7 +165,9 @@ export const PrinterProfileSchema = PrinterPhysicalLimitsSchema.extend({
   bedState: BedStateSchema,
   bedConfirmedBy: z.string().nullable(),
   bedConfirmedAt: z.string().datetime().nullable(),
+  bedConfirmExpiresAt: z.string().datetime().nullable().optional(),
   maintenanceMode: z.boolean(),
+  queuePaused: z.boolean().default(false),
   createdAt: z.string().datetime(),
 });
 export type PrinterProfile = z.infer<typeof PrinterProfileSchema>;
@@ -200,6 +202,12 @@ export const PrinterStatusSchema = z.object({
   printerId: z.string().min(1),
   state: PrinterOperationalStateSchema,
   temperatures: PrinterTemperaturesSchema,
+  temperaturesAvailable: z.boolean().optional(),
+  temperaturesUpdatedAt: z.string().datetime().nullable().optional(),
+  nozzleTempAvailable: z.boolean().optional(),
+  bedTempAvailable: z.boolean().optional(),
+  nozzleTempUpdatedAt: z.string().datetime().nullable().optional(),
+  bedTempUpdatedAt: z.string().datetime().nullable().optional(),
   progress: z.number().min(0).max(1),
   currentFilename: z.string().nullable(),
   printDurationSec: z.number().nonnegative(),

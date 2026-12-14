@@ -21,5 +21,6 @@ export {
   modelsMatch,
   normalizePrinterModel,
   validateGcodeForPrinter,
+  validateGcodeMetadataForPrinter,
   type PrinterValidationProfile,
 } from "./validator.js";

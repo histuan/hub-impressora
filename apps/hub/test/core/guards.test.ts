@@ -22,6 +22,7 @@ const SAMPLE_PRINTER: PrinterProfile = {
   bedConfirmedBy: "John Doe",
   bedConfirmedAt: "2026-12-03T18:00:00.000Z",
   maintenanceMode: false,
+  queuePaused: false,
   createdAt: "2026-12-03T17:00:00.000Z",
 };
 

@@ -1,11 +1,17 @@
-import type { PrintJob } from "@lapin/shared";
-import type { PrinterWithStatus } from "../api/types.js";
+import { useRef, useState } from "react";
+import { normalizePrinterModel, type PrintJob } from "@lapin/shared";
+import { HubApiError, type PrinterWithStatus } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
-import { formatRelativeDateTime } from "../core/formatters.js";
+import { formatDuration, formatRelativeDateTime } from "../core/formatters.js";
 import {
+  canStartNewPrint,
   deriveCardVisualState,
   isPrinterBusy,
 } from "../core/printer-view-model.js";
+import {
+  isPrinterReadyForQueueStart,
+  isQueueSyncHealthy,
+} from "../core/queue-view-model.js";
 import { usePrinterJobControls } from "../hooks/usePrinterJobControls.js";
 import { Link } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
@@ -33,13 +39,60 @@ export function PrinterCard({
   onConfirmBed,
   onExpandCamera,
 }: PrinterCardProps) {
-  const { showToast } = useHub();
+  const {
+    queueSnapshot,
+    queueLoaded,
+    queueLoading,
+    queueError,
+    bedClockMs,
+    openQueueDrawer,
+    startQueuedItem,
+    refreshQueue,
+    showToast,
+  } = useHub();
+  const [startingQueued, setStartingQueued] = useState(false);
+  const startingQueuedRef = useRef(false);
   const { profile, status } = printer;
-  const visualState = deriveCardVisualState(profile, status);
+  const visualState = deriveCardVisualState(profile, status, bedClockMs);
   const busy = isPrinterBusy(status);
   const isActive = status.state === "printing" || status.state === "heating";
   const isPaused = status.state === "paused";
   const hasCamera = printerHasCamera(printer);
+  const canStartNow = canStartNewPrint(profile, status, bedClockMs);
+  const modelKey =
+    normalizePrinterModel(profile.model) || profile.model.toLowerCase();
+  const nextQueued = queueSnapshot.nextByPrinterId[profile.id] ?? null;
+  const queueSyncHealthy = isQueueSyncHealthy(queueLoaded, queueError);
+  const isQueueStale = queueError !== null;
+  const readyForQueueStart = isPrinterReadyForQueueStart(
+    printer,
+    nextQueued,
+    bedClockMs,
+    queueSyncHealthy,
+  );
+
+  const handleStartNextFromCard = async () => {
+    if (!nextQueued || !readyForQueueStart || startingQueuedRef.current) return;
+    startingQueuedRef.current = true;
+    setStartingQueued(true);
+    try {
+      const res = await startQueuedItem(
+        nextQueued.itemId,
+        profile.id,
+        nextQueued.confirmWarnings,
+      );
+      showToast(STRINGS.upload.startedToast(res.job.filename, profile.name));
+    } catch (err) {
+      showToast(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+        "err",
+        6000,
+      );
+    } finally {
+      startingQueuedRef.current = false;
+      setStartingQueued(false);
+    }
+  };
 
   const controls = usePrinterJobControls({
     printerId: profile.id,
@@ -98,7 +151,11 @@ export function PrinterCard({
             {profile.name}
           </Link>
         </h2>
-        <PrinterStatusBadge profile={profile} status={status} />
+        <PrinterStatusBadge
+          profile={profile}
+          status={status}
+          nowMs={bedClockMs}
+        />
         <div className="pc-sub">
           {STRINGS.labels.adapterType[profile.adapterType]} · {profile.bedX} ×{" "}
           {profile.bedY} × {profile.bedZ} mm
@@ -147,11 +204,83 @@ export function PrinterCard({
               profile={profile}
               status={status}
               hasCamera={hasCamera}
+              nowMs={bedClockMs}
             />
           )}
         </div>
 
-        <ThermalStrip profile={profile} temperatures={status.temperatures} />
+        <ThermalStrip
+          profile={profile}
+          temperatures={status.temperatures}
+          status={status}
+        />
+
+        {nextQueued && (
+          <div
+            className={`card-queue-foot${
+              isQueueStale
+                ? " stale-callout"
+                : readyForQueueStart
+                  ? " ready-callout"
+                  : profile.queuePaused
+                    ? " paused-callout"
+                    : ""
+            }`}
+          >
+            <div className="card-queue-foot-txt">
+              <strong title={nextQueued.filename}>
+                {isQueueStale
+                  ? STRINGS.queue.cardQueueStaleTitle
+                  : readyForQueueStart
+                    ? STRINGS.queue.cardQueueReadyTitle
+                    : profile.queuePaused
+                      ? STRINGS.queue.cardQueuePausedTitle(nextQueued.eligibleCount)
+                      : STRINGS.queue.cardQueueNextLabel(nextQueued.filename)}
+              </strong>
+              <span>
+                {isQueueStale
+                  ? STRINGS.queue.cardQueueStaleSub(nextQueued.filename)
+                  : readyForQueueStart
+                    ? `${nextQueued.filename} · ${formatDuration(nextQueued.estimatedDurationSec)}`
+                    : `${nextQueued.userDisplayName} · ${formatDuration(nextQueued.estimatedDurationSec)}`}
+              </span>
+            </div>
+            <div className="card-queue-foot-acts">
+              {isQueueStale ? (
+                <button
+                  type="button"
+                  className="btn sec sm"
+                  disabled={queueLoading}
+                  onClick={() => void refreshQueue()}
+                >
+                  <Icon name="refresh" size="xs" />
+                  {STRINGS.queue.cardQueueRefreshBtn}
+                </button>
+              ) : (
+                readyForQueueStart && (
+                  <button
+                    type="button"
+                    className="btn pri sm"
+                    disabled={startingQueued}
+                    onClick={() => void handleStartNextFromCard()}
+                  >
+                    <Icon name="play" size="xs" />
+                    {startingQueued
+                      ? STRINGS.queue.startingNextBtn
+                      : STRINGS.queue.startNextBtn}
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                className="btn sec sm"
+                onClick={() => openQueueDrawer(modelKey)}
+              >
+                {STRINGS.queue.cardQueueView(nextQueued.eligibleCount)}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="acts">
           {busy ? (
@@ -198,7 +327,7 @@ export function PrinterCard({
               <Icon name="info" />
               {STRINGS.printerCard.details}
             </Link>
-          ) : profile.bedState === "clear_confirmed" && status.state === "idle" ? (
+          ) : canStartNow ? (
             <>
               <Link
                 className="btn pri"

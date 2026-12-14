@@ -13,7 +13,10 @@ import type {
   EventCursor,
   HubEvent,
   LoginInput,
+  PrinterOperationalState,
   PrintJob,
+  QueueItem,
+  QueueSnapshotResponse,
   SessionUser,
 } from "@lapin/shared";
 import {
@@ -34,6 +37,7 @@ import {
   type AuthSyncBus,
   type CurrentUserPatch,
 } from "../core/auth-sync.js";
+import { computeNextBedExpiryDelayMs } from "../core/queue-view-model.js";
 import {
   applyLivePrinterStatus,
   clearWsRefreshOverlay,
@@ -55,6 +59,13 @@ export interface ToastState {
   id: number;
 }
 
+const EMPTY_QUEUE_SNAPSHOT: QueueSnapshotResponse = {
+  items: [],
+  modelSummaries: [],
+  nextByPrinterId: {},
+  serverTime: "",
+};
+
 interface HubContextValue {
   authChecked: boolean;
   bootstrapError: string | null;
@@ -64,6 +75,25 @@ interface HubContextValue {
   health: HealthResponse | null;
   printers: PrinterWithStatus[];
   jobs: PrintJob[];
+  queueSnapshot: QueueSnapshotResponse;
+  queueLoaded: boolean;
+  queueLoading: boolean;
+  queueError: string | null;
+  queueReceivedAtMs: number | null;
+  queueCursor: EventCursor | null;
+  queueDrawerOpen: boolean;
+  queueDrawerModel: string | null;
+  bedClockMs: number;
+  openQueueDrawer: (modelKey?: string | null) => void;
+  closeQueueDrawer: () => void;
+  refreshQueue: () => Promise<void>;
+  startQueuedItem: (
+    itemId: string,
+    printerId: string,
+    confirmWarnings?: boolean,
+  ) => Promise<{ job: PrintJob; item: QueueItem }>;
+  setPrinterQueuePaused: (printerId: string, paused: boolean) => Promise<void>;
+  enqueueFromJob: (jobId: string, note?: string | null) => Promise<QueueItem[]>;
   initialDataLoaded: boolean;
   dataError: string | null;
   loggingOut: boolean;
@@ -76,7 +106,11 @@ interface HubContextValue {
   updateCurrentUser: (patch: CurrentUserPatch) => void;
   notifyPasswordChanged: (userId: string) => void;
   refreshAll: () => Promise<void>;
-  confirmBedClear: (printerId: string, input: ConfirmBedInput) => Promise<void>;
+  confirmBedClear: (
+    printerId: string,
+    input: ConfirmBedInput,
+    options?: { silentToast?: boolean },
+  ) => Promise<void>;
   pausePrinter: (printerId: string) => Promise<void>;
   resumePrinter: (printerId: string) => Promise<void>;
   cancelPrinter: (printerId: string) => Promise<void>;
@@ -96,6 +130,16 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [printers, setPrinters] = useState<PrinterWithStatus[]>([]);
   const [jobs, setJobs] = useState<PrintJob[]>([]);
+  const [queueSnapshot, setQueueSnapshot] =
+    useState<QueueSnapshotResponse>(EMPTY_QUEUE_SNAPSHOT);
+  const [queueLoaded, setQueueLoaded] = useState(false);
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [queueReceivedAtMs, setQueueReceivedAtMs] = useState<number | null>(null);
+  const [queueCursor, setQueueCursor] = useState<EventCursor | null>(null);
+  const [queueDrawerOpen, setQueueDrawerOpen] = useState(false);
+  const [queueDrawerModel, setQueueDrawerModel] = useState<string | null>(null);
+  const [bedClockMs, setBedClockMs] = useState<number>(() => Date.now());
   const [initialDataLoaded, setInitialDataLoaded] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -108,13 +152,20 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const currentUserIdRef = useRef<string | null>(null);
   const cancelGenByPrinterRef = useRef(new Map<string, number>());
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const queueRefreshAbortRef = useRef<AbortController | null>(null);
+  const queueRefreshTimerRef = useRef<number | null>(null);
   const wsOverlayRef = useRef<WsRefreshOverlay>(createWsRefreshOverlay());
   const wsOverlayActiveRef = useRef(false);
   const lastSnapshotCursorsRef = useRef<{
     printers: EventCursor | null;
     jobs: EventCursor | null;
-  }>({ printers: null, jobs: null });
+    queue: EventCursor | null;
+  }>({ printers: null, jobs: null, queue: null });
   const statusBootIdByPrinterRef = useRef(new Map<string, string>());
+  const lastPrinterStateRef = useRef(
+    new Map<string, PrinterOperationalState>(),
+  );
+  const queueDirtyDuringRefreshRef = useRef(false);
   const pendingHelloCursorRef = useRef<EventCursor | null>(null);
   const reconciledHelloKeyRef = useRef<string | null>(null);
   const loggingOutRef = useRef(false);
@@ -129,8 +180,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const resetSyncCursors = useCallback(() => {
-    lastSnapshotCursorsRef.current = { printers: null, jobs: null };
+    lastSnapshotCursorsRef.current = { printers: null, jobs: null, queue: null };
     statusBootIdByPrinterRef.current.clear();
+    lastPrinterStateRef.current.clear();
+    queueDirtyDuringRefreshRef.current = false;
     pendingHelloCursorRef.current = null;
     reconciledHelloKeyRef.current = null;
   }, []);
@@ -151,6 +204,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       }
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      queueRefreshAbortRef.current?.abort();
+      queueRefreshAbortRef.current = null;
+      if (queueRefreshTimerRef.current !== null) {
+        window.clearTimeout(queueRefreshTimerRef.current);
+        queueRefreshTimerRef.current = null;
+      }
       revalidateAbortRef.current?.abort();
       revalidateAbortRef.current = null;
       if (revalidateDebounceTimerRef.current !== null) {
@@ -185,6 +244,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       cancelGenByPrinterRef.current.clear();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      queueRefreshAbortRef.current?.abort();
+      queueRefreshAbortRef.current = null;
+      if (queueRefreshTimerRef.current !== null) {
+        window.clearTimeout(queueRefreshTimerRef.current);
+        queueRefreshTimerRef.current = null;
+      }
       revalidateAbortRef.current?.abort();
       revalidateAbortRef.current = null;
       if (revalidateDebounceTimerRef.current !== null) {
@@ -197,6 +262,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setUser(null);
       setPrinters([]);
       setJobs([]);
+      setQueueSnapshot(EMPTY_QUEUE_SNAPSHOT);
+      setQueueLoaded(false);
+      setQueueLoading(false);
+      setQueueError(null);
+      setQueueReceivedAtMs(null);
+      setQueueCursor(null);
+      setQueueDrawerOpen(false);
+      setQueueDrawerModel(null);
       setDataError(null);
       setInitialDataLoaded(false);
       setSessionExpiredNotice(expired);
@@ -213,6 +286,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       cancelGenByPrinterRef.current.clear();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
+      queueRefreshAbortRef.current?.abort();
+      queueRefreshAbortRef.current = null;
+      if (queueRefreshTimerRef.current !== null) {
+        window.clearTimeout(queueRefreshTimerRef.current);
+        queueRefreshTimerRef.current = null;
+      }
       revalidateAbortRef.current?.abort();
       revalidateAbortRef.current = null;
       if (revalidateDebounceTimerRef.current !== null) {
@@ -223,6 +302,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
       resetSyncCursors();
       setPrinters([]);
       setJobs([]);
+      setQueueSnapshot(EMPTY_QUEUE_SNAPSHOT);
+      setQueueLoaded(false);
+      setQueueLoading(false);
+      setQueueError(null);
+      setQueueReceivedAtMs(null);
+      setQueueCursor(null);
+      setQueueDrawerOpen(false);
+      setQueueDrawerModel(null);
       setDataError(null);
       setInitialDataLoaded(false);
       setUser(nextUser);
@@ -289,6 +376,88 @@ export function HubProvider({ children }: { children: ReactNode }) {
     [clearAuthenticatedState, hideToast, switchAuthenticatedUser],
   );
 
+  const refreshQueue = useCallback(async () => {
+    const epoch = authEpochRef.current;
+    queueRefreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    queueRefreshAbortRef.current = controller;
+    setQueueLoading(true);
+    try {
+      const { snapshot, cursor } = await hubApi.getQueueWithCursor(
+        controller.signal,
+      );
+      if (epoch !== authEpochRef.current || controller.signal.aborted) {
+        return;
+      }
+      const prevCursor = lastSnapshotCursorsRef.current.queue;
+      const isStale =
+        cursor !== null &&
+        prevCursor !== null &&
+        cursor.bootId === prevCursor.bootId &&
+        cursor.seq < prevCursor.seq;
+      if (!isStale) {
+        setQueueSnapshot(snapshot);
+        setQueueLoaded(true);
+        setQueueReceivedAtMs(Date.now());
+        setQueueCursor(cursor);
+        lastSnapshotCursorsRef.current = {
+          ...lastSnapshotCursorsRef.current,
+          queue: cursor,
+        };
+      }
+      setQueueError(null);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (epoch !== authEpochRef.current) {
+        return;
+      }
+      setQueueError(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+      );
+    } finally {
+      if (queueRefreshAbortRef.current === controller) {
+        queueRefreshAbortRef.current = null;
+        if (epoch === authEpochRef.current) {
+          setQueueLoading(false);
+        }
+      }
+    }
+  }, []);
+
+  const scheduleQueueRefresh = useCallback(() => {
+    if (queueRefreshTimerRef.current !== null) {
+      window.clearTimeout(queueRefreshTimerRef.current);
+    }
+    queueRefreshTimerRef.current = window.setTimeout(() => {
+      queueRefreshTimerRef.current = null;
+      void refreshQueue();
+    }, 60);
+  }, [refreshQueue]);
+
+  // Precision single-shot timer: immediately ticks `bedClockMs` and refreshes queue the moment
+  // the soonest `clear_confirmed` printer's server-computed `bedConfirmExpiresAt` expires.
+  // A01: Also reconciles immediately (delay 0) if telemetry arrived just after expiry while
+  // `bedClockMs` still precedes `bedConfirmExpiresAt`.
+  useEffect(() => {
+    const nowMs = Date.now();
+    const delayMs = computeNextBedExpiryDelayMs(printers, nowMs, bedClockMs);
+    if (delayMs === null) {
+      return;
+    }
+    if (delayMs === 0) {
+      setBedClockMs(nowMs);
+      void refreshQueue();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setBedClockMs(Date.now());
+      void refreshQueue();
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [printers, bedClockMs, refreshQueue]);
+
   const refreshAll = useCallback(async () => {
     const epoch = authEpochRef.current;
     refreshAbortRef.current?.abort();
@@ -298,17 +467,27 @@ export function HubProvider({ children }: { children: ReactNode }) {
       clearWsRefreshOverlay(wsOverlayRef.current);
       wsOverlayActiveRef.current = true;
     }
+    queueDirtyDuringRefreshRef.current = false;
 
     let reconcileAfterFinally = false;
+    let refreshQueueAfterFinally = false;
+    setQueueLoading(true);
     try {
-      const [printersRes, jobsRes, healthRes, meRes] = await Promise.all([
-        hubApi.listPrintersWithCursor(controller.signal),
-        hubApi.listJobsWithCursor({ limit: 100 }, controller.signal),
-        hubApi.getHealth(controller.signal).catch(() => null),
-        hubApi
-          .getMe(controller.signal, { preserveCookieOn401: true })
-          .catch(() => undefined),
-      ]);
+      const [printersRes, jobsRes, queueOutcome, healthRes, meRes] =
+        await Promise.all([
+          hubApi.listPrintersWithCursor(controller.signal),
+          hubApi.listJobsWithCursor({ limit: 100 }, controller.signal),
+          hubApi
+            .getQueueWithCursor(controller.signal)
+            .then(
+              (data) => ({ ok: true as const, data }),
+              (error: unknown) => ({ ok: false as const, error }),
+            ),
+          hubApi.getHealth(controller.signal).catch(() => null),
+          hubApi
+            .getMe(controller.signal, { preserveCookieOn401: true })
+            .catch(() => undefined),
+        ]);
       if (epoch !== authEpochRef.current || controller.signal.aborted) {
         return;
       }
@@ -333,13 +512,15 @@ export function HubProvider({ children }: { children: ReactNode }) {
         wsOverlayRef.current,
       );
       statusBootIdByPrinterRef.current.clear();
-      if (printersRes.cursor) {
-        for (const item of mergedPrinters) {
+      lastPrinterStateRef.current.clear();
+      for (const item of mergedPrinters) {
+        if (printersRes.cursor) {
           statusBootIdByPrinterRef.current.set(
             item.profile.id,
             printersRes.cursor.bootId,
           );
         }
+        lastPrinterStateRef.current.set(item.profile.id, item.status.state);
       }
       setPrinters(mergedPrinters);
       setJobs(
@@ -349,15 +530,50 @@ export function HubProvider({ children }: { children: ReactNode }) {
           wsOverlayRef.current,
         ),
       );
+      let nextQueueCursor = lastSnapshotCursorsRef.current.queue;
+      if (queueOutcome.ok) {
+        const queueRes = queueOutcome.data;
+        const isStaleQueue =
+          queueRes.cursor !== null &&
+          nextQueueCursor !== null &&
+          queueRes.cursor.bootId === nextQueueCursor.bootId &&
+          queueRes.cursor.seq < nextQueueCursor.seq;
+        if (!isStaleQueue) {
+          setQueueSnapshot(queueRes.snapshot);
+          setQueueLoaded(true);
+          setQueueReceivedAtMs(Date.now());
+          setQueueCursor(queueRes.cursor);
+          nextQueueCursor = queueRes.cursor;
+        }
+        setQueueError(null);
+      } else {
+        const err = queueOutcome.error;
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          setQueueError(
+            err instanceof HubApiError
+              ? err.userMessage
+              : STRINGS.errors.NETWORK_ERROR,
+          );
+        }
+      }
+      if (queueDirtyDuringRefreshRef.current) {
+        refreshQueueAfterFinally = true;
+      }
+      setBedClockMs(Date.now());
       lastSnapshotCursorsRef.current = {
         printers: printersRes.cursor,
         jobs: jobsRes.cursor,
+        queue: nextQueueCursor,
       };
       const pendingHello = pendingHelloCursorRef.current;
       pendingHelloCursorRef.current = null;
       if (
         pendingHello &&
-        needsHelloReconcile(pendingHello, [printersRes.cursor, jobsRes.cursor])
+        needsHelloReconcile(pendingHello, [
+          printersRes.cursor,
+          jobsRes.cursor,
+          nextQueueCursor,
+        ])
       ) {
         const helloKey = `${pendingHello.bootId}:${pendingHello.seq}`;
         if (reconciledHelloKeyRef.current !== helloKey) {
@@ -383,12 +599,17 @@ export function HubProvider({ children }: { children: ReactNode }) {
       if (refreshAbortRef.current === controller) {
         refreshAbortRef.current = null;
         clearWsOverlay();
+        if (epoch === authEpochRef.current && queueRefreshAbortRef.current === null) {
+          setQueueLoading(false);
+        }
         if (reconcileAfterFinally && epoch === authEpochRef.current) {
           void refreshAll().catch(() => undefined);
+        } else if (refreshQueueAfterFinally && epoch === authEpochRef.current) {
+          scheduleQueueRefresh();
         }
       }
     }
-  }, [clearAuthenticatedState, clearWsOverlay, switchAuthenticatedUser]);
+  }, [clearAuthenticatedState, clearWsOverlay, scheduleQueueRefresh, switchAuthenticatedUser]);
 
   const upsertJob = useCallback((job: PrintJob) => {
     setJobs((prev) => upsertJobInList(prev, job));
@@ -406,7 +627,13 @@ export function HubProvider({ children }: { children: ReactNode }) {
           return;
         }
         const last = lastSnapshotCursorsRef.current;
-        if (needsHelloReconcile(helloCursor, [last.printers, last.jobs])) {
+        if (
+          needsHelloReconcile(helloCursor, [
+            last.printers,
+            last.jobs,
+            last.queue,
+          ])
+        ) {
           const helloKey = `${helloCursor.bootId}:${helloCursor.seq}`;
           if (reconciledHelloKeyRef.current !== helloKey) {
             reconciledHelloKeyRef.current = helloKey;
@@ -426,12 +653,23 @@ export function HubProvider({ children }: { children: ReactNode }) {
         if (eventBootId !== null) {
           statusBootIdByPrinterRef.current.set(printerId, eventBootId);
         }
-        setPrinters((prev) =>
-          applyLivePrinterStatus(prev, event, knownBootId),
-        );
+        const priorState = lastPrinterStateRef.current.get(printerId);
+        const stateChanged =
+          priorState !== undefined && priorState !== event.status.state;
+        lastPrinterStateRef.current.set(printerId, event.status.state);
+        setPrinters((prev) => applyLivePrinterStatus(prev, event, knownBootId));
+        if (stateChanged) {
+          if (wsOverlayActiveRef.current) {
+            queueDirtyDuringRefreshRef.current = true;
+          }
+          scheduleQueueRefresh();
+        }
         return;
       }
       if (event.type === "printer.bed_state") {
+        if (wsOverlayActiveRef.current) {
+          queueDirtyDuringRefreshRef.current = true;
+        }
         setPrinters((prev) =>
           prev.map((item) =>
             item.profile.id === event.printerId
@@ -442,22 +680,40 @@ export function HubProvider({ children }: { children: ReactNode }) {
                     bedState: event.bedState,
                     bedConfirmedBy: event.bedConfirmedBy,
                     bedConfirmedAt: event.bedConfirmedAt,
+                    ...(event.bedConfirmExpiresAt !== undefined
+                      ? { bedConfirmExpiresAt: event.bedConfirmExpiresAt }
+                      : event.bedState !== "clear_confirmed"
+                        ? { bedConfirmExpiresAt: null }
+                        : {}),
                   },
                 }
               : item,
           ),
         );
+        setBedClockMs(Date.now());
+        scheduleQueueRefresh();
         return;
       }
       if (event.type === "job.updated") {
+        if (wsOverlayActiveRef.current) {
+          queueDirtyDuringRefreshRef.current = true;
+        }
         upsertJob(event.job);
+        scheduleQueueRefresh();
+        return;
+      }
+      if (event.type === "queue.updated") {
+        if (wsOverlayActiveRef.current) {
+          queueDirtyDuringRefreshRef.current = true;
+        }
+        scheduleQueueRefresh();
         return;
       }
       if (event.type === "printer.changed") {
         void refreshAll().catch(() => undefined);
       }
     },
-    [upsertJob, refreshAll],
+    [upsertJob, refreshAll, scheduleQueueRefresh],
   );
 
   // Register global 401 handler
@@ -714,8 +970,26 @@ export function HubProvider({ children }: { children: ReactNode }) {
     authSyncBusRef.current?.publish("password_changed", changedUserId);
   }, []);
 
+  const openQueueDrawer = useCallback(
+    (modelKey?: string | null) => {
+      setQueueDrawerModel(modelKey ?? null);
+      setQueueDrawerOpen(true);
+      void refreshQueue();
+    },
+    [refreshQueue],
+  );
+
+  const closeQueueDrawer = useCallback(() => {
+    setQueueDrawerOpen(false);
+    setQueueDrawerModel(null);
+  }, []);
+
   const confirmBedClear = useCallback(
-    async (printerId: string, input: ConfirmBedInput) => {
+    async (
+      printerId: string,
+      input: ConfirmBedInput,
+      options?: { silentToast?: boolean },
+    ) => {
       const epoch = authEpochRef.current;
       try {
         const updatedProfile = await hubApi.confirmBedClear(printerId, input);
@@ -727,13 +1001,75 @@ export function HubProvider({ children }: { children: ReactNode }) {
               : item,
           ),
         );
-        showToast(STRINGS.bedModal.successToast(updatedProfile.name));
+        setBedClockMs(Date.now());
+        void refreshQueue();
+        if (!options?.silentToast) {
+          showToast(STRINGS.bedModal.successToast(updatedProfile.name));
+        }
       } catch (err) {
         if (epoch !== authEpochRef.current) return;
         throw err;
       }
     },
-    [showToast],
+    [showToast, refreshQueue],
+  );
+
+  const startQueuedItem = useCallback(
+    async (
+      itemId: string,
+      printerId: string,
+      confirmWarnings = false,
+    ): Promise<{ job: PrintJob; item: QueueItem }> => {
+      const epoch = authEpochRef.current;
+      try {
+        const result = await hubApi.startQueuedItem(itemId, {
+          printerId,
+          confirmWarnings,
+        });
+        if (epoch === authEpochRef.current) {
+          upsertJob(result.job);
+          void refreshQueue();
+        }
+        return result;
+      } catch (err) {
+        if (
+          epoch === authEpochRef.current &&
+          !(err instanceof HubApiError && err.statusCode === 401)
+        ) {
+          void refreshQueue();
+        }
+        throw err;
+      }
+    },
+    [upsertJob, refreshQueue],
+  );
+
+  const setPrinterQueuePaused = useCallback(
+    async (printerId: string, paused: boolean) => {
+      const epoch = authEpochRef.current;
+      const updated = await hubApi.setPrinterQueuePaused(printerId, paused);
+      if (epoch !== authEpochRef.current) return;
+      setPrinters((prev) =>
+        prev.map((item) =>
+          item.profile.id === printerId ? { ...item, profile: updated } : item,
+        ),
+      );
+      void refreshQueue();
+      showToast(STRINGS.queue.pausedToast(updated.name, paused));
+    },
+    [showToast, refreshQueue],
+  );
+
+  const enqueueFromJob = useCallback(
+    async (jobId: string, note?: string | null): Promise<QueueItem[]> => {
+      const epoch = authEpochRef.current;
+      const items = await hubApi.enqueueFromJob(jobId, note ? { note } : {});
+      if (epoch === authEpochRef.current) {
+        void refreshQueue();
+      }
+      return items;
+    },
+    [refreshQueue],
   );
 
   const pausePrinter = useCallback(
@@ -844,6 +1180,21 @@ export function HubProvider({ children }: { children: ReactNode }) {
       health,
       printers,
       jobs,
+      queueSnapshot,
+      queueLoaded,
+      queueLoading,
+      queueError,
+      queueReceivedAtMs,
+      queueCursor,
+      queueDrawerOpen,
+      queueDrawerModel,
+      bedClockMs,
+      openQueueDrawer,
+      closeQueueDrawer,
+      refreshQueue,
+      startQueuedItem,
+      setPrinterQueuePaused,
+      enqueueFromJob,
       initialDataLoaded,
       dataError,
       loggingOut,
@@ -872,6 +1223,21 @@ export function HubProvider({ children }: { children: ReactNode }) {
       health,
       printers,
       jobs,
+      queueSnapshot,
+      queueLoaded,
+      queueLoading,
+      queueError,
+      queueReceivedAtMs,
+      queueCursor,
+      queueDrawerOpen,
+      queueDrawerModel,
+      bedClockMs,
+      openQueueDrawer,
+      closeQueueDrawer,
+      refreshQueue,
+      startQueuedItem,
+      setPrinterQueuePaused,
+      enqueueFromJob,
       initialDataLoaded,
       dataError,
       loggingOut,

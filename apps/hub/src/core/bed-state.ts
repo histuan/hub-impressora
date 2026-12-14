@@ -37,6 +37,27 @@ export function evaluateBedForPrint(
   return { ok: true };
 }
 
+export function computeBedConfirmExpiresAt(
+  snapshot: BedStateSnapshot,
+  confirmTtlHours: number,
+): string | null {
+  if (
+    snapshot.bedState !== "clear_confirmed" ||
+    !snapshot.bedConfirmedAt ||
+    !Number.isFinite(confirmTtlHours) ||
+    confirmTtlHours <= 0
+  ) {
+    return null;
+  }
+
+  const confirmedAtMs = Date.parse(snapshot.bedConfirmedAt);
+  if (!Number.isFinite(confirmedAtMs)) {
+    return null;
+  }
+
+  return new Date(confirmedAtMs + confirmTtlHours * 3600 * 1000).toISOString();
+}
+
 export function transitionToClearConfirmed(
   confirmedBy: string,
   nowIso: string,

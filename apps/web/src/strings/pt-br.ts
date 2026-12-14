@@ -127,6 +127,14 @@ export const STRINGS = {
     loadErrorDesc:
       "Não foi possível obter a lista atual de impressoras. Verifique a conexão e tente novamente.",
     retryBtn: "Tentar novamente",
+    openQueueBtn: "Abrir fila",
+    edgeQueueLabel: "Fila",
+    edgeQueueAria: (count: number) =>
+      count === 1 ? "Abrir fila de impressão (1 item)" : `Abrir fila de impressão (${count} itens)`,
+    edgeQueueStaleAria: (count: number) =>
+      count === 1
+        ? "Fila de impressão desatualizada (último estado conhecido: 1 item)"
+        : `Fila de impressão desatualizada (último estado conhecido: ${count} itens)`,
     sendCta: "Enviar .gcode",
     filterAria: "Resumo e filtro de impressoras por estado",
     filters: {
@@ -186,6 +194,15 @@ export const STRINGS = {
     heaterOff: "Desligado",
     bedCold: "Fria",
     cooling: "Resfriando",
+    tempUnavailable: "Sem leitura",
+    tempStaleTag: "Leitura antiga",
+    tempStaleWithTime: (when: string) => `Leitura antiga (${when})`,
+    tempStaleReading: (when: string) => `Última leitura válida: ${when}`,
+    tempStaleSensorReading: (sensorLabel: string, when: string) =>
+      `${sensorLabel} com leitura antiga · última leitura válida: ${when}`,
+    tempStaleSensorNoTime: (sensorLabel: string) =>
+      `${sensorLabel} com leitura antiga`,
+    bedExpiredBadge: "Confirmação vencida",
     noActiveJob: "Sem trabalho em andamento",
     lastJobPrefix: "Último:",
     pause: "Pausar",
@@ -220,6 +237,9 @@ export const STRINGS = {
       unknownDesc: "Confira pela câmera ou na bancada se o vidro está livre antes de iniciar.",
       unknownDescNoCamera:
         "Confira presencialmente na bancada se o vidro está livre antes de iniciar.",
+      bedExpiredTitle: "Confirmação da mesa vencida",
+      bedExpiredDesc:
+        "O prazo de validade da confirmação anterior venceu. Confira a mesa novamente antes de iniciar.",
       thermalAlertTitle: "Atenção: desligamento dos aquecedores não confirmado",
       thermalAlertDesc:
         "A impressora não confirmou o desligamento do bico e da mesa. Verifique e desligue a máquina fisicamente na bancada antes de tocar nos aquecedores ou reiniciar.",
@@ -305,8 +325,24 @@ export const STRINGS = {
     back: "Voltar",
     next: "Continuar",
     confirm: "Confirmar mesa livre",
+    confirmAndStartNext: "Confirmar mesa livre e iniciar próximo",
+    confirmOnly: "Apenas confirmar mesa livre",
+    nextQueueTitle: "Próxima peça na fila compatível",
+    nextQueueMeta: (author: string, dur: string) => `${author} · ${dur}`,
+    staleQueueWarnTitle: "Fila desatualizada (último estado conhecido)",
+    staleQueueWarnDesc:
+      "O início direto do próximo item da fila está bloqueado até atualizar. Você ainda pode confirmar a mesa livre agora.",
+    errorQueueWarnTitle: "Não foi possível consultar a fila",
+    errorQueueWarnDesc:
+      "O início direto pela fila está bloqueado até atualizar. Você ainda pode confirmar a mesa livre agora.",
+    refreshQueueBtn: "Atualizar fila",
     submitting: "Confirmando…",
+    submittingAndStarting: "Confirmando e iniciando…",
     successToast: (name: string) => `Mesa de ${name} confirmada como livre`,
+    confirmedAndStartedToast: (filename: string, printer: string) =>
+      `Mesa confirmada e ${filename} iniciado em ${printer}`,
+    confirmedButStartFailed: (detail: string) =>
+      `A mesa foi confirmada livre, mas não foi possível iniciar o próximo item da fila: ${detail}`,
   },
   printerDetail: {
     backToDashboard: "Voltar para Impressoras",
@@ -330,6 +366,20 @@ export const STRINGS = {
     maintenanceOn: "Ativada",
     maintenanceOff: "Operação normal",
     reconfirmBed: "Reconfirmar mesa livre",
+    nextQueueTitle: "Próximo da fila",
+    nextQueueEmpty: "Nenhum item compatível aguardando na fila para esta impressora.",
+    nextQueueStaleEmpty:
+      "Último estado conhecido: nenhum item compatível aguardando na fila.",
+    nextQueueUnavailable:
+      "Não foi possível verificar o próximo item da fila no momento.",
+    startNextFromQueueBtn: "Iniciar próximo da fila",
+    confirmAndStartNextBtn: "Confirmar mesa e iniciar próximo",
+    openQueueBtn: "Abrir fila",
+    requeueFailedBtn: "Reenviar para a fila",
+    requeueFailedHint:
+      "A última impressão falhou no meio e não voltou automaticamente para a fila. Reenvie somente após revisar a peça ou o arquivo.",
+    requeueSuccessToast: (filename: string) =>
+      `${filename} adicionado novamente à fila`,
     resetErrorBtn: "Limpar erro e reconectar",
     resetErrorModalTitle: "Limpar estado de erro da impressora?",
     resetErrorModalDesc: (name: string) =>
@@ -418,6 +468,8 @@ export const STRINGS = {
     targetUnavailable: (stateLabel: string) => `${stateLabel} · indisponível`,
     targetMaintenance: "Modo manutenção · bloqueada",
     targetBusy: (stateLabel: string, pct: number) => `${stateLabel} · ${pct}%`,
+    targetQueuedAhead: (count: number) =>
+      count === 1 ? "1 item na fila" : `${count} itens na fila`,
     targetBedConfirm: (bedLabel: string) => `${bedLabel} · requer confirmação`,
     targetBedReady: "Mesa livre · pronta para iniciar",
     targetBedLimits: (x: number, y: number, z: number, maxNozzle: number) =>
@@ -445,17 +497,210 @@ export const STRINGS = {
     verdictWarningsDesc: "Marque a caixa de confirmação de avisos para liberar o início da impressão.",
     startPrintBtn: "Iniciar impressão",
     startingPrintBtn: "Enviando e iniciando…",
+    enqueueBtn: "Adicionar à fila",
+    enqueuingBtn: "Adicionando à fila…",
+    modeGroupAria: "Modo de envio do arquivo",
+    modePrintNow: "Imprimir agora",
+    modeEnqueue: "Adicionar à fila",
+    scopeGroupAria: "Destino na fila de impressão",
+    scopeAnyModel: (modelLabel: string) => `Qualquer impressora compatível (${modelLabel})`,
+    scopeSpecificPrinter: "Impressora específica",
+    scopeModelUnknownNote:
+      "Sem modelo identificado no G-code: este arquivo precisa ficar travado em uma impressora específica.",
+    copiesLabel: "Cópias na fila",
+    copiesHint: "1 a 10 cópias (mesmo arquivo no servidor, sem duplicar espaço permanente)",
+    noteLabel: "Nota curta (opcional)",
+    notePlaceholder: "Ex.: usar PLA preto ou peça do TCC",
+    duplicateInQueueWarn: (pos: number, modelLabel?: string | null) =>
+      modelLabel
+        ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}). Você ainda pode adicionar outra cópia.`
+        : `Este arquivo já está na fila (posição #${pos}). Você ainda pode adicionar outra cópia.`,
+    duplicateSkippedInQueueWarn: (modelLabel?: string | null) =>
+      modelLabel
+        ? `Este arquivo já está na fila de ${modelLabel}, mas está pulado no momento. Você ainda pode adicionar outra cópia.`
+        : "Este arquivo já está na fila, mas está pulado no momento. Você ainda pode adicionar outra cópia.",
+    overrideQueueLabel:
+      "Ignorar a fila ativa e imprimir agora mesmo (apenas administrador)",
+    verdictQueuedAheadTitle: (name: string, count: number) =>
+      `${name} já tem ${count} ${count === 1 ? "item" : "itens"} na fila`,
+    verdictQueuedAheadDesc:
+      "Adicione esta peça à fila compatível para manter a ordem do laboratório.",
+    verdictQueuePausedTitle: (name: string) => `Fila pausada em ${name}`,
+    verdictQueuePausedDesc:
+      "Você pode adicionar à fila agora; a peça aguardará até um administrador retomar a fila.",
+    enqueuedToast: (filename: string, copies: number) =>
+      copies > 1
+        ? `${filename} (${copies} cópias) adicionado à fila`
+        : `${filename} adicionado à fila`,
+    stagedActiveHint: "Arquivo pronto em prévia temporária (sem reenvio de rede ao confirmar).",
+    stagedUnavailableQuotaHint:
+      "Este arquivo excede a cota de prévia temporária do servidor. Você pode continuar normalmente, mas o arquivo será enviado novamente ao confirmar.",
+    stagedUnavailableCapacityHint:
+      "A prévia temporária não pôde ser mantida por falta de capacidade temporária no servidor. Você pode continuar normalmente, mas o arquivo será enviado novamente ao confirmar.",
+    queueSyncStaleTitle: "Sincronização da fila desatualizada",
+    queueSyncStaleDesc: (loaded: boolean) =>
+      loaded
+        ? "Não foi possível atualizar a fila ao vivo agora. A análise do arquivo usa os dados mais recentes disponíveis; tente atualizar a fila."
+        : "Não foi possível consultar a fila ao vivo agora. A análise do arquivo continua disponível; tente atualizar a fila.",
+    refreshQueueBtn: "Atualizar fila",
+    incompatibleToggle: (count: number) =>
+      count === 1
+        ? "Mostrar 1 impressora incompatível ou indisponível"
+        : `Mostrar ${count} impressoras incompatíveis ou indisponíveis`,
+    etaNow: "Livre agora",
+    etaStartsIn: (dur: string, lowerBound: boolean) =>
+      lowerBound ? `Inicia em pelo menos ~${dur}` : `Inicia em ~${dur}`,
+    etaNeedsBed: "Livre · confirmar mesa",
+    etaBedExpired: "Confirmação vencida",
+    etaPaused: "Fila pausada",
     switchTargetBtn: (name: string) => `Trocar para ${name}`,
     startedToast: (filename: string, printer: string) => `${filename} iniciado em ${printer}`,
     matchTags: {
       ready: "Pronta",
       compatible: "Compatível",
       unlock: "Liberar mesa",
+      bedExpired: "Mesa vencida",
+      queued: "Com fila",
+      paused: "Fila pausada",
       busy: "Ocupada",
       unavailable: "Indisponível",
       incompatible: "Incompatível",
       warning: "Com avisos",
     },
+  },
+  queue: {
+    title: "Fila de impressão",
+    closeAria: "Fechar fila de impressão",
+    loadingTitle: "Carregando fila de impressão...",
+    loadingDesc: "Aguarde enquanto o Hub consulta os itens ativos da fila.",
+    loadingSub: "Consultando fila...",
+    errorTitle: "Não foi possível carregar a fila",
+    errorSub: "Falha ao consultar a fila",
+    errorRetryBtn: "Tentar novamente",
+    staleSub: "Último estado conhecido · início bloqueado até atualizar",
+    staleBannerTitle: "Exibindo o último estado conhecido da fila",
+    staleBannerDesc: "Não foi possível atualizar agora. Tente novamente para conferir mudanças recentes.",
+    staleBannerBlockedDesc: (detail?: string | null) =>
+      detail
+        ? `${detail} O início de impressões pela fila fica bloqueado até atualizar.`
+        : "Não foi possível atualizar agora. O início de impressões pela fila fica bloqueado até atualizar.",
+    errorBlockedDesc: (detail?: string | null) =>
+      detail
+        ? `${detail} O início de impressões pela fila fica bloqueado até atualizar.`
+        : "O início de impressões pela fila fica bloqueado até atualizar.",
+    lastKnownTag: "Último estado conhecido",
+    emptyTitle: "Fila vazia por aqui",
+    emptyMineTitle: "Você não tem itens nesta fila",
+    emptyDesc: "Envie um arquivo .gcode para começar a organizar a próxima impressão.",
+    emptyMineDesc: "Desative o filtro \"Meus itens\" para ver as peças dos outros membros.",
+    emptyCta: "Enviar .gcode",
+    subtitleEmpty: "Nenhuma impressão aguardando",
+    subtitlePaused: "Fila pausada nesta impressora",
+    subtitleNoPrinters: "Nenhuma impressora compatível ativa no momento",
+    subtitleUnknownDuration: "Sem previsão de término",
+    subtitleRemaining: (dur: string, clock: string, lowerBound: boolean) =>
+      lowerBound
+        ? `Zera em pelo menos ~${dur} (${clock})`
+        : `Zera em ~${dur} (${clock})`,
+    modelTabsAria: "Filtrar fila por modelo compatível",
+    onlyMineLabel: "Meus itens",
+    pauseBtn: "Pausar",
+    resumeBtn: "Retomar",
+    pauseBannerTitle: (names: string) => `Fila pausada em ${names}`,
+    pauseBannerDesc:
+      "A impressão atual termina normalmente; a próxima peça só libera após retomar a fila.",
+    resumeConfirmTitle: "Retomar fila de impressão?",
+    resumeConfirmDesc: (printerName: string) =>
+      `A impressora ${printerName} já está com mesa livre confirmada. Retomar a fila libera o botão "Iniciar próximo", mas nenhuma impressão inicia automaticamente sem confirmação.`,
+    resumeConfirmBtn: "Retomar fila",
+    readyBannerTitle: (printerName: string) => `${printerName} com mesa livre`,
+    readyBannerSub: (filename: string, dur: string) => `Próxima: ${filename} (${dur})`,
+    startNextBtn: "Iniciar próximo",
+    startingNextBtn: "Iniciando…",
+    confirmBedBannerTitle: (printerName: string, expired: boolean) =>
+      expired
+        ? `Confirmação vencida em ${printerName}`
+        : `${printerName} aguardando confirmação da mesa`,
+    confirmBedBannerDesc: "Confirme a mesa livre para liberar o início do próximo item.",
+    confirmBedBannerBtn: "Confirmar mesa",
+    selectedCount: (count: number) =>
+      count === 1 ? "1 selecionado" : `${count} selecionados`,
+    selectedRegionAria: "Itens selecionados para remoção",
+    clearSelectionBtn: "Limpar",
+    deleteSelectedBtn: "Apagar",
+    deleteModalTitle: "Remover da fila",
+    deleteModalMessage: (count: number) =>
+      count === 1
+        ? "Deseja remover 1 item selecionado da fila de impressão?"
+        : `Deseja remover ${count} itens selecionados da fila de impressão?`,
+    deleteModalNote:
+      "Itens removidos saem da fila imediatamente e não entram no histórico de impressões físicas.",
+    deleteModalConfirm: "Remover da fila",
+    deleteModalPending: "Removendo…",
+    deletedToast: (count: number) =>
+      count === 1 ? "1 item removido da fila" : `${count} itens removidos da fila`,
+    groupHintAdmin: "A seguir · segure as três barrinhas para arrastar",
+    groupHintMember: "A seguir · clique na bolinha nos seus itens para cancelar",
+    selectItemAria: (name: string) => `Selecionar ${name} para remover`,
+    dragHandleAria: (name: string) => `Arrastar ${name} para reordenar`,
+    dragHandleTitle: "Segure e arraste para reordenar",
+    tagCopy: (idx: number, total: number) => `Cópia ${idx}/${total}`,
+    tagUrgent: "Urgente",
+    tagSkipped: "Pulado",
+    tagMine: "Seu",
+    tagDispatching: "Iniciando…",
+    scopeFixed: (printerName: string) => `Fixa: ${printerName}`,
+    scopePrinterMissing: "Impressora removida",
+    timeDurationLabel: "Duração da peça",
+    timeStartLabel: "Começa em",
+    timeFinishLabel: "Termina em",
+    timeNow: "Agora",
+    timeUnavailable: "Sem previsão",
+    timeWaitingResume: "Aguardando retomada",
+    timeAfterUnknownPrev: "Após peça sem previsão",
+    timeStartsNowShort: "pronto para iniciar",
+    timeAfterQueueShort: "após peça sem previsão",
+    timePausedShort: "aguardando retomada",
+    timeNoPrinter: "Sem impressora ativa",
+    timeLowerBoundPrefix: "pelo menos ",
+    metaMaterial: "Material",
+    metaAuthor: "Autor",
+    expiresInHours: (hours: number) => `Expira em ${hours}h`,
+    expiresInDays: (days: number) => `Expira em ${days}d`,
+    noteEmpty: "Sem nota do autor",
+    noteEditBtn: "Editar nota",
+    notePlaceholder: "Adicionar nota curta (ex.: PLA preto)…",
+    noteSaveBtn: "Salvar",
+    noteCancelBtn: "Cancelar",
+    noteSavedToast: "Nota atualizada",
+    actPromote: "Colocar como próximo",
+    actUrgentOn: "Urgente",
+    actUrgentOff: "Remover urgente",
+    actSkip: "Pular",
+    actUnskip: "Retomar na fila",
+    skipReasonPlaceholder: "Motivo opcional (ex.: Falta PLA branco)",
+    skipConfirmBtn: "Confirmar pulo",
+    actReleaseMachine: "Soltar máquina",
+    actMovePrinterLabel: "Mover para:",
+    actMoveUp: "Subir",
+    actMoveDown: "Descer",
+    cardQueueView: (count: number) => `Ver fila (${count})`,
+    cardQueueNextLabel: (filename: string) => `Próxima: ${filename}`,
+    cardQueueReadyTitle: "Pronto para iniciar da fila",
+    cardQueuePausedTitle: (count: number) => `Fila pausada (${count})`,
+    cardQueueStaleTitle: "Fila desatualizada (último estado conhecido)",
+    cardQueueStaleSub: (filename: string) => `${filename} · início pela fila bloqueado`,
+    cardQueueRefreshBtn: "Atualizar",
+    requeueHistoryBtn: "Colocar na fila novamente",
+    requeueHistoryConfirmTitle: "Colocar na fila novamente?",
+    requeueHistoryConfirmMessage: (filename: string) =>
+      `Adicionar "${filename}" ao final da fila compatível?`,
+    requeueHistoryConfirmBtn: "Adicionar à fila",
+    requeueHistoryPending: "Adicionando…",
+    reorderedToast: "Ordem da fila atualizada",
+    promotedToast: (name: string) => `${name} colocado como próximo`,
+    pausedToast: (name: string, paused: boolean) =>
+      paused ? `Fila pausada em ${name}` : `Fila retomada em ${name}`,
   },
   history: {
     title: "Histórico",
@@ -700,6 +945,7 @@ export const STRINGS = {
       "printer.error_cleared": "Erro da impressora limpo",
       "printer.external_print_detected": "Impressão externa detectada (mesa marcada ocupada)",
       "bed.confirmed_clear": "Mesa confirmada livre",
+      "bed.revoked_offline": "Confirmação da mesa revogada por desconexão",
       "print.started": "Impressão iniciada",
       "print.start_failed": "Falha ao iniciar impressão",
       "print.paused": "Impressão pausada",
@@ -707,6 +953,19 @@ export const STRINGS = {
       "print.canceled": "Impressão cancelada com resfriamento seguro",
       "print.completed": "Impressão concluída (mesa marcada ocupada)",
       "print.failed": "Impressão interrompida por falha",
+      "queue.enqueued": "Item adicionado à fila",
+      "queue.reenqueued_from_job": "Trabalho reenviado para a fila",
+      "queue.dispatched": "Impressão iniciada pela fila",
+      "queue.canceled": "Item cancelado na fila",
+      "queue.removed": "Item removido da fila",
+      "queue.bulk_removed": "Itens removidos da fila em lote",
+      "queue.promoted": "Item promovido ao topo da fila",
+      "queue.reordered": "Ordem da fila alterada",
+      "queue.updated": "Item da fila atualizado",
+      "queue.note_updated": "Nota do item da fila editada",
+      "queue.expired": "Item da fila expirado",
+      "queue.paused": "Fila pausada na impressora",
+      "queue.resumed": "Fila retomada na impressora",
     } as Record<string, string>,
   },
   errors: {
@@ -749,6 +1008,24 @@ export const STRINGS = {
     PRINTER_STORAGE_LOW: "Espaço livre insuficiente no armazenamento interno da impressora.",
     CAMERA_NOT_CONFIGURED: "Nenhuma câmera está conectada a esta impressora.",
     SERIAL_DAEMON_UNAVAILABLE: "O serviço USB isolado (serial-daemon) está indisponível.",
+    QUEUE_ITEM_NOT_FOUND: "Este item da fila não foi encontrado.",
+    QUEUE_ITEM_NOT_ACTIVE: "Este item da fila já foi iniciado, removido ou expirou.",
+    QUEUE_NOT_HEAD:
+      "Há peças aguardando na fila compatível desta impressora. Adicione à fila ou inicie o próximo item.",
+    QUEUE_PRINTER_INCOMPATIBLE:
+      "O arquivo deste item da fila não é compatível com a impressora escolhida.",
+    QUEUE_PAUSED:
+      "A fila desta impressora está pausada no momento. Retome a fila antes de iniciar o próximo item.",
+    QUEUE_FILE_MISSING:
+      "O arquivo .gcode deste registro não está mais disponível no servidor. Envie o arquivo novamente.",
+    QUEUE_REORDER_INVALID:
+      "Não foi possível reordenar a fila: lista inválida ou com itens de outro modelo.",
+    QUEUE_MODEL_POOL_FORBIDDEN:
+      "Arquivos sem modelo identificado no G-code precisam permanecer vinculados a uma impressora específica.",
+    QUEUE_STORAGE_LIMIT_EXCEEDED:
+      "A fila atingiu o limite configurado de armazenamento temporário no servidor.",
+    STAGED_UPLOAD_EXPIRED:
+      "A prévia temporária do arquivo expirou no servidor. Reenvie o arquivo para continuar.",
     ADAPTER_ERROR: "Erro de comunicação com a impressora.",
     VALIDATION_ERROR: "Verifique os campos preenchidos: há dados inválidos.",
     INTERNAL_ERROR: "Erro interno no servidor do Hub. Tente novamente.",
@@ -798,13 +1075,36 @@ export function formatErrorCodeMessage(
     return "Espaço livre insuficiente no armazenamento local do servidor (Raspberry Pi).";
   }
   if (
+    code === "QUEUE_NOT_HEAD" &&
+    params &&
+    params["requestedQueueItemId"] !== undefined
+  ) {
+    const nextFilename = params["nextFilename"];
+    if (typeof nextFilename === "string" && nextFilename.length > 0) {
+      return `A ordem da fila mudou antes do início (próximo item atual: "${nextFilename}"). A fila foi atualizada; confira o novo próximo item antes de iniciar.`;
+    }
+    return "A ordem da fila mudou antes do início e este item não é mais o próximo. A fila foi atualizada; confira o novo próximo item antes de iniciar.";
+  }
+  if (
     code === "ADAPTER_ERROR" &&
     params &&
-    typeof params["reason"] === "string" &&
-    (params["reason"].includes("MARLIN_CANCEL_UNCONFIRMED") ||
-      params["reason"].includes("HEATERS_MAY_BE_ON"))
+    typeof params["reason"] === "string"
   ) {
-    return "ATENÇÃO: A impressora USB não confirmou o desligamento dos aquecedores durante o cancelamento. Verifique e desligue a impressora fisicamente na bancada antes de tocar no bico ou na mesa.";
+    if (
+      params["reason"].includes("MARLIN_CANCEL_UNCONFIRMED") ||
+      params["reason"].includes("HEATERS_MAY_BE_ON")
+    ) {
+      return "ATENÇÃO: A impressora USB não confirmou o desligamento dos aquecedores durante o cancelamento. Verifique e desligue a impressora fisicamente na bancada antes de tocar no bico ou na mesa.";
+    }
+    if (params["reason"] === "MOONRAKER_PRINT_QUEUED") {
+      return "O Moonraker não iniciou a impressão agora, mas adicionou o arquivo à fila interna da impressora. O item não voltou automaticamente para a fila do Hub; confira a impressora antes de tentar novamente.";
+    }
+    if (params["reason"] === "MOONRAKER_START_UNCONFIRMED") {
+      return "O Moonraker recebeu o envio, mas não confirmou se a impressão iniciou nem se o arquivo entrou na fila interna da impressora. O item não voltou automaticamente; confira a máquina antes de reenviar.";
+    }
+    if (params["reason"] === "MOONRAKER_UPLOAD_503_AMBIGUOUS") {
+      return "O Moonraker respondeu erro 503 durante o envio do arquivo e não foi possível confirmar se a impressão iniciou ou ficou na fila interna. O item não voltou automaticamente; confira a máquina antes de reenviar.";
+    }
   }
   return STRINGS.errors[code] ?? STRINGS.errors.INTERNAL_ERROR;
 }

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ConfirmBedInput, PrintJob } from "@lapin/shared";
 import { HubApiError, type PrinterWithStatus } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
+import { formatDuration } from "../core/formatters.js";
+import { isQueueSyncHealthy } from "../core/queue-view-model.js";
 import { STRINGS } from "../strings/pt-br.js";
 import {
   CameraView,
@@ -15,6 +17,7 @@ export interface BedConfirmModalProps {
   printer: PrinterWithStatus | null;
   bayIndex: string;
   lastJob?: PrintJob | undefined;
+  allowStartNextFromQueue?: boolean | undefined;
   onClose: () => void;
   onConfirmed?: () => void;
 }
@@ -23,15 +26,27 @@ export function BedConfirmModal({
   printer,
   bayIndex,
   lastJob,
+  allowStartNextFromQueue = true,
   onClose,
   onConfirmed,
 }: BedConfirmModalProps) {
-  const { user, confirmBedClear } = useHub();
+  const {
+    user,
+    queueSnapshot,
+    queueLoaded,
+    queueLoading,
+    queueError,
+    refreshQueue,
+    confirmBedClear,
+    startQueuedItem,
+    showToast,
+  } = useHub();
   const [mode, setMode] = useState<ConfirmBedInput["mode"]>("remote_camera");
   const [step, setStep] = useState<1 | 2>(1);
   const [check1, setCheck1] = useState(false);
   const [check2, setCheck2] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submittingStartNext, setSubmittingStartNext] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [camState, setCamState] = useState<CameraLoadState>("loading");
 
@@ -104,7 +119,21 @@ export function BedConfirmModal({
   const cameraErrored = mode === "remote_camera" && camState === "error";
   const cameraNotReady = mode === "remote_camera" && camState !== "loaded";
 
-  const handleNextOrSubmit = async () => {
+  const queueSyncHealthy = isQueueSyncHealthy(queueLoaded, queueError);
+  const printerEligibleForQueueStart = Boolean(
+    allowStartNextFromQueue &&
+      printer &&
+      !printer.profile.queuePaused &&
+      !printer.profile.maintenanceMode &&
+      printer.status.state === "idle",
+  );
+  const nextQueuedItem =
+    printerEligibleForQueueStart && queueSyncHealthy && printer
+      ? (queueSnapshot.nextByPrinterId[printer.profile.id] ?? null)
+      : null;
+  const showStaleQueueWarn = printerEligibleForQueueStart && queueError !== null;
+
+  const handleNextOrSubmit = async (alsoStartNext = false) => {
     if (!printer || submittingRef.current) return;
     if (step === 1) {
       if (cameraNotReady) return;
@@ -120,25 +149,52 @@ export function BedConfirmModal({
       return;
     }
 
+    const willStartNext = alsoStartNext && queueSyncHealthy && nextQueuedItem !== null;
     submittingRef.current = true;
     setSubmitting(true);
+    setSubmittingStartNext(willStartNext);
     setErrorMsg(null);
+    let bedConfirmedOk = false;
     try {
-      await confirmBedClear(printer.profile.id, {
-        mode,
-        confirmedTwice: true,
-      });
+      await confirmBedClear(
+        printer.profile.id,
+        {
+          mode,
+          confirmedTwice: true,
+        },
+        { silentToast: willStartNext },
+      );
+      bedConfirmedOk = true;
+      if (willStartNext && nextQueuedItem) {
+        const res = await startQueuedItem(
+          nextQueuedItem.itemId,
+          printer.profile.id,
+          nextQueuedItem.confirmWarnings,
+        );
+        showToast(
+          STRINGS.bedModal.confirmedAndStartedToast(
+            res.job.filename,
+            printer.profile.name,
+          ),
+        );
+      }
       onConfirmed?.();
       onClose();
     } catch (err) {
-      setErrorMsg(
+      const detail =
         err instanceof HubApiError
           ? err.userMessage
-          : STRINGS.errors.INTERNAL_ERROR,
-      );
+          : STRINGS.errors.INTERNAL_ERROR;
+      if (bedConfirmedOk) {
+        onConfirmed?.();
+        setErrorMsg(STRINGS.bedModal.confirmedButStartFailed(detail));
+      } else {
+        setErrorMsg(detail);
+      }
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
+      setSubmittingStartNext(false);
     }
   };
 
@@ -275,6 +331,36 @@ export function BedConfirmModal({
                 </div>
               )}
 
+              {nextQueuedItem && (
+                <div className="bed-next-queue-box">
+                  <h4>{STRINGS.bedModal.nextQueueTitle}</h4>
+                  <span className="mono">
+                    {nextQueuedItem.filename}
+                    {nextQueuedItem.copyTotal > 1
+                      ? ` (${STRINGS.queue.tagCopy(nextQueuedItem.copyIndex, nextQueuedItem.copyTotal)})`
+                      : ""}
+                  </span>
+                  <div className="bed-next-queue-meta">
+                    {[
+                      STRINGS.bedModal.nextQueueMeta(
+                        nextQueuedItem.userDisplayName,
+                        formatDuration(nextQueuedItem.estimatedDurationSec),
+                      ),
+                      nextQueuedItem.filamentType
+                        ? `${nextQueuedItem.filamentType}${nextQueuedItem.filamentGrams ? ` ${Math.round(nextQueuedItem.filamentGrams)} g` : ""}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                  {nextQueuedItem.note && (
+                    <div className="bed-next-queue-note">
+                      {nextQueuedItem.note}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <label className="chk">
                 <input
                   type="checkbox"
@@ -320,6 +406,65 @@ export function BedConfirmModal({
                 </div>
               </div>
 
+              {nextQueuedItem && (
+                <div className="bed-next-queue-box">
+                  <h4>{STRINGS.bedModal.nextQueueTitle}</h4>
+                  <span className="mono">
+                    {nextQueuedItem.filename}
+                    {nextQueuedItem.copyTotal > 1
+                      ? ` (${STRINGS.queue.tagCopy(nextQueuedItem.copyIndex, nextQueuedItem.copyTotal)})`
+                      : ""}
+                  </span>
+                  <div className="bed-next-queue-meta">
+                    {[
+                      STRINGS.bedModal.nextQueueMeta(
+                        nextQueuedItem.userDisplayName,
+                        formatDuration(nextQueuedItem.estimatedDurationSec),
+                      ),
+                      nextQueuedItem.filamentType
+                        ? `${nextQueuedItem.filamentType}${nextQueuedItem.filamentGrams ? ` ${Math.round(nextQueuedItem.filamentGrams)} g` : ""}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                  {nextQueuedItem.note && (
+                    <div className="bed-next-queue-note">
+                      {nextQueuedItem.note}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {showStaleQueueWarn && (
+                <div className="alert-box warn bed-stale-queue-warn" role="alert">
+                  <div className="bed-stale-queue-copy">
+                    <Icon name="alert" size="sm" />
+                    <div>
+                      <strong>
+                        {queueLoaded
+                          ? STRINGS.bedModal.staleQueueWarnTitle
+                          : STRINGS.bedModal.errorQueueWarnTitle}
+                      </strong>
+                      <p>
+                        {queueLoaded
+                          ? STRINGS.bedModal.staleQueueWarnDesc
+                          : STRINGS.bedModal.errorQueueWarnDesc}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sec sm"
+                    disabled={queueLoading || submitting}
+                    onClick={() => void refreshQueue()}
+                  >
+                    <Icon name="refresh" size="sm" />
+                    {STRINGS.bedModal.refreshQueueBtn}
+                  </button>
+                </div>
+              )}
+
               <label className="chk">
                 <input
                   ref={check2Ref}
@@ -358,21 +503,47 @@ export function BedConfirmModal({
             >
               {step === 1 ? STRINGS.bedModal.close : STRINGS.bedModal.back}
             </button>
-            <button
-              type="button"
-              className={`btn ${step === 1 ? "pri" : "acc"}`}
-              disabled={
-                submitting ||
-                (step === 1 ? !check1 || cameraNotReady : !check2)
-              }
-              onClick={() => void handleNextOrSubmit()}
-            >
-              {submitting
-                ? STRINGS.bedModal.submitting
-                : step === 1
-                  ? STRINGS.bedModal.next
-                  : STRINGS.bedModal.confirm}
-            </button>
+            {step === 2 && nextQueuedItem ? (
+              <>
+                <button
+                  type="button"
+                  className="btn sec"
+                  disabled={submitting || !check2}
+                  onClick={() => void handleNextOrSubmit(false)}
+                >
+                  {submitting && !submittingStartNext
+                    ? STRINGS.bedModal.submitting
+                    : STRINGS.bedModal.confirmOnly}
+                </button>
+                <button
+                  type="button"
+                  className="btn pri"
+                  disabled={submitting || !check2}
+                  onClick={() => void handleNextOrSubmit(true)}
+                >
+                  <Icon name="play" size="sm" />
+                  {submittingStartNext
+                    ? STRINGS.bedModal.submittingAndStarting
+                    : STRINGS.bedModal.confirmAndStartNext}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className={`btn ${step === 1 ? "pri" : "acc"}`}
+                disabled={
+                  submitting ||
+                  (step === 1 ? !check1 || cameraNotReady : !check2)
+                }
+                onClick={() => void handleNextOrSubmit(false)}
+              >
+                {submitting
+                  ? STRINGS.bedModal.submitting
+                  : step === 1
+                    ? STRINGS.bedModal.next
+                    : STRINGS.bedModal.confirm}
+              </button>
+            )}
           </div>
         </>
       )}

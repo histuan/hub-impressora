@@ -2565,4 +2565,1122 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     await waitFor(() => completedJobs.length === 2);
     assert.deepEqual(completedJobs, ["job-lowercase-confirmed", "job-long-name"]);
   });
+
+  it("A03: distinguishes per-sensor thermal availability on partial updates and refreshes steady temps via WS objects query", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const wsSentMethods: string[] = [];
+    let queryCount = 0;
+    let queryIncludesBed = false;
+
+    const adapter = new MoonrakerAdapter(
+      "k1-a03-partial",
+      {
+        type: "moonraker",
+        baseUrl: server.baseUrl,
+        minFreeStorageMb: 500,
+      },
+      {},
+      {
+        autoConnect: true,
+        wsKeepaliveIntervalMs: 80,
+        wsInactivityTimeoutMs: 2_000,
+        reconnectDelaysMs: [5_000],
+        createWebSocket: () => {
+          const fakeWs: MoonrakerWebSocketLike = {
+            readyState: 1,
+            send(data: string) {
+              const parsed = JSON.parse(data) as {
+                id?: number;
+                method?: string;
+              };
+              if (parsed.method) {
+                wsSentMethods.push(parsed.method);
+              }
+              if (parsed.method === "printer.objects.subscribe") {
+                queueMicrotask(() => {
+                  // Subscribe response with ONLY nozzle temperature (no heater_bed!)
+                  for (const fn of listeners.get("message") ?? []) {
+                    fn({
+                      data: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        result: {
+                          status: {
+                            print_stats: { state: "standby", filename: "" },
+                            extruder: { temperature: 27, target: 0 },
+                          },
+                        },
+                      }),
+                    });
+                  }
+                });
+              } else if (parsed.method === "printer.objects.query") {
+                queryCount += 1;
+                queueMicrotask(() => {
+                  const statusPayload: Record<string, unknown> = {
+                    extruder: { temperature: 27, target: 0 },
+                  };
+                  if (queryIncludesBed) {
+                    statusPayload["heater_bed"] = { temperature: 25, target: 0 };
+                  }
+                  for (const fn of listeners.get("message") ?? []) {
+                    fn({
+                      data: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        result: { status: statusPayload },
+                      }),
+                    });
+                  }
+                });
+              } else if (parsed.method === "server.info") {
+                queueMicrotask(() => {
+                  for (const fn of listeners.get("message") ?? []) {
+                    fn({
+                      data: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        result: { klippy_state: "ready" },
+                      }),
+                    });
+                  }
+                });
+              }
+            },
+            close() {},
+            addEventListener(type, listener) {
+              const list = listeners.get(type) ?? [];
+              list.push(listener);
+              listeners.set(type, list);
+              if (type === "open") {
+                queueMicrotask(() => listener({}));
+              }
+            },
+            removeEventListener() {},
+          };
+          return fakeWs;
+        },
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(() => wsSentMethods.includes("printer.objects.subscribe"), 1500);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const partial = (await adapter.getStatus()) as unknown as Record<string, unknown>;
+    assert.equal(partial["state"], "idle");
+    assert.equal(
+      (partial["temperatures"] as { nozzleCurrent: number }).nozzleCurrent,
+      27,
+    );
+    assert.equal(
+      partial["temperaturesAvailable"],
+      false,
+      "Partial update with nozzle only MUST NOT mark temperaturesAvailable=true",
+    );
+    assert.equal(partial["nozzleTempAvailable"], true);
+    assert.equal(partial["bedTempAvailable"], false);
+    assert.equal(typeof partial["nozzleTempUpdatedAt"], "string");
+    assert.equal(partial["bedTempUpdatedAt"], null);
+
+    // Wait for WS keepalive/refresh to query steady sensors without deltas
+    const firstNozzleTs = partial["nozzleTempUpdatedAt"] as string;
+    queryIncludesBed = true;
+    await waitFor(() => queryCount >= 1, 1500);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const refreshed = (await adapter.getStatus()) as unknown as Record<string, unknown>;
+    assert.equal(refreshed["nozzleTempAvailable"], true);
+    assert.equal(refreshed["bedTempAvailable"], true);
+    assert.equal(refreshed["temperaturesAvailable"], true);
+    assert.equal(typeof refreshed["bedTempUpdatedAt"], "string");
+    assert.notEqual(
+      refreshed["nozzleTempUpdatedAt"],
+      firstNozzleTs,
+      "Steady-temperature WS query must refresh nozzle timestamp without waiting for thermal delta",
+    );
+  });
+
+  it("M02: rejects ambiguous 503 and unconfirmed 2xx upload responses conservatively and requires positive start confirmation", async () => {
+    type RawUploadSpec =
+      | { kind: "json"; status: number; body: unknown }
+      | { kind: "raw"; status: number; text: string; contentType?: string }
+      | { kind: "empty"; status: number };
+
+    let nextSpec: RawUploadSpec = {
+      kind: "json",
+      status: 503,
+      body: { error: { message: "Service Unavailable" } },
+    };
+    let onUploadBeforeReply: ((filename: string) => Promise<void> | void) | null =
+      null;
+
+    const rawServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/server/files/directory") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              disk_usage: {
+                total: 8 * 1024 * 1024 * 1024,
+                used: 1 * 1024 * 1024 * 1024,
+                free: 7 * 1024 * 1024 * 1024,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/server/files/upload") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const bodyStr = Buffer.concat(chunks).toString("latin1");
+          const fnMatch = /filename="([^"]+)"/.exec(bodyStr);
+          const uploadedName = fnMatch?.[1] ?? "cube.gcode";
+          void (async () => {
+            if (onUploadBeforeReply) {
+              await onUploadBeforeReply(uploadedName);
+            }
+            const spec = nextSpec;
+            if (spec.kind === "empty") {
+              res.writeHead(spec.status);
+              res.end();
+              return;
+            }
+            if (spec.kind === "raw") {
+              res.writeHead(spec.status, {
+                "content-type": spec.contentType ?? "text/plain",
+              });
+              res.end(spec.text);
+              return;
+            }
+            res.writeHead(spec.status, { "content-type": "application/json" });
+            res.end(JSON.stringify(spec.body));
+          })();
+        });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Not found" } }));
+    });
+
+    await new Promise<void>((resolve) =>
+      rawServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    disposables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          rawServer.closeAllConnections?.();
+          rawServer.close(() => resolve());
+        }),
+    );
+    const addr = rawServer.address();
+    assert.ok(addr && typeof addr !== "string");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const gcode = createTempGcodeFile(8 * 1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const emitWsMsg = (payload: unknown) => {
+      for (const fn of listeners.get("message") ?? []) {
+        fn({ data: JSON.stringify(payload) });
+      }
+    };
+    const failedJobs: Array<{ jobId: string; reason: string }> = [];
+
+    const adapter = new MoonrakerAdapter(
+      "k1-m02-ambiguous",
+      { type: "moonraker", baseUrl, minFreeStorageMb: 500 },
+      {
+        onJobFailed: (_pid, jobId, reason) =>
+          failedJobs.push({ jobId, reason }),
+      },
+      {
+        autoConnect: true,
+        wsKeepaliveIntervalMs: 5_000,
+        wsInactivityTimeoutMs: 15_000,
+        reconnectDelaysMs: [5_000],
+        createWebSocket: () => ({
+          readyState: 1,
+          send(data: string) {
+            const parsed = JSON.parse(data) as { id?: number; method?: string };
+            if (parsed.method === "printer.objects.subscribe") {
+              queueMicrotask(() => {
+                emitWsMsg({
+                  jsonrpc: "2.0",
+                  id: parsed.id,
+                  result: {
+                    status: {
+                      print_stats: { state: "standby", filename: "" },
+                      display_status: { progress: 0 },
+                      extruder: { temperature: 27, target: 0 },
+                      heater_bed: { temperature: 25, target: 0 },
+                    },
+                  },
+                });
+              });
+            }
+          },
+          close() {},
+          addEventListener(type, listener) {
+            const list = listeners.get(type) ?? [];
+            list.push(listener);
+            listeners.set(type, list);
+            if (type === "open") {
+              queueMicrotask(() => listener({}));
+            }
+          },
+          removeEventListener() {},
+        }),
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(
+      () =>
+        (adapter as unknown as { wsSubscribed: boolean }).wsSubscribed === true,
+    );
+
+    // 1. Ambiguous / generic / inconclusive 503 responses MUST throw ADAPTER_ERROR
+    //    with reason MOONRAKER_UPLOAD_503_AMBIGUOUS (never PRINTER_OFFLINE, never preStartConfirmedNotStarted)
+    const ambiguous503Cases: Array<{ label: string; spec: RawUploadSpec }> = [
+      {
+        label: '503 JSON "Service Unavailable"',
+        spec: {
+          kind: "json",
+          status: 503,
+          body: { error: { message: "Service Unavailable" } },
+        },
+      },
+      {
+        label: '503 JSON "upstream disconnect before response"',
+        spec: {
+          kind: "json",
+          status: 503,
+          body: { error: { message: "upstream disconnect before response" } },
+        },
+      },
+      {
+        label: "503 empty body",
+        spec: { kind: "empty", status: 503 },
+      },
+      {
+        label: "503 non-JSON HTML body",
+        spec: {
+          kind: "raw",
+          status: 503,
+          text: "<html><body>503 Service Unavailable</body></html>",
+          contentType: "text/html",
+        },
+      },
+      {
+        label: "503 null JSON body",
+        spec: { kind: "json", status: 503, body: null },
+      },
+      {
+        label: '503 JSON "Klippy disconnected"',
+        spec: {
+          kind: "json",
+          status: 503,
+          body: { error: { message: "Klippy disconnected" } },
+        },
+      },
+    ];
+
+    for (const tc of ambiguous503Cases) {
+      nextSpec = tc.spec;
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: `job-${tc.label}`,
+            filename: "cube.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof AppError, `${tc.label}: expected AppError`);
+          assert.equal(err.code, "ADAPTER_ERROR", `${tc.label}: must be ADAPTER_ERROR`);
+          assert.equal(err.statusCode, 502, `${tc.label}: must be 502`);
+          assert.equal(
+            err.details?.["reason"],
+            "MOONRAKER_UPLOAD_503_AMBIGUOUS",
+            `${tc.label}: wrong reason`,
+          );
+          assert.notEqual(
+            err.details?.["preStartConfirmedNotStarted"],
+            true,
+            `${tc.label}: must NOT set preStartConfirmedNotStarted`,
+          );
+          return true;
+        },
+      );
+      assert.equal((await adapter.getStatus()).state, "idle");
+    }
+
+    // 2. Timeout 503 -> ADAPTER_ERROR 504 "Moonraker upload timed out upstream"
+    nextSpec = {
+      kind: "json",
+      status: 503,
+      body: { error: { message: "Klippy request timed out" } },
+    };
+    await assert.rejects(
+      () =>
+        adapter.startPrint({
+          jobId: "job-503-timeout",
+          filename: "cube.gcode",
+          filePath: gcode.filePath,
+          sha256: gcode.sha256,
+        }),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "ADAPTER_ERROR" &&
+        err.statusCode === 504 &&
+        err.details?.["reason"] === "Moonraker upload timed out upstream" &&
+        err.details?.["preStartConfirmedNotStarted"] !== true,
+    );
+
+    // 3. Strict Moonraker JSON 503 explicitly reporting Klippy not connected / not ready / unavailable
+    //    before start (without live printing telemetry) -> PRINTER_OFFLINE 503 (deterministic pre-start)
+    for (const msg of [
+      "Klippy Host not connected",
+      "Klippy not ready",
+      "Klippy unavailable",
+    ]) {
+      nextSpec = { kind: "json", status: 503, body: { error: { message: msg } } };
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: `job-det-503-${msg}`,
+            filename: "cube.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.code === "PRINTER_OFFLINE" &&
+          err.statusCode === 503,
+      );
+    }
+
+    // 4. HTTP 201 with print_queued: true EVEN WITHOUT print_started -> conservative MOONRAKER_PRINT_QUEUED
+    for (const queuedBody of [
+      { print_queued: true },
+      { result: { print_queued: true } },
+      { result: { print_started: true, print_queued: true } },
+    ]) {
+      nextSpec = { kind: "json", status: 201, body: queuedBody };
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: "job-201-queued",
+            filename: "cube.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.code === "ADAPTER_ERROR" &&
+          err.statusCode === 502 &&
+          err.details?.["reason"] === "MOONRAKER_PRINT_QUEUED" &&
+          err.details?.["moonrakerPrintQueued"] === true &&
+          err.details?.["preStartConfirmedNotStarted"] !== true,
+      );
+      assert.equal((await adapter.getStatus()).state, "idle");
+    }
+
+    // 5. Unconfirmed HTTP 2xx without print_started: true and without matching WS telemetry
+    //    MUST fail conservatively with MOONRAKER_START_UNCONFIRMED and NEVER register heating/printing
+    const unconfirmed2xxCases: Array<{ label: string; spec: RawUploadSpec }> = [
+      { label: "201 empty object {}", spec: { kind: "json", status: 201, body: {} } },
+      {
+        label: "201 item only without print_started",
+        spec: {
+          kind: "json",
+          status: 201,
+          body: { result: { item: { path: "lapin/cube.gcode" } } },
+        },
+      },
+      { label: "204 no body", spec: { kind: "empty", status: 204 } },
+    ];
+
+    for (const tc of unconfirmed2xxCases) {
+      nextSpec = tc.spec;
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: `job-${tc.label}`,
+            filename: "cube.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof AppError, `${tc.label}: expected AppError`);
+          assert.equal(err.code, "ADAPTER_ERROR");
+          assert.equal(err.statusCode, 502);
+          assert.equal(
+            err.details?.["reason"],
+            "MOONRAKER_START_UNCONFIRMED",
+            `${tc.label}: expected MOONRAKER_START_UNCONFIRMED`,
+          );
+          assert.notEqual(err.details?.["preStartConfirmedNotStarted"], true);
+          return true;
+        },
+      );
+      assert.equal(
+        (await adapter.getStatus()).state,
+        "idle",
+        `${tc.label}: adapter must NEVER transition to heating/printing`,
+      );
+    }
+
+    // 6. 201 print_started:false + print_queued:false WITH live printing telemetry observed
+    //    MUST stay conservative (NEVER preStartConfirmedNotStarted)
+    nextSpec = {
+      kind: "json",
+      status: 201,
+      body: { result: { print_started: false, print_queued: false } },
+    };
+    onUploadBeforeReply = (uploadedName) => {
+      emitWsMsg({
+        jsonrpc: "2.0",
+        method: "notify_status_update",
+        params: [
+          {
+            print_stats: {
+              state: "printing",
+              filename: `lapin/${uploadedName}`,
+            },
+          },
+          101,
+        ],
+      });
+    };
+    await assert.rejects(
+      () =>
+        adapter.startPrint({
+          jobId: "job-contradictory-false",
+          filename: "contradictory.gcode",
+          filePath: gcode.filePath,
+          sha256: gcode.sha256,
+        }),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "ADAPTER_ERROR" &&
+        err.details?.["reason"] === "MOONRAKER_START_UNCONFIRMED" &&
+        err.details?.["preStartConfirmedNotStarted"] !== true,
+    );
+    onUploadBeforeReply = null;
+    emitWsMsg({
+      jsonrpc: "2.0",
+      method: "notify_status_update",
+      params: [{ print_stats: { state: "standby", filename: "" } }, 102],
+    });
+
+    // 7. Positive confirmation via matching WS telemetry (`printing` for exact `lapin/<filename>`)
+    //    succeeds cleanly even when HTTP 201 omits `print_started`!
+    nextSpec = { kind: "json", status: 201, body: {} };
+    onUploadBeforeReply = (uploadedName) => {
+      emitWsMsg({
+        jsonrpc: "2.0",
+        method: "notify_status_update",
+        params: [
+          {
+            print_stats: {
+              state: "printing",
+              filename: `lapin/${uploadedName}`,
+            },
+          },
+          103,
+        ],
+      });
+    };
+    await adapter.startPrint({
+      jobId: "job-ws-positive",
+      filename: "ws-confirmed.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+    });
+    onUploadBeforeReply = null;
+    assert.equal((await adapter.getStatus()).state, "printing");
+
+    // Return to standby
+    emitWsMsg({
+      jsonrpc: "2.0",
+      method: "notify_status_update",
+      params: [
+        { print_stats: { state: "complete", filename: "lapin/ws-confirmed.gcode" } },
+        104,
+      ],
+    });
+    assert.equal((await adapter.getStatus()).state, "idle");
+
+    // 8. Positive confirmation via explicit terminal telemetry for exact `lapin/<filename>` during upload
+    nextSpec = { kind: "json", status: 201, body: {} };
+    onUploadBeforeReply = (uploadedName) => {
+      emitWsMsg({
+        jsonrpc: "2.0",
+        method: "notify_status_update",
+        params: [
+          {
+            print_stats: {
+              state: "error",
+              filename: `lapin/${uploadedName}`,
+              message: "Extruder min temp",
+            },
+          },
+          105,
+        ],
+      });
+    };
+    await adapter.startPrint({
+      jobId: "job-ws-terminal-positive",
+      filename: "ws-term.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+    });
+    onUploadBeforeReply = null;
+    assert.equal(failedJobs.some((f) => f.jobId === "job-ws-terminal-positive"), true);
+
+    // Return to standby
+    emitWsMsg({
+      jsonrpc: "2.0",
+      method: "notify_status_update",
+      params: [{ print_stats: { state: "standby", filename: "" } }, 106],
+    });
+
+    // 8b. Deterministic 503 "Klippy Host not connected" WITH live printing telemetry observed
+    //     during upload MUST stay conservative (MOONRAKER_UPLOAD_503_AMBIGUOUS, never PRINTER_OFFLINE)
+    nextSpec = {
+      kind: "json",
+      status: 503,
+      body: { error: { message: "Klippy Host not connected" } },
+    };
+    onUploadBeforeReply = (uploadedName) => {
+      emitWsMsg({
+        jsonrpc: "2.0",
+        method: "notify_status_update",
+        params: [
+          {
+            print_stats: {
+              state: "printing",
+              filename: `lapin/${uploadedName}`,
+            },
+          },
+          107,
+        ],
+      });
+    };
+    await assert.rejects(
+      () =>
+        adapter.startPrint({
+          jobId: "job-503-after-live-printing",
+          filename: "live503.gcode",
+          filePath: gcode.filePath,
+          sha256: gcode.sha256,
+        }),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "ADAPTER_ERROR" &&
+        err.statusCode === 502 &&
+        err.details?.["reason"] === "MOONRAKER_UPLOAD_503_AMBIGUOUS" &&
+        err.details?.["preStartConfirmedNotStarted"] !== true,
+    );
+    onUploadBeforeReply = null;
+    emitWsMsg({
+      jsonrpc: "2.0",
+      method: "notify_status_update",
+      params: [{ print_stats: { state: "standby", filename: "" } }, 108],
+    });
+
+    // 8c. notify_klippy_shutdown during upload (without matching filename telemetry) MUST NOT
+    //     act as positive confirmation for an unconfirmed 201 {} response
+    nextSpec = { kind: "json", status: 201, body: {} };
+    onUploadBeforeReply = () => {
+      emitWsMsg({ jsonrpc: "2.0", method: "notify_klippy_shutdown" });
+    };
+    await assert.rejects(
+      () =>
+        adapter.startPrint({
+          jobId: "job-201-klippy-shutdown",
+          filename: "shutdown201.gcode",
+          filePath: gcode.filePath,
+          sha256: gcode.sha256,
+        }),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "ADAPTER_ERROR" &&
+        err.statusCode === 502 &&
+        err.details?.["reason"] === "MOONRAKER_START_UNCONFIRMED",
+    );
+    onUploadBeforeReply = null;
+    // Recover from klippyShutdown via notify_klippy_ready -> re-subscribe
+    emitWsMsg({ jsonrpc: "2.0", method: "notify_klippy_ready" });
+    await waitFor(
+      () =>
+        (adapter as unknown as { wsSubscribed: boolean }).wsSubscribed === true,
+      1500,
+    );
+
+    // 9. Positive confirmation via HTTP 201 `{ result: { print_started: true } }` succeeds cleanly
+    nextSpec = {
+      kind: "json",
+      status: 201,
+      body: { result: { item: { path: "lapin/http-ok.gcode" }, print_started: true } },
+    };
+    await adapter.startPrint({
+      jobId: "job-http-positive",
+      filename: "http-ok.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+    });
+    assert.equal((await adapter.getStatus()).state, "heating");
+  });
+
+  it("A03: times out lost printer.objects.query responses, ignores late stale IDs, avoids concurrent queries, and cleans up on disconnect/dispose", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const emitMsg = (payload: unknown) => {
+      for (const fn of listeners.get("message") ?? []) {
+        fn({ data: JSON.stringify(payload) });
+      }
+    };
+
+    const queryIds: number[] = [];
+    let serverInfoCount = 0;
+    let inFlightQueries = 0;
+    let maxConcurrentQueries = 0;
+    let answerMode: "drop" | "respond" | "hold" = "drop";
+
+    const adapter = new MoonrakerAdapter(
+      "k1-a03-timeout",
+      {
+        type: "moonraker",
+        baseUrl: server.baseUrl,
+        minFreeStorageMb: 500,
+      },
+      {},
+      {
+        autoConnect: true,
+        wsKeepaliveIntervalMs: 80,
+        wsInactivityTimeoutMs: 3_000,
+        wsTempRefreshIntervalMs: 120,
+        wsTempRefreshTimeoutMs: 50,
+        reconnectDelaysMs: [5_000],
+        createWebSocket: () => ({
+          readyState: 1,
+          send(data: string) {
+            const parsed = JSON.parse(data) as { id?: number; method?: string };
+            if (parsed.method === "printer.objects.subscribe") {
+              queueMicrotask(() => {
+                emitMsg({
+                  jsonrpc: "2.0",
+                  id: parsed.id,
+                  result: {
+                    status: {
+                      print_stats: { state: "standby", filename: "" },
+                      extruder: { temperature: 27, target: 0 },
+                      heater_bed: { temperature: 25, target: 0 },
+                    },
+                  },
+                });
+              });
+            } else if (parsed.method === "server.info") {
+              serverInfoCount += 1;
+              queueMicrotask(() => {
+                emitMsg({
+                  jsonrpc: "2.0",
+                  id: parsed.id,
+                  result: { klippy_state: "ready" },
+                });
+              });
+            } else if (parsed.method === "printer.objects.query") {
+              const rpcId = parsed.id ?? -1;
+              queryIds.push(rpcId);
+              inFlightQueries += 1;
+              maxConcurrentQueries = Math.max(maxConcurrentQueries, inFlightQueries);
+              if (answerMode === "respond") {
+                queueMicrotask(() => {
+                  inFlightQueries = Math.max(0, inFlightQueries - 1);
+                  emitMsg({
+                    jsonrpc: "2.0",
+                    id: rpcId,
+                    result: {
+                      status: {
+                        extruder: { temperature: 28.5, target: 0 },
+                        heater_bed: { temperature: 26.0, target: 0 },
+                      },
+                    },
+                  });
+                });
+              }
+            }
+          },
+          close() {},
+          addEventListener(type, listener) {
+            const list = listeners.get(type) ?? [];
+            list.push(listener);
+            listeners.set(type, list);
+            if (type === "open") {
+              queueMicrotask(() => listener({}));
+            }
+          },
+          removeEventListener() {},
+        }),
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    await waitFor(() => queryIds.length >= 1, 1500);
+    const lostId = queryIds[0]!;
+    const beforeTimeout = await adapter.getStatus();
+    const initialNozzleTs = beforeTimeout.nozzleTempUpdatedAt;
+    const initialBedTs = beforeTimeout.bedTempUpdatedAt;
+    assert.equal(beforeTimeout.temperatures.nozzleCurrent, 27);
+
+    // Wait for lost query #1 to time out while WS stays healthy (`server.info` continues)
+    await waitFor(
+      () =>
+        (adapter as unknown as { pendingTempRefreshId: number | null })
+          .pendingTempRefreshId === null,
+      1000,
+    );
+    // Once timed out, decrement our test tracker for the abandoned first request
+    inFlightQueries = 0;
+
+    // Late response for the expired query ID MUST be ignored (no stale temp or timestamp bump)
+    emitMsg({
+      jsonrpc: "2.0",
+      id: lostId,
+      result: {
+        status: {
+          extruder: { temperature: 99.9, target: 0 },
+          heater_bed: { temperature: 88.8, target: 0 },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const afterLate = await adapter.getStatus();
+    assert.equal(
+      afterLate.temperatures.nozzleCurrent,
+      27,
+      "Late response for expired query ID must be ignored",
+    );
+    assert.equal(afterLate.nozzleTempUpdatedAt, initialNozzleTs);
+    assert.equal(afterLate.bedTempUpdatedAt, initialBedTs);
+
+    // Subsequent thermal query MUST be sent and advance timestamps cleanly
+    answerMode = "respond";
+    await waitFor(() => queryIds.length >= 2, 1500);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const refreshed = await adapter.getStatus();
+    assert.equal(refreshed.state, "idle");
+    assert.equal(refreshed.temperatures.nozzleCurrent, 28.5);
+    assert.equal(refreshed.temperatures.bedCurrent, 26.0);
+    assert.notEqual(refreshed.nozzleTempUpdatedAt, initialNozzleTs);
+    assert.notEqual(refreshed.bedTempUpdatedAt, initialBedTs);
+    assert.equal(
+      maxConcurrentQueries,
+      1,
+      "Must never dispatch concurrent thermal queries while one is in flight",
+    );
+    assert.ok(serverInfoCount >= 1, "WS keepalive server.info must continue");
+
+    // Cleanup check: in-flight thermal query cleared on notify_klippy_disconnected & dispose
+    answerMode = "hold";
+    const countBeforeHold = queryIds.length;
+    await waitFor(() => queryIds.length > countBeforeHold, 1500);
+    assert.notEqual(
+      (adapter as unknown as { pendingTempRefreshId: number | null })
+        .pendingTempRefreshId,
+      null,
+    );
+    emitMsg({ jsonrpc: "2.0", method: "notify_klippy_disconnected" });
+    assert.equal(
+      (adapter as unknown as { pendingTempRefreshId: number | null })
+        .pendingTempRefreshId,
+      null,
+      "notify_klippy_disconnected must clear pendingTempRefreshId",
+    );
+    assert.equal(
+      (adapter as unknown as { wsTempRefreshTimer: unknown }).wsTempRefreshTimer,
+      null,
+      "notify_klippy_disconnected must clear wsTempRefreshTimer",
+    );
+
+    await adapter.dispose();
+    assert.equal(
+      (adapter as unknown as { wsTempRefreshTimer: unknown }).wsTempRefreshTimer,
+      null,
+    );
+  });
+
+  it("A03: preserves historical thermal timestamps while offline and invalidates omitted sensors on WS reconnect and HTTP poll recovery", async () => {
+    // Part 1: WS disconnect -> offline preserves timestamps -> reconnect omits bed / all temps
+    let httpOffline = false;
+    const wsHttpServer = http.createServer((req, res) => {
+      if (httpOffline) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Offline" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      wsHttpServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    disposables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          wsHttpServer.closeAllConnections?.();
+          wsHttpServer.close(() => resolve());
+        }),
+    );
+    const wsHttpAddr = wsHttpServer.address();
+    assert.ok(wsHttpAddr && typeof wsHttpAddr !== "string");
+
+    let socketNum = 0;
+    let activeListeners = new Map<string, Array<(e: unknown) => void>>();
+    const emitActive = (type: string, payload: unknown) => {
+      for (const fn of activeListeners.get(type) ?? []) {
+        fn(payload);
+      }
+    };
+    const emittedStatuses: PrinterStatus[] = [];
+
+    const wsAdapter = new MoonrakerAdapter(
+      "k1-a03-reconnect",
+      {
+        type: "moonraker",
+        baseUrl: `http://127.0.0.1:${wsHttpAddr.port}`,
+        minFreeStorageMb: 500,
+      },
+      {
+        onStatusChange: (status) => emittedStatuses.push(status),
+      },
+      {
+        autoConnect: true,
+        wsKeepaliveIntervalMs: 5_000,
+        wsInactivityTimeoutMs: 15_000,
+        wsTempRefreshIntervalMs: 60_000,
+        reconnectDelaysMs: [40, 40, 40],
+        createWebSocket: () => {
+          socketNum += 1;
+          const myNum = socketNum;
+          const myListeners = new Map<string, Array<(e: unknown) => void>>();
+          activeListeners = myListeners;
+          return {
+            readyState: 1,
+            send(data: string) {
+              const parsed = JSON.parse(data) as { id?: number; method?: string };
+              if (parsed.method === "printer.objects.subscribe") {
+                queueMicrotask(() => {
+                  let statusPayload: Record<string, unknown>;
+                  if (myNum === 1) {
+                    statusPayload = {
+                      print_stats: { state: "standby", filename: "" },
+                      extruder: { temperature: 27, target: 0 },
+                      heater_bed: { temperature: 25, target: 0 },
+                    };
+                  } else if (myNum === 2) {
+                    // Reconnect #1 omits heater_bed!
+                    statusPayload = {
+                      print_stats: { state: "standby", filename: "" },
+                      extruder: { temperature: 29, target: 0 },
+                    };
+                  } else {
+                    // Reconnect #2 omits ALL temperatures!
+                    statusPayload = {
+                      print_stats: { state: "standby", filename: "" },
+                    };
+                  }
+                  for (const fn of myListeners.get("message") ?? []) {
+                    fn({
+                      data: JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: parsed.id,
+                        result: { status: statusPayload },
+                      }),
+                    });
+                  }
+                });
+              }
+            },
+            close() {},
+            addEventListener(type, listener) {
+              const list = myListeners.get(type) ?? [];
+              list.push(listener);
+              myListeners.set(type, list);
+              if (type === "open") {
+                queueMicrotask(() => listener({}));
+              }
+            },
+            removeEventListener() {},
+          };
+        },
+      },
+    );
+    disposables.push(() => wsAdapter.dispose());
+
+    await waitFor(
+      () =>
+        (wsAdapter as unknown as { wsSubscribed: boolean }).wsSubscribed === true,
+    );
+    const initial = await wsAdapter.getStatus();
+    assert.equal(initial.nozzleTempAvailable, true);
+    assert.equal(initial.bedTempAvailable, true);
+    assert.equal(initial.temperaturesAvailable, true);
+    assert.ok(initial.nozzleTempUpdatedAt);
+    assert.ok(initial.bedTempUpdatedAt);
+
+    // Simulate disconnect -> while offline, historical timestamps MUST be preserved
+    httpOffline = true;
+    emitActive("close", {});
+    const emittedOffline = emittedStatuses[emittedStatuses.length - 1]!;
+    assert.equal(emittedOffline.state, "offline");
+    assert.equal(emittedOffline.nozzleTempAvailable, true);
+    assert.equal(emittedOffline.bedTempAvailable, true);
+    assert.equal(emittedOffline.nozzleTempUpdatedAt, initial.nozzleTempUpdatedAt);
+    assert.equal(emittedOffline.bedTempUpdatedAt, initial.bedTempUpdatedAt);
+    const offlineStatus = await wsAdapter.getStatus();
+    assert.equal(offlineStatus.state, "offline");
+    assert.equal(offlineStatus.nozzleTempAvailable, true);
+    assert.equal(offlineStatus.bedTempAvailable, true);
+    assert.equal(offlineStatus.nozzleTempUpdatedAt, initial.nozzleTempUpdatedAt);
+    assert.equal(offlineStatus.bedTempUpdatedAt, initial.bedTempUpdatedAt);
+
+    // Wait for automatic reconnect #2 (subscribe returns ONLY nozzle, omitting bed)
+    await waitFor(
+      () =>
+        socketNum >= 2 &&
+        (wsAdapter as unknown as { wsSubscribed: boolean }).wsSubscribed === true,
+      2000,
+    );
+    const afterReconnectPartial = await wsAdapter.getStatus();
+    assert.equal(afterReconnectPartial.state, "idle");
+    assert.equal(afterReconnectPartial.nozzleTempAvailable, true);
+    assert.equal(afterReconnectPartial.temperatures.nozzleCurrent, 29);
+    assert.equal(
+      afterReconnectPartial.bedTempAvailable,
+      false,
+      "Omitted bed sensor on reconnect must reset bedTempAvailable to false",
+    );
+    assert.equal(
+      afterReconnectPartial.bedTempUpdatedAt,
+      null,
+      "Omitted bed sensor on reconnect must reset bedTempUpdatedAt to null",
+    );
+    assert.equal(afterReconnectPartial.temperaturesAvailable, false);
+
+    // Once bed sample arrives on live session, bed becomes available again
+    emitActive("message", {
+      data: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notify_status_update",
+        params: [{ heater_bed: { temperature: 26, target: 0 } }, 200],
+      }),
+    });
+    const afterBedSample = await wsAdapter.getStatus();
+    assert.equal(afterBedSample.bedTempAvailable, true);
+    assert.ok(afterBedSample.bedTempUpdatedAt);
+    assert.equal(afterBedSample.temperaturesAvailable, true);
+
+    // Disconnect again -> reconnect #3 omits ALL temperatures
+    emitActive("close", {});
+    await waitFor(
+      () =>
+        socketNum >= 3 &&
+        (wsAdapter as unknown as { wsSubscribed: boolean }).wsSubscribed === true,
+      2000,
+    );
+    const afterReconnectNoTemps = await wsAdapter.getStatus();
+    assert.equal(afterReconnectNoTemps.state, "idle");
+    assert.equal(afterReconnectNoTemps.nozzleTempAvailable, false);
+    assert.equal(afterReconnectNoTemps.bedTempAvailable, false);
+    assert.equal(afterReconnectNoTemps.nozzleTempUpdatedAt, null);
+    assert.equal(afterReconnectNoTemps.bedTempUpdatedAt, null);
+    assert.equal(afterReconnectNoTemps.temperaturesUpdatedAt, null);
+    assert.equal(afterReconnectNoTemps.temperaturesAvailable, false);
+
+    // Part 2: HTTP pollStatusOnce() recovery from offline invalidates omitted sensors
+    let pollMode: "both" | "fail" | "nozzle-only" = "both";
+    const pollServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/printer/objects/query") {
+        if (pollMode === "fail") {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Internal error" } }));
+          return;
+        }
+        const status: Record<string, unknown> = {
+          print_stats: { state: "standby", filename: "" },
+          extruder: { temperature: 30, target: 0 },
+        };
+        if (pollMode === "both") {
+          status["heater_bed"] = { temperature: 25, target: 0 };
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ result: { status } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      pollServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    disposables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          pollServer.closeAllConnections?.();
+          pollServer.close(() => resolve());
+        }),
+    );
+    const pollAddr = pollServer.address();
+    assert.ok(pollAddr && typeof pollAddr !== "string");
+
+    const pollAdapter = new MoonrakerAdapter(
+      "k1-a03-poll-recovery",
+      {
+        type: "moonraker",
+        baseUrl: `http://127.0.0.1:${pollAddr.port}`,
+        minFreeStorageMb: 500,
+      },
+      {},
+      { autoConnect: false, offlinePollCooldownMs: 0 },
+    );
+    disposables.push(() => pollAdapter.dispose());
+
+    const s1 = await pollAdapter.getStatus({ bypassCooldown: true });
+    assert.equal(s1.state, "idle");
+    assert.equal(s1.nozzleTempAvailable, true);
+    assert.equal(s1.bedTempAvailable, true);
+
+    pollMode = "fail";
+    const sOffline = await pollAdapter.getStatus({ bypassCooldown: true });
+    assert.equal(sOffline.state, "offline");
+    assert.equal(sOffline.bedTempAvailable, true);
+    assert.equal(sOffline.bedTempUpdatedAt, s1.bedTempUpdatedAt);
+
+    pollMode = "nozzle-only";
+    const sRecovered = await pollAdapter.getStatus({ bypassCooldown: true });
+    assert.equal(sRecovered.state, "idle");
+    assert.equal(sRecovered.nozzleTempAvailable, true);
+    assert.equal(
+      sRecovered.bedTempAvailable,
+      false,
+      "pollStatusOnce() recovery from offline must invalidate omitted bed sensor",
+    );
+    assert.equal(sRecovered.bedTempUpdatedAt, null);
+    assert.equal(sRecovered.temperaturesAvailable, false);
+  });
 });

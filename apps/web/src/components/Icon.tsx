@@ -29,7 +29,12 @@ export type IconName =
   | "eye-off"
   | "camera-off"
   | "chevron-right"
-  | "chevron-down";
+  | "chevron-down"
+  | "chevron-left"
+  | "list"
+  | "grip"
+  | "arrow-up"
+  | "arrow-down";
 
 export function IconSprite() {
   return (
@@ -136,6 +141,21 @@ export function IconSprite() {
       </symbol>
       <symbol id="i-chevron-down" viewBox="0 0 24 24">
         <path d="M6 9l6 6 6-6" />
+      </symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 24 24">
+        <path d="M15 6l-6 6 6 6" />
+      </symbol>
+      <symbol id="i-list" viewBox="0 0 24 24">
+        <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
+      </symbol>
+      <symbol id="i-grip" viewBox="0 0 24 24">
+        <path d="M4 7h16M4 12h16M4 17h16" />
+      </symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 24 24">
+        <path d="M12 19V5M6 11l6-6 6 6" />
+      </symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24">
+        <path d="M12 5v14M6 13l6 6 6-6" />
       </symbol>
     </svg>
   );

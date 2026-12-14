@@ -21,6 +21,7 @@ export function AdminPage() {
   const {
     user: currentUser,
     printers,
+    bedClockMs,
     initialDataLoaded,
     dataError,
     refreshAll,
@@ -198,6 +199,7 @@ export function AdminPage() {
       <div className="admin-stack">
         <PrintersAdminSection
           printers={printers}
+          nowMs={bedClockMs}
           initialDataLoaded={initialDataLoaded}
           dataError={dataError}
           isMasterAdmin={isMasterAdmin}

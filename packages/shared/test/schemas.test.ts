@@ -2,14 +2,22 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   AppError,
+  BulkDeleteQueueSchema,
   ChangeMyPasswordInputSchema,
   ConfirmBedInputSchema,
   CreatePrinterInputSchema,
   CreateUserInputSchema,
+  EnqueueStagedSchema,
   HubEventSchema,
   isAdminRole,
   isMasterAdminRole,
+  PatchQueueAdminSchema,
+  PatchQueueNoteSchema,
+  PrinterProfileSchema,
+  PrinterStatusSchema,
+  ReorderQueueSchema,
   SessionUserSchema,
+  StartStagedPrintSchema,
   UpdateMyProfileInputSchema,
   UserRoleSchema,
 } from "../dist/index.js";
@@ -380,5 +388,134 @@ describe("@lapin/shared schemas", () => {
       createdAt: "2026-12-06T12:00:00.000Z",
     });
     assert.equal(parsedUser.avatarUpdatedAt, null);
+  });
+
+  it("validates strict queue, staging, bed validity, and thermal availability schemas", () => {
+    assert.equal(
+      PatchQueueNoteSchema.safeParse({ note: "Usar PLA preto" }).success,
+      true,
+    );
+    assert.equal(
+      PatchQueueNoteSchema.safeParse({
+        note: "ok",
+        priority: "urgent",
+      }).success,
+      false,
+    );
+    assert.equal(
+      PatchQueueNoteSchema.safeParse({ note: "x".repeat(141) }).success,
+      false,
+    );
+
+    assert.equal(
+      PatchQueueAdminSchema.safeParse({
+        priority: "urgent",
+        skipped: true,
+        skipReason: "Falta PLA branco",
+      }).success,
+      true,
+    );
+    assert.equal(
+      PatchQueueAdminSchema.safeParse({ sortOrder: 1 }).success,
+      false,
+    );
+
+    assert.equal(BulkDeleteQueueSchema.safeParse({ ids: [] }).success, false);
+    assert.equal(
+      BulkDeleteQueueSchema.safeParse({ ids: ["q1", "q2"] }).success,
+      true,
+    );
+    assert.equal(
+      ReorderQueueSchema.safeParse({ targetModel: "k1 max", orderedIds: ["q1"] })
+        .success,
+      true,
+    );
+
+    assert.equal(
+      EnqueueStagedSchema.safeParse({
+        stagedUploadId: "stg-1",
+        targetScope: "model",
+        copies: 3,
+      }).success,
+      true,
+    );
+    assert.equal(
+      EnqueueStagedSchema.safeParse({
+        stagedUploadId: "stg-1",
+        targetScope: "model",
+        copies: 11,
+      }).success,
+      false,
+    );
+    assert.equal(
+      StartStagedPrintSchema.safeParse({
+        stagedUploadId: "stg-1",
+        confirmWarnings: true,
+        overrideQueue: false,
+      }).success,
+      true,
+    );
+
+    const parsedProfile = PrinterProfileSchema.parse({
+      id: "p1",
+      name: "K1 Max",
+      model: "Creality K1 Max",
+      adapterType: "mock",
+      connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 60 },
+      bedX: 300,
+      bedY: 300,
+      bedZ: 300,
+      maxNozzleTemp: 300,
+      maxBedTemp: 100,
+      cameraUrl: null,
+      bedState: "clear_confirmed",
+      bedConfirmedBy: "John Doe",
+      bedConfirmedAt: "2026-12-13T12:00:00.000Z",
+      bedConfirmExpiresAt: "2026-12-14T12:00:00.000Z",
+      maintenanceMode: false,
+      createdAt: "2026-12-13T10:00:00.000Z",
+    });
+    assert.equal(parsedProfile.queuePaused, false);
+    assert.equal(parsedProfile.bedConfirmExpiresAt, "2026-12-14T12:00:00.000Z");
+
+    const parsedStatus = PrinterStatusSchema.parse({
+      printerId: "p1",
+      state: "offline",
+      temperatures: {
+        nozzleCurrent: 0,
+        nozzleTarget: 0,
+        bedCurrent: 0,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: false,
+      temperaturesUpdatedAt: null,
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: "2026-12-13T12:00:00.000Z",
+    });
+    assert.equal(parsedStatus.temperaturesAvailable, false);
+    assert.equal(parsedStatus.temperaturesUpdatedAt, null);
+
+    const queueEvt = HubEventSchema.parse({
+      type: "queue.updated",
+      action: "enqueued",
+      itemId: "q1",
+      bootId: "boot-1",
+      seq: 42,
+    });
+    assert.equal(queueEvt.type, "queue.updated");
+
+    const bedEvt = HubEventSchema.parse({
+      type: "printer.bed_state",
+      printerId: "p1",
+      bedState: "clear_confirmed",
+      bedConfirmedBy: "John Doe",
+      bedConfirmedAt: "2026-12-13T12:00:00.000Z",
+      bedConfirmExpiresAt: "2026-12-14T12:00:00.000Z",
+    });
+    assert.equal(bedEvt.type, "printer.bed_state");
   });
 });

@@ -18,6 +18,7 @@ import { AuditRepository } from "./db/audit.repo.js";
 import { openDatabase } from "./db/database.js";
 import { JobsRepository } from "./db/jobs.repo.js";
 import { PrintersRepository } from "./db/printers.repo.js";
+import { QueueRepository } from "./db/queue.repo.js";
 import { SessionsRepository } from "./db/sessions.repo.js";
 import { UsersRepository } from "./db/users.repo.js";
 import { HubEventBus } from "./events/event-bus.js";
@@ -26,13 +27,16 @@ import { registerCameraRoutes } from "./routes/cameras.routes.js";
 import { registerHealthRoutes } from "./routes/health.routes.js";
 import { registerJobRoutes } from "./routes/jobs.routes.js";
 import { registerPrinterRoutes } from "./routes/printers.routes.js";
+import { registerQueueRoutes } from "./routes/queue.routes.js";
 import { registerStaticRoutes } from "./routes/static.routes.js";
 import { registerWsRoutes, WsSessionRegistry } from "./routes/ws.routes.js";
 import { AuthService } from "./services/auth.service.js";
 import { CameraProxyService } from "./services/camera-proxy.service.js";
 import { PrintService } from "./services/print.service.js";
 import { PrinterService } from "./services/printer.service.js";
+import { QueueService } from "./services/queue.service.js";
 import { GcodeStore } from "./storage/gcode-store.js";
+import { StagedUploadStore } from "./storage/staged-upload.store.js";
 
 export interface HubAppContext {
   app: FastifyInstance;
@@ -44,8 +48,10 @@ export interface HubAppContext {
     auth: AuthService;
     printers: PrinterService;
     prints: PrintService;
+    queue: QueueService;
     cameras: CameraProxyService;
   };
+  stagedUploads: StagedUploadStore;
   close: () => Promise<void>;
 }
 
@@ -65,6 +71,7 @@ export async function createHubApp(
   const sessionsRepo = new SessionsRepository(db);
   const printersRepo = new PrintersRepository(db);
   const jobsRepo = new JobsRepository(db);
+  const queueRepo = new QueueRepository(db);
   const auditRepo = new AuditRepository(db);
 
   const eventBus = new HubEventBus();
@@ -74,6 +81,16 @@ export async function createHubApp(
     config.gcodeStorageDir,
     config.maxUploadBytes,
     options?.uploadChunkIdleTimeoutMs,
+  );
+  const stagedUploadStore = new StagedUploadStore(
+    gcodeStore,
+    {
+      ttlMs: config.stagedUploadTtlSec * 1000,
+      maxPerUser: config.stagedUploadMaxPerUser,
+      maxGlobalEntries: config.stagedUploadMaxGlobalEntries,
+      maxTotalBytes: config.stagedUploadMaxTotalMb * 1024 * 1024,
+    },
+    (sha) => jobsRepo.countBySha256(sha) > 0 || queueRepo.hasActiveSha256(sha),
   );
 
   let printerService!: PrinterService;
@@ -138,6 +155,7 @@ export async function createHubApp(
     eventBus,
     printerLocks,
     usersRepo,
+    config.bedConfirmTtlHours,
   );
   printService = new PrintService(
     db,
@@ -150,6 +168,23 @@ export async function createHubApp(
     eventBus,
     config,
     printerLocks,
+    usersRepo,
+    sessionsRepo,
+    queueRepo,
+    stagedUploadStore,
+  );
+  const queueService = new QueueService(
+    db,
+    printersRepo,
+    jobsRepo,
+    queueRepo,
+    auditRepo,
+    printerService,
+    printService,
+    gcodeStore,
+    stagedUploadStore,
+    eventBus,
+    config,
     usersRepo,
     sessionsRepo,
   );
@@ -322,6 +357,13 @@ export async function createHubApp(
     requireAuth,
     uploadChunkIdleTimeoutMs: options?.uploadChunkIdleTimeoutMs,
   });
+  await registerQueueRoutes(app, {
+    queueService,
+    eventBus,
+    requireAuth,
+    requireAdmin,
+    uploadChunkIdleTimeoutMs: options?.uploadChunkIdleTimeoutMs,
+  });
   await registerCameraRoutes(app, { cameraService, requireAuth });
   await registerWsRoutes(app, {
     eventBus,
@@ -331,10 +373,16 @@ export async function createHubApp(
   });
   await registerStaticRoutes(app, config);
 
+  const stagedSweepTimer = setInterval(() => {
+    void stagedUploadStore.sweepExpired().catch(() => undefined);
+  }, 60_000);
+  stagedSweepTimer.unref();
+
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    clearInterval(stagedSweepTimer);
     try {
       wsRegistry.dispose();
       await app.close();
@@ -357,8 +405,10 @@ export async function createHubApp(
       auth: authService,
       printers: printerService,
       prints: printService,
+      queue: queueService,
       cameras: cameraService,
     },
+    stagedUploads: stagedUploadStore,
     close,
   };
 }

@@ -18,6 +18,7 @@ import { normalizeMoonrakerBaseUrl } from "../adapters/moonraker-protocol.js";
 import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
+  computeBedConfirmExpiresAt,
   transitionToClearConfirmed,
   transitionToOccupied,
   transitionToUnknown,
@@ -84,6 +85,7 @@ export class PrinterService {
     private readonly eventBus: HubEventBus,
     private readonly printerLocks: Set<string>,
     private readonly usersRepo?: UsersRepository,
+    private readonly bedConfirmTtlHours: number = 24,
   ) {
     this.eventBus.subscribe((event) => {
       if (event.type !== "printer.status") {
@@ -161,7 +163,7 @@ export class PrinterService {
             ? await this.safeHasCamera(fresh)
             : probedHasCamera);
         return {
-          profile: sanitizePrinterProfile(fresh, viewerRole),
+          profile: this.presentProfile(fresh, viewerRole),
           status,
           hasCamera,
         };
@@ -191,7 +193,7 @@ export class PrinterService {
         ? await this.safeHasCamera(fresh)
         : probedHasCamera);
     return {
-      profile: sanitizePrinterProfile(fresh, viewerRole),
+      profile: this.presentProfile(fresh, viewerRole),
       status,
       hasCamera,
     };
@@ -230,7 +232,7 @@ export class PrinterService {
       printerId: created.id,
       action: "created",
     });
-    return sanitizePrinterProfile(created, actor.role);
+    return this.presentProfile(created, actor.role);
   }
 
   async updatePrinter(
@@ -388,6 +390,7 @@ export class PrinterService {
           bedState: updated.bedState,
           bedConfirmedBy: updated.bedConfirmedBy,
           bedConfirmedAt: updated.bedConfirmedAt,
+          bedConfirmExpiresAt: this.computeExpiresAt(updated),
         });
       }
 
@@ -397,7 +400,7 @@ export class PrinterService {
         action: "updated",
       });
 
-      return sanitizePrinterProfile(updated, actor.role);
+      return this.presentProfile(updated, actor.role);
     } finally {
       if (touchesLiveHardwareConfig) {
         this.printerLocks.delete(printerId);
@@ -538,12 +541,47 @@ export class PrinterService {
         bedState: updated.bedState,
         bedConfirmedBy: updated.bedConfirmedBy,
         bedConfirmedAt: updated.bedConfirmedAt,
+        bedConfirmExpiresAt: this.computeExpiresAt(updated),
       });
 
-      return sanitizePrinterProfile(updated, actor.role);
+      return this.presentProfile(updated, actor.role);
     } finally {
       this.printerLocks.delete(printerId);
     }
+  }
+
+  setQueuePaused(
+    actor: SessionUser,
+    printerId: string,
+    paused: boolean,
+  ): PrinterProfile {
+    const updated = withImmediateTransaction(this.db, () => {
+      this.assertFreshActor(actor, "admin");
+      this.requirePrinter(printerId);
+      const saved = this.printersRepo.updateQueuePaused(printerId, paused);
+      if (!saved) {
+        throw new AppError("PRINTER_NOT_FOUND", 404, { printerId });
+      }
+      this.auditRepo.record({
+        userId: actor.id,
+        printerId,
+        action: paused ? "queue.paused" : "queue.resumed",
+        details: { paused },
+      });
+      return saved;
+    });
+
+    this.eventBus.emit({
+      type: "printer.changed",
+      printerId,
+      action: "updated",
+    });
+    this.eventBus.emit({
+      type: "queue.updated",
+      action: "pause_changed",
+      printerId,
+    });
+    return this.presentProfile(updated, actor.role);
   }
 
   async resetPrinterError(
@@ -615,6 +653,7 @@ export class PrinterService {
       bedState: updated.bedState,
       bedConfirmedBy: updated.bedConfirmedBy,
       bedConfirmedAt: updated.bedConfirmedAt,
+      bedConfirmExpiresAt: this.computeExpiresAt(updated),
     });
   }
 
@@ -646,6 +685,9 @@ export class PrinterService {
     state: PrinterOperationalState,
   ): void {
     const prevState = this.lastObservedStates.get(printerId);
+    if (state !== "offline" && this.pendingOfflineBedRevocations.has(printerId)) {
+      this.tryRevokeClearConfirmedOnOffline(printerId);
+    }
     if (state === "printing" || state === "heating" || state === "paused") {
       this.lastObservedStates.set(printerId, state);
       this.activeTransitionVersions.set(
@@ -675,9 +717,6 @@ export class PrinterService {
       return;
     }
 
-    if (this.pendingOfflineBedRevocations.has(printerId)) {
-      this.tryRevokeClearConfirmedOnOffline(printerId);
-    }
     this.lastObservedStates.set(printerId, state);
   }
 
@@ -732,6 +771,7 @@ export class PrinterService {
         bedState: revoked.bedState,
         bedConfirmedBy: revoked.bedConfirmedBy,
         bedConfirmedAt: revoked.bedConfirmedAt,
+        bedConfirmExpiresAt: this.computeExpiresAt(revoked),
       });
     }
   }
@@ -824,6 +864,27 @@ export class PrinterService {
     }
   }
 
+  private computeExpiresAt(profile: PrinterProfile): string | null {
+    return computeBedConfirmExpiresAt(
+      {
+        bedState: profile.bedState,
+        bedConfirmedBy: profile.bedConfirmedBy,
+        bedConfirmedAt: profile.bedConfirmedAt,
+      },
+      this.bedConfirmTtlHours,
+    );
+  }
+
+  private presentProfile(
+    profile: PrinterProfile,
+    viewerRole: UserRole,
+  ): PrinterProfile {
+    return {
+      ...sanitizePrinterProfile(profile, viewerRole),
+      bedConfirmExpiresAt: this.computeExpiresAt(profile),
+    };
+  }
+
   private async safeGetStatus(profile: PrinterProfile): Promise<PrinterStatus> {
     const offlineVersionBefore =
       this.offlineTransitionVersions.get(profile.id) ?? 0;
@@ -849,6 +910,12 @@ export class PrinterService {
           bedCurrent: 0,
           bedTarget: 0,
         },
+        temperaturesAvailable: false,
+        temperaturesUpdatedAt: null,
+        nozzleTempAvailable: false,
+        bedTempAvailable: false,
+        nozzleTempUpdatedAt: null,
+        bedTempUpdatedAt: null,
         progress: 0,
         currentFilename: null,
         printDurationSec: 0,

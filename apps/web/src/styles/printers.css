@@ -595,6 +595,20 @@ progress.lab-progress::-moz-progress-bar {
 .temp-bar.hot > i {
   background: var(--accent-text);
 }
+.temp-cell.is-stale {
+  background: var(--warn-bg);
+}
+.temp-cell.is-stale .temp-lbl,
+.temp-cell.is-stale .temp-val small {
+  color: var(--warn);
+  font-weight: 600;
+}
+.temp-cell.is-stale .temp-bar > i {
+  background: var(--warn);
+}
+.temp-cell.is-unavailable .temp-val small {
+  color: var(--text-muted);
+}
 
 /* Action button row */
 .acts {

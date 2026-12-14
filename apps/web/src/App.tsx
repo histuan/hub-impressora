@@ -3,6 +3,7 @@ import { isAdminRole } from "@lapin/shared";
 import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { Icon, IconSprite } from "./components/Icon.js";
 import { MobileNav } from "./components/MobileNav.js";
+import { QueueDrawer } from "./components/QueueDrawer.js";
 import { Toast } from "./components/Toast.js";
 import { Topbar } from "./components/Topbar.js";
 import { HubProvider, useHub } from "./context/HubContext.js";
@@ -195,6 +196,7 @@ function AppShell() {
         </div>
       </footer>
       <MobileNav />
+      <QueueDrawer />
       <Toast />
     </Fragment>
   );

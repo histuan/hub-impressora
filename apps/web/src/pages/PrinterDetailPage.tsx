@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isAdminRole, normalizePrinterModel } from "@lapin/shared";
 import { hubApi } from "../api/client.js";
 import { HubApiError, type AuditEntry } from "../api/types.js";
 import { BedConfirmModal } from "../components/BedConfirmModal.js";
@@ -12,11 +13,17 @@ import { PrintProgressBlock } from "../components/PrintProgressBlock.js";
 import { LoadErrorState } from "../components/StateFeedback.js";
 import { ThermalStrip } from "../components/ThermalStrip.js";
 import { useHub } from "../context/HubContext.js";
+import { formatDuration } from "../core/formatters.js";
 import {
+  canStartNewPrint,
   deriveCardVisualState,
   formatPrinterEndpoint,
   isPrinterBusy,
 } from "../core/printer-view-model.js";
+import {
+  isPrinterReadyForQueueStart,
+  isQueueSyncHealthy,
+} from "../core/queue-view-model.js";
 import { usePrinterJobControls } from "../hooks/usePrinterJobControls.js";
 import { Link } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
@@ -24,8 +31,18 @@ import { PrinterActivityPanels } from "./printer-detail/PrinterActivityPanels.js
 
 export function PrinterDetailPage({ printerId }: { printerId: string }) {
   const {
+    user,
     printers,
     jobs,
+    queueSnapshot,
+    queueLoaded,
+    queueLoading,
+    queueError,
+    bedClockMs,
+    openQueueDrawer,
+    startQueuedItem,
+    enqueueFromJob,
+    refreshQueue,
     initialDataLoaded,
     dataError,
     refreshAll,
@@ -38,11 +55,15 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resetPending, setResetPending] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
+  const [startingQueued, setStartingQueued] = useState(false);
+  const [requeuingJob, setRequeuingJob] = useState(false);
   const [copied, setCopied] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
   const resetPendingRef = useRef(false);
+  const startingQueuedRef = useRef(false);
+  const requeuingJobRef = useRef(false);
   const mountedRef = useRef(true);
 
   const printerIndex = printers.findIndex((p) => p.profile.id === printerId);
@@ -178,10 +199,77 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
   }
 
   const { profile, status } = printer;
-  const visualState = deriveCardVisualState(profile, status);
+  const visualState = deriveCardVisualState(profile, status, bedClockMs);
   const isActive = status.state === "printing" || status.state === "heating";
   const hasCamera = printerHasCamera(printer);
   const endpoint = formatPrinterEndpoint(profile);
+  const canStartNow = canStartNewPrint(profile, status, bedClockMs);
+  const modelKey =
+    normalizePrinterModel(profile.model) || profile.model.toLowerCase();
+  const nextQueued = queueSnapshot.nextByPrinterId[profile.id] ?? null;
+  const queueSyncHealthy = isQueueSyncHealthy(queueLoaded, queueError);
+  const readyForQueueStart = isPrinterReadyForQueueStart(
+    printer,
+    nextQueued,
+    bedClockMs,
+    queueSyncHealthy,
+  );
+  const latestJob = printerJobs[0];
+  const canRequeueLatestFailed = Boolean(
+    latestJob &&
+      latestJob.state === "failed" &&
+      latestJob.startedAt !== null &&
+      user &&
+      (isAdminRole(user.role) || latestJob.userId === user.id),
+  );
+
+  const handleStartNextFromDetail = async () => {
+    if (!nextQueued || !readyForQueueStart || startingQueuedRef.current) return;
+    startingQueuedRef.current = true;
+    setStartingQueued(true);
+    try {
+      const res = await startQueuedItem(
+        nextQueued.itemId,
+        profile.id,
+        nextQueued.confirmWarnings,
+      );
+      showToast(STRINGS.upload.startedToast(res.job.filename, profile.name));
+      void loadAudit();
+    } catch (err) {
+      showToast(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+        "err",
+        6000,
+      );
+    } finally {
+      startingQueuedRef.current = false;
+      if (mountedRef.current) {
+        setStartingQueued(false);
+      }
+    }
+  };
+
+  const handleRequeueLatestFailed = async () => {
+    if (!latestJob || requeuingJobRef.current) return;
+    requeuingJobRef.current = true;
+    setRequeuingJob(true);
+    try {
+      await enqueueFromJob(latestJob.id);
+      showToast(STRINGS.printerDetail.requeueSuccessToast(latestJob.filename));
+      void loadAudit();
+    } catch (err) {
+      showToast(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+        "err",
+        6000,
+      );
+    } finally {
+      requeuingJobRef.current = false;
+      if (mountedRef.current) {
+        setRequeuingJob(false);
+      }
+    }
+  };
 
   const handleCopyEndpoint = async () => {
     if (!navigator.clipboard?.writeText) {
@@ -250,7 +338,11 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
               {profile.bedX} × {profile.bedY} × {profile.bedZ} mm
             </p>
           </div>
-          <PrinterStatusBadge profile={profile} status={status} />
+          <PrinterStatusBadge
+            profile={profile}
+            status={status}
+            nowMs={bedClockMs}
+          />
         </div>
       </div>
 
@@ -264,7 +356,11 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
             onRefreshed={() => showToast(STRINGS.camera.refreshedToast)}
           />
           <div className="detail-section detail-cam-foot">
-            <ThermalStrip profile={profile} temperatures={status.temperatures} />
+            <ThermalStrip
+              profile={profile}
+              temperatures={status.temperatures}
+              status={status}
+            />
           </div>
         </div>
 
@@ -283,6 +379,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
                 profile={profile}
                 status={status}
                 hasCamera={hasCamera}
+                nowMs={bedClockMs}
               />
             )}
 
@@ -331,29 +428,159 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
                   {status.state === "idle" && !profile.maintenanceMode && (
                     <button
                       type="button"
-                      className={`btn ${profile.bedState === "clear_confirmed" ? "sec" : "acc"}`}
+                      className={`btn ${canStartNow ? "sec" : "acc"}`}
                       onClick={() => setBedModalOpen(true)}
                     >
                       <Icon name={hasCamera ? "camera" : "check"} />
-                      {profile.bedState === "clear_confirmed"
+                      {canStartNow
                         ? STRINGS.printerDetail.reconfirmBed
                         : STRINGS.printerCard.confirmBed}
                     </button>
                   )}
-                  {profile.bedState === "clear_confirmed" &&
-                    status.state === "idle" &&
-                    !profile.maintenanceMode && (
-                      <Link
-                        className="btn pri"
-                        to={{ name: "upload", preselectPrinterId: profile.id }}
-                      >
-                        <Icon name="upload" />
-                        {STRINGS.printerCard.sendGcode}
-                      </Link>
-                    )}
+                  {canStartNow && (
+                    <Link
+                      className="btn pri"
+                      to={{ name: "upload", preselectPrinterId: profile.id }}
+                    >
+                      <Icon name="upload" />
+                      {STRINGS.printerCard.sendGcode}
+                    </Link>
+                  )}
+                  {canRequeueLatestFailed && (
+                    <button
+                      type="button"
+                      className="btn sec"
+                      disabled={requeuingJob}
+                      onClick={() => void handleRequeueLatestFailed()}
+                    >
+                      <Icon name="list" size="sm" />
+                      {STRINGS.printerDetail.requeueFailedBtn}
+                    </button>
+                  )}
                 </>
               )}
             </div>
+            {canRequeueLatestFailed && !busy && (
+              <p className="muted">{STRINGS.printerDetail.requeueFailedHint}</p>
+            )}
+          </div>
+
+          <div className="detail-section detail-queue-card">
+            <h2>{STRINGS.printerDetail.nextQueueTitle}</h2>
+            {queueError !== null && (
+              <div className="detail-queue-alert" role="alert">
+                <div className="detail-queue-alert-copy">
+                  <Icon name="alert" size="sm" />
+                  <div>
+                    <strong>
+                      {queueLoaded
+                        ? STRINGS.queue.staleBannerTitle
+                        : STRINGS.queue.errorTitle}
+                    </strong>
+                    <span>
+                      {queueLoaded
+                        ? STRINGS.queue.staleBannerBlockedDesc(queueError)
+                        : STRINGS.queue.errorBlockedDesc(queueError)}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn sec sm"
+                  disabled={queueLoading}
+                  onClick={() => void refreshQueue()}
+                >
+                  <Icon name="refresh" size="sm" />
+                  {STRINGS.queue.errorRetryBtn}
+                </button>
+              </div>
+            )}
+            {nextQueued ? (
+              <div className="detail-queue-row">
+                <div className="detail-queue-info">
+                  {queueError !== null && (
+                    <span className="q-tag err detail-queue-stale-tag">
+                      {STRINGS.queue.lastKnownTag}
+                    </span>
+                  )}
+                  <strong>
+                    {nextQueued.filename}
+                    {nextQueued.copyTotal > 1
+                      ? ` (${STRINGS.queue.tagCopy(nextQueued.copyIndex, nextQueued.copyTotal)})`
+                      : ""}
+                  </strong>
+                  <span>
+                    {[
+                      nextQueued.userDisplayName,
+                      formatDuration(nextQueued.estimatedDurationSec),
+                      nextQueued.filamentType
+                        ? `${nextQueued.filamentType}${nextQueued.filamentGrams ? ` ${Math.round(nextQueued.filamentGrams)} g` : ""}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                  {nextQueued.note && <span>{nextQueued.note}</span>}
+                </div>
+                <div className="detail-queue-acts">
+                  {readyForQueueStart ? (
+                    <button
+                      type="button"
+                      className="btn pri sm"
+                      disabled={startingQueued}
+                      onClick={() => void handleStartNextFromDetail()}
+                    >
+                      <Icon name="play" size="sm" />
+                      {startingQueued
+                        ? STRINGS.queue.startingNextBtn
+                        : STRINGS.printerDetail.startNextFromQueueBtn}
+                    </button>
+                  ) : (
+                    queueSyncHealthy &&
+                    !canStartNow &&
+                    !busy &&
+                    status.state === "idle" &&
+                    !profile.maintenanceMode &&
+                    !profile.queuePaused && (
+                      <button
+                        type="button"
+                        className="btn acc sm"
+                        onClick={() => setBedModalOpen(true)}
+                      >
+                        <Icon name={hasCamera ? "camera" : "check"} size="sm" />
+                        {STRINGS.printerDetail.confirmAndStartNextBtn}
+                      </button>
+                    )
+                  )}
+                  <button
+                    type="button"
+                    className="btn sec sm"
+                    onClick={() => openQueueDrawer(modelKey)}
+                  >
+                    <Icon name="list" size="sm" />
+                    {STRINGS.queue.cardQueueView(nextQueued.eligibleCount)}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="detail-queue-row">
+                <p className="muted detail-empty-msg">
+                  {queueError !== null
+                    ? queueLoaded
+                      ? STRINGS.printerDetail.nextQueueStaleEmpty
+                      : STRINGS.printerDetail.nextQueueUnavailable
+                    : STRINGS.printerDetail.nextQueueEmpty}
+                </p>
+                <button
+                  type="button"
+                  className="btn sec sm"
+                  onClick={() => openQueueDrawer(modelKey)}
+                >
+                  <Icon name="list" size="sm" />
+                  {STRINGS.printerDetail.openQueueBtn}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="detail-section">

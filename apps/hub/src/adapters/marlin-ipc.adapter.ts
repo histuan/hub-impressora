@@ -61,6 +61,12 @@ export interface DaemonSnapshotPayload {
   status: PrinterStatus;
 }
 
+interface PollContext {
+  generation: number;
+  externalRev: number;
+  pollSeq: number;
+}
+
 interface DaemonStatusPayload {
   ok?: boolean;
   printers?: DaemonSnapshotPayload[];
@@ -183,10 +189,12 @@ export class MarlinIpcAdapter implements PrinterAdapter {
   private statusExternalRev = 0;
   private nextPollSeq = 0;
   private lastAppliedPollSeq = 0;
+  private recoveringPoll: PollContext | null = null;
   private localStatusRev = 0;
   private registered = false;
   private lastOfflineEnsureAttemptMs = 0;
   private ensurePromise: Promise<DaemonSnapshotPayload> | null = null;
+  private ensureOrigin: Pick<PollContext, "generation" | "externalRev"> | null = null;
   private sseStarted = false;
   private sseRequest: ClientRequest | null = null;
   private sseResponse: IncomingMessage | null = null;
@@ -225,6 +233,12 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         bedCurrent: 0,
         bedTarget: 0,
       },
+      temperaturesAvailable: false,
+      temperaturesUpdatedAt: null,
+      nozzleTempAvailable: false,
+      bedTempAvailable: false,
+      nozzleTempUpdatedAt: null,
+      bedTempUpdatedAt: null,
       progress: 0,
       currentFilename: null,
       printDurationSec: 0,
@@ -243,11 +257,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     };
     const snapshot = await this.fetchCurrentSnapshot(pollContext);
     this.assertNotDisposed();
-    if (
-      this.controlGeneration !== pollContext.generation ||
-      this.statusExternalRev !== pollContext.externalRev ||
-      pollContext.pollSeq < this.lastAppliedPollSeq
-    ) {
+    if (!snapshot || this.isStalePoll(pollContext)) {
       this.ensureSseConnected();
       return this.cloneLastStatus();
     }
@@ -313,7 +323,10 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     if (snapshot.activeJobId !== null) {
       this.knownActiveJobId = snapshot.activeJobId;
     }
-    return snapshot;
+    return {
+      ...snapshot,
+      status: this.cloneLastStatus(),
+    };
   }
 
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
@@ -530,123 +543,111 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     }
   }
 
+  private isStalePoll(context: PollContext): boolean {
+    return (
+      this.controlGeneration !== context.generation ||
+      this.statusExternalRev !== context.externalRev ||
+      context.pollSeq < this.lastAppliedPollSeq
+    );
+  }
+
   /**
    * Uses lightweight `GET /v1/printers/:id/status` once registered;
    * automatically falls back to `POST /ensure` on initial connect, after daemon restart (404),
    * or with a short cooldown when the printer is currently `offline` (e.g. Ender-3 V2 powered on
    * after the Pi booted). NEVER auto-calls `/ensure` when `state === "error"`.
    */
-  private async fetchCurrentSnapshot(pollContext?: {
-    generation: number;
-    externalRev: number;
-    pollSeq: number;
-  }): Promise<DaemonSnapshotPayload> {
-    if (this.registered) {
-      try {
-        const body = await this.requestJson(
-          "GET",
-          `/v1/printers/${encodeURIComponent(this.printerId)}/status`,
-          undefined,
-          this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-          { abortOnDispose: true },
-        );
-        const snapshot = parseSnapshotEnvelope(body);
-        const cooldownMs =
-          this.clientConfig.offlineReconnectCooldownMs ??
-          DEFAULT_OFFLINE_RECONNECT_COOLDOWN_MS;
-        if (
-          snapshot.status.state === "offline" &&
-          snapshot.activeJobId === null &&
-          this.ensurePromise === null &&
-          Date.now() - this.lastOfflineEnsureAttemptMs >= cooldownMs
-        ) {
-          // Propagate the observed offline transition BEFORE POST /ensure reconnects
-          // straight to idle so PrinterService revokes any clear_confirmed bed lock (I04).
-          // If this poll was already superseded by SSE/control/newer poll, do NOT call /ensure
-          // without propagating offline; let the next fresh poll handle revocation & reconnect.
-          if (!this.propagateObservedOfflineBeforeEnsure(snapshot.status, pollContext)) {
-            return snapshot;
-          }
-          this.lastOfflineEnsureAttemptMs = Date.now();
-          return this.ensureRegisteredOnDaemon();
-        }
-        return snapshot;
-      } catch (err) {
-        if (err instanceof AppError && err.statusCode === 404) {
-          // If a newer control command or SSE event already superseded this poll, do NOT
-          // clear `registered` or call `/ensure` on a stale 404; return cached state instead.
-          if (
-            pollContext &&
-            (this.controlGeneration !== pollContext.generation ||
-              this.statusExternalRev !== pollContext.externalRev)
-          ) {
-            return {
-              printerId: this.printerId,
-              activeJobId: this.knownActiveJobId,
-              lastTerminalJob: null,
-              status: this.cloneLastStatus(),
-            };
-          }
-          this.registered = false;
-          // 404 proves the daemon restarted or dropped this printer session after registration;
-          // refresh pollSeq so the offline revocation and subsequent /ensure reconnect are never
-          // dropped by an earlier pre-restart pollSeq.
-          if (pollContext) {
-            pollContext.pollSeq = ++this.nextPollSeq;
-          }
-          this.propagateObservedOfflineBeforeEnsure(
-            {
-              ...this.lastStatus,
-              state: "offline",
-              temperatures: { ...this.lastStatus.temperatures },
-              message: "Serial daemon session lost",
-              updatedAt: new Date().toISOString(),
-            },
-            pollContext,
-          );
-        } else {
-          throw err;
-        }
-      }
+  private async fetchCurrentSnapshot(
+    context: PollContext,
+  ): Promise<DaemonSnapshotPayload | null> {
+    // Join only a poll's reconnect. Control commands and SSE also use /ensure.
+    if (
+      this.recoveringPoll &&
+      this.ensurePromise &&
+      !this.isStalePoll(this.recoveringPoll)
+    ) {
+      return this.ensurePromise;
     }
+    if (!this.registered) {
+      // A new poll must not adopt a handshake superseded by SSE or a control command.
+      if (
+        this.ensurePromise &&
+        (this.ensureOrigin?.generation !== context.generation ||
+          this.ensureOrigin.externalRev !== context.externalRev)
+      ) {
+        return null;
+      }
+      this.lastOfflineEnsureAttemptMs = Date.now();
+      return this.ensureRegisteredOnDaemon();
+    }
+
+    let snapshot: DaemonSnapshotPayload | null = null;
+    try {
+      const body = await this.requestJson(
+        "GET",
+        `/v1/printers/${encodeURIComponent(this.printerId)}/status`,
+        undefined,
+        this.clientConfig.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+        { abortOnDispose: true },
+      );
+      snapshot = parseSnapshotEnvelope(body);
+      const cooldownMs =
+        this.clientConfig.offlineReconnectCooldownMs ??
+        DEFAULT_OFFLINE_RECONNECT_COOLDOWN_MS;
+      if (
+        snapshot.status.state !== "offline" ||
+        snapshot.activeJobId !== null ||
+        this.ensurePromise !== null ||
+        Date.now() - this.lastOfflineEnsureAttemptMs < cooldownMs
+      ) {
+        return snapshot;
+      }
+    } catch (err) {
+      if (!(err instanceof AppError && err.statusCode === 404)) throw err;
+    }
+
+    if (this.disposed || this.isStalePoll(context)) return null;
+    if (!snapshot) this.registered = false;
+    // Fence every GET already in flight, including ones started after this GET.
+    // Check the original sequence first so a delayed 404 cannot promote itself.
+    context.pollSeq = ++this.nextPollSeq;
+    this.lastAppliedPollSeq = context.pollSeq;
+    this.propagateObservedOfflineBeforeEnsure(snapshot?.status ?? this.sessionLostStatus());
     this.lastOfflineEnsureAttemptMs = Date.now();
-    return this.ensureRegisteredOnDaemon();
+    this.recoveringPoll = context;
+    try {
+      return await this.ensureRegisteredOnDaemon();
+    } finally {
+      if (this.recoveringPoll === context) this.recoveringPoll = null;
+    }
   }
 
-  private propagateObservedOfflineBeforeEnsure(
-    offlineStatus: PrinterStatus,
-    pollContext?: {
-      generation: number;
-      externalRev: number;
-      pollSeq: number;
-    },
-  ): boolean {
-    if (this.disposed) {
-      return false;
-    }
-    if (
-      pollContext &&
-      (this.controlGeneration !== pollContext.generation ||
-        this.statusExternalRev !== pollContext.externalRev ||
-        pollContext.pollSeq < this.lastAppliedPollSeq)
-    ) {
-      return false;
-    }
-    if (pollContext) {
-      this.lastAppliedPollSeq = pollContext.pollSeq;
-    }
+  private sessionLostStatus(): PrinterStatus {
+    return {
+      ...this.lastStatus,
+      temperatures: { ...this.lastStatus.temperatures },
+      state: "offline",
+      message: "Serial daemon session lost",
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  private propagateObservedOfflineBeforeEnsure(offlineStatus: PrinterStatus): void {
     const prevState = this.lastStatus.state;
     this.updateCachedStatus(offlineStatus, false);
     if (prevState !== "offline") {
       this.callbacks.onStatusChange?.(this.cloneLastStatus());
     }
-    return true;
   }
 
   private async ensureRegisteredOnDaemon(): Promise<DaemonSnapshotPayload> {
     if (this.ensurePromise) {
       return this.ensurePromise;
     }
+    this.ensureOrigin = {
+      generation: this.controlGeneration,
+      externalRev: this.statusExternalRev,
+    };
     this.ensurePromise = this.requestJson(
       "POST",
       `/v1/printers/${encodeURIComponent(this.printerId)}/ensure`,
@@ -670,6 +671,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
         // Stamp cooldown at completion so a slow ~13s failing handshake never expires its own 5s cooldown.
         this.lastOfflineEnsureAttemptMs = Date.now();
         this.ensurePromise = null;
+        this.ensureOrigin = null;
       });
     return this.ensurePromise;
   }
@@ -1040,10 +1042,15 @@ export class MarlinIpcAdapter implements PrinterAdapter {
       } else {
         // Daemon restarted without this printer registered yet -> re-register and reconcile lost job!
         this.registered = false;
-        this.statusExternalRev += 1;
+        const recovery = {
+          generation: this.controlGeneration,
+          externalRev: ++this.statusExternalRev,
+          pollSeq: this.nextPollSeq,
+        };
+        this.propagateObservedOfflineBeforeEnsure(this.sessionLostStatus());
         void this.ensureRegisteredOnDaemon()
           .then((snapshot) => {
-            if (this.disposed) return;
+            if (this.disposed || this.isStalePoll(recovery)) return;
             this.reconcileSnapshotJobState(snapshot);
             this.updateCachedStatus(snapshot.status);
             this.callbacks.onStatusChange?.(this.cloneLastStatus());
@@ -1214,7 +1221,83 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     if (authoritative) {
       this.statusExternalRev += 1;
     }
-    this.lastStatus = this.stampObserved(status);
+    // Never fabricate thermal availability or substitute snapshot `updatedAt` for missing readings (A02).
+    // When transitioning from `offline` to an online state, never inherit stale offline thermal
+    // availability or timestamps if a payload omits explicit fields.
+    const reconnectedFromOffline =
+      this.lastStatus.state === "offline" && status.state !== "offline";
+    const hasExplicitPerSensor =
+      status.nozzleTempAvailable !== undefined ||
+      status.bedTempAvailable !== undefined;
+    const nozzleTempAvailable = hasExplicitPerSensor
+      ? (status.nozzleTempAvailable ?? false)
+      : status.temperaturesAvailable !== undefined
+        ? status.temperaturesAvailable
+        : reconnectedFromOffline
+          ? false
+          : (this.lastStatus.nozzleTempAvailable ??
+            this.lastStatus.temperaturesAvailable ??
+            false);
+    const bedTempAvailable = hasExplicitPerSensor
+      ? (status.bedTempAvailable ?? false)
+      : status.temperaturesAvailable !== undefined
+        ? status.temperaturesAvailable
+        : reconnectedFromOffline
+          ? false
+          : (this.lastStatus.bedTempAvailable ??
+            this.lastStatus.temperaturesAvailable ??
+            false);
+    const temperaturesAvailable =
+      status.temperaturesAvailable !== undefined
+        ? status.temperaturesAvailable && nozzleTempAvailable && bedTempAvailable
+        : nozzleTempAvailable && bedTempAvailable;
+    const nozzleTempUpdatedAt = !nozzleTempAvailable
+      ? null
+      : status.nozzleTempUpdatedAt !== undefined
+        ? status.nozzleTempUpdatedAt
+        : reconnectedFromOffline
+          ? (status.temperaturesUpdatedAt ?? null)
+          : (status.temperaturesUpdatedAt ??
+            this.lastStatus.nozzleTempUpdatedAt ??
+            this.lastStatus.temperaturesUpdatedAt ??
+            null);
+    const bedTempUpdatedAt = !bedTempAvailable
+      ? null
+      : status.bedTempUpdatedAt !== undefined
+        ? status.bedTempUpdatedAt
+        : reconnectedFromOffline
+          ? (status.temperaturesUpdatedAt ?? null)
+          : (status.temperaturesUpdatedAt ??
+            this.lastStatus.bedTempUpdatedAt ??
+            this.lastStatus.temperaturesUpdatedAt ??
+            null);
+    const latestPerSensorUpdatedAt =
+      nozzleTempUpdatedAt !== null && bedTempUpdatedAt !== null
+        ? nozzleTempUpdatedAt >= bedTempUpdatedAt
+          ? nozzleTempUpdatedAt
+          : bedTempUpdatedAt
+        : (nozzleTempUpdatedAt ?? bedTempUpdatedAt);
+    const temperaturesUpdatedAt =
+      !nozzleTempAvailable && !bedTempAvailable
+        ? null
+        : status.temperaturesUpdatedAt !== undefined
+          ? status.temperaturesUpdatedAt
+          : reconnectedFromOffline
+            ? latestPerSensorUpdatedAt
+            : (latestPerSensorUpdatedAt ??
+              this.lastStatus.temperaturesUpdatedAt ??
+              null);
+
+    const normalized: PrinterStatus = {
+      ...status,
+      temperaturesAvailable,
+      temperaturesUpdatedAt,
+      nozzleTempAvailable,
+      bedTempAvailable,
+      nozzleTempUpdatedAt,
+      bedTempUpdatedAt,
+    };
+    this.lastStatus = this.stampObserved(normalized);
   }
 }
 

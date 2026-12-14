@@ -80,6 +80,8 @@ export interface MoonrakerAdapterOptions {
   wsSubscribeTimeoutMs?: number;
   wsKeepaliveIntervalMs?: number;
   wsInactivityTimeoutMs?: number;
+  wsTempRefreshIntervalMs?: number;
+  wsTempRefreshTimeoutMs?: number;
   cameraCacheTtlMs?: number;
   maxResponseBytes?: number;
   maxWsMessageBytes?: number;
@@ -105,6 +107,13 @@ const DEFAULT_WS_KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_WS_INACTIVITY_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_WS_MESSAGE_BYTES = 256 * 1024;
 const WS_OPEN_READY_STATE = 1;
+const DETERMINISTIC_KLIPPY_PRESTART_503_RE =
+  /^\s*klippy(?:\s+host)?\s+(?:is\s+)?(?:not\s+connected|not\s+ready|unavailable)\s*\.?\s*$/i;
+
+const THERMAL_QUERY_OBJECTS = {
+  extruder: ["temperature", "target"],
+  heater_bed: ["temperature", "target"],
+} as const;
 
 const SUBSCRIBE_OBJECTS = {
   print_stats: [
@@ -136,6 +145,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private readonly wsSubscribeTimeoutMs: number;
   private readonly wsKeepaliveIntervalMs: number;
   private readonly wsInactivityTimeoutMs: number;
+  private readonly wsTempRefreshIntervalMs: number;
+  private readonly wsTempRefreshTimeoutMs: number;
   private readonly cameraCacheTtlMs: number;
   private readonly maxResponseBytes: number;
   private readonly maxWsMessageBytes: number;
@@ -161,6 +172,13 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private nozzleTarget = 0;
   private bedCurrent = 0;
   private bedTarget = 0;
+  private nozzleTempAvailable = false;
+  private bedTempAvailable = false;
+  private nozzleTempUpdatedAt: string | null = null;
+  private bedTempUpdatedAt: string | null = null;
+  private nozzleTempUpdatedAtMs = 0;
+  private bedTempUpdatedAtMs = 0;
+  private temperaturesUpdatedAt: string | null = null;
   private progress = 0;
   private currentFilename: string | null = null;
   private lastObservedFilename: string | null = null;
@@ -176,6 +194,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private startingHubJob = false;
   private hubJobConfirmedPrinting = false;
   private hubJobFilenameObserved = false;
+  private hubJobTerminalObservedDuringStart = false;
   private attachedJobAwaitingFilename = false;
   private cancelRequested = false;
   private externalPrintActive = false;
@@ -189,12 +208,15 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private wsGeneration = 0;
   private wsSubscribed = false;
   private pendingSubscribeId: number | null = null;
+  private pendingTempRefreshId: number | null = null;
+  private lastTempRefreshRequestMs = 0;
   private nextRpcId = 1;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsSubscribeTimer: ReturnType<typeof setTimeout> | null = null;
   private wsKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private wsTempRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private lastWsActivityMs = 0;
   private lastOneshotToken: string | undefined = undefined;
   private inFlightStatusPoll: Promise<void> | null = null;
@@ -234,6 +256,19 @@ export class MoonrakerAdapter implements PrinterAdapter {
       options.wsKeepaliveIntervalMs ?? DEFAULT_WS_KEEPALIVE_INTERVAL_MS;
     this.wsInactivityTimeoutMs =
       options.wsInactivityTimeoutMs ?? DEFAULT_WS_INACTIVITY_TIMEOUT_MS;
+    this.wsTempRefreshIntervalMs =
+      options.wsTempRefreshIntervalMs ??
+      Math.min(30_000, Math.max(this.wsKeepaliveIntervalMs, 100) * 2);
+    const defaultWsTempRefreshTimeoutMs = Math.min(
+      10_000,
+      Math.max(50, Math.floor(this.wsTempRefreshIntervalMs / 2)),
+    );
+    this.wsTempRefreshTimeoutMs =
+      options.wsTempRefreshTimeoutMs !== undefined &&
+      Number.isFinite(options.wsTempRefreshTimeoutMs) &&
+      options.wsTempRefreshTimeoutMs > 0
+        ? options.wsTempRefreshTimeoutMs
+        : defaultWsTempRefreshTimeoutMs;
     this.cameraCacheTtlMs = options.cameraCacheTtlMs ?? 0;
     this.maxResponseBytes =
       options.maxResponseBytes ?? DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES;
@@ -354,6 +389,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
       this.lastPollFailureMs = 0;
       const prevState = this.state;
+      if (prevState === "offline") {
+        this.invalidateThermalAvailability();
+      }
       this.applyStatusPatch(patch, false);
       if (!this.disposed && this.state !== prevState) {
         this.emitStatus();
@@ -391,6 +429,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = confirmed;
     this.hubJobFilenameObserved = confirmed;
+    this.hubJobTerminalObservedDuringStart = false;
     this.attachedJobAwaitingFilename = !confirmed && this.activeHubFilename !== null;
     this.cancelRequested = false;
     this.externalPrintActive = false;
@@ -407,6 +446,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.startingHubJob = false;
       this.hubJobConfirmedPrinting = false;
       this.hubJobFilenameObserved = false;
+      this.hubJobTerminalObservedDuringStart = false;
       this.attachedJobAwaitingFilename = false;
       this.cancelRequested = false;
     }
@@ -499,6 +539,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.activeHubFilename = safeFilename;
     this.hubJobConfirmedPrinting = false;
     this.hubJobFilenameObserved = false;
+    this.hubJobTerminalObservedDuringStart = false;
     this.attachedJobAwaitingFilename = false;
     this.cancelRequested = false;
 
@@ -537,11 +578,39 @@ export class MoonrakerAdapter implements PrinterAdapter {
       if (response.statusCode === 401 || response.statusCode === 403) {
         throw new AppError("ADAPTER_ERROR", 502, {
           reason: "Moonraker authentication failed",
+          preStartConfirmedNotStarted: true,
         });
       }
       if (response.statusCode === 503) {
-        throw new AppError("PRINTER_OFFLINE", 503, {
-          reason: "Moonraker printer unavailable",
+        const errBody = asPlainRecord(response.body);
+        const errObj = asPlainRecord(errBody?.["error"]);
+        const rawMsg =
+          typeof errObj?.["message"] === "string"
+            ? errObj["message"]
+            : typeof errBody?.["message"] === "string"
+              ? errBody["message"]
+              : "";
+        if (/timed?\s*out|timeout/i.test(rawMsg)) {
+          throw new AppError("ADAPTER_ERROR", 504, {
+            reason: "Moonraker upload timed out upstream",
+          });
+        }
+        const hasAnyStartTelemetry =
+          this.hubJobConfirmedPrinting ||
+          this.hubJobFilenameObserved ||
+          this.hubJobTerminalObservedDuringStart;
+        if (
+          !hasAnyStartTelemetry &&
+          !this.klippyShutdown &&
+          DETERMINISTIC_KLIPPY_PRESTART_503_RE.test(rawMsg)
+        ) {
+          throw new AppError("PRINTER_OFFLINE", 503, {
+            reason: "Moonraker printer unavailable",
+            preStartConfirmedNotStarted: true,
+          });
+        }
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "MOONRAKER_UPLOAD_503_AMBIGUOUS",
         });
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -554,13 +623,41 @@ export class MoonrakerAdapter implements PrinterAdapter {
       const uploadResult = asPlainRecord(uploadBody?.["result"]);
       const printStarted =
         uploadResult?.["print_started"] ?? uploadBody?.["print_started"];
-      if (printStarted === false) {
+      const printQueued =
+        uploadResult?.["print_queued"] ?? uploadBody?.["print_queued"];
+      const hasLiveStartTelemetry =
+        (this.hubJobConfirmedPrinting && this.hubJobFilenameObserved) ||
+        this.hubJobTerminalObservedDuringStart;
+      const hasAnyStartTelemetry =
+        this.hubJobConfirmedPrinting ||
+        this.hubJobFilenameObserved ||
+        this.hubJobTerminalObservedDuringStart;
+
+      if (printQueued === true) {
         throw new AppError("ADAPTER_ERROR", 502, {
-          reason: "Moonraker uploaded file but did not start print",
+          reason: "MOONRAKER_PRINT_QUEUED",
+          moonrakerPrintQueued: true,
+        });
+      }
+      if (printStarted === false) {
+        if (printQueued === false && !hasAnyStartTelemetry) {
+          throw new AppError("ADAPTER_ERROR", 502, {
+            reason: "Moonraker uploaded file but did not start or queue print",
+            preStartConfirmedNotStarted: true,
+          });
+        }
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "MOONRAKER_START_UNCONFIRMED",
+        });
+      }
+      if (printStarted !== true && !hasLiveStartTelemetry) {
+        throw new AppError("ADAPTER_ERROR", 502, {
+          reason: "MOONRAKER_START_UNCONFIRMED",
         });
       }
 
       this.startingHubJob = false;
+      this.hubJobTerminalObservedDuringStart = false;
       this.externalPrintActive = false;
 
       // If a terminal WS event (e.g. immediate START_PRINT error, Klippy shutdown,
@@ -586,6 +683,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.activeHubFilename = null;
       this.hubJobConfirmedPrinting = false;
       this.hubJobFilenameObserved = false;
+      this.hubJobTerminalObservedDuringStart = false;
       this.attachedJobAwaitingFilename = false;
       if (uploadController.signal.aborted && !this.disposed) {
         throw new AppError("BED_NOT_CONFIRMED", 409, {
@@ -594,6 +692,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       }
       throw err;
     } finally {
+      this.hubJobTerminalObservedDuringStart = false;
       this.disposeController.signal.removeEventListener("abort", onDisposeAbort);
       if (this.uploadAbortController === uploadController) {
         this.uploadAbortController = null;
@@ -659,6 +758,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = false;
     this.hubJobFilenameObserved = false;
+    this.hubJobTerminalObservedDuringStart = false;
     this.attachedJobAwaitingFilename = false;
     this.externalPrintActive = false;
     this.rawPrintState = "cancelled";
@@ -828,6 +928,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.wsGeneration += 1;
     this.wsSubscribed = false;
     this.pendingSubscribeId = null;
+    this.resetPendingTempRefresh();
     this.disposeController.abort();
 
     this.clearAllTimers();
@@ -944,6 +1045,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.clearWsHandshakeTimers();
     this.wsSubscribed = false;
     this.pendingSubscribeId = null;
+    this.resetPendingTempRefresh();
 
     // Enforce upstream SSRF blocklist and pin the validated IP(s) ONCE before fetching the
     // oneshot token and opening the WebSocket so neither step performs a second DNS lookup
@@ -1168,18 +1270,54 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.reconnectAttempt = 0;
       this.lastPollFailureMs = 0;
       this.lastWsActivityMs = Date.now();
+      this.resetPendingTempRefresh();
       if (!this.wsKeepaliveTimer) {
         this.startWsKeepalive(generation);
       }
+
+      // Invalidate previous connection's thermal availability before applying fresh
+      // subscribe data so sensors omitted on reconnect are not falsely shown as current.
+      this.invalidateThermalAvailability();
 
       if (patch) {
         this.applyStatusPatch(patch, true);
       } else {
         if (this.rawPrintState === null) {
           this.rawPrintState = "standby";
-          this.state = "idle";
-          this.recordStatusObservation();
-          this.emitStatus();
+        }
+        if (this.state === "offline") {
+          this.state = mapMoonrakerOperationalState({
+            rawPrintState: this.rawPrintState,
+            nozzleCurrent: this.nozzleCurrent,
+            nozzleTarget: this.nozzleTarget,
+            bedCurrent: this.bedCurrent,
+            bedTarget: this.bedTarget,
+            progress: this.progress,
+            currentFilename: this.currentFilename,
+            printDurationSec: this.printDurationSec,
+            message: this.message,
+          });
+        }
+        this.recordStatusObservation();
+        this.emitStatus();
+      }
+      return;
+    }
+
+    // Response to lightweight periodic WS `printer.objects.query` (refreshes steady temperatures without deltas)
+    if (
+      this.pendingTempRefreshId !== null &&
+      msg["id"] === this.pendingTempRefreshId
+    ) {
+      this.resetPendingTempRefresh();
+      if (msg["error"] === undefined) {
+        const result = asPlainRecord(msg["result"]);
+        const patch = parseMoonrakerStatusPatch(
+          result?.["status"],
+          this.secretValues(),
+        );
+        if (patch) {
+          this.applyStatusPatch(patch, true);
         }
       }
       return;
@@ -1204,6 +1342,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
     if (method === "notify_klippy_disconnected") {
       this.wsSubscribed = false;
+      this.resetPendingTempRefresh();
       this.externalPrintActive = false;
       if (!this.klippyShutdown) {
         this.markOffline("Klippy disconnected", true);
@@ -1214,6 +1353,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     if (method === "notify_klippy_ready") {
       this.wsSubscribed = false;
       this.klippyShutdown = false;
+      this.resetPendingTempRefresh();
       if (
         this.ws &&
         this.ws.readyState === WS_OPEN_READY_STATE &&
@@ -1232,6 +1372,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private enterKlippyShutdownState(emitChange: boolean): void {
     this.controlGeneration += 1;
     this.wsSubscribed = false;
+    this.resetPendingTempRefresh();
     this.klippyShutdown = true;
     const failedJobId = this.activeHubJobId;
     this.activeHubJobId = null;
@@ -1239,6 +1380,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.startingHubJob = false;
     this.hubJobConfirmedPrinting = false;
     this.hubJobFilenameObserved = false;
+    this.hubJobTerminalObservedDuringStart = false;
     this.attachedJobAwaitingFilename = false;
     this.externalPrintActive = false;
     this.rawPrintState = "error";
@@ -1286,14 +1428,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
     const prevRawState = this.rawPrintState;
     const prevFilename = this.currentFilename;
 
+    const sampleNowMs = Date.now();
+    const sampleNowIso = new Date(sampleNowMs).toISOString();
     if (patch.nozzleCurrent !== undefined) {
       this.nozzleCurrent = patch.nozzleCurrent;
+      this.nozzleTempAvailable = true;
+      this.nozzleTempUpdatedAt = sampleNowIso;
+      this.nozzleTempUpdatedAtMs = sampleNowMs;
+      this.temperaturesUpdatedAt = sampleNowIso;
     }
     if (patch.nozzleTarget !== undefined) {
       this.nozzleTarget = patch.nozzleTarget;
     }
     if (patch.bedCurrent !== undefined) {
       this.bedCurrent = patch.bedCurrent;
+      this.bedTempAvailable = true;
+      this.bedTempUpdatedAt = sampleNowIso;
+      this.bedTempUpdatedAtMs = sampleNowMs;
+      this.temperaturesUpdatedAt = sampleNowIso;
     }
     if (patch.bedTarget !== undefined) {
       this.bedTarget = patch.bedTarget;
@@ -1477,6 +1629,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         !isSameStateResidualDuringStart &&
         hasActiveFileEvidence
       ) {
+        if (
+          this.startingHubJob &&
+          (patchMatchesActiveFile || this.hubJobFilenameObserved)
+        ) {
+          this.hubJobTerminalObservedDuringStart = true;
+        }
         completedJobId = this.activeHubJobId;
         clearActiveHubJob();
       } else if (
@@ -1504,6 +1662,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         canProcessTerminalDuringStart &&
         !isResidualPreviousFileState
       ) {
+        if (
+          this.startingHubJob &&
+          (patchMatchesActiveFile || this.hubJobFilenameObserved)
+        ) {
+          this.hubJobTerminalObservedDuringStart = true;
+        }
         failedJob = {
           jobId: this.activeHubJobId,
           reason:
@@ -1541,6 +1705,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         !isResidualPreviousFileState &&
         !isSameStateResidualDuringStart
       ) {
+        if (
+          this.startingHubJob &&
+          (patchMatchesActiveFile || this.hubJobFilenameObserved)
+        ) {
+          this.hubJobTerminalObservedDuringStart = true;
+        }
         if (this.callbacks.onJobCanceled) {
           canceledJobId = this.activeHubJobId;
         } else {
@@ -1571,6 +1741,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         !hasForeignExplicitFilename &&
         prevRawState !== "standby"
       ) {
+        if (
+          this.startingHubJob &&
+          (patchMatchesActiveFile || this.hubJobFilenameObserved)
+        ) {
+          this.hubJobTerminalObservedDuringStart = true;
+        }
         failedJob = {
           jobId: this.activeHubJobId,
           reason: "Printer returned to standby unexpectedly",
@@ -1627,6 +1803,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.closeActiveWebSocket();
     this.wsSubscribed = false;
     this.pendingSubscribeId = null;
+    this.resetPendingTempRefresh();
     this.externalPrintActive = false;
     this.klippyShutdown = false;
 
@@ -1681,6 +1858,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
         bedCurrent: this.bedCurrent,
         bedTarget: this.bedTarget,
       },
+      temperaturesAvailable: this.nozzleTempAvailable && this.bedTempAvailable,
+      temperaturesUpdatedAt: this.temperaturesUpdatedAt,
+      nozzleTempAvailable: this.nozzleTempAvailable,
+      bedTempAvailable: this.bedTempAvailable,
+      nozzleTempUpdatedAt: this.nozzleTempUpdatedAt,
+      bedTempUpdatedAt: this.bedTempUpdatedAt,
       progress: this.progress,
       currentFilename: this.currentFilename,
       printDurationSec: this.printDurationSec,
@@ -1798,12 +1981,62 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.clearWsKeepaliveTimer();
         return;
       }
-      const idleMs = Date.now() - this.lastWsActivityMs;
+      const now = Date.now();
+      const idleMs = now - this.lastWsActivityMs;
       if (idleMs >= this.wsInactivityTimeoutMs) {
         this.handleWebSocketDisconnected(generation);
         return;
       }
-      if (idleMs >= this.wsKeepaliveIntervalMs && this.ws?.readyState === WS_OPEN_READY_STATE) {
+      if (this.ws?.readyState !== WS_OPEN_READY_STATE) {
+        return;
+      }
+      // Moonraker WS emits deltas only when values change: a printer at steady room temperature
+      // can stay silent for minutes. Periodically confirm sensor readings with a single lightweight
+      // `printer.objects.query` over the already-open WS only when a sensor has not updated recently.
+      const oldestSensorMs = Math.min(
+        this.nozzleTempUpdatedAtMs,
+        this.bedTempUpdatedAtMs,
+      );
+      const needsTempRefresh =
+        this.wsSubscribed &&
+        !this.klippyShutdown &&
+        this.pendingTempRefreshId === null &&
+        this.wsTempRefreshIntervalMs > 0 &&
+        now - oldestSensorMs >= this.wsTempRefreshIntervalMs &&
+        now - this.lastTempRefreshRequestMs >= this.wsTempRefreshIntervalMs;
+      if (needsTempRefresh) {
+        try {
+          const rpcId = this.nextRpcId++;
+          this.pendingTempRefreshId = rpcId;
+          this.lastTempRefreshRequestMs = now;
+          this.clearWsTempRefreshTimer();
+          this.wsTempRefreshTimer = setTimeout(() => {
+            this.wsTempRefreshTimer = null;
+            if (
+              this.disposed ||
+              generation !== this.wsGeneration ||
+              this.pendingTempRefreshId !== rpcId
+            ) {
+              return;
+            }
+            this.pendingTempRefreshId = null;
+          }, this.wsTempRefreshTimeoutMs);
+          this.wsTempRefreshTimer.unref();
+          this.ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "printer.objects.query",
+              params: { objects: THERMAL_QUERY_OBJECTS },
+              id: rpcId,
+            }),
+          );
+        } catch {
+          this.resetPendingTempRefresh();
+          this.handleWebSocketDisconnected(generation);
+        }
+        return;
+      }
+      if (idleMs >= this.wsKeepaliveIntervalMs) {
         try {
           this.ws.send(
             JSON.stringify({
@@ -1820,6 +2053,28 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.wsKeepaliveTimer.unref();
   }
 
+  private invalidateThermalAvailability(): void {
+    this.nozzleTempAvailable = false;
+    this.bedTempAvailable = false;
+    this.nozzleTempUpdatedAt = null;
+    this.bedTempUpdatedAt = null;
+    this.nozzleTempUpdatedAtMs = 0;
+    this.bedTempUpdatedAtMs = 0;
+    this.temperaturesUpdatedAt = null;
+  }
+
+  private clearWsTempRefreshTimer(): void {
+    if (this.wsTempRefreshTimer !== null) {
+      clearTimeout(this.wsTempRefreshTimer);
+      this.wsTempRefreshTimer = null;
+    }
+  }
+
+  private resetPendingTempRefresh(): void {
+    this.clearWsTempRefreshTimer();
+    this.pendingTempRefreshId = null;
+  }
+
   private clearWsKeepaliveTimer(): void {
     if (this.wsKeepaliveTimer !== null) {
       clearInterval(this.wsKeepaliveTimer);
@@ -1831,6 +2086,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.clearWsConnectTimer();
     this.clearWsSubscribeTimer();
     this.clearWsKeepaliveTimer();
+    this.clearWsTempRefreshTimer();
   }
 
   private clearReconnectTimer(): void {

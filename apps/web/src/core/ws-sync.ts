@@ -17,6 +17,7 @@ export interface BedStateOverlayPayload {
   bedState: BedState;
   bedConfirmedBy: string | null;
   bedConfirmedAt: string | null;
+  bedConfirmExpiresAt?: string | null | undefined;
 }
 
 export interface WsRefreshOverlay {
@@ -151,6 +152,9 @@ export function recordEventInOverlay(
       bedState: event.bedState,
       bedConfirmedBy: event.bedConfirmedBy,
       bedConfirmedAt: event.bedConfirmedAt,
+      ...(event.bedConfirmExpiresAt !== undefined
+        ? { bedConfirmExpiresAt: event.bedConfirmExpiresAt }
+        : {}),
     });
     return;
   }
@@ -252,6 +256,11 @@ export function mergePrintersWithOverlay(
               bedState: bedEntry.payload.bedState,
               bedConfirmedBy: bedEntry.payload.bedConfirmedBy,
               bedConfirmedAt: bedEntry.payload.bedConfirmedAt,
+              ...(bedEntry.payload.bedConfirmExpiresAt !== undefined
+                ? { bedConfirmExpiresAt: bedEntry.payload.bedConfirmExpiresAt }
+                : bedEntry.payload.bedState !== "clear_confirmed"
+                  ? { bedConfirmExpiresAt: null }
+                  : {}),
             },
           }
         : {}),

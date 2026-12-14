@@ -8,6 +8,7 @@ import {
   computeMarlinChecksum,
   MarlinPrinterSession,
   SerialDaemonConfigSchema,
+  SerialDaemonManager,
   type SerialDaemonConfig,
   type SerialTransport,
 } from "../dist/index.js";
@@ -4045,5 +4046,382 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
     assert.equal(completed3, null, "Disposed session during M400 must not emit completed");
     assert.equal(failed3, null, "Disposed session during M400 must not emit failed");
     assert.equal(session3.getSnapshot().status.state, "offline");
+  });
+
+  it("A02: keeps thermal availability false/null after handshake without samples and freezes temperaturesUpdatedAt across polls without new readings", async () => {
+    let activeTransport!: FakeMarlinTransport;
+    const session = new MarlinPrinterSession(
+      "ender-a02-temp-avail",
+      VALID_DEVICE,
+      115200,
+      { bedX: 220, bedY: 220, bedZ: 250 },
+      makeTestConfig({ tempPollIntervalMs: 60_000 }),
+      (dev, baud) => {
+        activeTransport = new FakeMarlinTransport(dev, baud, (frame, t) => {
+          // Respond to handshake (M110/M115/M155) with plain `ok` and NO temperature report.
+          void frame;
+          t.emitLine("ok");
+        });
+        return activeTransport;
+      },
+    );
+
+    try {
+      await session.ensureConnected();
+      const snapAfterHandshake = session.getSnapshot().status as Record<string, unknown>;
+      assert.equal(snapAfterHandshake["state"], "idle");
+      assert.equal(
+        snapAfterHandshake["temperaturesAvailable"],
+        false,
+        "Post-handshake snapshot without thermal sample must report temperaturesAvailable=false",
+      );
+      assert.equal(snapAfterHandshake["nozzleTempAvailable"], false);
+      assert.equal(snapAfterHandshake["bedTempAvailable"], false);
+      assert.equal(snapAfterHandshake["temperaturesUpdatedAt"], null);
+
+      await new Promise((r) => setTimeout(r, 25));
+      const snapSecondPoll = session.getSnapshot().status as Record<string, unknown>;
+      assert.equal(snapSecondPoll["temperaturesAvailable"], false);
+      assert.equal(snapSecondPoll["temperaturesUpdatedAt"], null);
+
+      // Partial reading (nozzle only) must NOT validate bed sensor
+      activeTransport.emitLine("T:26.5 /0.0");
+      const snapPartial = session.getSnapshot().status as Record<string, unknown>;
+      assert.equal(snapPartial["nozzleTempAvailable"], true);
+      assert.equal(snapPartial["bedTempAvailable"], false);
+      assert.equal(snapPartial["temperaturesAvailable"], false);
+      assert.equal(typeof snapPartial["nozzleTempUpdatedAt"], "string");
+      assert.equal(snapPartial["bedTempUpdatedAt"], null);
+
+      // Complete reading (nozzle + bed) validates both and stamps real sample time
+      activeTransport.emitLine("T:26.0 /0.0 B:24.0 /0.0");
+      const snapWithSample = session.getSnapshot().status as Record<string, unknown>;
+      assert.equal(snapWithSample["temperaturesAvailable"], true);
+      assert.equal(snapWithSample["nozzleTempAvailable"], true);
+      assert.equal(snapWithSample["bedTempAvailable"], true);
+      const sampleTs = snapWithSample["temperaturesUpdatedAt"];
+      assert.equal(typeof sampleTs, "string");
+
+      // Subsequent poll with NO new sample must NOT advance temperaturesUpdatedAt to updatedAt
+      await new Promise((r) => setTimeout(r, 30));
+      const snapLaterNoSample = session.getSnapshot().status as Record<string, unknown>;
+      assert.equal(snapLaterNoSample["temperaturesAvailable"], true);
+      assert.equal(
+        snapLaterNoSample["temperaturesUpdatedAt"],
+        sampleTs,
+        "temperaturesUpdatedAt must stay anchored to the last real received sample",
+      );
+      assert.notEqual(snapLaterNoSample["updatedAt"], sampleTs);
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it("A02 reconnect (same port): preserves offline historical readings across failed reconnect open() and invalidates thermal availability on ok-only reconnect", async () => {
+    const transports: FakeMarlinTransport[] = [];
+    let failNextOpen = false;
+
+    const manager = new SerialDaemonManager(
+      makeTestConfig({ tempPollIntervalMs: 60_000 }),
+      (dev, baud) => {
+        const t = new FakeMarlinTransport(dev, baud, (_frame, tr) => {
+          // Handshake replies with plain `ok` only (no T:/B: temperature telemetry)
+          tr.emitLine("ok");
+        });
+        if (failNextOpen) {
+          failNextOpen = false;
+          t.open = async () => {
+            throw new Error(`ENOENT: ${dev}`);
+          };
+        }
+        transports.push(t);
+        return t;
+      },
+    );
+
+    try {
+      const printerParams = {
+        printerId: "ender-a02-reconnect-same",
+        devicePath: VALID_DEVICE,
+        baudRate: 115200,
+        limits: { bedX: 220, bedY: 220, bedZ: 250 },
+      };
+
+      const initialSnap = await manager.ensurePrinter(printerParams);
+      assert.equal(initialSnap.status.state, "idle");
+      assert.equal(initialSnap.status.nozzleTempAvailable, false);
+      assert.equal(initialSnap.status.bedTempAvailable, false);
+      assert.equal(initialSnap.status.temperaturesAvailable, false);
+      assert.equal(initialSnap.status.nozzleTempUpdatedAt, null);
+      assert.equal(initialSnap.status.bedTempUpdatedAt, null);
+      assert.equal(initialSnap.status.temperaturesUpdatedAt, null);
+
+      // Receive real readings on connection 1
+      transports[0]!.emitLine("T:29.0 /0.0 B:27.0 /0.0");
+      const onlineSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(onlineSnap.status.state, "idle");
+      assert.equal(onlineSnap.status.temperatures.nozzleCurrent, 29);
+      assert.equal(onlineSnap.status.temperatures.bedCurrent, 27);
+      assert.equal(onlineSnap.status.nozzleTempAvailable, true);
+      assert.equal(onlineSnap.status.bedTempAvailable, true);
+      assert.equal(onlineSnap.status.temperaturesAvailable, true);
+      assert.equal(typeof onlineSnap.status.nozzleTempUpdatedAt, "string");
+      assert.equal(typeof onlineSnap.status.bedTempUpdatedAt, "string");
+      assert.equal(typeof onlineSnap.status.temperaturesUpdatedAt, "string");
+      const historicalNozzleTs = onlineSnap.status.nozzleTempUpdatedAt;
+      const historicalBedTs = onlineSnap.status.bedTempUpdatedAt;
+      const historicalTempsTs = onlineSnap.status.temperaturesUpdatedAt;
+
+      // Simulate USB disconnect: offline must preserve historical readings and timestamps
+      transports[0]!.simulateUsbUnplug(new Error("EIO: cable unplugged"));
+      const offlineSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(offlineSnap.status.state, "offline");
+      assert.equal(offlineSnap.status.temperatures.nozzleCurrent, 29);
+      assert.equal(offlineSnap.status.temperatures.bedCurrent, 27);
+      assert.equal(offlineSnap.status.nozzleTempAvailable, true);
+      assert.equal(offlineSnap.status.bedTempAvailable, true);
+      assert.equal(offlineSnap.status.temperaturesAvailable, true);
+      assert.equal(offlineSnap.status.nozzleTempUpdatedAt, historicalNozzleTs);
+      assert.equal(offlineSnap.status.bedTempUpdatedAt, historicalBedTs);
+      assert.equal(offlineSnap.status.temperaturesUpdatedAt, historicalTempsTs);
+
+      // Failed reconnect poll while unplugged (open() throws): MUST preserve historical offline readings
+      failNextOpen = true;
+      const failedReconnectSnap = await manager.ensurePrinter(printerParams);
+      assert.equal(failedReconnectSnap.status.state, "offline");
+      assert.equal(failedReconnectSnap.status.temperatures.nozzleCurrent, 29);
+      assert.equal(failedReconnectSnap.status.temperatures.bedCurrent, 27);
+      assert.equal(failedReconnectSnap.status.nozzleTempAvailable, true);
+      assert.equal(failedReconnectSnap.status.bedTempAvailable, true);
+      assert.equal(failedReconnectSnap.status.temperaturesAvailable, true);
+      assert.equal(failedReconnectSnap.status.nozzleTempUpdatedAt, historicalNozzleTs);
+      assert.equal(failedReconnectSnap.status.bedTempUpdatedAt, historicalBedTs);
+      assert.equal(failedReconnectSnap.status.temperaturesUpdatedAt, historicalTempsTs);
+
+      // Reconnect on the SAME port with ok-only handshake (no T:/B: lines):
+      // MUST NOT present old 29 C / 27 C sensors as currently available!
+      const reconnectedSnap = await manager.ensurePrinter(printerParams);
+      assert.equal(reconnectedSnap.status.state, "idle");
+      assert.equal(
+        reconnectedSnap.status.nozzleTempAvailable,
+        false,
+        "Same-port ok-only reconnect must invalidate prior nozzleTempAvailable",
+      );
+      assert.equal(
+        reconnectedSnap.status.bedTempAvailable,
+        false,
+        "Same-port ok-only reconnect must invalidate prior bedTempAvailable",
+      );
+      assert.equal(reconnectedSnap.status.temperaturesAvailable, false);
+      assert.equal(reconnectedSnap.status.nozzleTempUpdatedAt, null);
+      assert.equal(reconnectedSnap.status.bedTempUpdatedAt, null);
+      assert.equal(reconnectedSnap.status.temperaturesUpdatedAt, null);
+
+      // Wait briefly so a fresh sample has a distinct timestamp, then confirm fresh sample works
+      await new Promise((r) => setTimeout(r, 15));
+      transports.at(-1)!.emitLine("T:30.5 /0.0 B:28.0 /0.0");
+      const freshSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(freshSnap.status.nozzleTempAvailable, true);
+      assert.equal(freshSnap.status.bedTempAvailable, true);
+      assert.equal(freshSnap.status.temperaturesAvailable, true);
+      assert.equal(freshSnap.status.temperatures.nozzleCurrent, 30.5);
+      assert.equal(freshSnap.status.temperatures.bedCurrent, 28);
+      assert.notEqual(freshSnap.status.nozzleTempUpdatedAt, historicalNozzleTs);
+      assert.notEqual(freshSnap.status.bedTempUpdatedAt, historicalBedTs);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it("A02 reconnect (port change after disconnect): clears thermal availability when devicePath changes while transport is null and tracks partial first samples independently", async () => {
+    const transports: FakeMarlinTransport[] = [];
+    let failNextOpen = false;
+
+    const manager = new SerialDaemonManager(
+      makeTestConfig({ tempPollIntervalMs: 60_000 }),
+      (dev, baud) => {
+        const t = new FakeMarlinTransport(dev, baud, (_frame, tr) => {
+          tr.emitLine("ok");
+        });
+        if (failNextOpen) {
+          failNextOpen = false;
+          t.open = async () => {
+            throw new Error(`ENOENT: ${dev}`);
+          };
+        }
+        transports.push(t);
+        return t;
+      },
+    );
+
+    try {
+      const printerId = "ender-a02-port-change";
+      const limits = { bedX: 220, bedY: 220, bedZ: 250 };
+
+      await manager.ensurePrinter({
+        printerId,
+        devicePath: "/dev/lapin-ender-1",
+        baudRate: 115200,
+        limits,
+      });
+      transports[0]!.emitLine("T:29.0 /0.0 B:27.0 /0.0");
+      const port1Snap = manager.getPrinterStatus(printerId);
+      assert.equal(port1Snap.status.temperaturesAvailable, true);
+
+      // Disconnect so transport becomes null
+      transports[0]!.simulateUsbUnplug();
+      const offlinePort1 = manager.getPrinterStatus(printerId);
+      assert.equal(offlinePort1.status.state, "offline");
+      assert.equal(offlinePort1.status.nozzleTempAvailable, true);
+      assert.equal(offlinePort1.status.bedTempAvailable, true);
+
+      // Switch to a DIFFERENT port while disconnected (transport === null) and reconnect with ok-only
+      const port2Snap = await manager.ensurePrinter({
+        printerId,
+        devicePath: "/dev/lapin-ender-2",
+        baudRate: 115200,
+        limits,
+      });
+      assert.equal(port2Snap.devicePath, "/dev/lapin-ender-2");
+      assert.equal(port2Snap.status.state, "idle");
+      assert.equal(
+        port2Snap.status.nozzleTempAvailable,
+        false,
+        "Port change after disconnect must not inherit prior port's nozzle reading",
+      );
+      assert.equal(
+        port2Snap.status.bedTempAvailable,
+        false,
+        "Port change after disconnect must not inherit prior port's bed reading",
+      );
+      assert.equal(port2Snap.status.temperaturesAvailable, false);
+      assert.equal(port2Snap.status.nozzleTempUpdatedAt, null);
+      assert.equal(port2Snap.status.bedTempUpdatedAt, null);
+      assert.equal(port2Snap.status.temperaturesUpdatedAt, null);
+
+      // Partial nozzle-only first sample MUST only validate nozzle, never bed
+      const port2Transport = transports.at(-1)!;
+      port2Transport.emitLine("T:31.5 /0.0");
+      const partialSnap = manager.getPrinterStatus(printerId);
+      assert.equal(partialSnap.status.temperatures.nozzleCurrent, 31.5);
+      assert.equal(partialSnap.status.nozzleTempAvailable, true);
+      assert.equal(typeof partialSnap.status.nozzleTempUpdatedAt, "string");
+      assert.equal(partialSnap.status.bedTempAvailable, false);
+      assert.equal(partialSnap.status.bedTempUpdatedAt, null);
+      assert.equal(partialSnap.status.temperaturesAvailable, false);
+
+      // Subsequent bed sample validates bed too
+      port2Transport.emitLine("B:26.0 /0.0");
+      const bothSnap = manager.getPrinterStatus(printerId);
+      assert.equal(bothSnap.status.temperatures.bedCurrent, 26);
+      assert.equal(bothSnap.status.nozzleTempAvailable, true);
+      assert.equal(bothSnap.status.bedTempAvailable, true);
+      assert.equal(bothSnap.status.temperaturesAvailable, true);
+      assert.equal(typeof bothSnap.status.nozzleTempUpdatedAt, "string");
+      assert.equal(typeof bothSnap.status.bedTempUpdatedAt, "string");
+      assert.equal(typeof bothSnap.status.temperaturesUpdatedAt, "string");
+
+      // Port change after disconnect where new port fails to open MUST stay unavailable (not inherit port 2)
+      port2Transport.simulateUsbUnplug();
+      failNextOpen = true;
+      const port3FailedSnap = await manager.ensurePrinter({
+        printerId,
+        devicePath: "/dev/lapin-ender-3",
+        baudRate: 115200,
+        limits,
+      });
+      assert.equal(port3FailedSnap.devicePath, "/dev/lapin-ender-3");
+      assert.equal(port3FailedSnap.status.state, "offline");
+      assert.equal(port3FailedSnap.status.nozzleTempAvailable, false);
+      assert.equal(port3FailedSnap.status.bedTempAvailable, false);
+      assert.equal(port3FailedSnap.status.temperaturesAvailable, false);
+      assert.equal(port3FailedSnap.status.nozzleTempUpdatedAt, null);
+      assert.equal(port3FailedSnap.status.bedTempUpdatedAt, null);
+      assert.equal(port3FailedSnap.status.temperaturesUpdatedAt, null);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it("A02 reconnect (thermal alert safety): energized disconnect preserves thermalAlert and error state across reconnect while invalidating stale thermal availability until explicit 0/0 telemetry", async () => {
+    const transports: FakeMarlinTransport[] = [];
+    const manager = new SerialDaemonManager(
+      makeTestConfig({ tempPollIntervalMs: 60_000 }),
+      (dev, baud) => {
+        const t = new FakeMarlinTransport(dev, baud, (_frame, tr) => {
+          tr.emitLine("ok");
+        });
+        transports.push(t);
+        return t;
+      },
+    );
+
+    try {
+      const printerParams = {
+        printerId: "ender-a02-thermal-alert",
+        devicePath: VALID_DEVICE,
+        baudRate: 115200,
+        limits: { bedX: 220, bedY: 220, bedZ: 250 },
+      };
+
+      await manager.ensurePrinter(printerParams);
+      // Energized heaters before USB disconnect
+      transports[0]!.emitLine("T:205.0 /210.0 B:60.0 /60.0");
+      const energizedSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(energizedSnap.status.temperaturesAvailable, true);
+      assert.equal(energizedSnap.status.temperatures.nozzleTarget, 210);
+      assert.equal(energizedSnap.status.temperatures.bedTarget, 60);
+
+      // Energized USB disconnect sets thermalAlert + HEATERS_MAY_BE_ON
+      transports[0]!.simulateUsbUnplug(new Error("EIO: cable pulled"));
+      const offlineSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(offlineSnap.status.state, "offline");
+      assert.match(offlineSnap.status.message ?? "", /HEATERS_MAY_BE_ON/);
+      assert.equal(offlineSnap.status.temperaturesAvailable, true);
+
+      // Reconnect on same port with ok-only handshake:
+      // MUST preserve state="error" + thermalAlert AND invalidate stale thermal availability
+      const reconnectedSnap = await manager.ensurePrinter(printerParams);
+      assert.equal(reconnectedSnap.status.state, "error");
+      assert.match(reconnectedSnap.status.message ?? "", /HEATERS_MAY_BE_ON/);
+      assert.equal(reconnectedSnap.status.temperatures.nozzleTarget, 210);
+      assert.equal(reconnectedSnap.status.temperatures.bedTarget, 60);
+      assert.equal(reconnectedSnap.status.nozzleTempAvailable, false);
+      assert.equal(reconnectedSnap.status.bedTempAvailable, false);
+      assert.equal(reconnectedSnap.status.temperaturesAvailable, false);
+      assert.equal(reconnectedSnap.status.nozzleTempUpdatedAt, null);
+      assert.equal(reconnectedSnap.status.bedTempUpdatedAt, null);
+      assert.equal(reconnectedSnap.status.temperaturesUpdatedAt, null);
+
+      // Nozzle-only `T:25.0 /0.0` while bedTarget > 0 MUST NOT clear thermalAlert
+      const reconnectedTransport = transports.at(-1)!;
+      reconnectedTransport.emitLine("T:25.0 /0.0");
+      const partialSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(partialSnap.status.state, "error");
+      assert.match(partialSnap.status.message ?? "", /HEATERS_MAY_BE_ON/);
+      assert.equal(partialSnap.status.nozzleTempAvailable, true);
+      assert.equal(typeof partialSnap.status.nozzleTempUpdatedAt, "string");
+      assert.equal(partialSnap.status.bedTempAvailable, false);
+      assert.equal(partialSnap.status.bedTempUpdatedAt, null);
+      assert.equal(partialSnap.status.temperaturesAvailable, false);
+
+      // Explicit `T:25.0 /0.0 B:24.0 /0.0` clears thermalAlert and restores idle with both sensors available
+      reconnectedTransport.emitLine("T:25.0 /0.0 B:24.0 /0.0");
+      const clearedSnap = manager.getPrinterStatus(printerParams.printerId);
+      assert.equal(clearedSnap.status.state, "idle");
+      assert.equal(clearedSnap.status.message, null);
+      assert.equal(clearedSnap.status.temperatures.nozzleCurrent, 25);
+      assert.equal(clearedSnap.status.temperatures.nozzleTarget, 0);
+      assert.equal(clearedSnap.status.temperatures.bedCurrent, 24);
+      assert.equal(clearedSnap.status.temperatures.bedTarget, 0);
+      assert.equal(clearedSnap.status.nozzleTempAvailable, true);
+      assert.equal(clearedSnap.status.bedTempAvailable, true);
+      assert.equal(clearedSnap.status.temperaturesAvailable, true);
+      assert.equal(typeof clearedSnap.status.nozzleTempUpdatedAt, "string");
+      assert.equal(typeof clearedSnap.status.bedTempUpdatedAt, "string");
+      assert.equal(typeof clearedSnap.status.temperaturesUpdatedAt, "string");
+    } finally {
+      await manager.disposeAll();
+    }
   });
 });

@@ -4,9 +4,14 @@ import {
   ERROR_CODES,
   normalizePrinterModel,
   printerModelsMatch,
+  type GcodeMultiAnalyzeResponse,
   type PrintJob,
   type PrinterProfile,
   type PrinterStatus,
+  type QueueModelSummary,
+  type QueueNextForPrinter,
+  type QueueSnapshotResponse,
+  type QueueTimelineItem,
   type SessionUser,
 } from "@lapin/shared";
 import {
@@ -55,19 +60,49 @@ import {
 import {
   buildPrinterSuggestions,
   canStartNewPrint,
+  classifyThermalSensor,
+  computeNextThermalStaleDelayMs,
   computeThermalBarPercent,
   DASHBOARD_FLEET_SEARCH_THRESHOLD,
   deriveCardVisualState,
   formatEtaSummary,
+  getOldestStaleTemperatureTimestamp,
   hasThermalUnconfirmedAlert,
+  isBedConfirmationExpired,
+  isBedConfirmationValid,
   isFleetSearchEnabled,
+  isSensorTemperatureAvailable,
+  isSensorTemperatureStale,
+  isTemperatureReadingStale,
+  isTemperatureReadingUnavailable,
   matchesPrinterFilter,
   matchesPrinterSearch,
   PRINTER_SORT_KEYS,
   resolvePrinterCallout,
   sortDashboardPrinters,
   splitHighlightSegments,
+  TEMPERATURE_STALE_MS,
 } from "../src/core/printer-view-model.js";
+import {
+  buildQueueModelTabs,
+  canEditQueueNote,
+  canSelectQueueItem,
+  computeNextBedExpiryDelayMs,
+  formatExpiryWarning,
+  formatHumanFinishClock,
+  formatQueueModelTotalSubtitle,
+  formatQueueSecondarySummary,
+  formatQueueStartLabel,
+  formatStagedUnavailableMessage,
+  isPrinterReadyForQueueStart,
+  isQueueSyncHealthy,
+  pruneSelectedQueueIds,
+  reorderIdList,
+  resolveLiveQueueDuplicate,
+  resolveQueueClockAnchorMs,
+  resolveQueueViewState,
+  shouldPreferQueueSnapshotOverAnalysis,
+} from "../src/core/queue-view-model.js";
 import { buildRoutePath, parseRoute } from "../src/core/routes.js";
 import {
   applyLivePrinterStatus,
@@ -90,6 +125,7 @@ import {
   classifyValidationIssues,
   findAlternativePrinter,
   getTargetPrinterHint,
+  resolveLivePrinterAvailability,
 } from "../src/pages/upload/upload-view-model.js";
 import { formatErrorCodeMessage, STRINGS } from "../src/strings/pt-br.js";
 
@@ -109,6 +145,7 @@ const SAMPLE_PROFILE: PrinterProfile = {
   bedConfirmedBy: "John Doe",
   bedConfirmedAt: "2026-12-04T20:00:00.000Z",
   maintenanceMode: false,
+  queuePaused: false,
   createdAt: "2026-12-01T12:00:00.000Z",
 };
 
@@ -353,8 +390,9 @@ describe("@lapin/web pure core and pt-BR strings", () => {
       status: { ...SAMPLE_STATUS, printerId: "mock-ender" },
     };
 
-    assert.equal(getTargetPrinterHint(k1).tag.cls, "ok");
-    assert.equal(getTargetPrinterHint(ender).tag.cls, "warn");
+    const nowMs = Date.parse("2026-12-04T20:10:00.000Z");
+    assert.equal(getTargetPrinterHint(k1, nowMs).tag.cls, "ok");
+    assert.equal(getTargetPrinterHint(ender, nowMs).tag.cls, "warn");
 
     const baseMeta: ValidateUploadResponse["validation"]["metadata"] = {
       slicer: "orcaslicer",
@@ -377,47 +415,110 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     };
 
     // Printer-specific mismatch on Ender suggests K1 Max
-    const mismatchRes: ValidateUploadResponse = {
-      filename: "part.gcode",
-      sha256: "abc",
-      validation: {
-        ok: false,
-        requiresConfirmation: false,
-        errors: [
-          {
-            code: "GCODE_PRINTER_MISMATCH",
-            severity: "error",
-            params: { gcodeModel: "Creality K1 Max", printerModel: "Creality Ender-3 V2" },
-          },
-        ],
-        warnings: [],
-        metadata: baseMeta,
-      },
+    const mismatchValidation: ValidateUploadResponse["validation"] = {
+      ok: false,
+      requiresConfirmation: false,
+      errors: [
+        {
+          code: "GCODE_PRINTER_MISMATCH",
+          severity: "error",
+          params: { gcodeModel: "Creality K1 Max", printerModel: "Creality Ender-3 V2" },
+        },
+      ],
+      warnings: [],
+      metadata: baseMeta,
     };
-    const alt = findAlternativePrinter(mismatchRes, ender, [ender, k1]);
+    const mismatchAnalysis: GcodeMultiAnalyzeResponse = {
+      filename: "part.gcode",
+      sha256: "a".repeat(64),
+      sizeBytes: 1024,
+      metadata: baseMeta,
+      detectedModel: "creality k1 max",
+      detectedModelLabel: "Creality K1 Max",
+      duplicateInQueuePosition: null,
+      stagedUploadId: "stg-1",
+      stagedExpiresAt: "2026-12-04T20:30:00.000Z",
+      recommendedMode: "print_now",
+      recommendedPrinterId: "mock-k1-max",
+      matches: [
+        {
+          printerId: "mock-k1-max",
+          printerName: "Creality K1 Max",
+          printerModel: "Creality K1 Max",
+          adapterType: "mock",
+          compatible: true,
+          validation: {
+            ok: true,
+            requiresConfirmation: false,
+            errors: [],
+            warnings: [],
+            metadata: baseMeta,
+          },
+          availability: "ready_now",
+          estimatedStartInSec: 0,
+          etaIsLowerBound: false,
+          queueLengthAhead: 0,
+          canPrintNow: true,
+          canEnqueue: true,
+        },
+        {
+          printerId: "mock-ender",
+          printerName: "Ender-3 V2",
+          printerModel: "Creality Ender-3 V2",
+          adapterType: "mock",
+          compatible: false,
+          validation: mismatchValidation,
+          availability: "incompatible",
+          estimatedStartInSec: null,
+          etaIsLowerBound: false,
+          queueLengthAhead: 0,
+          canPrintNow: false,
+          canEnqueue: false,
+        },
+      ],
+    };
+    const alt = findAlternativePrinter(
+      mismatchAnalysis,
+      mismatchValidation,
+      ender,
+      [ender, k1],
+    );
     assert.equal(alt?.profile.id, "mock-k1-max");
 
     // Adversarial: dangerous firmware command must NEVER suggest an alternative printer
-    const dangerousRes: ValidateUploadResponse = {
-      filename: "evil.gcode",
-      sha256: "def",
-      validation: {
-        ok: false,
-        requiresConfirmation: false,
-        errors: [
-          {
-            code: "GCODE_DANGEROUS_COMMAND",
-            severity: "error",
-            params: { command: "M502" },
-          },
-        ],
-        warnings: [],
-        metadata: baseMeta,
-      },
+    const dangerousValidation: ValidateUploadResponse["validation"] = {
+      ok: false,
+      requiresConfirmation: false,
+      errors: [
+        {
+          code: "GCODE_DANGEROUS_COMMAND",
+          severity: "error",
+          params: { command: "M502" },
+        },
+      ],
+      warnings: [],
+      metadata: baseMeta,
     };
-    assert.equal(findAlternativePrinter(dangerousRes, ender, [ender, k1]), null);
+    const dangerousAnalysis: GcodeMultiAnalyzeResponse = {
+      ...mismatchAnalysis,
+      filename: "evil.gcode",
+      recommendedMode: "none",
+      recommendedPrinterId: null,
+      matches: mismatchAnalysis.matches.map((m) => ({
+        ...m,
+        compatible: false,
+        canPrintNow: false,
+        canEnqueue: false,
+        availability: "incompatible",
+        validation: dangerousValidation,
+      })),
+    };
+    assert.equal(
+      findAlternativePrinter(dangerousAnalysis, dangerousValidation, ender, [ender, k1]),
+      null,
+    );
 
-    const classified = classifyValidationIssues(dangerousRes.validation);
+    const classified = classifyValidationIssues(dangerousValidation);
     assert.equal(classified.extraIssues.length, 1);
     assert.equal(classified.extraIssues[0]?.code, "GCODE_DANGEROUS_COMMAND");
   });
@@ -1705,5 +1806,1189 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     sock3.emitClose(4401, "Session revoked");
     assert.equal(immediateCalls, 1, "Non-replaced 4401 must probe immediately");
     client3.dispose();
+  });
+
+  it("Q3 Astra 3.1 & 3.2: enforces bed confirmation expiry and unavailable/stale thermal semantics", () => {
+    const beforeExpiryMs = Date.parse("2026-12-04T20:30:00.000Z");
+    const afterExpiryMs = Date.parse("2026-12-05T08:05:00.000Z");
+    const expiringProfile: PrinterProfile = {
+      ...SAMPLE_PROFILE,
+      bedState: "clear_confirmed",
+      bedConfirmedAt: "2026-12-04T20:00:00.000Z",
+      bedConfirmExpiresAt: "2026-12-05T08:00:00.000Z",
+    };
+
+    assert.equal(isBedConfirmationValid(expiringProfile, beforeExpiryMs), true);
+    assert.equal(isBedConfirmationExpired(expiringProfile, beforeExpiryMs), false);
+    assert.equal(
+      deriveCardVisualState(expiringProfile, SAMPLE_STATUS, beforeExpiryMs),
+      "ready",
+    );
+    assert.equal(
+      canStartNewPrint(expiringProfile, SAMPLE_STATUS, beforeExpiryMs),
+      true,
+    );
+
+    // Once past bedConfirmExpiresAt, printer MUST NOT be shown as ready
+    assert.equal(isBedConfirmationValid(expiringProfile, afterExpiryMs), false);
+    assert.equal(isBedConfirmationExpired(expiringProfile, afterExpiryMs), true);
+    assert.equal(
+      deriveCardVisualState(expiringProfile, SAMPLE_STATUS, afterExpiryMs),
+      "attention",
+    );
+    assert.equal(
+      canStartNewPrint(expiringProfile, SAMPLE_STATUS, afterExpiryMs),
+      false,
+    );
+    const expiredCallout = resolvePrinterCallout(
+      expiringProfile,
+      SAMPLE_STATUS,
+      true,
+      afterExpiryMs,
+    );
+    assert.equal(expiredCallout.tone, "warn");
+    assert.equal(expiredCallout.title, STRINGS.printerCard.callouts.bedExpiredTitle);
+
+    // Precision timer helper returns exact delay until next expiry and null once elapsed
+    const pWithStatus: PrinterWithStatus = {
+      profile: expiringProfile,
+      status: SAMPLE_STATUS,
+    };
+    const delayMs = computeNextBedExpiryDelayMs(
+      [pWithStatus],
+      Date.parse("2026-12-05T07:59:30.000Z"),
+    );
+    assert.equal(delayMs, 30_050);
+    assert.equal(computeNextBedExpiryDelayMs([pWithStatus], afterExpiryMs), null);
+
+    // Thermal availability: explicit false => unavailable; offline with timestamp => stale
+    assert.equal(isTemperatureReadingUnavailable(SAMPLE_STATUS), false);
+    assert.equal(
+      isTemperatureReadingUnavailable({ temperaturesAvailable: false }),
+      true,
+    );
+    assert.equal(
+      isTemperatureReadingStale({
+        ...SAMPLE_STATUS,
+        state: "offline",
+        temperaturesAvailable: true,
+        temperaturesUpdatedAt: "2026-12-04T20:01:00.000Z",
+      }),
+      true,
+    );
+    assert.equal(
+      isTemperatureReadingStale(
+        {
+          ...SAMPLE_STATUS,
+          state: "idle",
+          temperaturesAvailable: true,
+          temperaturesUpdatedAt: "2026-12-04T20:01:00.000Z",
+        },
+        Date.parse("2026-12-04T20:01:10.000Z"),
+      ),
+      false,
+    );
+
+    // Live upload availability turns ready_now into bed_expired once bedConfirmExpiresAt elapses
+    const liveExpired = resolveLivePrinterAvailability(
+      pWithStatus,
+      undefined,
+      null,
+      afterExpiryMs,
+    );
+    assert.equal(liveExpired.availability, "bed_expired");
+    assert.equal(liveExpired.bedExpiredNow, true);
+    assert.equal(
+      getTargetPrinterHint(pWithStatus, afterExpiryMs).tag.label,
+      STRINGS.upload.matchTags.bedExpired,
+    );
+  });
+
+  it("Q3 queue-view-model: computes human clocks, permissions, QOL-6 pruning, readiness, and drag reorder safely", () => {
+    const baseNow = new Date(2026, 11, 13, 14, 0, 0).getTime(); // 13/12/2026 14:00 local
+    assert.equal(formatHumanFinishClock(3600, baseNow), "hoje ~15:00");
+    assert.equal(formatHumanFinishClock(12 * 3600, baseNow), "amanhã ~02:00");
+    assert.equal(formatHumanFinishClock(null, baseNow), STRINGS.queue.timeUnavailable);
+
+    // Expiry warning only within <= 48 hours
+    const expiresIn24h = new Date(baseNow + 24 * 3600 * 1000).toISOString();
+    const expiresIn5d = new Date(baseNow + 5 * 24 * 3600 * 1000).toISOString();
+    assert.ok(formatExpiryWarning(expiresIn24h, baseNow));
+    assert.equal(formatExpiryWarning(expiresIn5d, baseNow), null);
+    assert.equal(formatExpiryWarning(null, baseNow), null);
+
+    // Permissions & QOL-6 WS selection pruning
+    const k1ModelKey = normalizePrinterModel("Creality K1 Max");
+    const makeItem = (
+      id: string,
+      userId: string,
+      status: QueueTimelineItem["status"] = "queued",
+    ): QueueTimelineItem => ({
+      id,
+      batchId: null,
+      copyIndex: 1,
+      copyTotal: 1,
+      targetScope: "model",
+      targetModel: k1ModelKey,
+      targetModelLabel: "Creality K1 Max",
+      targetPrinterId: null,
+      modelUnknown: false,
+      userId,
+      userDisplayName: "John Doe",
+      filename: `${id}.gcode`,
+      sha256: "b".repeat(64),
+      metadata: null,
+      hasThumbnail: false,
+      confirmWarnings: false,
+      priority: "normal",
+      sortOrder: 1000,
+      skipped: false,
+      skipReason: null,
+      note: null,
+      status,
+      sourceJobId: null,
+      dispatchedPrinterId: null,
+      dispatchedJobId: null,
+      resolvedBy: null,
+      resolvedReason: null,
+      expiresAt: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      updatedAt: "2026-12-13T10:00:00.000Z",
+      positionInModel: 1,
+      estimatedDurationSec: 1800,
+      estimatedStartInSec: 0,
+      estimatedFinishInSec: 1800,
+      etaIsLowerBound: false,
+      noActiveCompatiblePrinters: false,
+      printerMissing: false,
+      assignedPrinterId: null,
+    });
+
+    const ownQueued = makeItem("q1", "u-member", "queued");
+    const otherQueued = makeItem("q2", "u-other", "queued");
+    const ownDispatching = makeItem("q3", "u-member", "dispatching");
+
+    // Secondary summary honesty (skipped, paused, missing printer, lower bound)
+    assert.equal(
+      formatQueueSecondarySummary(
+        { ...ownQueued, skipped: true, skipReason: "sem PETG" },
+        false,
+        baseNow,
+      ),
+      `${STRINGS.queue.tagSkipped} (sem PETG)`,
+    );
+    assert.match(
+      formatQueueSecondarySummary(
+        { ...ownQueued, printerMissing: true },
+        false,
+        baseNow,
+      ),
+      /impressora removida/i,
+    );
+    assert.match(
+      formatQueueSecondarySummary(
+        { ...ownQueued, noActiveCompatiblePrinters: true },
+        true,
+        baseNow,
+      ),
+      /fila pausada/i,
+    );
+    const lowerBoundText = formatQueueSecondarySummary(
+      { ...ownQueued, estimatedFinishInSec: 3600, etaIsLowerBound: true },
+      false,
+      baseNow,
+    );
+    assert.match(lowerBoundText, /pelo menos/i);
+    assert.match(lowerBoundText, /hoje ~15:00/);
+
+    const adminUser: SessionUser = {
+      id: "u-admin",
+      username: "admin",
+      displayName: "Admin",
+      role: "admin",
+      active: true,
+      avatarUpdatedAt: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    const memberUser: SessionUser = {
+      ...adminUser,
+      id: "u-member",
+      username: "member",
+      displayName: "Member",
+      role: "member",
+    };
+
+    assert.equal(canSelectQueueItem(ownQueued, memberUser), true);
+    assert.equal(canSelectQueueItem(otherQueued, memberUser), false);
+    assert.equal(canSelectQueueItem(ownDispatching, memberUser), false);
+    assert.equal(canSelectQueueItem(otherQueued, adminUser), true);
+    assert.equal(canSelectQueueItem(ownDispatching, adminUser), false);
+    assert.equal(canEditQueueNote(ownQueued, memberUser), true);
+    assert.equal(canEditQueueNote(otherQueued, memberUser), false);
+    assert.equal(canEditQueueNote(ownDispatching, adminUser), false);
+
+    // QOL-6 pruning removes dispatched/removed/unauthorized IDs automatically
+    const pruned = pruneSelectedQueueIds(
+      new Set(["q1", "q2", "q3", "gone-id"]),
+      [ownQueued, otherQueued, ownDispatching],
+      memberUser,
+    );
+    assert.deepEqual([...pruned], ["q1"]);
+
+    // Queue start readiness MUST enforce live bed expiry and pause
+    const nextItem: QueueNextForPrinter = {
+      printerId: "mock-k1-max",
+      itemId: "q1",
+      filename: "q1.gcode",
+      userDisplayName: "Member",
+      priority: "normal",
+      note: null,
+      copyIndex: 1,
+      copyTotal: 1,
+      filamentType: "PLA",
+      filamentGrams: 10,
+      estimatedDurationSec: 1800,
+      confirmWarnings: false,
+      modelUnknown: false,
+      canStartNow: true,
+      blockedReason: null,
+      eligibleCount: 1,
+    };
+    const readyPrinter: PrinterWithStatus = {
+      profile: {
+        ...SAMPLE_PROFILE,
+        bedConfirmExpiresAt: "2026-12-05T08:00:00.000Z",
+      },
+      status: SAMPLE_STATUS,
+    };
+    assert.equal(
+      isPrinterReadyForQueueStart(
+        readyPrinter,
+        nextItem,
+        Date.parse("2026-12-04T21:00:00.000Z"),
+      ),
+      true,
+    );
+    assert.equal(
+      isPrinterReadyForQueueStart(
+        readyPrinter,
+        nextItem,
+        Date.parse("2026-12-05T09:00:00.000Z"),
+      ),
+      false,
+      "Expired bed confirmation must block 1-click queue start immediately on client",
+    );
+    assert.equal(
+      isPrinterReadyForQueueStart(
+        { ...readyPrinter, profile: { ...readyPrinter.profile, queuePaused: true } },
+        nextItem,
+        Date.parse("2026-12-04T21:00:00.000Z"),
+      ),
+      false,
+    );
+
+    // Model tabs builder & reorder helper
+    const k1Summary: QueueModelSummary = {
+      targetModel: k1ModelKey,
+      targetModelLabel: "Creality K1 Max",
+      activeCount: 1,
+      eligibleCount: 1,
+      skippedCount: 0,
+      totalRemainingSec: 1800,
+      etaIsLowerBound: false,
+      activePrinterCount: 1,
+      pausedPrinterCount: 0,
+      readyPrinterIds: ["mock-k1-max"],
+    };
+    const snapshot: QueueSnapshotResponse = {
+      items: [ownQueued],
+      modelSummaries: [k1Summary],
+      nextByPrinterId: { "mock-k1-max": nextItem },
+      serverTime: "2026-12-13T14:00:00.000Z",
+    };
+    const allPrinters: PrinterWithStatus[] = [
+      readyPrinter,
+      {
+        profile: { ...SAMPLE_PROFILE, id: "p-ender", name: "Ender-3 V2", model: "Creality Ender-3 V2" },
+        status: SAMPLE_STATUS,
+      },
+    ];
+    const tabsBeforeExpiry = buildQueueModelTabs(
+      allPrinters,
+      snapshot,
+      Date.parse("2026-12-04T21:00:00.000Z"),
+    );
+    assert.equal(tabsBeforeExpiry.length, 2);
+    assert.equal(tabsBeforeExpiry[0]?.count, 1);
+    assert.equal(tabsBeforeExpiry[0]?.hasReadyPrinter, true);
+    assert.equal(tabsBeforeExpiry[1]?.count, 0);
+
+    // After bed expiry, tab must immediately stop indicating a ready printer
+    const tabsAfterExpiry = buildQueueModelTabs(
+      allPrinters,
+      snapshot,
+      Date.parse("2026-12-05T09:00:00.000Z"),
+    );
+    assert.equal(tabsAfterExpiry[0]?.hasReadyPrinter, false);
+
+    // When live queueSnapshot reports nextByPrinterId[id] = null (queue emptied via WS),
+    // UploadPage must NOT fall back to stale match.queueLengthAhead > 0
+    const clearedSnapshot: QueueSnapshotResponse = {
+      items: [],
+      modelSummaries: [],
+      nextByPrinterId: { "mock-k1-max": null },
+      serverTime: "2026-12-13T14:05:00.000Z",
+    };
+    const staleMatch: GcodeMultiAnalyzeResponse["matches"][number] = {
+      printerId: "mock-k1-max",
+      printerName: "Creality K1 Max",
+      printerModel: "Creality K1 Max",
+      adapterType: "mock",
+      compatible: true,
+      validation: {
+        ok: true,
+        requiresConfirmation: false,
+        errors: [],
+        warnings: [],
+        metadata: {
+          slicer: "orcaslicer",
+          printerModel: "Creality K1 Max",
+          estimatedTimeSec: 1200,
+          filamentType: "PLA",
+          filamentGrams: 10,
+          maxNozzleTemp: 215,
+          maxBedTemp: 60,
+          declaredBedX: 300,
+          declaredBedY: 300,
+          declaredBedZ: 300,
+          bounds: { minX: null, maxX: null, minY: null, maxY: null, minZ: null, maxZ: null },
+          printBounds: undefined,
+          totalLines: 50,
+          commandLines: 40,
+          movementCommands: 30,
+          hasEndCommand: true,
+          thumbnail: null,
+        },
+      },
+      availability: "queued_ahead",
+      estimatedStartInSec: 1800,
+      etaIsLowerBound: false,
+      queueLengthAhead: 2,
+      canPrintNow: false,
+      canEnqueue: true,
+    };
+    const liveAfterClear = resolveLivePrinterAvailability(
+      readyPrinter,
+      staleMatch,
+      clearedSnapshot,
+      Date.parse("2026-12-04T21:00:00.000Z"),
+    );
+    assert.equal(liveAfterClear.queueAhead, 0);
+    assert.equal(liveAfterClear.availability, "ready_now");
+
+    assert.deepEqual(reorderIdList(["a", "b", "c"], "c", "a", "before"), ["c", "a", "b"]);
+    assert.deepEqual(reorderIdList(["a", "b", "c"], "a", "b", "after"), ["b", "a", "c"]);
+    assert.deepEqual(reorderIdList(["a", "b"], "missing", "a", "before"), ["a", "b"]);
+  });
+
+  it("A01: immediately reconciles bedClockMs when telemetry arrives right after bedConfirmExpiresAt", () => {
+    const expMs = Date.parse("2026-12-13T18:00:00.000Z");
+    const clockBeforeExpiry = expMs - 4_500;
+    const nowAfterExpiry = expMs + 14;
+    const expiringPrinter = {
+      profile: {
+        ...SAMPLE_PROFILE,
+        bedState: "clear_confirmed" as const,
+        bedConfirmExpiresAt: new Date(expMs).toISOString(),
+      },
+    };
+    assert.equal(
+      computeNextBedExpiryDelayMs(
+        [expiringPrinter],
+        nowAfterExpiry,
+        clockBeforeExpiry,
+      ),
+      0,
+      "Telemetry arriving right after bed expiry must immediately trigger clock reconciliation (delay 0, never null)",
+    );
+    // Once bedClockMs advances to >= expMs, no further reconciliation loop fires
+    assert.equal(
+      computeNextBedExpiryDelayMs(
+        [expiringPrinter],
+        nowAfterExpiry,
+        nowAfterExpiry,
+      ),
+      null,
+    );
+  });
+
+  it("A03: distinguishes per-sensor thermal availability and classifies old readings as stale even while online", () => {
+    const freshNowMs = Date.parse("2026-12-13T18:00:00.000Z");
+    const freshSampleIso = new Date(freshNowMs - 10_000).toISOString();
+    const oldSampleIso = new Date(freshNowMs - TEMPERATURE_STALE_MS - 10_000).toISOString();
+
+    // Partial reading: nozzle available, bed missing
+    const partialStatus: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "idle",
+      temperatures: { nozzleCurrent: 27, nozzleTarget: 0, bedCurrent: 0, bedTarget: 0 },
+      temperaturesAvailable: false,
+      temperaturesUpdatedAt: freshSampleIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: false,
+      nozzleTempUpdatedAt: freshSampleIso,
+      bedTempUpdatedAt: null,
+    };
+    assert.equal(isSensorTemperatureAvailable(partialStatus, "nozzle"), true);
+    assert.equal(isSensorTemperatureAvailable(partialStatus, "bed"), false);
+    assert.equal(isTemperatureReadingUnavailable(partialStatus), false);
+    assert.equal(isSensorTemperatureStale(partialStatus, "nozzle", freshNowMs), false);
+    assert.equal(isSensorTemperatureStale(partialStatus, "bed", freshNowMs), false);
+
+    // Online stale reading (> TEMPERATURE_STALE_MS)
+    const staleOnlineStatus: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "idle",
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: oldSampleIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: true,
+      nozzleTempUpdatedAt: oldSampleIso,
+      bedTempUpdatedAt: freshSampleIso,
+    };
+    assert.equal(isSensorTemperatureStale(staleOnlineStatus, "nozzle", freshNowMs), true);
+    assert.equal(isSensorTemperatureStale(staleOnlineStatus, "bed", freshNowMs), false);
+    assert.equal(isTemperatureReadingStale(staleOnlineStatus, freshNowMs), true);
+    assert.equal(
+      getOldestStaleTemperatureTimestamp(staleOnlineStatus, freshNowMs),
+      oldSampleIso,
+    );
+
+    // Fresh online reading is NOT stale
+    const freshOnlineStatus: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "idle",
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: freshSampleIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: true,
+      nozzleTempUpdatedAt: freshSampleIso,
+      bedTempUpdatedAt: freshSampleIso,
+    };
+    assert.equal(isTemperatureReadingStale(freshOnlineStatus, freshNowMs), false);
+  });
+
+  it("A06, M02, M04, M05, M06, M07: queue error states, Moonraker print_queued messaging, fresh ETA clock anchor, unknown-duration vs paused copy, live duplicates, and staging fallback notice", () => {
+    // A06: distinguish loading, empty, initial failure, and last-known failure
+    assert.equal(
+      resolveQueueViewState({ loaded: false, loading: true, error: null, itemCount: 0 }),
+      "loading",
+    );
+    assert.equal(
+      resolveQueueViewState({ loaded: false, loading: false, error: "Erro 500", itemCount: 0 }),
+      "error_empty",
+    );
+    assert.equal(
+      resolveQueueViewState({ loaded: true, loading: false, error: "Erro 500", itemCount: 2 }),
+      "error_stale",
+    );
+    assert.equal(
+      resolveQueueViewState({ loaded: true, loading: false, error: null, itemCount: 0 }),
+      "empty",
+    );
+    assert.equal(
+      resolveQueueViewState({ loaded: true, loading: false, error: null, itemCount: 2 }),
+      "ready",
+    );
+
+    // M02: clear pt-BR operator alert for Moonraker print_queued:true and missing print_queued
+    const queuedInMoonrakerMsg = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: "MOONRAKER_PRINT_QUEUED",
+    });
+    assert.match(queuedInMoonrakerMsg, /fila interna/i);
+    assert.match(queuedInMoonrakerMsg, /não voltou/i);
+    const unconfirmedStartMsg = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: "MOONRAKER_START_UNCONFIRMED",
+    });
+    assert.match(unconfirmedStartMsg, /não confirmou/i);
+
+    // M04: fresh queueReceivedAtMs wins over 1-hour-old bedClockMs
+    const staleBedClock = Date.parse("2026-12-13T19:54:00.000Z");
+    const freshQueueAnchor = Date.parse("2026-12-13T20:54:00.000Z");
+    const anchor = resolveQueueClockAnchorMs(freshQueueAnchor, staleBedClock);
+    assert.equal(anchor, freshQueueAnchor);
+    assert.equal(
+      formatHumanFinishClock(45 * 60, anchor),
+      formatHumanFinishClock(45 * 60, freshQueueAnchor),
+    );
+    assert.notEqual(
+      formatHumanFinishClock(45 * 60, anchor),
+      formatHumanFinishClock(45 * 60, staleBedClock),
+    );
+
+    // M05: idle printer + unknown duration vs behind unknown duration vs actually paused
+    const baseItem: QueueTimelineItem = {
+      id: "q-m05",
+      batchId: null,
+      copyIndex: 1,
+      copyTotal: 1,
+      targetScope: "model",
+      targetModel: normalizePrinterModel("Creality K1 Max"),
+      targetModelLabel: "Creality K1 Max",
+      targetPrinterId: null,
+      modelUnknown: false,
+      userId: "u1",
+      userDisplayName: "Jane Doe",
+      filename: "sem-duracao.gcode",
+      sha256: "a".repeat(64),
+      metadata: null,
+      hasThumbnail: false,
+      confirmWarnings: false,
+      priority: "normal",
+      sortOrder: 10,
+      skipped: false,
+      skipReason: null,
+      note: null,
+      status: "queued",
+      sourceJobId: null,
+      dispatchedPrinterId: null,
+      dispatchedJobId: null,
+      resolvedBy: null,
+      resolvedReason: null,
+      expiresAt: null,
+      createdAt: "2026-12-13T14:00:00.000Z",
+      updatedAt: "2026-12-13T14:00:00.000Z",
+      positionInModel: 1,
+      estimatedDurationSec: null,
+      estimatedStartInSec: 0,
+      estimatedFinishInSec: null,
+      etaIsLowerBound: true,
+      startIsLowerBound: false,
+      startWaitingForResume: false,
+      noActiveCompatiblePrinters: false,
+      printerMissing: false,
+      assignedPrinterId: "mock-k1-max",
+    };
+    const summaryIdleUnknown = formatQueueSecondarySummary(
+      baseItem,
+      false,
+      freshQueueAnchor,
+    );
+    assert.doesNotMatch(summaryIdleUnknown, /pelo menos agora|aguardando retomada/i);
+    assert.equal(formatQueueStartLabel(baseItem), STRINGS.queue.timeNow);
+    assert.equal(
+      formatQueueModelTotalSubtitle(
+        { activePrinterCount: 1, totalRemainingSec: 0, etaIsLowerBound: true },
+        freshQueueAnchor,
+      ),
+      STRINGS.queue.subtitleUnknownDuration,
+      "All-unknown-duration idle queue must not claim 'Zera em pelo menos ~0 s'",
+    );
+
+    const itemBehindUnknown: QueueTimelineItem = {
+      ...baseItem,
+      id: "q-m05-2",
+      positionInModel: 2,
+      startIsLowerBound: true,
+      startWaitingForResume: false,
+    };
+    assert.equal(
+      formatQueueStartLabel(itemBehindUnknown),
+      STRINGS.queue.timeAfterUnknownPrev,
+    );
+    assert.doesNotMatch(
+      formatQueueSecondarySummary(itemBehindUnknown, false, freshQueueAnchor),
+      /aguardando retomada/i,
+    );
+
+    const itemPaused: QueueTimelineItem = {
+      ...baseItem,
+      id: "q-m05-paused",
+      startIsLowerBound: true,
+      startWaitingForResume: true,
+    };
+    assert.equal(formatQueueStartLabel(itemPaused), STRINGS.queue.timeWaitingResume);
+    assert.match(
+      formatQueueSecondarySummary(itemPaused, false, freshQueueAnchor),
+      /aguardando retomada/i,
+    );
+
+    // M06: live duplicate updates across tabs (removal clears, skipped shows without fake position)
+    const analyzeDup = {
+      sha256: "a".repeat(64),
+      duplicateInQueuePosition: 1,
+      duplicateInQueueSkipped: false,
+      duplicateInQueueModelLabel: "Creality K1 Max",
+    };
+    const emptySnap: QueueSnapshotResponse = {
+      items: [],
+      modelSummaries: [],
+      nextByPrinterId: {},
+      serverTime: "2026-12-13T20:54:00.000Z",
+    };
+    assert.equal(
+      resolveLiveQueueDuplicate(analyzeDup, emptySnap, true),
+      null,
+      "Once all copies are removed in another tab, duplicate banner must clear live",
+    );
+    const skippedSnap: QueueSnapshotResponse = {
+      ...emptySnap,
+      items: [{ ...baseItem, skipped: true, positionInModel: null }],
+    };
+    assert.deepEqual(resolveLiveQueueDuplicate(analyzeDup, skippedSnap, true), {
+      kind: "skipped",
+      position: null,
+      modelLabel: "Creality K1 Max",
+    });
+    // Fallback to initial analysis when queue has not loaded yet
+    assert.deepEqual(resolveLiveQueueDuplicate(analyzeDup, null, false), {
+      kind: "queued",
+      position: 1,
+      modelLabel: "Creality K1 Max",
+    });
+
+    // M07: staging unavailable message explains why second transfer will occur
+    assert.match(
+      formatStagedUnavailableMessage("file_exceeds_quota"),
+      /cota.*enviado novamente/i,
+    );
+    assert.match(
+      formatStagedUnavailableMessage("capacity_full"),
+      /capacidade.*enviado novamente/i,
+    );
+  });
+
+  it("A06 regression: blocks stale queue starts across helpers and distinguishes QUEUE_NOT_HEAD queue conflict copy and Moonraker ambiguous errors", () => {
+    assert.equal(isQueueSyncHealthy(true, null), true);
+    assert.equal(isQueueSyncHealthy(false, null), false);
+    assert.equal(isQueueSyncHealthy(true, "Erro interno"), false);
+    assert.equal(isQueueSyncHealthy(false, "Erro interno"), false);
+
+    const validNowMs = Date.parse("2026-12-04T21:00:00.000Z");
+    const readyPrinter: PrinterWithStatus = {
+      profile: {
+        ...SAMPLE_PROFILE,
+        bedConfirmExpiresAt: "2026-12-05T08:00:00.000Z",
+      },
+      status: SAMPLE_STATUS,
+    };
+    const nextItem: QueueNextForPrinter = {
+      printerId: "mock-k1-max",
+      itemId: "q-a06",
+      filename: "suporte.gcode",
+      userDisplayName: "Jane Doe",
+      priority: "normal",
+      note: null,
+      copyIndex: 1,
+      copyTotal: 1,
+      filamentType: "PLA",
+      filamentGrams: 12,
+      estimatedDurationSec: 1800,
+      confirmWarnings: false,
+      modelUnknown: false,
+      canStartNow: true,
+      blockedReason: null,
+      eligibleCount: 1,
+    };
+
+    assert.equal(
+      isPrinterReadyForQueueStart(readyPrinter, nextItem, validNowMs, true),
+      true,
+    );
+    assert.equal(
+      isPrinterReadyForQueueStart(readyPrinter, nextItem, validNowMs, false),
+      false,
+      "Unhealthy or stale queue sync MUST block 1-click queue start even when printer is idle and bed is valid",
+    );
+
+    const k1ModelKey = normalizePrinterModel("Creality K1 Max");
+    const staleSnap: QueueSnapshotResponse = {
+      items: [],
+      modelSummaries: [
+        {
+          targetModel: k1ModelKey,
+          targetModelLabel: "Creality K1 Max",
+          activeCount: 1,
+          eligibleCount: 1,
+          skippedCount: 0,
+          totalRemainingSec: 1800,
+          etaIsLowerBound: false,
+          activePrinterCount: 1,
+          pausedPrinterCount: 0,
+          readyPrinterIds: ["mock-k1-max"],
+        },
+      ],
+      nextByPrinterId: { "mock-k1-max": nextItem },
+      serverTime: "2026-12-04T21:00:00.000Z",
+    };
+    const staleTabs = buildQueueModelTabs([readyPrinter], staleSnap, validNowMs, false);
+    assert.equal(
+      staleTabs[0]?.hasReadyPrinter,
+      false,
+      "Model tabs MUST not indicate a ready printer while queue sync is unhealthy",
+    );
+
+    // QUEUE_NOT_HEAD: queue start conflict (requestedQueueItemId present) vs direct print (absent)
+    const queueOrderMsgWithNext = formatErrorCodeMessage("QUEUE_NOT_HEAD", {
+      requestedQueueItemId: "q-1",
+      nextQueueItemId: "q-2",
+      nextFilename: "prioritario.gcode",
+    });
+    assert.match(queueOrderMsgWithNext, /ordem da fila mudou/i);
+    assert.match(queueOrderMsgWithNext, /fila foi atualizada/i);
+    assert.match(queueOrderMsgWithNext, /prioritario\.gcode/);
+
+    const queueOrderMsgNoNext = formatErrorCodeMessage("QUEUE_NOT_HEAD", {
+      requestedQueueItemId: "q-1",
+    });
+    assert.match(queueOrderMsgNoNext, /ordem da fila mudou/i);
+    assert.match(queueOrderMsgNoNext, /fila foi atualizada/i);
+
+    const directPrintBlockedMsg = formatErrorCodeMessage("QUEUE_NOT_HEAD");
+    assert.equal(directPrintBlockedMsg, STRINGS.errors.QUEUE_NOT_HEAD);
+
+    // Moonraker ambiguous start/upload errors
+    const unconfirmedMsg = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: "MOONRAKER_START_UNCONFIRMED",
+    });
+    assert.match(unconfirmedMsg, /não confirmou/i);
+    assert.doesNotMatch(
+      unconfirmedMsg,
+      /informou que a impressão não iniciou/i,
+      "MOONRAKER_START_UNCONFIRMED must cover empty 201/204 responses without claiming Moonraker said start failed",
+    );
+
+    const upload503Msg = formatErrorCodeMessage("ADAPTER_ERROR", {
+      reason: "MOONRAKER_UPLOAD_503_AMBIGUOUS",
+    });
+    assert.match(upload503Msg, /503/);
+    assert.match(upload503Msg, /não voltou automaticamente/i);
+  });
+
+  it("M06 regression: preserves newer analyze response over stale queue snapshot in both directions, reads analyze cursor headers, and recovers on healthy sync", async () => {
+    const k1ModelKey = normalizePrinterModel("Creality K1 Max");
+    const sha = "c".repeat(64);
+    const nowMs = Date.parse("2026-12-14T10:00:00.000Z");
+
+    const readyPrinter: PrinterWithStatus = {
+      profile: {
+        ...SAMPLE_PROFILE,
+        bedConfirmExpiresAt: "2026-12-14T22:00:00.000Z",
+      },
+      status: SAMPLE_STATUS,
+    };
+    const baseMeta: ValidateUploadResponse["validation"]["metadata"] = {
+      slicer: "orcaslicer",
+      printerModel: "Creality K1 Max",
+      estimatedTimeSec: 1800,
+      filamentType: "PLA",
+      filamentGrams: 14,
+      maxNozzleTemp: 215,
+      maxBedTemp: 60,
+      declaredBedX: 300,
+      declaredBedY: 300,
+      declaredBedZ: 300,
+      bounds: { minX: 10, maxX: 110, minY: 10, maxY: 110, minZ: 0.2, maxZ: 25 },
+      printBounds: { minX: 10, maxX: 110, minY: 10, maxY: 110, minZ: 0.2, maxZ: 25 },
+      totalLines: 100,
+      commandLines: 80,
+      movementCommands: 60,
+      hasEndCommand: true,
+      thumbnail: null,
+    };
+
+    const emptyStaleSnap: QueueSnapshotResponse = {
+      items: [],
+      modelSummaries: [],
+      nextByPrinterId: { "mock-k1-max": null },
+      serverTime: "2026-12-14T09:58:00.000Z",
+    };
+
+    const skippedItem: QueueTimelineItem = {
+      id: "q-skip-1",
+      batchId: null,
+      copyIndex: 1,
+      copyTotal: 1,
+      targetScope: "model",
+      targetModel: k1ModelKey,
+      targetModelLabel: "Creality K1 Max",
+      targetPrinterId: null,
+      modelUnknown: false,
+      userId: "u1",
+      userDisplayName: "Jane Doe",
+      filename: "peca.gcode",
+      sha256: sha,
+      metadata: null,
+      hasThumbnail: false,
+      confirmWarnings: false,
+      priority: "normal",
+      sortOrder: 10,
+      skipped: true,
+      skipReason: "sem filamento",
+      note: null,
+      status: "queued",
+      sourceJobId: null,
+      dispatchedPrinterId: null,
+      dispatchedJobId: null,
+      resolvedBy: null,
+      resolvedReason: null,
+      expiresAt: null,
+      createdAt: "2026-12-14T09:50:00.000Z",
+      updatedAt: "2026-12-14T09:50:00.000Z",
+      positionInModel: null,
+      estimatedDurationSec: 1800,
+      estimatedStartInSec: null,
+      estimatedFinishInSec: null,
+      etaIsLowerBound: false,
+      noActiveCompatiblePrinters: false,
+      printerMissing: false,
+      assignedPrinterId: null,
+    };
+    const staleSkippedSnap: QueueSnapshotResponse = {
+      items: [skippedItem],
+      modelSummaries: [],
+      nextByPrinterId: { "mock-k1-max": null },
+      serverTime: "2026-12-14T09:58:00.000Z",
+    };
+
+    // Direction 1: Stale empty snapshot (seq=10, error 500) vs newer analysis (seq=12) with duplicate + queueLengthAhead: 1
+    const preferDir1 = shouldPreferQueueSnapshotOverAnalysis({
+      queueLoaded: true,
+      queueSnapshot: emptyStaleSnap,
+      queueError: "Erro interno no servidor do Hub. Tente novamente.",
+      queueCursor: { bootId: "boot-1", seq: 10 },
+      queueReceivedAtMs: nowMs - 60_000,
+      analysisCursor: { bootId: "boot-1", seq: 12 },
+      analysisReceivedAtMs: nowMs,
+    });
+    assert.equal(preferDir1, false);
+
+    const analysisWithDupAndQueue = {
+      sha256: sha,
+      duplicateInQueuePosition: 1,
+      duplicateInQueueSkipped: false,
+      duplicateInQueueModelLabel: "Creality K1 Max",
+    };
+    assert.deepEqual(
+      resolveLiveQueueDuplicate(analysisWithDupAndQueue, emptyStaleSnap, preferDir1),
+      { kind: "queued", position: 1, modelLabel: "Creality K1 Max" },
+      "Stale empty queue snapshot must NOT hide a newer duplicate reported by analyze",
+    );
+
+    const matchWithQueue1: GcodeMultiAnalyzeResponse["matches"][number] = {
+      printerId: "mock-k1-max",
+      printerName: "Creality K1 Max",
+      printerModel: "Creality K1 Max",
+      adapterType: "mock",
+      compatible: true,
+      validation: {
+        ok: true,
+        requiresConfirmation: false,
+        errors: [],
+        warnings: [],
+        metadata: baseMeta,
+      },
+      availability: "queued_ahead",
+      estimatedStartInSec: 1800,
+      etaIsLowerBound: false,
+      queueLengthAhead: 1,
+      canPrintNow: false,
+      canEnqueue: true,
+    };
+    const effectiveSnapDir1 = preferDir1 ? emptyStaleSnap : null;
+    const availDir1 = resolveLivePrinterAvailability(
+      readyPrinter,
+      matchWithQueue1,
+      effectiveSnapDir1,
+      nowMs,
+    );
+    assert.equal(availDir1.availability, "queued_ahead");
+    assert.equal(availDir1.queueAhead, 1);
+
+    // Direction 2: Stale skipped-duplicate snapshot (seq=10, error 500) vs newer clean analysis (seq=12)
+    const preferDir2 = shouldPreferQueueSnapshotOverAnalysis({
+      queueLoaded: true,
+      queueSnapshot: staleSkippedSnap,
+      queueError: "Erro interno no servidor do Hub. Tente novamente.",
+      queueCursor: { bootId: "boot-1", seq: 10 },
+      queueReceivedAtMs: nowMs - 60_000,
+      analysisCursor: { bootId: "boot-1", seq: 12 },
+      analysisReceivedAtMs: nowMs,
+    });
+    assert.equal(preferDir2, false);
+    const cleanAnalysis = {
+      sha256: sha,
+      duplicateInQueuePosition: null,
+      duplicateInQueueSkipped: false,
+      duplicateInQueueModelLabel: null,
+    };
+    assert.equal(
+      resolveLiveQueueDuplicate(cleanAnalysis, staleSkippedSnap, preferDir2),
+      null,
+      "Stale skipped-duplicate snapshot must NOT persist after removal in newer analysis",
+    );
+
+    // Live cross-tab update after analysis when healthy (seq=13 > analysis seq=12)
+    const preferLiveCrossTab = shouldPreferQueueSnapshotOverAnalysis({
+      queueLoaded: true,
+      queueSnapshot: emptyStaleSnap,
+      queueError: null,
+      queueCursor: { bootId: "boot-1", seq: 13 },
+      queueReceivedAtMs: nowMs + 5_000,
+      analysisCursor: { bootId: "boot-1", seq: 12 },
+      analysisReceivedAtMs: nowMs,
+    });
+    assert.equal(preferLiveCrossTab, true);
+    assert.equal(
+      resolveLiveQueueDuplicate(
+        analysisWithDupAndQueue,
+        emptyStaleSnap,
+        preferLiveCrossTab,
+      ),
+      null,
+    );
+    const availAfterCrossTabClear = resolveLivePrinterAvailability(
+      readyPrinter,
+      matchWithQueue1,
+      emptyStaleSnap,
+      nowMs + 5_000,
+    );
+    assert.equal(availAfterCrossTabClear.availability, "ready_now");
+    assert.equal(availAfterCrossTabClear.queueAhead, 0);
+
+    // Equal seq: healthy refresh after analysis recovers sync; errored snapshot at equal seq yields to analysis
+    assert.equal(
+      shouldPreferQueueSnapshotOverAnalysis({
+        queueLoaded: true,
+        queueSnapshot: emptyStaleSnap,
+        queueError: null,
+        queueCursor: { bootId: "boot-1", seq: 12 },
+        queueReceivedAtMs: nowMs + 2_000,
+        analysisCursor: { bootId: "boot-1", seq: 12 },
+        analysisReceivedAtMs: nowMs,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldPreferQueueSnapshotOverAnalysis({
+        queueLoaded: true,
+        queueSnapshot: emptyStaleSnap,
+        queueError: "Erro 500",
+        queueCursor: { bootId: "boot-1", seq: 12 },
+        queueReceivedAtMs: nowMs + 2_000,
+        analysisCursor: { bootId: "boot-1", seq: 12 },
+        analysisReceivedAtMs: nowMs,
+      }),
+      false,
+    );
+
+    // Missing cursor or different bootId falls back to receivedAtMs comparison
+    assert.equal(
+      shouldPreferQueueSnapshotOverAnalysis({
+        queueLoaded: true,
+        queueSnapshot: emptyStaleSnap,
+        queueError: null,
+        queueCursor: { bootId: "boot-old", seq: 99 },
+        queueReceivedAtMs: nowMs - 5_000,
+        analysisCursor: { bootId: "boot-new", seq: 1 },
+        analysisReceivedAtMs: nowMs,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldPreferQueueSnapshotOverAnalysis({
+        queueLoaded: true,
+        queueSnapshot: emptyStaleSnap,
+        queueError: null,
+        queueCursor: null,
+        queueReceivedAtMs: nowMs + 5_000,
+        analysisCursor: null,
+        analysisReceivedAtMs: nowMs,
+      }),
+      true,
+    );
+
+    // analyzeGcodeMultiWithCursor parses x-lapin-boot-id and x-lapin-event-seq headers
+    const originalFetch = globalThis.fetch;
+    try {
+      const mockResponsePayload: GcodeMultiAnalyzeResponse = {
+        filename: "peca.gcode",
+        sha256: sha,
+        sizeBytes: 128,
+        metadata: baseMeta,
+        detectedModel: k1ModelKey,
+        detectedModelLabel: "Creality K1 Max",
+        duplicateInQueuePosition: 1,
+        duplicateInQueueSkipped: false,
+        duplicateInQueueModelLabel: "Creality K1 Max",
+        stagedUploadId: "stg-m06",
+        stagedExpiresAt: "2026-12-14T10:30:00.000Z",
+        recommendedMode: "enqueue_model",
+        recommendedPrinterId: "mock-k1-max",
+        matches: [matchWithQueue1],
+      };
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(mockResponsePayload), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-lapin-boot-id": "boot-m06",
+            "x-lapin-event-seq": "47",
+          },
+        })) as typeof fetch;
+
+      const fakeFile = new File(["G28\nG1 X10 Y10\nM104 S0\n"], "peca.gcode", {
+        type: "text/plain",
+      });
+      const res = await hubApi.analyzeGcodeMultiWithCursor(fakeFile);
+      assert.deepEqual(res.cursor, { bootId: "boot-m06", seq: 47 });
+      assert.equal(res.analysis.stagedUploadId, "stg-m06");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("A03 regression: classifies each thermal sensor independently, preserves real 0 C, and computes precision stale transition delays", () => {
+    const baseMs = Date.parse("2026-12-14T12:00:00.000Z");
+    const oldNozzleIso = new Date(baseMs - 120_000).toISOString();
+    const freshBedIso = new Date(baseMs - 10_000).toISOString();
+
+    // 1. Mixed ages: stale nozzle (27 C) + fresh bed (24 C)
+    const mixedStatus: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 27,
+        nozzleTarget: 0,
+        bedCurrent: 24,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: oldNozzleIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: true,
+      nozzleTempUpdatedAt: oldNozzleIso,
+      bedTempUpdatedAt: freshBedIso,
+    };
+    assert.deepEqual(classifyThermalSensor(mixedStatus, "nozzle", baseMs), {
+      sensor: "nozzle",
+      state: "stale",
+      current: 27,
+      target: 0,
+      updatedAt: oldNozzleIso,
+    });
+    assert.deepEqual(classifyThermalSensor(mixedStatus, "bed", baseMs), {
+      sensor: "bed",
+      state: "current",
+      current: 24,
+      target: 0,
+      updatedAt: freshBedIso,
+    });
+    // Next stale transition is for the fresh bed sensor (80s remaining + 50ms cushion)
+    assert.equal(
+      computeNextThermalStaleDelayMs(mixedStatus, baseMs),
+      80_050,
+    );
+
+    // 2. Real 0 C reading MUST be preserved as current (never treated as missing/unavailable)
+    const zeroTempStatus: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 0,
+        nozzleTarget: 0,
+        bedCurrent: 0,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: freshBedIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: false,
+      nozzleTempUpdatedAt: freshBedIso,
+      bedTempUpdatedAt: null,
+    };
+    assert.deepEqual(classifyThermalSensor(zeroTempStatus, "nozzle", baseMs), {
+      sensor: "nozzle",
+      state: "current",
+      current: 0,
+      target: 0,
+      updatedAt: freshBedIso,
+    });
+    // Missing sensor classified distinctly as unavailable with null readings
+    assert.deepEqual(classifyThermalSensor(zeroTempStatus, "bed", baseMs), {
+      sensor: "bed",
+      state: "unavailable",
+      current: null,
+      target: null,
+      updatedAt: null,
+    });
+
+    // 3. Offline printer with historical readings: available sensor is stale, missing is unavailable, timer is null
+    const offlineStatus: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "offline",
+      temperatures: {
+        nozzleCurrent: 31,
+        nozzleTarget: 0,
+        bedCurrent: 0,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: freshBedIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: false,
+      nozzleTempUpdatedAt: freshBedIso,
+      bedTempUpdatedAt: null,
+    };
+    assert.equal(classifyThermalSensor(offlineStatus, "nozzle", baseMs).state, "stale");
+    assert.equal(classifyThermalSensor(offlineStatus, "bed", baseMs).state, "unavailable");
+    assert.equal(computeNextThermalStaleDelayMs(offlineStatus, baseMs), null);
+
+    // 4. Time progression across 90s boundary with zero new WS events
+    const tSample = Date.parse("2026-12-14T13:00:00.000Z");
+    const sampleIso = new Date(tSample).toISOString();
+    const freshBoth: PrinterStatus = {
+      ...SAMPLE_STATUS,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 25,
+        nozzleTarget: 0,
+        bedCurrent: 23,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: sampleIso,
+      nozzleTempAvailable: true,
+      bedTempAvailable: true,
+      nozzleTempUpdatedAt: sampleIso,
+      bedTempUpdatedAt: sampleIso,
+    };
+    const tBefore = tSample + 80_000;
+    const tBoundary = tSample + TEMPERATURE_STALE_MS;
+    assert.equal(classifyThermalSensor(freshBoth, "nozzle", tBefore).state, "current");
+    assert.equal(computeNextThermalStaleDelayMs(freshBoth, tBefore), 10_050);
+
+    // Crossing the 90s boundary without any new event flips to stale
+    assert.equal(classifyThermalSensor(freshBoth, "nozzle", tBoundary).state, "stale");
+    assert.equal(classifyThermalSensor(freshBoth, "bed", tBoundary).state, "stale");
+    // If component clockMs still preceded boundary, returns 0 for immediate reconcile; once caught up, returns null
+    assert.equal(
+      computeNextThermalStaleDelayMs(
+        freshBoth,
+        tBoundary,
+        TEMPERATURE_STALE_MS,
+        tBefore,
+      ),
+      0,
+    );
+    assert.equal(
+      computeNextThermalStaleDelayMs(
+        freshBoth,
+        tBoundary,
+        TEMPERATURE_STALE_MS,
+        tBoundary,
+      ),
+      null,
+    );
   });
 });

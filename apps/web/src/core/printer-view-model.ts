@@ -112,6 +112,7 @@ export function buildPrinterSuggestions(
   >,
   rawQuery: string,
   limit: number = MAX_PRINTER_SUGGESTIONS,
+  nowMs: number = Date.now(),
 ): PrinterSuggestionItem[] {
   const query = normalizeSearchText(rawQuery);
   if (!query || limit <= 0) {
@@ -162,7 +163,7 @@ export function buildPrinterSuggestions(
         model: profile.model,
         adapterLabel: STRINGS.labels.adapterType[profile.adapterType],
         matchedFilename,
-        visualState: deriveCardVisualState(profile, status),
+        visualState: deriveCardVisualState(profile, status, nowMs),
       },
     });
   }
@@ -236,16 +237,272 @@ export function sortDashboardPrinters<
   );
 }
 
+export function isBedConfirmationValid(
+  profile: Pick<
+    PrinterProfile,
+    "bedState" | "bedConfirmedAt" | "bedConfirmExpiresAt"
+  >,
+  nowMs: number = Date.now(),
+): boolean {
+  if (profile.bedState !== "clear_confirmed" || !profile.bedConfirmedAt) {
+    return false;
+  }
+  if (profile.bedConfirmExpiresAt === null) {
+    return false;
+  }
+  if (typeof profile.bedConfirmExpiresAt === "string") {
+    const expiresAtMs = Date.parse(profile.bedConfirmExpiresAt);
+    if (!Number.isFinite(expiresAtMs)) {
+      return false;
+    }
+    return expiresAtMs > nowMs;
+  }
+  return true;
+}
+
+export function isBedConfirmationExpired(
+  profile: Pick<
+    PrinterProfile,
+    "bedState" | "bedConfirmedAt" | "bedConfirmExpiresAt"
+  >,
+  nowMs: number = Date.now(),
+): boolean {
+  if (profile.bedState !== "clear_confirmed") {
+    return false;
+  }
+  if (profile.bedConfirmExpiresAt === null) {
+    return true;
+  }
+  if (typeof profile.bedConfirmExpiresAt === "string") {
+    const expiresAtMs = Date.parse(profile.bedConfirmExpiresAt);
+    return !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs;
+  }
+  return false;
+}
+
+export const TEMPERATURE_STALE_MS = 90_000;
+
+export type ThermalSensorKey = "nozzle" | "bed";
+
+export type ThermalAvailabilityLike = Pick<
+  PrinterStatus,
+  "temperaturesAvailable" | "nozzleTempAvailable" | "bedTempAvailable"
+>;
+
+export type ThermalStatusLike = Pick<
+  PrinterStatus,
+  | "state"
+  | "temperaturesAvailable"
+  | "temperaturesUpdatedAt"
+  | "nozzleTempAvailable"
+  | "bedTempAvailable"
+  | "nozzleTempUpdatedAt"
+  | "bedTempUpdatedAt"
+>;
+
+export function isSensorTemperatureAvailable(
+  status: ThermalAvailabilityLike,
+  sensor: ThermalSensorKey,
+): boolean {
+  const perSensor =
+    sensor === "nozzle" ? status.nozzleTempAvailable : status.bedTempAvailable;
+  if (perSensor !== undefined) {
+    return perSensor;
+  }
+  return status.temperaturesAvailable !== false;
+}
+
+export function getSensorTemperatureUpdatedAt(
+  status: ThermalStatusLike,
+  sensor: ThermalSensorKey,
+): string | null {
+  const perSensor =
+    sensor === "nozzle" ? status.nozzleTempUpdatedAt : status.bedTempUpdatedAt;
+  if (perSensor !== undefined) {
+    return perSensor;
+  }
+  return status.temperaturesUpdatedAt ?? null;
+}
+
+export function isTemperatureReadingUnavailable(
+  status: ThermalAvailabilityLike,
+): boolean {
+  return (
+    !isSensorTemperatureAvailable(status, "nozzle") &&
+    !isSensorTemperatureAvailable(status, "bed")
+  );
+}
+
+export type ThermalSensorState = "current" | "stale" | "unavailable";
+
+export interface ClassifiedThermalSensor {
+  sensor: ThermalSensorKey;
+  state: ThermalSensorState;
+  current: number | null;
+  target: number | null;
+  updatedAt: string | null;
+}
+
+export type ThermalSensorStatusLike = ThermalStatusLike &
+  Pick<PrinterStatus, "temperatures">;
+
+export function isSensorTemperatureStale(
+  status: ThermalStatusLike,
+  sensor: ThermalSensorKey,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = TEMPERATURE_STALE_MS,
+): boolean {
+  if (!isSensorTemperatureAvailable(status, sensor)) {
+    return false;
+  }
+  if (status.state === "offline") {
+    return true;
+  }
+  const ts = getSensorTemperatureUpdatedAt(status, sensor);
+  if (typeof ts !== "string" || ts.length === 0) {
+    return false;
+  }
+  const parsed = Date.parse(ts);
+  if (!Number.isFinite(parsed)) {
+    return false;
+  }
+  return nowMs - parsed >= maxAgeMs;
+}
+
+export function classifyThermalSensor(
+  status: ThermalSensorStatusLike,
+  sensor: ThermalSensorKey,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = TEMPERATURE_STALE_MS,
+): ClassifiedThermalSensor {
+  if (!isSensorTemperatureAvailable(status, sensor)) {
+    return {
+      sensor,
+      state: "unavailable",
+      current: null,
+      target: null,
+      updatedAt: null,
+    };
+  }
+  const rawCurrent =
+    sensor === "nozzle"
+      ? status.temperatures.nozzleCurrent
+      : status.temperatures.bedCurrent;
+  const rawTarget =
+    sensor === "nozzle"
+      ? status.temperatures.nozzleTarget
+      : status.temperatures.bedTarget;
+  const current = Number.isFinite(rawCurrent) ? rawCurrent : null;
+  const target = Number.isFinite(rawTarget) ? rawTarget : null;
+  if (current === null) {
+    return {
+      sensor,
+      state: "unavailable",
+      current: null,
+      target,
+      updatedAt: null,
+    };
+  }
+  const updatedAt = getSensorTemperatureUpdatedAt(status, sensor);
+  const stale = isSensorTemperatureStale(status, sensor, nowMs, maxAgeMs);
+  return {
+    sensor,
+    state: stale ? "stale" : "current",
+    current,
+    target,
+    updatedAt,
+  };
+}
+
+/**
+ * A03: Returns milliseconds until the soonest fresh available online sensor
+ * crosses `maxAgeMs`, `0` when already past the boundary relative to `clockMs`,
+ * or `null` when offline or no fresh available sensors remain.
+ */
+export function computeNextThermalStaleDelayMs(
+  status: ThermalStatusLike | null | undefined,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = TEMPERATURE_STALE_MS,
+  clockMs: number = nowMs,
+): number | null {
+  if (!status || status.state === "offline") {
+    return null;
+  }
+  let soonestMs: number | null = null;
+  for (const sensor of ["nozzle", "bed"] as const) {
+    if (!isSensorTemperatureAvailable(status, sensor)) {
+      continue;
+    }
+    const ts = getSensorTemperatureUpdatedAt(status, sensor);
+    if (typeof ts !== "string" || ts.length === 0) {
+      continue;
+    }
+    const parsed = Date.parse(ts);
+    if (!Number.isFinite(parsed)) {
+      continue;
+    }
+    const staleAtMs = parsed + maxAgeMs;
+    const delta = staleAtMs - nowMs;
+    if (delta <= 0) {
+      if (clockMs < staleAtMs) {
+        return 0;
+      }
+      continue;
+    }
+    if (soonestMs === null || delta < soonestMs) {
+      soonestMs = delta;
+    }
+  }
+  if (soonestMs === null) {
+    return null;
+  }
+  return Math.min(24 * 3600 * 1000, soonestMs + 50);
+}
+
+export function isTemperatureReadingStale(
+  status: ThermalStatusLike,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = TEMPERATURE_STALE_MS,
+): boolean {
+  return (
+    isSensorTemperatureStale(status, "nozzle", nowMs, maxAgeMs) ||
+    isSensorTemperatureStale(status, "bed", nowMs, maxAgeMs)
+  );
+}
+
+export function getOldestStaleTemperatureTimestamp(
+  status: ThermalStatusLike,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = TEMPERATURE_STALE_MS,
+): string | null {
+  let oldestIso: string | null = null;
+  let oldestMs = Number.POSITIVE_INFINITY;
+  for (const sensor of ["nozzle", "bed"] as const) {
+    if (!isSensorTemperatureStale(status, sensor, nowMs, maxAgeMs)) {
+      continue;
+    }
+    const ts = getSensorTemperatureUpdatedAt(status, sensor);
+    if (!ts) continue;
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms) && ms < oldestMs) {
+      oldestMs = ms;
+      oldestIso = ts;
+    }
+  }
+  return oldestIso ?? status.temperaturesUpdatedAt ?? null;
+}
+
 export function deriveCardVisualState(
   profile: PrinterProfile,
   status: PrinterStatus,
+  nowMs: number = Date.now(),
 ): CardVisualState {
   if (status.state === "offline") return "offline";
   if (status.state === "error") return "error";
   if (status.state === "printing" || status.state === "heating") return "printing";
   if (status.state === "paused") return "paused";
   if (profile.maintenanceMode) return "attention";
-  if (profile.bedState === "clear_confirmed") return "ready";
+  if (isBedConfirmationValid(profile, nowMs)) return "ready";
   return "attention";
 }
 
@@ -278,11 +535,12 @@ export function isPrinterBusy(status: PrinterStatus): boolean {
 export function canStartNewPrint(
   profile: PrinterProfile,
   status: PrinterStatus,
+  nowMs: number = Date.now(),
 ): boolean {
   return (
     !profile.maintenanceMode &&
     status.state === "idle" &&
-    profile.bedState === "clear_confirmed"
+    isBedConfirmationValid(profile, nowMs)
   );
 }
 
@@ -396,7 +654,11 @@ export function hasThermalUnconfirmedAlert(
 export function resolvePrinterCallout(
   profile: Pick<
     PrinterProfile,
-    "maintenanceMode" | "bedState" | "bedConfirmedBy" | "bedConfirmedAt"
+    | "maintenanceMode"
+    | "bedState"
+    | "bedConfirmedBy"
+    | "bedConfirmedAt"
+    | "bedConfirmExpiresAt"
   >,
   status: Pick<PrinterStatus, "state" | "message">,
   hasCamera: boolean,
@@ -436,6 +698,14 @@ export function resolvePrinterCallout(
     };
   }
   if (profile.bedState === "clear_confirmed") {
+    if (isBedConfirmationExpired(profile, nowMs)) {
+      return {
+        tone: "warn",
+        icon: "lock",
+        title: STRINGS.printerCard.callouts.bedExpiredTitle,
+        description: STRINGS.printerCard.callouts.bedExpiredDesc,
+      };
+    }
     return {
       tone: "ok",
       icon: "check",

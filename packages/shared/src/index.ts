@@ -6,4 +6,5 @@ export * from "./printer-model.js";
 export * from "./types/user.js";
 export * from "./types/printer.js";
 export * from "./types/job.js";
+export * from "./types/queue.js";
 export * from "./types/events.js";

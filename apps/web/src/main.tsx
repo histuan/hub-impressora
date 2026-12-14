@@ -13,6 +13,7 @@ import "./styles/detail.css";
 import "./styles/upload.css";
 import "./styles/admin.css";
 import "./styles/profile.css";
+import "./styles/queue.css";
 import "./styles/modals.css";
 
 import { StrictMode } from "react";

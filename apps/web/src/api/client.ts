@@ -4,12 +4,21 @@ import {
   type ConfirmBedInput,
   type CreatePrinterInput,
   type CreateUserInput,
+  type EnqueueFromJobInput,
+  type EnqueueStagedInput,
   type ErrorCode,
   type EventCursor,
+  type GcodeMultiAnalyzeResponse,
   type LoginInput,
+  type PatchQueueAdminInput,
   type PrintJob,
   type PrinterProfile,
+  type QueueItem,
+  type QueueSnapshotResponse,
+  type QueueTargetScope,
   type SessionUser,
+  type StartQueuedItemInput,
+  type StartStagedPrintInput,
   type UpdateMyProfileInput,
   type UpdatePrinterInput,
   type UpdateUserInput,
@@ -47,6 +56,7 @@ interface RequestOptions {
   signal?: AbortSignal | undefined;
   notifyUnauthorized?: boolean;
   default413Code?: ErrorCode;
+  keepalive?: boolean;
 }
 
 async function requestJsonWithCursor<T>(
@@ -77,6 +87,7 @@ async function requestJsonWithCursor<T>(
       headers,
       ...(body !== undefined ? { body } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.keepalive ? { keepalive: true } : {}),
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
@@ -405,16 +416,19 @@ export const hubApi = {
     options: {
       confirmWarnings?: boolean;
       allowDuplicate?: boolean;
+      overrideQueue?: boolean;
       signal?: AbortSignal;
     } = {},
   ): Promise<StartPrintResponse> => {
     const formData = new FormData();
     if (options.confirmWarnings) formData.append("confirmWarnings", "true");
     if (options.allowDuplicate) formData.append("allowDuplicate", "true");
+    if (options.overrideQueue) formData.append("overrideQueue", "true");
     formData.append("file", file, file.name);
     const qs = new URLSearchParams();
     if (options.confirmWarnings) qs.set("confirmWarnings", "true");
     if (options.allowDuplicate) qs.set("allowDuplicate", "true");
+    if (options.overrideQueue) qs.set("overrideQueue", "true");
     const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
     return requestJson<StartPrintResponse>(
       `/api/printers/${encodeURIComponent(printerId)}/print${suffix}`,
@@ -424,6 +438,240 @@ export const hubApi = {
         signal: options.signal,
       },
     );
+  },
+
+  startStagedPrint: async (
+    printerId: string,
+    input: StartStagedPrintInput,
+    signal?: AbortSignal,
+  ): Promise<StartPrintResponse> =>
+    requestJson<StartPrintResponse>(
+      `/api/printers/${encodeURIComponent(printerId)}/print`,
+      {
+        method: "POST",
+        body: input,
+        signal,
+      },
+    ),
+
+  analyzeGcodeMultiWithCursor: async (
+    file: File,
+    options: { replaceStagedId?: string | null; signal?: AbortSignal } = {},
+  ): Promise<{ analysis: GcodeMultiAnalyzeResponse; cursor: EventCursor | null }> => {
+    const formData = new FormData();
+    if (options.replaceStagedId) {
+      formData.append("replaceStagedId", options.replaceStagedId);
+    }
+    formData.append("file", file, file.name);
+    const qs = new URLSearchParams();
+    if (options.replaceStagedId) {
+      qs.set("replaceStagedId", options.replaceStagedId);
+    }
+    const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
+    const { data, cursor } = await requestJsonWithCursor<GcodeMultiAnalyzeResponse>(
+      `/api/gcode/analyze${suffix}`,
+      {
+        method: "POST",
+        formData,
+        signal: options.signal,
+      },
+    );
+    return { analysis: data, cursor };
+  },
+
+  analyzeGcodeMulti: async (
+    file: File,
+    options: { replaceStagedId?: string | null; signal?: AbortSignal } = {},
+  ): Promise<GcodeMultiAnalyzeResponse> => {
+    const { analysis } = await hubApi.analyzeGcodeMultiWithCursor(file, options);
+    return analysis;
+  },
+
+  releaseStagedUpload: async (stagedUploadId: string): Promise<void> => {
+    await requestJson<void>(
+      `/api/gcode/staged/${encodeURIComponent(stagedUploadId)}`,
+      {
+        method: "DELETE",
+        notifyUnauthorized: false,
+        keepalive: true,
+      },
+    );
+  },
+
+  getQueueWithCursor: async (
+    signal?: AbortSignal,
+  ): Promise<{ snapshot: QueueSnapshotResponse; cursor: EventCursor | null }> => {
+    const { data, cursor } = await requestJsonWithCursor<QueueSnapshotResponse>(
+      "/api/queue",
+      { signal },
+    );
+    return { snapshot: data, cursor };
+  },
+
+  enqueueStaged: async (
+    input: EnqueueStagedInput,
+    signal?: AbortSignal,
+  ): Promise<QueueItem[]> => {
+    const data = await requestJson<{ items: QueueItem[] }>("/api/queue", {
+      method: "POST",
+      body: input,
+      signal,
+    });
+    return data.items;
+  },
+
+  enqueueMultipart: async (
+    file: File,
+    options: {
+      targetScope: QueueTargetScope;
+      targetPrinterId?: string | null;
+      copies?: number;
+      note?: string | null;
+      confirmWarnings?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<QueueItem[]> => {
+    const formData = new FormData();
+    formData.append("targetScope", options.targetScope);
+    if (options.targetPrinterId) {
+      formData.append("targetPrinterId", options.targetPrinterId);
+    }
+    if (options.copies !== undefined) {
+      formData.append("copies", String(options.copies));
+    }
+    if (options.note) {
+      formData.append("note", options.note);
+    }
+    if (options.confirmWarnings) {
+      formData.append("confirmWarnings", "true");
+    }
+    formData.append("file", file, file.name);
+    const qs = new URLSearchParams();
+    qs.set("targetScope", options.targetScope);
+    if (options.targetPrinterId) qs.set("targetPrinterId", options.targetPrinterId);
+    if (options.copies !== undefined) qs.set("copies", String(options.copies));
+    if (options.confirmWarnings) qs.set("confirmWarnings", "true");
+    const data = await requestJson<{ items: QueueItem[] }>(
+      `/api/queue?${qs.toString()}`,
+      {
+        method: "POST",
+        formData,
+        signal: options.signal,
+      },
+    );
+    return data.items;
+  },
+
+  enqueueFromJob: async (
+    jobId: string,
+    input: Partial<EnqueueFromJobInput> = {},
+  ): Promise<QueueItem[]> => {
+    const data = await requestJson<{ items: QueueItem[] }>(
+      `/api/queue/from-job/${encodeURIComponent(jobId)}`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+    return data.items;
+  },
+
+  startQueuedItem: async (
+    itemId: string,
+    input: StartQueuedItemInput,
+  ): Promise<{ job: PrintJob; item: QueueItem }> =>
+    requestJson<{ job: PrintJob; item: QueueItem }>(
+      `/api/queue/${encodeURIComponent(itemId)}/start`,
+      {
+        method: "POST",
+        body: input,
+      },
+    ),
+
+  updateQueueNote: async (
+    itemId: string,
+    note: string | null,
+  ): Promise<QueueItem> => {
+    const data = await requestJson<{ item: QueueItem }>(
+      `/api/queue/${encodeURIComponent(itemId)}/note`,
+      {
+        method: "PATCH",
+        body: { note },
+      },
+    );
+    return data.item;
+  },
+
+  deleteQueueItem: async (
+    itemId: string,
+    reason?: string,
+  ): Promise<QueueItem> => {
+    const suffix = reason ? `?reason=${encodeURIComponent(reason)}` : "";
+    const data = await requestJson<{ item: QueueItem }>(
+      `/api/queue/${encodeURIComponent(itemId)}${suffix}`,
+      { method: "DELETE" },
+    );
+    return data.item;
+  },
+
+  bulkDeleteQueueItems: async (
+    ids: string[],
+    reason?: string,
+  ): Promise<string[]> => {
+    const data = await requestJson<{ removedIds: string[] }>(
+      "/api/queue/bulk-delete",
+      {
+        method: "POST",
+        body: reason ? { ids, reason } : { ids },
+      },
+    );
+    return data.removedIds;
+  },
+
+  promoteQueueItem: async (itemId: string): Promise<QueueItem> => {
+    const data = await requestJson<{ item: QueueItem }>(
+      `/api/queue/${encodeURIComponent(itemId)}/promote`,
+      { method: "POST" },
+    );
+    return data.item;
+  },
+
+  reorderQueueModel: async (
+    targetModel: string,
+    orderedIds: string[],
+  ): Promise<void> => {
+    await requestJson<{ ok: boolean }>("/api/queue/reorder", {
+      method: "PATCH",
+      body: { targetModel, orderedIds },
+    });
+  },
+
+  updateQueueItemAdmin: async (
+    itemId: string,
+    patch: PatchQueueAdminInput,
+  ): Promise<QueueItem> => {
+    const data = await requestJson<{ item: QueueItem }>(
+      `/api/queue/${encodeURIComponent(itemId)}`,
+      {
+        method: "PATCH",
+        body: patch,
+      },
+    );
+    return data.item;
+  },
+
+  setPrinterQueuePaused: async (
+    printerId: string,
+    paused: boolean,
+  ): Promise<PrinterProfile> => {
+    const data = await requestJson<{ printer: PrinterProfile }>(
+      `/api/printers/${encodeURIComponent(printerId)}/queue-pause`,
+      {
+        method: "PATCH",
+        body: { paused },
+      },
+    );
+    return data.printer;
   },
 
   listUsers: async (signal?: AbortSignal): Promise<SessionUser[]> => {
@@ -466,6 +714,9 @@ export const hubApi = {
 
   jobThumbnailUrl: (jobId: string): string =>
     `/api/jobs/${encodeURIComponent(jobId)}/thumbnail`,
+
+  queueThumbnailUrl: (itemId: string): string =>
+    `/api/queue/${encodeURIComponent(itemId)}/thumbnail`,
 
   userAvatarUrl: (userId: string, updatedAt: string): string =>
     `/api/users/${encodeURIComponent(userId)}/avatar?v=${encodeURIComponent(updatedAt)}`,

@@ -140,6 +140,11 @@ export class MarlinPrinterSession {
     bedCurrent: 0,
     bedTarget: 0,
   };
+  private nozzleTempAvailable = false;
+  private bedTempAvailable = false;
+  private nozzleTempUpdatedAt: string | null = null;
+  private bedTempUpdatedAt: string | null = null;
+  private temperaturesUpdatedAt: string | null = null;
   private progress = 0;
   private currentFilename: string | null = null;
   private activeJobId: string | null = null;
@@ -230,10 +235,29 @@ export class MarlinPrinterSession {
     this.devicePath = devicePath;
     this.baudRate = baudRate;
     this.limits = { ...limits };
-    if (connectionChanged && this.transport) {
-      void this.closeTransportQuietly();
-      this.state = "offline";
-      this.emitStatus(true);
+    if (connectionChanged) {
+      const hadTransport = this.transport !== null;
+      const hadThermalData =
+        this.nozzleTempAvailable ||
+        this.bedTempAvailable ||
+        this.nozzleTempUpdatedAt !== null ||
+        this.bedTempUpdatedAt !== null ||
+        this.temperaturesUpdatedAt !== null;
+      if (hadTransport) {
+        void this.closeTransportQuietly();
+        this.state = "offline";
+      }
+      // Always invalidate prior connection's thermal availability/timestamps on port/baud change
+      // (even when transport is already null after disconnect), without clearing thermalAlert or
+      // zeroing energized heater targets (preserves T02-02 safety protection).
+      this.nozzleTempAvailable = false;
+      this.bedTempAvailable = false;
+      this.nozzleTempUpdatedAt = null;
+      this.bedTempUpdatedAt = null;
+      this.temperaturesUpdatedAt = null;
+      if (hadTransport || hadThermalData) {
+        this.emitStatus(true);
+      }
     }
   }
 
@@ -258,6 +282,12 @@ export class MarlinPrinterSession {
         printerId: this.printerId,
         state: this.state,
         temperatures: { ...this.temperatures },
+        temperaturesAvailable: this.nozzleTempAvailable && this.bedTempAvailable,
+        temperaturesUpdatedAt: this.temperaturesUpdatedAt,
+        nozzleTempAvailable: this.nozzleTempAvailable,
+        bedTempAvailable: this.bedTempAvailable,
+        nozzleTempUpdatedAt: this.nozzleTempUpdatedAt,
+        bedTempUpdatedAt: this.bedTempUpdatedAt,
         progress: Number(this.progress.toFixed(4)),
         currentFilename: this.currentFilename,
         printDurationSec: durationSec,
@@ -599,7 +629,9 @@ export class MarlinPrinterSession {
     this.inFlightAbortedByError = false;
     this.needsIdleResync = false;
 
-    const transport = this.transportFactory(this.devicePath, this.baudRate);
+    const connectDevicePath = this.devicePath;
+    const connectBaudRate = this.baudRate;
+    const transport = this.transportFactory(connectDevicePath, connectBaudRate);
     this.transport = transport;
     this.unbindTransport = [
       transport.onLine((line) => this.handleIncomingLine(line)),
@@ -614,8 +646,27 @@ export class MarlinPrinterSession {
     // (< 15s) instead of exceeding Hub's 45s IPC timeout and risking phantom prints.
     const handshakeTimeoutMs = Math.min(this.config.commandTimeoutMs, 5_000);
 
+    // Snapshot offline historical readings before invalidating for the new connection so
+    // failed open() retries while unplugged preserve historical offline readings, whereas
+    // any newly opened connection starts with clean thermal availability (A02).
+    const prevThermal = {
+      nozzleTempAvailable: this.nozzleTempAvailable,
+      bedTempAvailable: this.bedTempAvailable,
+      nozzleTempUpdatedAt: this.nozzleTempUpdatedAt,
+      bedTempUpdatedAt: this.bedTempUpdatedAt,
+      temperaturesUpdatedAt: this.temperaturesUpdatedAt,
+    };
+    this.nozzleTempAvailable = false;
+    this.bedTempAvailable = false;
+    this.nozzleTempUpdatedAt = null;
+    this.bedTempUpdatedAt = null;
+    this.temperaturesUpdatedAt = null;
+
+    let openedNewConnection = false;
+
     try {
       await transport.open();
+      openedNewConnection = true;
       await this.waitForDtrBoot();
       if (this.disposed) {
         throw new Error("SESSION_DISPOSED");
@@ -659,6 +710,19 @@ export class MarlinPrinterSession {
     } catch (err) {
       const fatalReason = this.fatalErrorReason;
       await this.closeTransportQuietly();
+      if (
+        !openedNewConnection &&
+        this.devicePath === connectDevicePath &&
+        this.baudRate === connectBaudRate &&
+        !this.nozzleTempAvailable &&
+        !this.bedTempAvailable
+      ) {
+        this.nozzleTempAvailable = prevThermal.nozzleTempAvailable;
+        this.bedTempAvailable = prevThermal.bedTempAvailable;
+        this.nozzleTempUpdatedAt = prevThermal.nozzleTempUpdatedAt;
+        this.bedTempUpdatedAt = prevThermal.bedTempUpdatedAt;
+        this.temperaturesUpdatedAt = prevThermal.temperaturesUpdatedAt;
+      }
       if (!this.disposed) {
         if (fatalReason !== null) {
           this.state = "error";
@@ -2100,15 +2164,23 @@ export class MarlinPrinterSession {
   }
 
   private applyTemperatures(partial: Partial<PrinterTemperatures>): void {
-    this.lastTempReportMs = Date.now();
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    this.lastTempReportMs = now;
     if (partial.nozzleCurrent !== undefined) {
       this.temperatures.nozzleCurrent = partial.nozzleCurrent;
+      this.nozzleTempAvailable = true;
+      this.nozzleTempUpdatedAt = nowIso;
+      this.temperaturesUpdatedAt = nowIso;
     }
     if (partial.nozzleTarget !== undefined) {
       this.temperatures.nozzleTarget = partial.nozzleTarget;
     }
     if (partial.bedCurrent !== undefined) {
       this.temperatures.bedCurrent = partial.bedCurrent;
+      this.bedTempAvailable = true;
+      this.bedTempUpdatedAt = nowIso;
+      this.temperaturesUpdatedAt = nowIso;
     }
     if (partial.bedTarget !== undefined) {
       this.temperatures.bedTarget = partial.bedTarget;

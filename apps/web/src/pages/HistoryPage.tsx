@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PrintJob } from "@lapin/shared";
+import { isAdminRole, type PrintJob } from "@lapin/shared";
+import { HubApiError } from "../api/types.js";
+import { ConfirmDangerModal } from "../components/ConfirmDangerModal.js";
 import { Icon } from "../components/Icon.js";
 import { JobThumbnail } from "../components/JobThumbnail.js";
 import { TableErrorRow, TableStatusRow } from "../components/StateFeedback.js";
@@ -15,11 +17,48 @@ import { formatErrorCodeString, STRINGS } from "../strings/pt-br.js";
 type HistoryStatusFilter = "all" | "active" | "completed" | "issues";
 
 export function HistoryPage() {
-  const { printers, jobs, initialDataLoaded, dataError, refreshAll } = useHub();
+  const {
+    user,
+    printers,
+    jobs,
+    initialDataLoaded,
+    dataError,
+    refreshAll,
+    enqueueFromJob,
+    openQueueDrawer,
+    showToast,
+  } = useHub();
   const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>("all");
   const [printerFilter, setPrinterFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
+  const [requeueTarget, setRequeueTarget] = useState<PrintJob | null>(null);
+  const [requeuePending, setRequeuePending] = useState(false);
+  const [requeueError, setRequeueError] = useState<string | null>(null);
+  const requeuePendingRef = useRef(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const handleConfirmRequeue = async () => {
+    if (!requeueTarget || requeuePendingRef.current) return;
+    requeuePendingRef.current = true;
+    setRequeuePending(true);
+    setRequeueError(null);
+    try {
+      const created = await enqueueFromJob(requeueTarget.id);
+      const model = created[0]?.targetModel ?? null;
+      showToast(STRINGS.printerDetail.requeueSuccessToast(requeueTarget.filename));
+      setRequeueTarget(null);
+      if (model) {
+        openQueueDrawer(model);
+      }
+    } catch (err) {
+      setRequeueError(
+        err instanceof HubApiError ? err.userMessage : STRINGS.errors.NETWORK_ERROR,
+      );
+    } finally {
+      requeuePendingRef.current = false;
+      setRequeuePending(false);
+    }
+  };
 
   // Accessible modifier keyboard shortcuts: Alt+/ or Ctrl+K focuses search, Esc clears query
   useEffect(() => {
@@ -382,27 +421,44 @@ export function HistoryPage() {
                       </span>
                     </td>
                     <td className="hc-act">
-                      {printerEntry ? (
-                        <Link
-                          className="btn sec xs"
-                          aria-label={STRINGS.history.actionAria(
-                            isActive
-                              ? STRINGS.history.actionTrack
-                              : STRINGS.history.actionInspect,
-                            job.filename,
+                      <div className="hist-acts">
+                        {!isActive &&
+                          user &&
+                          (isAdminRole(user.role) || job.userId === user.id) && (
+                            <button
+                              type="button"
+                              className="btn sec xs"
+                              onClick={() => {
+                                setRequeueError(null);
+                                setRequeueTarget(job);
+                              }}
+                            >
+                              <Icon name="list" size="xs" />
+                              {STRINGS.queue.requeueHistoryBtn}
+                            </button>
                           )}
-                          to={{
-                            name: "printer-detail",
-                            printerId: printerEntry.profile.id,
-                          }}
-                        >
-                          {isActive
-                            ? STRINGS.history.actionTrack
-                            : STRINGS.history.actionInspect}
-                        </Link>
-                      ) : (
-                        <span className="muted">—</span>
-                      )}
+                        {printerEntry ? (
+                          <Link
+                            className="btn sec xs"
+                            aria-label={STRINGS.history.actionAria(
+                              isActive
+                                ? STRINGS.history.actionTrack
+                                : STRINGS.history.actionInspect,
+                              job.filename,
+                            )}
+                            to={{
+                              name: "printer-detail",
+                              printerId: printerEntry.profile.id,
+                            }}
+                          >
+                            {isActive
+                              ? STRINGS.history.actionTrack
+                              : STRINGS.history.actionInspect}
+                          </Link>
+                        ) : (
+                          !user && <span className="muted">—</span>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -419,6 +475,28 @@ export function HistoryPage() {
           </span>
         </div>
       </div>
+
+      <ConfirmDangerModal
+        open={requeueTarget !== null}
+        titleId="history-requeue-title"
+        title={STRINGS.queue.requeueHistoryConfirmTitle}
+        message={
+          requeueTarget
+            ? STRINGS.queue.requeueHistoryConfirmMessage(requeueTarget.filename)
+            : ""
+        }
+        errorMsg={requeueError}
+        pending={requeuePending}
+        confirmLabel={STRINGS.queue.requeueHistoryConfirmBtn}
+        pendingLabel={STRINGS.queue.requeueHistoryPending}
+        confirmIcon="list"
+        confirmVariant="pri"
+        onClose={() => {
+          setRequeueTarget(null);
+          setRequeueError(null);
+        }}
+        onConfirm={() => void handleConfirmRequeue()}
+      />
     </div>
   );
 }

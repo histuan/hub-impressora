@@ -25,6 +25,7 @@ interface PrinterRow {
   bed_confirmed_by: string | null;
   bed_confirmed_at: string | null;
   maintenance_mode: number;
+  queue_paused: number;
   created_at: string;
 }
 
@@ -90,6 +91,7 @@ export class PrintersRepository {
       bedConfirmedBy: null,
       bedConfirmedAt: null,
       maintenanceMode: input.maintenanceMode,
+      queuePaused: false,
       createdAt,
     };
   }
@@ -162,6 +164,16 @@ export class PrintersRepository {
 
     return this.findById(id);
   }
+
+  updateQueuePaused(id: string, paused: boolean): PrinterProfile | null {
+    const res = this.db
+      .prepare("UPDATE printers SET queue_paused = ? WHERE id = ?")
+      .run(paused ? 1 : 0, id);
+    if (Number(res.changes) === 0) {
+      return null;
+    }
+    return this.findById(id);
+  }
 }
 
 function mapPrinterRow(row: PrinterRow): PrinterProfile {
@@ -184,6 +196,7 @@ function mapPrinterRow(row: PrinterRow): PrinterProfile {
     bedConfirmedBy: row.bed_confirmed_by,
     bedConfirmedAt: row.bed_confirmed_at,
     maintenanceMode: row.maintenance_mode === 1,
+    queuePaused: row.queue_paused === 1,
     createdAt: row.created_at,
   };
 }

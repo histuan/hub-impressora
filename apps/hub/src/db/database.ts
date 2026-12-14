@@ -5,12 +5,14 @@ import { MIGRATION_001_INIT, type SqlMigration } from "./migrations/001_init.js"
 import { MIGRATION_002_PRESERVE_JOB_HISTORY } from "./migrations/002_preserve_job_history.js";
 import { MIGRATION_003_MASTER_ADMIN_AND_USER_DELETE } from "./migrations/003_master_admin_and_user_delete.js";
 import { MIGRATION_004_USER_AVATARS } from "./migrations/004_user_avatars.js";
+import { MIGRATION_005_PRINT_QUEUE } from "./migrations/005_print_queue.js";
 
 const MIGRATIONS: readonly SqlMigration[] = [
   MIGRATION_001_INIT,
   MIGRATION_002_PRESERVE_JOB_HISTORY,
   MIGRATION_003_MASTER_ADMIN_AND_USER_DELETE,
   MIGRATION_004_USER_AVATARS,
+  MIGRATION_005_PRINT_QUEUE,
 ];
 
 export function openDatabase(dbPath: string): DatabaseSync {

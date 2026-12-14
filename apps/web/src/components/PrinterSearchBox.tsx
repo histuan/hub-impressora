@@ -19,6 +19,7 @@ export interface PrinterSearchBoxProps {
   value: string;
   suggestions: readonly PrinterSuggestionItem[];
   printersById: ReadonlyMap<string, PrinterWithStatus>;
+  nowMs?: number | undefined;
   onChange: (nextValue: string) => void;
   onSelectSuggestion: (suggestion: PrinterSuggestionItem) => void;
 }
@@ -44,6 +45,7 @@ export function PrinterSearchBox({
   value,
   suggestions,
   printersById,
+  nowMs,
   onChange,
   onSelectSuggestion,
 }: PrinterSearchBoxProps) {
@@ -247,6 +249,7 @@ export function PrinterSearchBox({
                     <PrinterStatusBadge
                       profile={full.profile}
                       status={full.status}
+                      nowMs={nowMs}
                     />
                   )}
                 </button>

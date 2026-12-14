@@ -1,6 +1,7 @@
 import {
   normalizePrinterModel,
   printerModelsMatch,
+  type GcodeMetadata,
   type GcodeValidationResult,
   type PrinterPhysicalLimits,
   type ValidationIssue,
@@ -17,46 +18,17 @@ export interface PrinterValidationProfile extends PrinterPhysicalLimits {
   model: string;
 }
 
-export function validateGcodeForPrinter(
-  analysis: GcodeAnalysis,
+/**
+ * Pure printer-profile compatibility check (thermal limits, X/Y/Z travel bounds,
+ * and slicer model match) operating solely on persisted `GcodeMetadata`.
+ * Used by both `validateGcodeForPrinter` and queue eligibility/timeline matching (A04).
+ */
+export function validateGcodeMetadataForPrinter(
+  metadata: GcodeMetadata,
   profile: PrinterValidationProfile,
 ): GcodeValidationResult {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
-  const { metadata } = analysis;
-
-  if (analysis.isBinary) {
-    errors.push({ code: "GCODE_BINARY_UNSUPPORTED", severity: "error" });
-    return {
-      ok: false,
-      requiresConfirmation: false,
-      errors,
-      warnings,
-      metadata,
-    };
-  }
-
-  if (metadata.commandLines === 0) {
-    errors.push({ code: "GCODE_EMPTY", severity: "error" });
-  } else {
-    if (metadata.movementCommands === 0) {
-      errors.push({ code: "GCODE_NO_MOVEMENT", severity: "error" });
-    }
-    if (!metadata.hasEndCommand) {
-      errors.push({ code: "GCODE_TRUNCATED", severity: "error" });
-    }
-  }
-
-  // Dangerous firmware / safety-bypass commands (hard blocks)
-  if (analysis.dangerousCommands && analysis.dangerousCommands.length > 0) {
-    for (const command of analysis.dangerousCommands) {
-      errors.push({
-        code: "GCODE_DANGEROUS_COMMAND",
-        severity: "error",
-        params: { command },
-      });
-    }
-  }
 
   // Thermal safety checks (hard blocks)
   if (
@@ -109,6 +81,62 @@ export function validateGcodeForPrinter(
         printerModel: profile.model,
       },
     });
+  }
+
+  return {
+    ok: errors.length === 0,
+    requiresConfirmation: errors.length === 0 && warnings.length > 0,
+    errors,
+    warnings,
+    metadata,
+  };
+}
+
+export function validateGcodeForPrinter(
+  analysis: GcodeAnalysis,
+  profile: PrinterValidationProfile,
+): GcodeValidationResult {
+  const errors: ValidationIssue[] = [];
+  const warnings: ValidationIssue[] = [];
+  const { metadata } = analysis;
+
+  if (analysis.isBinary) {
+    errors.push({ code: "GCODE_BINARY_UNSUPPORTED", severity: "error" });
+    return {
+      ok: false,
+      requiresConfirmation: false,
+      errors,
+      warnings,
+      metadata,
+    };
+  }
+
+  if (metadata.commandLines === 0) {
+    errors.push({ code: "GCODE_EMPTY", severity: "error" });
+  } else {
+    if (metadata.movementCommands === 0) {
+      errors.push({ code: "GCODE_NO_MOVEMENT", severity: "error" });
+    }
+    if (!metadata.hasEndCommand) {
+      errors.push({ code: "GCODE_TRUNCATED", severity: "error" });
+    }
+  }
+
+  // Dangerous firmware / safety-bypass commands (hard blocks)
+  if (analysis.dangerousCommands && analysis.dangerousCommands.length > 0) {
+    for (const command of analysis.dangerousCommands) {
+      errors.push({
+        code: "GCODE_DANGEROUS_COMMAND",
+        severity: "error",
+        params: { command },
+      });
+    }
+  }
+
+  const profileResult = validateGcodeMetadataForPrinter(metadata, profile);
+  errors.push(...profileResult.errors);
+  if (errors.length === 0) {
+    warnings.push(...profileResult.warnings);
   }
 
   return {

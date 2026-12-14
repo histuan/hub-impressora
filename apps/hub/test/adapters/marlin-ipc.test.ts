@@ -432,6 +432,7 @@ function buildTestMarlinProfile(daemonUrl?: string): PrinterProfile {
     bedConfirmedBy: "Admin",
     bedConfirmedAt: new Date().toISOString(),
     maintenanceMode: false,
+    queuePaused: false,
     createdAt: new Date().toISOString(),
   };
 }
@@ -2143,6 +2144,140 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
     }
   });
 
+  async function setupRecoveryPolls() {
+    const profile = buildTestMarlinProfile();
+    const events: PrinterOperationalState[] = [];
+    const adapter = new MarlinIpcAdapter(
+      profile,
+      { onStatusChange: ({ state }) => events.push(state) },
+      { offlineReconnectCooldownMs: 0 },
+    );
+    // Control only the order of transport responses. Exercise the real cache and SSE parser.
+    const transport = adapter as unknown as {
+      requestJson(method: string): Promise<unknown>;
+      ensureSseConnected(): void;
+      handleSseFrame(frame: string): void;
+    };
+    const reply = (state: PrinterOperationalState) => ({
+      snapshot: { printerId: profile.id, status: makeStatus(profile.id, state) },
+    });
+    const gets: Array<(state: PrinterOperationalState | 404) => void> = [];
+    let posts = 0;
+    let finishEnsure: () => void = () => assert.fail("No pending /ensure");
+    transport.ensureSseConnected = () => {};
+    transport.requestJson = async (method) => {
+      if (method === "GET") {
+        return new Promise((resolve, reject) => {
+          gets.push((state) => state === 404
+            ? reject(new AppError("ADAPTER_ERROR", 404))
+            : resolve(reply(state)));
+        });
+      }
+      posts++;
+      if (posts === 1) return reply("idle");
+      return new Promise((resolve) => { finishEnsure = () => resolve(reply("idle")); });
+    };
+    await adapter.getStatus();
+    events.length = 0;
+    return {
+      adapter, events, gets,
+      reconnects: () => posts - 1,
+      finish: () => finishEnsure(),
+      missing: () => transport.handleSseFrame('event: daemon.snapshot\ndata: {"printers":[]}'),
+      paused: () => transport.handleSseFrame(
+        "event: printer.status\ndata: " + JSON.stringify(reply("paused")),
+      ),
+    };
+  }
+
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  for (const failure of ["offline", 404] as const) {
+    it(`A5 recovery: overlapping ${failure} polls share one reconnect and discard delayed replies`, async () => {
+      const { adapter, events, gets, reconnects, finish } = await setupRecoveryPolls();
+      const first = adapter.getStatus();
+      const second = adapter.getStatus();
+      const delayed = adapter.getStatus();
+      gets[0]!(failure);
+      await settle();
+      assert.deepEqual(events, ["offline"]);
+      gets[1]!(failure);
+      await settle();
+      const joining = adapter.getStatus();
+      assert.equal(gets.length, 3, "No fresh GET while the reconnect is pending");
+      finish();
+      assert.equal((await first).state, "idle");
+      assert.equal((await joining).state, "idle");
+      await second;
+      gets[2]!(failure);
+      await settle();
+      assert.equal(reconnects(), 1);
+      assert.equal((await delayed).state, "idle");
+      assert.deepEqual(events, ["offline", "idle"]);
+      await adapter.dispose();
+    });
+  }
+
+  it("A5 recovery: a stale 404 cannot supersede a newer printing poll", async () => {
+    const { adapter, events, gets, reconnects } = await setupRecoveryPolls();
+    const older = adapter.getStatus();
+    const newer = adapter.getStatus();
+    gets[1]!("printing");
+    await newer;
+    gets[0]!(404);
+    await settle();
+    assert.equal(reconnects(), 0);
+    assert.equal((await older).state, "printing");
+    assert.deepEqual(events, ["printing"]);
+    await adapter.dispose();
+  });
+
+  it("A5 recovery: missing SSE session emits offline before the handshake completes", async () => {
+    const { adapter, events, missing, finish } = await setupRecoveryPolls();
+    missing();
+    assert.deepEqual(events, ["offline"]);
+    finish();
+    await settle();
+    assert.deepEqual(events, ["offline", "idle"]);
+    await adapter.dispose();
+  });
+
+  it("A5 recovery: a newer SSE state supersedes a pending session recovery", async () => {
+    const { adapter, events, missing, paused, finish } = await setupRecoveryPolls();
+    missing();
+    paused();
+    assert.deepEqual(events, ["offline", "paused"]);
+    finish();
+    await settle();
+    assert.deepEqual(events, ["offline", "paused"]);
+    await adapter.dispose();
+  });
+
+  for (const trigger of ["missing", 404] as const) {
+    it(`A5 recovery: getStatus after paused ignores the pending ${trigger} /ensure`, async () => {
+      const { adapter, events, gets, missing, paused, finish, reconnects } =
+        await setupRecoveryPolls();
+      let original: Promise<PrinterStatus> | undefined;
+      if (trigger === 404) {
+        original = adapter.getStatus();
+        gets[0]!(404);
+        await settle();
+      } else {
+        missing();
+      }
+      paused();
+      assert.deepEqual(events, ["offline", "paused"]);
+      const latest = adapter.getStatus();
+      finish();
+      assert.equal((await latest).state, "paused");
+      if (original) assert.equal((await original).state, "paused");
+      await settle();
+      assert.equal(reconnects(), 1);
+      assert.deepEqual(events, ["offline", "paused"]);
+      await adapter.dispose();
+    });
+  }
+
   it("D01 (Lote A5): allows concurrent getStatus() polls to advance cache (idle -> printing) while SSE paused still discards older GET", async () => {
     const sseSockets: http.ServerResponse[] = [];
     const buildSnapshot = (
@@ -2346,6 +2481,450 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
       while (pendingPolls.length > 0) {
         pendingPolls.shift()!.release();
       }
+      await adapter.dispose();
+      for (const s of sseSockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("A02: MarlinIpcAdapter preserves daemon thermal availability and real sample timestamps without fabricating updatedAt", async () => {
+    let phase: "handshake_no_temp" | "with_sample" | "poll_no_new_sample" =
+      "handshake_no_temp";
+    const fixedSampleAt = "2026-12-13T18:00:00.000Z";
+    const sseSockets: ServerResponse[] = [];
+
+    const makeSnap = () => {
+      const updatedAt = new Date().toISOString();
+      if (phase === "handshake_no_temp") {
+        // Simulates daemon post-handshake with zero received samples (including legacy payloads omitting fields)
+        return {
+          printerId: "ender-a02",
+          activeJobId: null,
+          lastTerminalJob: null,
+          status: {
+            printerId: "ender-a02",
+            state: "idle",
+            temperatures: {
+              nozzleCurrent: 0,
+              nozzleTarget: 0,
+              bedCurrent: 0,
+              bedTarget: 0,
+            },
+            temperaturesAvailable: false,
+            temperaturesUpdatedAt: null,
+            nozzleTempAvailable: false,
+            bedTempAvailable: false,
+            nozzleTempUpdatedAt: null,
+            bedTempUpdatedAt: null,
+            progress: 0,
+            currentFilename: null,
+            printDurationSec: 0,
+            estimatedTotalSec: null,
+            message: null,
+            updatedAt,
+          },
+        };
+      }
+      return {
+        printerId: "ender-a02",
+        activeJobId: null,
+        lastTerminalJob: null,
+        status: {
+          printerId: "ender-a02",
+          state: "idle",
+          temperatures: {
+            nozzleCurrent: 26,
+            nozzleTarget: 0,
+            bedCurrent: 24,
+            bedTarget: 0,
+          },
+          temperaturesAvailable: true,
+          temperaturesUpdatedAt: fixedSampleAt,
+          nozzleTempAvailable: true,
+          bedTempAvailable: true,
+          nozzleTempUpdatedAt: fixedSampleAt,
+          bedTempUpdatedAt: fixedSampleAt,
+          progress: 0,
+          currentFilename: null,
+          printDurationSec: 0,
+          estimatedTotalSec: null,
+          message: null,
+          updatedAt,
+        },
+      };
+    };
+
+    const server = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (method === "GET" && pathname === "/v1/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        sseSockets.push(res);
+        return;
+      }
+      if (
+        (method === "POST" && pathname.endsWith("/ensure")) ||
+        (method === "GET" && pathname.endsWith("/status"))
+      ) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: makeSnap() }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address() as AddressInfo;
+    const adapter = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: "ender-a02" },
+      {},
+      { daemonUrl: `http://127.0.0.1:${addr.port}`, requestTimeoutMs: 2000 },
+    );
+
+    try {
+      const s1 = (await adapter.getStatus()) as unknown as Record<string, unknown>;
+      assert.equal(s1["state"], "idle");
+      assert.equal(s1["temperaturesAvailable"], false);
+      assert.equal(s1["nozzleTempAvailable"], false);
+      assert.equal(s1["bedTempAvailable"], false);
+      assert.equal(s1["temperaturesUpdatedAt"], null);
+
+      phase = "with_sample";
+      const s2 = (await adapter.getStatus()) as unknown as Record<string, unknown>;
+      assert.equal(s2["temperaturesAvailable"], true);
+      assert.equal(s2["nozzleTempAvailable"], true);
+      assert.equal(s2["bedTempAvailable"], true);
+      assert.equal(s2["temperaturesUpdatedAt"], fixedSampleAt);
+
+      phase = "poll_no_new_sample";
+      await new Promise((r) => setTimeout(r, 20));
+      const s3 = (await adapter.getStatus()) as unknown as Record<string, unknown>;
+      assert.equal(s3["temperaturesUpdatedAt"], fixedSampleAt);
+      assert.notEqual(s3["updatedAt"], fixedSampleAt);
+
+      // Also verify legacy daemon snapshot omitting availability fields does NOT fabricate `true` / `updatedAt`
+      (adapter as unknown as { updateCachedStatus: (s: PrinterStatus) => void }).updateCachedStatus({
+        printerId: "ender-a02",
+        state: "idle",
+        temperatures: { nozzleCurrent: 0, nozzleTarget: 0, bedCurrent: 0, bedTarget: 0 },
+        progress: 0,
+        currentFilename: null,
+        printDurationSec: 0,
+        estimatedTotalSec: null,
+        message: null,
+        updatedAt: new Date().toISOString(),
+      });
+      const legacyStatus = (await adapter.getStatus()) as unknown as Record<string, unknown>;
+      assert.equal(legacyStatus["temperaturesUpdatedAt"], fixedSampleAt);
+    } finally {
+      await adapter.dispose();
+      for (const s of sseSockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("A02 reconnect: MarlinIpcAdapter preserves offline historical readings during offline and never resurrects stale thermal readings after reconnect", async () => {
+    const printerId = "ender-a02-reconnect";
+    const fixedInitialTs = "2026-12-14T01:00:00.000Z";
+    const partialNozzleTs = "2026-12-14T01:05:00.000Z";
+    const sseSockets: ServerResponse[] = [];
+    const broadcasts: PrinterStatus[] = [];
+
+    const makeSnapshot = (status: PrinterStatus) => ({
+      printerId,
+      activeJobId: null,
+      lastTerminalJob: null,
+      status,
+    });
+
+    const makeOnlineFull = (): PrinterStatus => ({
+      printerId,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 29,
+        nozzleTarget: 0,
+        bedCurrent: 27,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: fixedInitialTs,
+      nozzleTempAvailable: true,
+      bedTempAvailable: true,
+      nozzleTempUpdatedAt: fixedInitialTs,
+      bedTempUpdatedAt: fixedInitialTs,
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const makeOfflineHistorical = (): PrinterStatus => ({
+      printerId,
+      state: "offline",
+      temperatures: {
+        nozzleCurrent: 29,
+        nozzleTarget: 0,
+        bedCurrent: 27,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: true,
+      temperaturesUpdatedAt: fixedInitialTs,
+      nozzleTempAvailable: true,
+      bedTempAvailable: true,
+      nozzleTempUpdatedAt: fixedInitialTs,
+      bedTempUpdatedAt: fixedInitialTs,
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: "USB_DISCONNECTED",
+      updatedAt: new Date().toISOString(),
+    });
+
+    const makeReconnectedOkOnly = (): PrinterStatus => ({
+      printerId,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 29,
+        nozzleTarget: 0,
+        bedCurrent: 27,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: false,
+      temperaturesUpdatedAt: null,
+      nozzleTempAvailable: false,
+      bedTempAvailable: false,
+      nozzleTempUpdatedAt: null,
+      bedTempUpdatedAt: null,
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const makePartialNozzle = (): PrinterStatus => ({
+      printerId,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 31.5,
+        nozzleTarget: 0,
+        bedCurrent: 27,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: false,
+      temperaturesUpdatedAt: partialNozzleTs,
+      nozzleTempAvailable: true,
+      bedTempAvailable: false,
+      nozzleTempUpdatedAt: partialNozzleTs,
+      bedTempUpdatedAt: null,
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const makeLegacyOmittedIdle = (): PrinterStatus => ({
+      printerId,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 29,
+        nozzleTarget: 0,
+        bedCurrent: 27,
+        bedTarget: 0,
+      },
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const makeExplicitFalseOmittedTimestamps = (): PrinterStatus => ({
+      printerId,
+      state: "idle",
+      temperatures: {
+        nozzleCurrent: 29,
+        nozzleTarget: 0,
+        bedCurrent: 27,
+        bedTarget: 0,
+      },
+      temperaturesAvailable: false,
+      nozzleTempAvailable: false,
+      bedTempAvailable: false,
+      progress: 0,
+      currentFilename: null,
+      printDurationSec: 0,
+      estimatedTotalSec: null,
+      message: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    let ensureResponse: () => PrinterStatus = makeOnlineFull;
+    let statusResponse: () => PrinterStatus = makeOnlineFull;
+    let ensureCalls = 0;
+
+    const server = http.createServer((req, res) => {
+      const method = req.method ?? "GET";
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (method === "GET" && pathname === "/v1/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-store",
+        });
+        res.flushHeaders();
+        sseSockets.push(res);
+        req.on("close", () => {
+          const idx = sseSockets.indexOf(res);
+          if (idx !== -1) sseSockets.splice(idx, 1);
+        });
+        return;
+      }
+      if (method === "POST" && pathname === `/v1/printers/${printerId}/ensure`) {
+        ensureCalls += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: makeSnapshot(ensureResponse()) }));
+        return;
+      }
+      if (method === "GET" && pathname === `/v1/printers/${printerId}/status`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: makeSnapshot(statusResponse()) }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address() as AddressInfo;
+    const adapter = new MarlinIpcAdapter(
+      { ...buildTestMarlinProfile(), id: printerId },
+      { onStatusChange: (s) => broadcasts.push(s) },
+      {
+        daemonUrl: `http://127.0.0.1:${addr.port}`,
+        requestTimeoutMs: 2000,
+        offlineReconnectCooldownMs: 0,
+      },
+    );
+
+    const pushSseStatus = (status: PrinterStatus): void => {
+      const sse = sseSockets.at(-1);
+      assert.ok(sse, "Expected active SSE socket");
+      sse.write(
+        `event: printer.status\ndata: ${JSON.stringify({
+          type: "printer.status",
+          snapshot: makeSnapshot(status),
+        })}\n\n`,
+      );
+    };
+
+    try {
+      // 1. Online with full readings (nozzle 29 C, bed 27 C)
+      const sOnline = await adapter.getStatus();
+      await waitFor(() => sseSockets.length >= 1, 1500);
+      assert.equal(sOnline.state, "idle");
+      assert.equal(sOnline.nozzleTempAvailable, true);
+      assert.equal(sOnline.bedTempAvailable, true);
+      assert.equal(sOnline.temperaturesAvailable, true);
+      assert.equal(sOnline.nozzleTempUpdatedAt, fixedInitialTs);
+      assert.equal(sOnline.bedTempUpdatedAt, fixedInitialTs);
+      assert.equal(sOnline.temperaturesUpdatedAt, fixedInitialTs);
+
+      // 2. USB disconnect: offline MUST preserve historical readings and timestamps
+      const countBeforeOffline = broadcasts.length;
+      pushSseStatus(makeOfflineHistorical());
+      await waitFor(() => broadcasts.length > countBeforeOffline, 1500);
+      const sOffline = broadcasts.at(-1);
+      assert.ok(sOffline);
+      assert.equal(sOffline.state, "offline");
+      assert.equal(sOffline.temperatures.nozzleCurrent, 29);
+      assert.equal(sOffline.temperatures.bedCurrent, 27);
+      assert.equal(sOffline.nozzleTempAvailable, true);
+      assert.equal(sOffline.bedTempAvailable, true);
+      assert.equal(sOffline.temperaturesAvailable, true);
+      assert.equal(sOffline.nozzleTempUpdatedAt, fixedInitialTs);
+      assert.equal(sOffline.bedTempUpdatedAt, fixedInitialTs);
+      assert.equal(sOffline.temperaturesUpdatedAt, fixedInitialTs);
+
+      // 3. Reconnect via GET /status -> offline -> POST /ensure returning ok-only (unavailable thermal state)
+      ensureCalls = 0;
+      statusResponse = makeOfflineHistorical;
+      ensureResponse = makeReconnectedOkOnly;
+      const sReconnected = await adapter.getStatus();
+      assert.equal(ensureCalls, 1, "Expected offline poll to trigger POST /ensure reconnect");
+      assert.equal(sReconnected.state, "idle");
+      assert.equal(sReconnected.nozzleTempAvailable, false);
+      assert.equal(sReconnected.bedTempAvailable, false);
+      assert.equal(sReconnected.temperaturesAvailable, false);
+      assert.equal(sReconnected.nozzleTempUpdatedAt, null);
+      assert.equal(sReconnected.bedTempUpdatedAt, null);
+      assert.equal(sReconnected.temperaturesUpdatedAt, null);
+
+      // 4. Partial nozzle-only first sample after reconnect MUST NOT resurrect bed availability or timestamp
+      statusResponse = makePartialNozzle;
+      const sPartial = await adapter.getStatus();
+      assert.equal(sPartial.state, "idle");
+      assert.equal(sPartial.temperatures.nozzleCurrent, 31.5);
+      assert.equal(sPartial.nozzleTempAvailable, true);
+      assert.equal(sPartial.nozzleTempUpdatedAt, partialNozzleTs);
+      assert.equal(sPartial.bedTempAvailable, false);
+      assert.equal(sPartial.bedTempUpdatedAt, null);
+      assert.equal(sPartial.temperaturesAvailable, false);
+      assert.equal(sPartial.temperaturesUpdatedAt, partialNozzleTs);
+
+      // 5. Transition from offline -> online with a legacy payload omitting thermal fields
+      // MUST NOT inherit stale lastStatus offline availability or timestamps
+      const countBeforeOffline2 = broadcasts.length;
+      pushSseStatus(makeOfflineHistorical());
+      await waitFor(() => broadcasts.length > countBeforeOffline2, 1500);
+      assert.equal(broadcasts.at(-1)?.state, "offline");
+      assert.equal(broadcasts.at(-1)?.temperaturesUpdatedAt, fixedInitialTs);
+
+      const countBeforeLegacyOnline = broadcasts.length;
+      pushSseStatus(makeLegacyOmittedIdle());
+      await waitFor(() => broadcasts.length > countBeforeLegacyOnline, 1500);
+      const sLegacyOnline = broadcasts.at(-1);
+      assert.ok(sLegacyOnline);
+      assert.equal(sLegacyOnline.state, "idle");
+      assert.equal(sLegacyOnline.nozzleTempAvailable, false);
+      assert.equal(sLegacyOnline.bedTempAvailable, false);
+      assert.equal(sLegacyOnline.temperaturesAvailable, false);
+      assert.equal(sLegacyOnline.nozzleTempUpdatedAt, null);
+      assert.equal(sLegacyOnline.bedTempUpdatedAt, null);
+      assert.equal(sLegacyOnline.temperaturesUpdatedAt, null);
+
+      // 6. Explicit false while online omitting timestamps MUST clear temperaturesUpdatedAt to null
+      const countBeforeFull = broadcasts.length;
+      pushSseStatus(makeOnlineFull());
+      await waitFor(() => broadcasts.length > countBeforeFull, 1500);
+      assert.equal(broadcasts.at(-1)?.temperaturesUpdatedAt, fixedInitialTs);
+
+      const countBeforeExplicitFalse = broadcasts.length;
+      pushSseStatus(makeExplicitFalseOmittedTimestamps());
+      await waitFor(() => broadcasts.length > countBeforeExplicitFalse, 1500);
+      const sExplicitFalse = broadcasts.at(-1);
+      assert.ok(sExplicitFalse);
+      assert.equal(sExplicitFalse.nozzleTempAvailable, false);
+      assert.equal(sExplicitFalse.bedTempAvailable, false);
+      assert.equal(sExplicitFalse.temperaturesAvailable, false);
+      assert.equal(sExplicitFalse.nozzleTempUpdatedAt, null);
+      assert.equal(sExplicitFalse.bedTempUpdatedAt, null);
+      assert.equal(sExplicitFalse.temperaturesUpdatedAt, null);
+    } finally {
       await adapter.dispose();
       for (const s of sseSockets) s.destroy();
       server.closeAllConnections?.();

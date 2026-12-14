@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { AppError } from "@lapin/shared";
+import { AppError, StartStagedPrintSchema } from "@lapin/shared";
 import type { HubEventBus } from "../events/event-bus.js";
 import type { PrintService } from "../services/print.service.js";
 import { DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS } from "../storage/gcode-store.js";
@@ -14,6 +14,7 @@ export interface JobRoutesDeps {
 interface PrintQuerystring {
   confirmWarnings?: string;
   allowDuplicate?: string;
+  overrideQueue?: string;
 }
 
 export async function registerJobRoutes(
@@ -102,6 +103,28 @@ export async function registerJobRoutes(
       ],
     },
     async (request, reply) => {
+      if (!request.isMultipart()) {
+        const input = StartStagedPrintSchema.parse(request.body);
+        const result = await deps.printService.startStagedPrint(
+          request.sessionUser!,
+          request.params.id,
+          input.stagedUploadId,
+          {
+            confirmWarnings:
+              input.confirmWarnings ||
+              isTruthyFlag(request.query.confirmWarnings),
+            allowDuplicate:
+              input.allowDuplicate || isTruthyFlag(request.query.allowDuplicate),
+            overrideQueue:
+              input.overrideQueue || isTruthyFlag(request.query.overrideQueue),
+            ...(request.sessionTokenHash
+              ? { sessionTokenHash: request.sessionTokenHash }
+              : {}),
+          },
+        );
+        return reply.code(201).send(result);
+      }
+
       const partTimeoutMs =
         deps.uploadChunkIdleTimeoutMs ?? DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS;
       const filePart = await withMultipartPartDeadline(
@@ -120,6 +143,9 @@ export async function registerJobRoutes(
       const allowDuplicate =
         isTruthyFlag(request.query.allowDuplicate) ||
         isTruthyField(filePart.fields["allowDuplicate"]);
+      const overrideQueue =
+        isTruthyFlag(request.query.overrideQueue) ||
+        isTruthyField(filePart.fields["overrideQueue"]);
 
       const result = await deps.printService.startUploadedPrint(
         request.sessionUser!,
@@ -129,6 +155,7 @@ export async function registerJobRoutes(
         {
           confirmWarnings,
           allowDuplicate,
+          overrideQueue,
           ...(request.sessionTokenHash
             ? { sessionTokenHash: request.sessionTokenHash }
             : {}),
@@ -178,7 +205,7 @@ function isTruthyField(field: unknown): boolean {
   return value === "true" || value === "1";
 }
 
-async function withMultipartPartDeadline<T>(
+export async function withMultipartPartDeadline<T>(
   promise: Promise<T>,
   timeoutMs: number,
 ): Promise<T> {

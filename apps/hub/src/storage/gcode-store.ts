@@ -95,6 +95,7 @@ export class GcodeStore {
   async pruneOldGcodeFiles(
     protectedCheck: ReadonlySet<string> | ((sha: string) => boolean),
     keepRecentCount = 25,
+    isEligibleForRecentRetention?: (sha: string) => boolean,
   ): Promise<number> {
     if (!existsSync(this.storageDir)) {
       return 0;
@@ -105,6 +106,7 @@ export class GcodeStore {
         : (sha: string) => protectedCheck.has(sha);
     try {
       const entries = await readdir(this.storageDir);
+      const immediateOrphans: Array<{ sha: string; filePath: string }> = [];
       const candidates: Array<{ sha: string; filePath: string; mtimeMs: number }> = [];
 
       for (const name of entries) {
@@ -116,7 +118,10 @@ export class GcodeStore {
         const fullPath = path.join(this.storageDir, name);
         try {
           const st = await stat(fullPath);
-          if (st.isFile()) {
+          if (!st.isFile()) continue;
+          if (isEligibleForRecentRetention && !isEligibleForRecentRetention(sha)) {
+            immediateOrphans.push({ sha, filePath: fullPath });
+          } else {
             candidates.push({ sha, filePath: fullPath, mtimeMs: st.mtimeMs });
           }
         } catch {
@@ -124,15 +129,11 @@ export class GcodeStore {
         }
       }
 
-      if (candidates.length <= keepRecentCount) {
-        return 0;
-      }
-
-      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      const toRemove = candidates.slice(keepRecentCount);
       let removed = 0;
 
-      for (const item of toRemove) {
+      // M03: Reclaim completely unreferenced files (e.g., abandoned staging previews after restart)
+      // immediately rather than letting them occupy the 25-file historical job retention window.
+      for (const item of immediateOrphans) {
         if (isProtected(item.sha) || this.inflightShaRefs.has(item.sha)) {
           continue;
         }
@@ -140,9 +141,29 @@ export class GcodeStore {
           item.sha,
           item.filePath,
           isProtected,
+          { cleanupThumbnail: true },
         );
         if (didRemove) {
           removed += 1;
+        }
+      }
+
+      if (candidates.length > keepRecentCount) {
+        candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        const toRemove = candidates.slice(keepRecentCount);
+
+        for (const item of toRemove) {
+          if (isProtected(item.sha) || this.inflightShaRefs.has(item.sha)) {
+            continue;
+          }
+          const didRemove = await this.unlinkShaSerialized(
+            item.sha,
+            item.filePath,
+            isProtected,
+          );
+          if (didRemove) {
+            removed += 1;
+          }
         }
       }
       return removed;
@@ -384,6 +405,22 @@ export class GcodeStore {
     } catch {
       // Ignore missing files on cleanup.
     }
+  }
+
+  /**
+   * Serializes orphan cleanup through `GcodeStore`'s in-flight SHA reference
+   * counter and `pendingUnlinks` map so eviction/expiry in `StagedUploadStore`
+   * can never race with a concurrent `ingestStream()` of the same `.gcode`.
+   */
+  async cleanupUnreferencedSha(
+    sha: string,
+    filePath: string,
+    isProtected: (sha: string) => boolean,
+    cleanupThumbnail = false,
+  ): Promise<boolean> {
+    return this.unlinkShaSerialized(sha, filePath, isProtected, {
+      cleanupThumbnail,
+    });
   }
 
   private async unlinkShaSerialized(

@@ -1702,6 +1702,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       bedConfirmedBy: null,
       bedConfirmedAt: null,
       maintenanceMode: false,
+      queuePaused: false,
       createdAt: new Date().toISOString(),
     };
 
@@ -2107,6 +2108,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       bedConfirmedBy: null,
       bedConfirmedAt: null,
       maintenanceMode: false,
+      queuePaused: false,
       createdAt: new Date().toISOString(),
     };
 
@@ -2935,33 +2937,35 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       "Pending offline revocation must persist unknown once SQLite recovers",
     );
 
-    // Also verify retry via subsequent status event (`idle` after failed offline revocation)
-    await confirmLocal(p2);
-    hub.db.exec(`
-      CREATE TEMP TRIGGER fail_i04_revoke_2
-      BEFORE UPDATE OF bed_state ON printers
-      WHEN NEW.id = '${p2}' AND NEW.bed_state = 'unknown'
-      BEGIN
-        SELECT RAISE(ABORT, 'simulated transient SQLITE_BUSY 2');
-      END;
-    `);
-    try {
+    // Local heating can be the first observation after SQLite recovers.
+    for (const nextState of ["idle", "heating", "printing", "paused"] as const) {
+      await confirmLocal(p2);
+      hub.db.exec(`
+        CREATE TEMP TRIGGER fail_i04_revoke_2
+        BEFORE UPDATE OF bed_state ON printers
+        WHEN NEW.id = '${p2}' AND NEW.bed_state = 'unknown'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated transient SQLITE_BUSY 2');
+        END;
+      `);
+      try {
+        hub.eventBus.emit({
+          type: "printer.status",
+          status: makeStatus(p2, "offline"),
+        });
+      } finally {
+        hub.db.exec("DROP TRIGGER IF EXISTS fail_i04_revoke_2;");
+      }
       hub.eventBus.emit({
         type: "printer.status",
-        status: makeStatus(p2, "offline"),
+        status: makeStatus(p2, nextState),
       });
-    } finally {
-      hub.db.exec("DROP TRIGGER IF EXISTS fail_i04_revoke_2;");
+      assert.equal(
+        hub.services.printers.requirePrinter(p2).bedState,
+        "unknown",
+        `Expected ${nextState} to retry the failed offline revocation`,
+      );
     }
-    hub.eventBus.emit({
-      type: "printer.status",
-      status: makeStatus(p2, "idle"),
-    });
-    assert.equal(
-      hub.services.printers.requirePrinter(p2).bedState,
-      "unknown",
-      "Next status event after transient SQLite error MUST retry and revoke clear_confirmed",
-    );
 
     // --- Path 3: MarlinIpcAdapter.fetchCurrentSnapshot() offline -> POST /ensure -> idle ---
     const p3 = await createMarlinPrinter("Ender I04 Ensure", "/dev/lapin-i04-3");

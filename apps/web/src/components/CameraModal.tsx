@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { PrinterWithStatus } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
+import { formatRelativeDateTime } from "../core/formatters.js";
+import {
+  classifyThermalSensor,
+  computeNextThermalStaleDelayMs,
+  TEMPERATURE_STALE_MS,
+  type ClassifiedThermalSensor,
+} from "../core/printer-view-model.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { CameraView } from "./CameraView.js";
 import { Icon } from "./Icon.js";
@@ -16,6 +23,7 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
   const { showToast } = useHub();
   const [tick, setTick] = useState(0);
   const [spinning, setSpinning] = useState(false);
+  const [clockMs, setClockMs] = useState<number>(() => Date.now());
   const spinTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -25,6 +33,53 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
       }
     };
   }, []);
+
+  // Periodic 30s clock tick while open to keep relative stale timestamps fresh
+  useEffect(() => {
+    if (!printer) {
+      return;
+    }
+    setClockMs(Date.now());
+    const interval = window.setInterval(() => {
+      setClockMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, [printer?.profile.id]);
+
+  // Precision single-shot timer for exact current -> stale sensor boundary transitions
+  const status = printer?.status ?? null;
+  useEffect(() => {
+    if (!status || status.state === "offline") {
+      return;
+    }
+    const nowMs = Date.now();
+    const delayMs = computeNextThermalStaleDelayMs(
+      status,
+      nowMs,
+      TEMPERATURE_STALE_MS,
+      clockMs,
+    );
+    if (delayMs === null) {
+      return;
+    }
+    if (delayMs === 0) {
+      setClockMs(nowMs);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setClockMs(Date.now());
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    status?.state,
+    status?.temperaturesAvailable,
+    status?.temperaturesUpdatedAt,
+    status?.nozzleTempAvailable,
+    status?.bedTempAvailable,
+    status?.nozzleTempUpdatedAt,
+    status?.bedTempUpdatedAt,
+    clockMs,
+  ]);
 
   const handleRefresh = () => {
     setTick((t) => t + 1);
@@ -36,6 +91,44 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
       spinTimerRef.current = null;
       setSpinning(false);
     }, 350);
+  };
+
+  const renderSensor = (
+    label: string,
+    reading: ClassifiedThermalSensor,
+    nowMs: number,
+  ) => {
+    if (reading.state === "unavailable" || reading.current === null) {
+      return (
+        <span className="cam-temp-item is-unavailable">
+          <span>{label}</span>
+          <span className="cam-temp-note">
+            {STRINGS.printerCard.tempUnavailable}
+          </span>
+        </span>
+      );
+    }
+    const valueText = `${Math.round(reading.current)}° / ${Math.round(reading.target ?? 0)} °C`;
+    if (reading.state === "stale") {
+      const staleNote = reading.updatedAt
+        ? STRINGS.printerCard.tempStaleWithTime(
+            formatRelativeDateTime(reading.updatedAt, nowMs),
+          )
+        : STRINGS.printerCard.tempStaleTag;
+      return (
+        <span className="cam-temp-item is-stale">
+          <span>
+            {label} {valueText}
+          </span>
+          <span className="cam-temp-note">{staleNote}</span>
+        </span>
+      );
+    }
+    return (
+      <span className="cam-temp-item">
+        {label} {valueText}
+      </span>
+    );
   };
 
   return (
@@ -77,16 +170,25 @@ export function CameraModal({ printer, bayIndex, onClose }: CameraModalProps) {
             />
             <div className="cam-modal-meta">
               <div className="cam-modal-temps">
-                <span>
-                  {STRINGS.printerCard.nozzle}{" "}
-                  {Math.round(printer.status.temperatures.nozzleCurrent)}° /{" "}
-                  {Math.round(printer.status.temperatures.nozzleTarget)} °C
-                </span>
-                <span>
-                  {STRINGS.printerCard.bed}{" "}
-                  {Math.round(printer.status.temperatures.bedCurrent)}° /{" "}
-                  {Math.round(printer.status.temperatures.bedTarget)} °C
-                </span>
+                {(() => {
+                  const nowMs = Math.max(clockMs, Date.now());
+                  const nozzle = classifyThermalSensor(
+                    printer.status,
+                    "nozzle",
+                    nowMs,
+                  );
+                  const bed = classifyThermalSensor(
+                    printer.status,
+                    "bed",
+                    nowMs,
+                  );
+                  return (
+                    <>
+                      {renderSensor(STRINGS.printerCard.nozzle, nozzle, nowMs)}
+                      {renderSensor(STRINGS.printerCard.bed, bed, nowMs)}
+                    </>
+                  );
+                })()}
                 {(printer.status.state === "printing" ||
                   printer.status.state === "paused") && (
                   <span>

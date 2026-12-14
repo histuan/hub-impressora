@@ -29,6 +29,7 @@ export const HubEventSchema = z.discriminatedUnion("type", [
     bedState: BedStateSchema,
     bedConfirmedBy: z.string().nullable(),
     bedConfirmedAt: z.string().datetime().nullable(),
+    bedConfirmExpiresAt: z.string().datetime().nullable().optional(),
     ...EventCursorFields,
   }),
   z.object({
@@ -40,6 +41,23 @@ export const HubEventSchema = z.discriminatedUnion("type", [
     type: z.literal("printer.changed"),
     printerId: z.string().min(1),
     action: z.enum(["created", "updated", "deleted"]),
+    ...EventCursorFields,
+  }),
+  z.object({
+    type: z.literal("queue.updated"),
+    action: z
+      .enum([
+        "enqueued",
+        "dispatched",
+        "updated",
+        "reordered",
+        "removed",
+        "expired",
+        "pause_changed",
+      ])
+      .optional(),
+    itemId: z.string().min(1).optional(),
+    printerId: z.string().min(1).optional(),
     ...EventCursorFields,
   }),
 ]);

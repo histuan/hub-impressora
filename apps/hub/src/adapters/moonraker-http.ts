@@ -100,6 +100,7 @@ export async function requestMoonrakerJson(
 
     const client = pinnedTarget.url.protocol === "https:" ? https : http;
     let settled = false;
+    let socketConnected = false;
     let req: http.ClientRequest | null = null;
     let activeRes: http.IncomingMessage | null = null;
 
@@ -343,6 +344,7 @@ export async function uploadGcodeStreamToMoonraker(
 
     const client = pinnedTarget.url.protocol === "https:" ? https : http;
     let settled = false;
+    let socketConnected = false;
     let req: http.ClientRequest | null = null;
     let fileStream: fs.ReadStream | null = null;
     let activeRes: http.IncomingMessage | null = null;
@@ -476,6 +478,16 @@ export async function uploadGcodeStreamToMoonraker(
       return;
     }
 
+    req.on("socket", (sock) => {
+      if (!sock.connecting) {
+        socketConnected = true;
+      } else {
+        sock.once("connect", () => {
+          socketConnected = true;
+        });
+      }
+    });
+
     req.on("timeout", () => {
       fail(
         new AppError("ADAPTER_ERROR", 504, {
@@ -485,6 +497,16 @@ export async function uploadGcodeStreamToMoonraker(
     });
 
     req.on("error", () => {
+      if (socketConnected) {
+        // Connection dropped AFTER TCP connected / upload bytes may have been received by Moonraker.
+        // Treat as ambiguous communication error (never deterministic pre-start PRINTER_OFFLINE).
+        fail(
+          new AppError("ADAPTER_ERROR", 502, {
+            reason: "Moonraker upload connection lost",
+          }),
+        );
+        return;
+      }
       fail(
         new AppError("PRINTER_OFFLINE", 503, {
           reason: "Moonraker unavailable",

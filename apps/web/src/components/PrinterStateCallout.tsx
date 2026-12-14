@@ -6,10 +6,15 @@ import { Icon } from "./Icon.js";
 export interface PrinterStateCalloutProps {
   profile: Pick<
     PrinterProfile,
-    "maintenanceMode" | "bedState" | "bedConfirmedBy" | "bedConfirmedAt"
+    | "maintenanceMode"
+    | "bedState"
+    | "bedConfirmedBy"
+    | "bedConfirmedAt"
+    | "bedConfirmExpiresAt"
   >;
   status: Pick<PrinterStatus, "state" | "message">;
   hasCamera: boolean;
+  nowMs?: number | undefined;
 }
 
 /**
@@ -20,8 +25,9 @@ export function PrinterStateCallout({
   profile,
   status,
   hasCamera,
+  nowMs = Date.now(),
 }: PrinterStateCalloutProps) {
-  const callout = resolvePrinterCallout(profile, status, hasCamera);
+  const callout = resolvePrinterCallout(profile, status, hasCamera, nowMs);
 
   return (
     <div className={`state-callout ${callout.tone}`}>

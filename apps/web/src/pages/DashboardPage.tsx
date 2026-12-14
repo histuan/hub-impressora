@@ -24,8 +24,22 @@ import { Link } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
 
 export function DashboardPage() {
-  const { user, printers, jobs, initialDataLoaded, dataError, refreshAll } =
-    useHub();
+  const {
+    user,
+    printers,
+    jobs,
+    queueSnapshot,
+    queueLoaded,
+    queueLoading,
+    queueError,
+    queueDrawerOpen,
+    bedClockMs,
+    openQueueDrawer,
+    refreshQueue,
+    initialDataLoaded,
+    dataError,
+    refreshAll,
+  } = useHub();
   const [filter, setFilter] = useState<PrinterFilterKey>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPrinterId, setSelectedPrinterId] = useState<string | null>(null);
@@ -57,13 +71,13 @@ export function DashboardPage() {
       ready: 0,
     };
     for (const item of printers) {
-      const vs = deriveCardVisualState(item.profile, item.status);
+      const vs = deriveCardVisualState(item.profile, item.status, bedClockMs);
       if (matchesPrinterFilter(vs, "printing")) c.printing += 1;
       if (matchesPrinterFilter(vs, "attention")) c.attention += 1;
       if (matchesPrinterFilter(vs, "ready")) c.ready += 1;
     }
     return c;
-  }, [printers]);
+  }, [printers, bedClockMs]);
 
   const fleetSearchActive = isFleetSearchEnabled(printers.length);
 
@@ -99,9 +113,15 @@ export function DashboardPage() {
   const searchSuggestions = useMemo(
     () =>
       fleetSearchActive
-        ? buildPrinterSuggestions(printers, latestJobByPrinter, searchQuery)
+        ? buildPrinterSuggestions(
+            printers,
+            latestJobByPrinter,
+            searchQuery,
+            undefined,
+            bedClockMs,
+          )
         : [],
-    [fleetSearchActive, printers, latestJobByPrinter, searchQuery],
+    [fleetSearchActive, printers, latestJobByPrinter, searchQuery, bedClockMs],
   );
 
   const handleSearchChange = (nextValue: string) => {
@@ -122,7 +142,7 @@ export function DashboardPage() {
       .map((item, idx) => ({
         item,
         bayIndex: String(idx + 1).padStart(2, "0"),
-        visualState: deriveCardVisualState(item.profile, item.status),
+        visualState: deriveCardVisualState(item.profile, item.status, bedClockMs),
       }))
       .filter(({ item, bayIndex, visualState }) => {
         if (!matchesPrinterFilter(visualState, filter)) {
@@ -154,6 +174,7 @@ export function DashboardPage() {
     latestJobByPrinter,
     searchQuery,
     sortKey,
+    bedClockMs,
   ]);
 
   const activeBedPrinter: PrinterWithStatus | null = bedModalTarget
@@ -185,13 +206,108 @@ export function DashboardPage() {
             <h1>{STRINGS.dashboard.title}</h1>
             <p>{STRINGS.dashboard.subtitle}</p>
           </div>
-          <Link className="btn pri ph-cta" to={{ name: "upload" }}>
-            <Icon name="upload" size="sm" />
-            <span className="ph-cta-full">{STRINGS.dashboard.sendCta}</span>
-            <span className="ph-cta-short">{STRINGS.nav.uploadShort}</span>
-          </Link>
+          <div className="ph-head-acts">
+            <button
+              type="button"
+              className="btn sec"
+              aria-controls="queue-drawer"
+              aria-expanded={queueDrawerOpen}
+              title={
+                queueError !== null
+                  ? queueLoaded
+                    ? STRINGS.queue.staleBannerTitle
+                    : STRINGS.queue.errorSub
+                  : undefined
+              }
+              onClick={() => openQueueDrawer()}
+            >
+              <Icon name="list" size="sm" />
+              <span>{STRINGS.dashboard.openQueueBtn}</span>
+              {queueError !== null ? (
+                <span
+                  className="count-tag err"
+                  aria-label={
+                    queueLoaded
+                      ? STRINGS.queue.staleBannerTitle
+                      : STRINGS.queue.errorSub
+                  }
+                >
+                  !
+                </span>
+              ) : !queueLoaded && queueLoading ? (
+                <span className="count-tag" aria-label={STRINGS.queue.loadingSub}>
+                  …
+                </span>
+              ) : (
+                <span className="count-tag">{queueSnapshot.items.length}</span>
+              )}
+            </button>
+            <Link className="btn pri ph-cta" to={{ name: "upload" }}>
+              <Icon name="upload" size="sm" />
+              <span className="ph-cta-full">{STRINGS.dashboard.sendCta}</span>
+              <span className="ph-cta-short">{STRINGS.nav.uploadShort}</span>
+            </Link>
+          </div>
         </div>
       </div>
+
+      <button
+        type="button"
+        className="edge-tab"
+        aria-controls="queue-drawer"
+        aria-expanded={queueDrawerOpen}
+        aria-label={
+          queueError !== null
+            ? queueLoaded
+              ? STRINGS.dashboard.edgeQueueStaleAria(queueSnapshot.items.length)
+              : STRINGS.queue.errorSub
+            : STRINGS.dashboard.edgeQueueAria(queueSnapshot.items.length)
+        }
+        onClick={() => openQueueDrawer()}
+      >
+        <Icon name="chevron-left" size="sm" />
+        <span className="edge-tab-label">{STRINGS.dashboard.edgeQueueLabel}</span>
+        {queueError !== null ? (
+          <span className="count-tag err" aria-hidden="true">
+            !
+          </span>
+        ) : !queueLoaded && queueLoading ? (
+          <span className="count-tag" aria-hidden="true">
+            …
+          </span>
+        ) : (
+          <span className="count-tag">{queueSnapshot.items.length}</span>
+        )}
+      </button>
+
+      {queueError !== null && (initialDataLoaded || printers.length > 0) && (
+        <div className="dash-queue-alert" role="alert">
+          <div className="dash-queue-alert-copy">
+            <Icon name="alert" size="sm" />
+            <div>
+              <strong>
+                {queueLoaded
+                  ? STRINGS.queue.staleBannerTitle
+                  : STRINGS.queue.errorTitle}
+              </strong>
+              <span>
+                {queueLoaded
+                  ? STRINGS.queue.staleBannerBlockedDesc(queueError)
+                  : STRINGS.queue.errorBlockedDesc(queueError)}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn sec sm"
+            disabled={queueLoading}
+            onClick={() => void refreshQueue()}
+          >
+            <Icon name="refresh" size="sm" />
+            {STRINGS.queue.errorRetryBtn}
+          </button>
+        </div>
+      )}
 
       <div
         className="kpi-strip"
@@ -228,6 +344,7 @@ export function DashboardPage() {
             value={searchQuery}
             suggestions={searchSuggestions}
             printersById={printersById}
+            nowMs={bedClockMs}
             onChange={handleSearchChange}
             onSelectSuggestion={handleSelectSuggestion}
           />

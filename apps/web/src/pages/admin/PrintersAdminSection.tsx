@@ -11,6 +11,7 @@ import { STRINGS } from "../../strings/pt-br.js";
 
 export interface PrintersAdminSectionProps {
   printers: PrinterWithStatus[];
+  nowMs?: number | undefined;
   initialDataLoaded: boolean;
   dataError: string | null;
   isMasterAdmin: boolean;
@@ -22,6 +23,7 @@ export interface PrintersAdminSectionProps {
 
 export function PrintersAdminSection({
   printers,
+  nowMs,
   initialDataLoaded,
   dataError,
   isMasterAdmin,
@@ -103,7 +105,11 @@ export function PrintersAdminSection({
                       </span>
                     </td>
                     <td className="hc-status">
-                      <PrinterStatusBadge profile={profile} status={status} />
+                      <PrinterStatusBadge
+                        profile={profile}
+                        status={status}
+                        nowMs={nowMs}
+                      />
                     </td>
                     <td className="hc-act">
                       <div className="row-actions">
