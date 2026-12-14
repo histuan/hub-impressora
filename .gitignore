@@ -34,3 +34,6 @@ coverage/
 .DS_Store
 Thumbs.db
 .worktrees/
+
+# Local links to planning conversations
+/docs/plans/rodadas.local.md

@@ -1,6 +1,6 @@
 # Central de planejamento do Seal Print Hub
 
-**Atualização de 14 de dezembro de 2026.** O Neon entregou os cinco ajustes da fila e da telemetria. A [conferência por ID](roteiro-antes-da-bancada.md#resultado-neon) registra a suíte de 323 testes, os resultados de navegador informados pelo Neon e os limites da revisão. Consulte a [rodada ativa](#rodada-ativa) antes de abrir outra conversa.
+**Atualização de 14 de dezembro de 2026.** A Seal 03 concluiu o plano dos perfis de instalação. As [quatro pendências da Seal 02](#pendências-da-seal-02) continuam abertas. Consulte a [rodada ativa](#rodada-ativa) antes de abrir outra conversa.
 
 ## Para iniciar a nova central
 
@@ -12,8 +12,30 @@ Para economizar contexto, leia os trechos necessários conforme a pergunta. O [r
 
 ## Rodada ativa
 
-- **Seal 01 | Commits da fila e testes de G-code.** Link da conversa preservado localmente fora do Git. Em 14/12, a sessão confirmou que aguardava o inventário solicitado ao Neon. Conferir o último retorno antes de avançar. Acompanhar ali a divisão dos commits e a integração de `feat/dev-upload-fixtures` (`d875c85`) com a fila local. O teste do encaixe do diff passou. O teste funcional conjunto ainda precisa de evidência.
-- **Próxima rodada proposta.** Seal 02, [diagnóstico arquitetural dirigido](roteiro-antes-da-bancada.md#diagnóstico-arquitetural-antes-dos-perfis). Aguardar a decisão de avançar. A numeração das conversas identifica rodadas de trabalho e pode divergir da numeração do roteiro.
+**Próxima decisão.** Avaliar a [proposta da Seal 03](#proposta-da-seal-03-para-aprovação) e a [ficha dos perfis](identidade-print-hub.md). A implementação e a abertura de PR ainda aguardam autorização. Os links das conversas ficam em `docs/plans/rodadas.local.md` na máquina de planejamento, fora do Git. A revisão em outra máquina deve usar os registros deste documento e o código da versão examinada.
+
+## Rodadas concluídas
+
+- **Seal 01 | Commits da fila e testes de G-code.** Rodada tecnicamente concluída. A fila e `npm run dev:upload` estão juntas na branch local `feat/queue-and-dev-upload-fixtures`. O Neon registrou 332/332 testes. A revisão independente confirmou 71/71 testes, três impressões simuladas e quatro capturas comparativas do cabeçalho corrigido em `06b09fb`.
+- **Seal 02 | Diagnóstico arquitetural.** Em `f8539e7`, passaram 71/71 testes dirigidos. A sessão reproduziu quatro divergências em simulação. Nenhuma exige refatoração prévia para planejar a identidade. Preservar a ordem transacional, o despacho comum, o isolamento USB e a idade individual dos sensores. A sessão não repetiu a suíte completa, o navegador ou a bancada.
+- **Seal 03 | Plano dos perfis Seal e LAPIN.** A sessão conferiu a [ficha de identidade](identidade-print-hub.md) em `f8539e7` e devolveu o resumo à central. Fez o planejamento em leitura, sem compilar ou testar os perfis.
+
+### Proposta da Seal 03 para aprovação
+
+- Usar uma interface e selecionar a marca na compilação. O valor de `PRINT_HUB_BRAND` no processo prevalece sobre o arquivo de ambiente. Sem a variável, usar `seal`. Antes da primeira atualização no laboratório, configurar `PRINT_HUB_BRAND=lapin`. Rejeitar valor vazio ou desconhecido antes de substituir o pacote existente.
+- Empacotar apenas os recursos do perfil escolhido, inclusive o favicon. Preservar crédito, letreiro, foca provisória, cores atuais, identificadores técnicos e cadastros existentes. Manter a fila, o despacho e a telemetria fora deste trabalho.
+- Provar as duas ordens de compilação na mesma pasta de saída, a compilação do Seal sem os PNGs do LAPIN e a ausência de resíduos institucionais. Conferir Vite e Hub, instalações novas e existentes, implantação simulada com `--env-file` alternativo e preservação do pacote anterior em caso de configuração inválida.
+
+## Pendências da Seal 02
+
+Tratar em entregas técnicas próprias. Priorizar os dois primeiros itens antes da bancada. Ao revisar, distinguir reproduções destes casos de outros problemas.
+
+| Achado | O que demonstrar na correção |
+|---|---|
+| 1. Uma falha antes do envio pode retirar a peça da fila. | Falhar na segunda consulta de espaço do Moonraker e no `/ensure` do Marlin. Com zero pedidos de impressão enviados, conservar a posição. Uma resposta inconclusiva após envio continua sem repetição automática. |
+| 2. O histórico registra recusa e incerteza como a mesma falha. | Distinguir início confirmado, recusa, resultado inconclusivo e fila remota nos envios direto, com prévia e pela fila. Preservar registros antigos e indicar quando é preciso conferir a máquina. |
+| 3. A versão atribuída à análise pode ser anterior à leitura dos itens. | Incluir e remover itens durante a análise, falhar a atualização seguinte e conferir se duplicidade e disponibilidade correspondem aos dados mais recentes. |
+| 4. Uma resposta HTTP atrasada pode reabrir na tela um trabalho encerrado. | Entregar o evento terminal antes da resposta de início e verificar que o histórico e a mensagem preservam o estado final. Repetir no navegador a reprodução feita nas funções web. |
 
 ## Uma conversa por rodada
 
@@ -26,9 +48,9 @@ Para economizar contexto, leia os trechos necessários conforme a pergunta. O [r
 
 ## Ponto de retomada
 
-1. **Versão.** A cópia conferida em 14/12 estava em `main`, com alterações locais sobre `11314cf`. Há [11 arquivos de implementação e testes fora do índice](roteiro-antes-da-bancada.md#fila). O histórico de commits por si só não descreve essa versão.
-2. **Fila.** A gaveta da proposta B, a prévia, a migração 005, as rotas e os serviços existem. Oito achados tiveram aceite anterior em simulação. Os cinco restantes receberam correções e testes. A [tabela da última rodada](roteiro-antes-da-bancada.md#resultado-neon) indica o que falta verificar. [Quantidade livre e notas por cópia](print-queue.md#quantidade-e-notas-por-cópia) continuam como propostas.
-3. **Após a integração da ferramenta de testes.** Usar a [ficha de diagnóstico](roteiro-antes-da-bancada.md#fichas) para seguir ordem da fila, resultado da partida e atualidade de leituras. Escolher uma refatoração se houver benefício demonstrável. Completar a conferência independente dos fluxos em navegador sem repetir toda a auditoria.
+1. **Versão.** A entrega da Seal 01 soma oito commits de `11314cf` até `f8539e7`. A revisão dirigida cobriu a integração e fluxos selecionados. As verificações físicas seguem nas fases de bancada.
+2. **Fila.** Preservar a proposta B e as [correções verificadas antes da integração](roteiro-antes-da-bancada.md#resultado-neon). Permanecem planejados o [rodapé da confirmação da mesa](melhorias-visuais.md#v06-detalhes-e-diálogos), o [seletor pelo ícone central](melhorias-visuais.md#v07-envio-e-validação), a [digitação da quantidade e as notas individuais](print-queue.md#quantidade-e-notas-por-cópia) e o ajuste da gaveta com cinco cópias em [V12B](melhorias-visuais.md#ideias-para-depois). A correção do título do painel é uma entrega separada.
+3. **Perfis.** Após aprovação e definição da base, encaminhar ao Neon a [proposta da Seal 03](#proposta-da-seal-03-para-aprovação) junto com a [ficha de identidade](identidade-print-hub.md). Conferir a entrega antes dos mocks.
 4. **Visual no PC.** Seguir a [sequência de trabalho](roteiro-antes-da-bancada.md#sequencia). O Neon pode separar os perfis. Astra prepara primeiro painel e barra, depois as outras telas. Thiago aprova os mocks antes de implementar o desenho real. Usar o tempo restante para testar a interface, reduzir dificuldades de manutenção e exercitar falhas com simuladores. As [fases de bancada](../PHASES.md) permanecem abertas.
 
 ## O que deve orientar as decisões
@@ -70,6 +92,7 @@ Esta é a ordem da [análise de 12 de dezembro](relatorio-de-melhorias.md#17-qui
 
 ## Decisões que continuam valendo
 
+- **Pull requests.** Após integrar os commits atuais e sincronizar a `main`, usar branches por entrega de código, CI ou versão, começando pelos perfis Seal e LAPIN. Abrir o PR em rascunho quando autorizado, revisar o diff e corrigir na mesma branch. Thiago testa e decide o merge. Pequenas mudanças exclusivamente documentais podem seguir direto na `main`.
 - **Autoria e distribuição.** Projeto independente de Thiago Uchoa Gomes. Manter [Developed by Thiago Uchoa Gomes](https://github.com/histuan). O LAPIN é o destino da instalação principal, sem alegação de vínculo oficial. Uma base de código, com [identidade por instalação](identidade-print-hub.md). Preservar a possibilidade de distribuir o Seal sem referências institucionais.
 - **Identidade.** O [letreiro](../design/mocks/seal/nome.svg) foi escolhido. A [foca ciano com cubo amarelo](../design/mocks/seal/02-ciano/horizontal.svg) é provisória. Não criar novas logos sem pedido. LAPIN permanece amarelo. No Seal, começar pelo amarelo nos controles e comparar ciano na mesma composição antes de decidir. O grafite é para textos e traços. Seguir as [decisões visuais](../design/mocks/decisoes.md).
 - **Mocks primeiro.** Painel e barra antes das demais telas. A captura do avatar lembra o protótipo da fila. Conferir protótipo e aplicativo separadamente. Usar dados simulados e manter as prévias em `docs/design/mocks/`.
