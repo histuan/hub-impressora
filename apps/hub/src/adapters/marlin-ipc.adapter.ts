@@ -333,7 +333,12 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     this.assertNotDisposed();
     this.controlGeneration += 1;
     const startGen = this.controlGeneration;
-    await this.ensureRegisteredOnDaemon();
+    // Runs strictly before POST /v1/printers/:id/print is sent.
+    try {
+      await this.ensureRegisteredOnDaemon();
+    } catch (err) {
+      throw markPreStartConfirmedNotStarted(err);
+    }
     this.assertNotDisposed();
     this.ensureSseConnected();
 
@@ -1550,5 +1555,21 @@ function mapIpcHttpError(statusCode: number, body: unknown): AppError {
   }
   return new AppError("ADAPTER_ERROR", 502, {
     reason: errCode || "serial_daemon_error",
+  });
+}
+
+function markPreStartConfirmedNotStarted(err: unknown): unknown {
+  if (!(err instanceof AppError)) {
+    return err;
+  }
+  if (
+    err.details?.["preStartConfirmedNotStarted"] === false ||
+    err.details?.["preStartConfirmedNotStarted"] === true
+  ) {
+    return err;
+  }
+  return new AppError(err.code, err.statusCode, {
+    ...(err.details ?? {}),
+    preStartConfirmedNotStarted: true,
   });
 }

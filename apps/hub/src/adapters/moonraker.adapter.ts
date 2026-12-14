@@ -508,7 +508,13 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
     // Defense-in-depth storage guard against K1 Max 8 GB internal storage lockup
     // (includes incoming upload file size so low minFreeStorageMb thresholds cannot fill eMMC).
-    const storage = await this.checkStorage();
+    // Runs strictly before any POST /server/files/upload request leaves the Hub.
+    let storage: StorageSpaceInfo;
+    try {
+      storage = await this.checkStorage();
+    } catch (err) {
+      throw markPreStartConfirmedNotStarted(err);
+    }
     this.assertNotDisposed();
     const stateAfterStorageCheck = this.snapshotStatus().state;
     if (
@@ -2125,4 +2131,21 @@ export function createPinnedMoonrakerWebSocket(
     handshakeTimeout: options.handshakeTimeoutMs,
     maxPayload: options.maxPayloadBytes,
   }) as unknown as MoonrakerWebSocketLike;
+}
+
+function markPreStartConfirmedNotStarted(err: unknown): unknown {
+  if (!(err instanceof AppError)) {
+    return err;
+  }
+  if (
+    err.details?.["preStartConfirmedNotStarted"] === false ||
+    err.details?.["preStartConfirmedNotStarted"] === true ||
+    err.details?.["moonrakerPrintQueued"] === true
+  ) {
+    return err;
+  }
+  return new AppError(err.code, err.statusCode, {
+    ...(err.details ?? {}),
+    preStartConfirmedNotStarted: true,
+  });
 }

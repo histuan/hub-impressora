@@ -743,22 +743,37 @@ export class PrintService {
         const failedAt = new Date().toISOString();
         const errorCode =
           adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
-        const deterministicPreStart = isDeterministicPreStartError(adapterErr);
 
-        const failedJob =
-          this.jobsRepo.updateStateIfActive(reserved.job.id, "failed", {
+        const markedFailed = this.jobsRepo.updateStateIfActive(
+          reserved.job.id,
+          "failed",
+          {
             finishedAt: failedAt,
             errorCode,
-          }) ?? this.jobsRepo.findById(reserved.job.id);
+          },
+        );
+        const jobAlreadyTerminal = markedFailed === null;
+        const failedJob = markedFailed ?? this.jobsRepo.findById(reserved.job.id);
+        const deterministicPreStart =
+          !jobAlreadyTerminal && isDeterministicPreStartError(adapterErr);
 
         // Adapter failures are ambiguous unless proven pre-start; always fail-closed on bed state.
-        const unknownBed = transitionToUnknown();
-        const updatedPrinter = this.printersRepo.updateBedState(
-          printerId,
-          unknownBed.bedState,
-          unknownBed.bedConfirmedBy,
-          unknownBed.bedConfirmedAt,
-        );
+        // Preserve `occupied` when an early terminal event already finalized the job.
+        const existingPrinter = jobAlreadyTerminal
+          ? this.printersRepo.findById(printerId)
+          : null;
+        const updatedPrinter =
+          jobAlreadyTerminal && existingPrinter?.bedState === "occupied"
+            ? null
+            : (() => {
+                const unknownBed = transitionToUnknown();
+                return this.printersRepo.updateBedState(
+                  printerId,
+                  unknownBed.bedState,
+                  unknownBed.bedConfirmedBy,
+                  unknownBed.bedConfirmedAt,
+                );
+              })();
 
         // R1: Revert dispatching -> queued ONLY on deterministic pre-start failures.
         // Ambiguous timeouts / 5xx / ADAPTER_ERROR NEVER auto-requeue (fail-closed against
@@ -1488,14 +1503,18 @@ function isDeterministicPreStartError(err: unknown): boolean {
   if (!(err instanceof AppError)) {
     return false;
   }
-  if (err.details?.["preStartConfirmedNotStarted"] === false) {
+  if (
+    err.details?.["preStartConfirmedNotStarted"] === false ||
+    err.details?.["moonrakerPrintQueued"] === true
+  ) {
     return false;
   }
   if (DETERMINISTIC_PRE_START_ERROR_CODES.has(err.code)) {
     return true;
   }
   // Only revert to queued when the adapter explicitly confirmed the print was neither
-  // started nor queued (e.g. Moonraker 401/403 auth rejection or print_started:false + print_queued:false).
+  // started nor queued (e.g. pre-dispatch Moonraker checkStorage or Marlin /ensure failure,
+  // Moonraker 401/403 auth rejection, or print_started:false + print_queued:false).
   // Arbitrary 4xx (such as 408/409), 5xx, network errors, and print_queued:true/missing stay conservative.
   return err.details?.["preStartConfirmedNotStarted"] === true;
 }
