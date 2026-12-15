@@ -1,8 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   AppError,
+  DEFAULT_BRAND_ID,
+  getBrandProfile,
   isAdminRole,
   isMasterAdminRole,
+  type BrandId,
   type ConfirmBedInput,
   type CreatePrinterInput,
   type PrinterConnectionConfig,
@@ -86,6 +89,7 @@ export class PrinterService {
     private readonly printerLocks: Set<string>,
     private readonly usersRepo?: UsersRepository,
     private readonly bedConfirmTtlHours: number = 24,
+    private readonly brand: BrandId = DEFAULT_BRAND_ID,
   ) {
     this.eventBus.subscribe((event) => {
       if (event.type !== "printer.status") {
@@ -100,9 +104,11 @@ export class PrinterService {
       return;
     }
 
+    const mockNames = getBrandProfile(this.brand).defaults.mockPrinters;
+
     this.printersRepo.create(
       {
-        name: "LAPIN K1 Max (Simulada)",
+        name: mockNames.k1MaxName,
         model: "Creality K1 Max",
         bedX: 300,
         bedY: 300,
@@ -122,7 +128,7 @@ export class PrinterService {
 
     this.printersRepo.create(
       {
-        name: "LAPIN Ender-3 V2 (Simulada)",
+        name: mockNames.ender3V2Name,
         model: "Creality Ender-3 V2",
         bedX: 220,
         bedY: 220,

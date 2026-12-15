@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { BRAND_ENV_KEY, resolveBrandId } from "@lapin/shared";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -47,6 +48,10 @@ async function waitForHealth(url, timeoutMs = 15_000) {
 }
 
 function validatePrerequisites() {
+  const brand = resolveBrandId(
+    process.env[BRAND_ENV_KEY],
+    "environment/.env",
+  );
   if (!fs.existsSync(HUB_ENTRY)) {
     throw new Error(
       `Compiled Hub entry not found at ${HUB_ENTRY}. Run "npm run build" first.`,
@@ -63,10 +68,11 @@ function validatePrerequisites() {
       "LAPIN_ADMIN_PASSWORD (min 8 chars) is required in .env or environment to start dev:upload.",
     );
   }
+  return brand;
 }
 
 async function main() {
-  validatePrerequisites();
+  const brand = validatePrerequisites();
 
   const hubPort = await allocateLoopbackPort();
   const tempGcodeDir = fs.mkdtempSync(
@@ -76,6 +82,7 @@ async function main() {
 
   const hubEnv = {
     ...process.env,
+    [BRAND_ENV_KEY]: brand,
     NODE_ENV: "development",
     LAPIN_DB_PATH: ":memory:",
     LAPIN_SEED_MOCK_PRINTERS: "true",
@@ -91,6 +98,7 @@ async function main() {
 
   const viteEnv = {
     ...process.env,
+    [BRAND_ENV_KEY]: brand,
     LAPIN_DEV_FIXTURES: "1",
     LAPIN_DEV_API_TARGET: apiTarget,
   };
@@ -126,7 +134,7 @@ async function main() {
   process.once("SIGTERM", () => cleanup(0));
 
   console.log(
-    `[dev:upload] Starting isolated mock Hub (:memory:) on ${apiTarget}...`,
+    `[dev:upload] Starting isolated mock Hub (:memory:, brand=${brand}) on ${apiTarget}...`,
   );
   hubProc = spawn(process.execPath, [HUB_ENTRY], {
     cwd: REPO_ROOT,

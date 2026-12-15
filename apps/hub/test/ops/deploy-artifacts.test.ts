@@ -234,6 +234,7 @@ if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
     version_text="$(cat apps/web/src/version.txt)"
   fi
   printf '<!doctype html><title>%s</title>\\n' "$version_text" > "\${target_dir}/index.html"
+  printf '%s\\n' "\${PRINT_HUB_BRAND-__UNSET__}" > "\${target_dir}/brand.txt"
 fi
 exit 0
 `,
@@ -2037,5 +2038,176 @@ exit 1
       runGit(pusher, ["rev-parse", "HEAD"]),
     );
     assert.equal(fs.existsSync(path.join(workDir, ".deploy-last-good")), false);
+  });
+
+  it("resolves PRINT_HUB_BRAND in scripts/deploy-pi.sh with --env-file isolation, process precedence, and fail-closed dist preservation", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "lapin-deploy-brand-"),
+    );
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+      "utf8",
+    );
+
+    const fakeBinDir = createFakeDeployBinDir(tmpDir, {
+      systemctlLogFile,
+      systemctlStateFile,
+      npmLogFile,
+    });
+
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) =>
+      healthServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    cleanups.push(
+      () => new Promise<void>((resolve) => healthServer.close(() => resolve())),
+    );
+    const healthAddr = healthServer.address();
+    assert.ok(healthAddr && typeof healthAddr !== "string");
+
+    const repoDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(path.join(repoDir, "apps", "web", "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "apps", "web", "src", "version.txt"),
+      "brand-deploy-test\n",
+      "utf8",
+    );
+    // Repo root .env intentionally sets lapin to prove --env-file isolation!
+    fs.writeFileSync(
+      path.join(repoDir, ".env"),
+      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND=lapin\n`,
+      "utf8",
+    );
+
+    const runBrandDeploy = (
+      envFile: string,
+      processBrand: string | undefined,
+    ) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        LAPIN_HUB_PORT: String(healthAddr.port),
+      };
+      if (processBrand === undefined) {
+        delete env["PRINT_HUB_BRAND"];
+      } else {
+        env["PRINT_HUB_BRAND"] = processBrand;
+      }
+      return runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [
+          scriptPath,
+          "--skip-git",
+          "--skip-npm-ci",
+          "--repo-dir",
+          repoDir,
+          "--env-file",
+          envFile,
+        ],
+        env,
+      );
+    };
+
+    const distBrandFile = path.join(repoDir, "apps", "web", "dist", "brand.txt");
+    const distHtmlFile = path.join(repoDir, "apps", "web", "dist", "index.html");
+
+    // 1. Alternate --env-file with PRINT_HUB_BRAND=lapin -> exports lapin
+    const altLapinEnv = path.join(tmpDir, "alt-lapin.env");
+    fs.writeFileSync(
+      altLapinEnv,
+      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND="lapin" # lab\n`,
+      "utf8",
+    );
+    let res = await runBrandDeploy(altLapinEnv, undefined);
+    assert.equal(res.status, 0, `Alt lapin deploy failed: ${res.stderr}`);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8").trim(), "lapin");
+
+    // 2. Alternate --env-file WITHOUT PRINT_HUB_BRAND must default to seal (NOT leak repoDir/.env)
+    const altDefaultEnv = path.join(tmpDir, "alt-default.env");
+    fs.writeFileSync(altDefaultEnv, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
+    res = await runBrandDeploy(altDefaultEnv, undefined);
+    assert.equal(res.status, 0, `Alt default deploy failed: ${res.stderr}`);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8").trim(), "seal");
+
+    // 3. Process env PRINT_HUB_BRAND=lapin overrides alt-default.env, and seal overrides alt-lapin.env
+    res = await runBrandDeploy(altDefaultEnv, "lapin");
+    assert.equal(res.status, 0, `Process lapin override failed: ${res.stderr}`);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8").trim(), "lapin");
+
+    res = await runBrandDeploy(altLapinEnv, "seal");
+    assert.equal(res.status, 0, `Process seal override failed: ${res.stderr}`);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8").trim(), "seal");
+
+    // Snapshot valid dist before invalid/empty/hostile checks
+    const prevHtml = fs.readFileSync(distHtmlFile, "utf8");
+    const prevBrand = fs.readFileSync(distBrandFile, "utf8");
+    const npmLogBefore = fs.readFileSync(npmLogFile, "utf8");
+
+    // 4. Unknown value in --env-file -> fails closed before build/dist replacement
+    const altBadEnv = path.join(tmpDir, "alt-bad.env");
+    fs.writeFileSync(
+      altBadEnv,
+      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND=desconhecido\n`,
+      "utf8",
+    );
+    res = await runBrandDeploy(altBadEnv, undefined);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /PRINT_HUB_BRAND/);
+    assert.equal(fs.readFileSync(distHtmlFile, "utf8"), prevHtml);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
+    assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
+
+    // 5. Empty value in --env-file -> fails closed before build/dist replacement
+    const altEmptyEnv = path.join(tmpDir, "alt-empty.env");
+    fs.writeFileSync(
+      altEmptyEnv,
+      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND=\n`,
+      "utf8",
+    );
+    res = await runBrandDeploy(altEmptyEnv, undefined);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /PRINT_HUB_BRAND/);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
+    assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
+
+    // 6. Explicit empty process env overrides valid alt-lapin.env and fails closed
+    res = await runBrandDeploy(altLapinEnv, "");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /PRINT_HUB_BRAND/);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
+    assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
+
+    // 7. Hostile shell injection in PRINT_HUB_BRAND -> fails closed without command execution
+    const pwnMarker = path.join(tmpDir, "brand-pwned.txt");
+    const hostileBrandEnv = path.join(tmpDir, "hostile-brand.env");
+    fs.writeFileSync(
+      hostileBrandEnv,
+      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND=$(touch "${pwnMarker}")\n`,
+      "utf8",
+    );
+    res = await runBrandDeploy(hostileBrandEnv, undefined);
+    assert.notEqual(res.status, 0);
+    assert.equal(fs.existsSync(pwnMarker), false);
+    assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
+    assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
   });
 });

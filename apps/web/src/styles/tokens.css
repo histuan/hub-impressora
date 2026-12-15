@@ -1,6 +1,7 @@
 /* ==========================================================================
-   LAPIN Print Hub - Design System & Semantic Tokens (v3.1)
-   - Master brand color: LAPIN yellow (#FFCC3D), unified across all graphic accents.
+   Print Hub - Design System & Semantic Tokens (v3.1)
+   - Brand accent token (--brand-accent) is decoupled from warning status colors
+     (--status-warn-base) so changing the brand highlight never alters warnings.
    - Component-agnostic file: only :root tokens, base reset, a11y utilities, and
      reduced-motion guard live here. Component rules live in their domain CSS.
    ========================================================================== */
@@ -8,10 +9,12 @@
   color-scheme: light;
 
   /* Core base colors: edit a single token here to retheme its entire color family */
-  --lapin-yellow: #ffcc3d;          /* Master brand accent (<= 4% area · 12.2:1 w/ ink) */
+  --lapin-yellow: #ffcc3d;          /* Preserved institutional yellow base */
+  --brand-accent: var(--lapin-yellow); /* Brand accent highlight (<= 4% area · 12.2:1 w/ ink) */
+  --status-warn-base: #ffcc3d;      /* Dedicated warning/attention status base (independent from --brand-accent) */
   --lapin-ink: #141922;             /* Deep cool graphite ink (17.6:1 white · 15.6:1 canvas) */
   --lapin-surface: #ffffff;         /* Elevated card & dialog surface */
-  --lapin-canvas: #eef2f7;          /* Crisp cool-slate academic workspace canvas */
+  --lapin-canvas: #eef2f7;          /* Crisp cool-slate workspace canvas */
   --lapin-ok: #1d663c;              /* Ready / success green (7.0:1 white) */
   --lapin-err: #b42318;             /* Error / hard block red (6.6:1 white) */
   --lapin-paused: #7b8696;          /* Paused / neutral slate */
@@ -30,19 +33,20 @@
   --text-secondary-light: color-mix(in oklab, var(--lapin-ink) 84%, var(--lapin-surface));
   --text-muted-light: color-mix(in oklab, var(--lapin-ink) 70%, var(--lapin-surface));
 
-  /* Master yellow family - all derived from --lapin-yellow */
-  --accent-fill-light: var(--lapin-yellow);
-  --accent-hover-light: color-mix(in srgb, var(--lapin-yellow) 91%, #000000);
-  --accent-active-light: color-mix(in srgb, var(--lapin-yellow) 83%, #000000);
-  --accent-text-light: color-mix(in srgb, var(--lapin-yellow) 44%, #000000); /* ~6.5:1 AA on white */
+  /* Brand accent family - derived strictly from --brand-accent */
+  --accent-fill-light: var(--brand-accent);
+  --accent-hover-light: color-mix(in srgb, var(--brand-accent) 91%, #000000);
+  --accent-active-light: color-mix(in srgb, var(--brand-accent) 83%, #000000);
+  --accent-text-light: color-mix(in srgb, var(--brand-accent) 44%, #000000); /* ~6.5:1 AA on white */
 
-  /* Status families - derived from --lapin-ok, --lapin-yellow, --lapin-err */
+  /* Status families - derived from --lapin-ok, --status-warn-base, --lapin-err */
   --status-ok-light: var(--lapin-ok);
   --status-ok-bg-light: color-mix(in oklab, var(--lapin-ok) 8%, var(--lapin-surface));
   --status-ok-border-light: color-mix(in oklab, var(--lapin-ok) 32%, var(--border-default-light));
-  --status-warn-light: var(--accent-text-light);
-  --status-warn-bg-light: color-mix(in oklab, var(--lapin-yellow) 14%, var(--lapin-surface));
-  --status-warn-border-light: color-mix(in oklab, var(--lapin-yellow) 48%, var(--border-default-light));
+  --status-warn-fill-light: var(--status-warn-base);
+  --status-warn-light: color-mix(in srgb, var(--status-warn-base) 44%, #000000);
+  --status-warn-bg-light: color-mix(in oklab, var(--status-warn-base) 14%, var(--lapin-surface));
+  --status-warn-border-light: color-mix(in oklab, var(--status-warn-base) 48%, var(--border-default-light));
   --status-err-light: var(--lapin-err);
   --status-err-bg-light: color-mix(in oklab, var(--lapin-err) 6%, var(--lapin-surface));
   --status-err-border-light: color-mix(in oklab, var(--lapin-err) 32%, var(--border-default-light));
@@ -69,6 +73,7 @@
   --ok: var(--status-ok-light);
   --ok-bg: var(--status-ok-bg-light);
   --ok-border: var(--status-ok-border-light);
+  --warn-fill: var(--status-warn-fill-light);
   --warn: var(--status-warn-light);
   --warn-bg: var(--status-warn-bg-light);
   --warn-border: var(--status-warn-border-light);
@@ -84,14 +89,14 @@
   --card-edge-hover: color-mix(in srgb, var(--text-primary) 16%, transparent);
   --on-ink-subtle: color-mix(in srgb, var(--text-on-ink) 18%, transparent);
   --btn-highlight: color-mix(in srgb, var(--lapin-surface) 18%, transparent);
-  --selection-bg: color-mix(in srgb, var(--lapin-yellow) 44%, transparent);
+  --selection-bg: color-mix(in srgb, var(--brand-accent) 44%, transparent);
   --focus-ring-soft: color-mix(in srgb, var(--text-primary) 11%, transparent);
   --halo-ok: color-mix(in srgb, var(--ok) 18%, transparent);
-  --halo-warn: color-mix(in srgb, var(--accent) 34%, transparent);
+  --halo-warn: color-mix(in srgb, var(--warn-fill) 34%, transparent);
   --halo-err: color-mix(in srgb, var(--err) 18%, transparent);
   --backdrop-scrim: color-mix(in srgb, var(--text-primary) 54%, transparent);
 
-  --brand-logo-bg: #ff6501; /* Exclusive to official LAPIN mark */
+  --brand-logo-bg: #ff6501; /* Exclusive to institutional square logo */
   --cam-bg: #12171e;        /* Fixed dark camera chamber */
   --cam-surface: #181f29;   /* Recessed matte chamber interior */
   --cam-border: color-mix(in srgb, var(--text-primary) 20%, transparent);
@@ -111,7 +116,7 @@
   --s-5: 20px;
   --s-6: 24px;
 
-  /* Typography: unified UNIFOR geometric-grotesque kinship (Satoshi -> Plus Jakarta Sans) */
+  /* Typography: unified geometric-grotesque kinship (Satoshi -> Plus Jakarta Sans) */
   --display: "Satoshi", "Plus Jakarta Sans Variable", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
   --sans: "Satoshi", "Plus Jakarta Sans Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
   --mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;

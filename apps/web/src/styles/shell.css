@@ -80,6 +80,19 @@ main {
   border: 1px solid var(--ink-border-soft);
   background: var(--brand-logo-bg);
 }
+.brand-logo.brand-logo-seal {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  object-fit: contain;
+}
+.brand-wordmark {
+  display: block;
+  height: 18px;
+  width: auto;
+  max-width: 152px;
+  flex: none;
+}
 .brand-txt {
   display: flex;
   flex-direction: column;
@@ -187,7 +200,7 @@ main {
   box-shadow: 0 0 0 3px var(--halo-ok);
 }
 .dot-online.warn {
-  background: var(--accent);
+  background: var(--warn-fill);
   box-shadow: 0 0 0 3px var(--halo-warn);
 }
 .dot-online.err {
@@ -628,6 +641,10 @@ main {
     min-block-size: 56px;
     gap: 10px;
   }
+  .brand-wordmark {
+    height: 16px;
+    max-width: 136px;
+  }
   .nav-links {
     display: none;
   }
@@ -723,6 +740,17 @@ main {
 @media (max-width: 360px) {
   .top-in {
     padding: 0 10px;
+  }
+  .brand {
+    gap: 7px;
+  }
+  .brand-logo.brand-logo-seal {
+    width: 30px;
+    height: 30px;
+  }
+  .brand-wordmark {
+    height: 14px;
+    max-width: 120px;
   }
   .hub-btn .hub-lbl {
     display: none;

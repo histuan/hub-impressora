@@ -1,4 +1,11 @@
-import { UsernameSchema } from "@lapin/shared";
+import {
+  BRAND_ENV_KEY,
+  BrandIdSchema,
+  DEFAULT_BRAND_ID,
+  getBrandProfile,
+  resolveBrandId,
+  UsernameSchema,
+} from "@lapin/shared";
 import { z } from "zod";
 
 const BooleanEnvSchema = z
@@ -16,6 +23,7 @@ function nonEmptyEnv(value: string | undefined): string | undefined {
 }
 
 export const HubConfigSchema = z.object({
+  brand: BrandIdSchema.default(DEFAULT_BRAND_ID),
   port: z.coerce.number().int().min(0).max(65535).default(3000),
   host: z.string().min(1).default("0.0.0.0"),
   dbPath: z.string().min(1).default("./data/lapin-hub.db"),
@@ -37,7 +45,12 @@ export const HubConfigSchema = z.object({
   maxCameraStreamsPerPrinter: z.coerce.number().int().positive().default(4),
   bootstrapAdminUsername: UsernameSchema.optional(),
   bootstrapAdminPassword: z.string().min(8).max(128).optional(),
-  bootstrapAdminDisplayName: z.string().trim().min(1).max(80).default("Administrador LAPIN"),
+  bootstrapAdminDisplayName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(80)
+    .default(getBrandProfile(DEFAULT_BRAND_ID).defaults.adminDisplayName),
   webDistDir: z.string().min(1).optional(),
   serialDaemonIpcPath: z.string().trim().min(1).optional(),
   serialDaemonUrl: z.string().trim().min(1).optional(),
@@ -49,11 +62,14 @@ export type HubConfig = z.infer<typeof HubConfigSchema>;
 export function loadHubConfig(
   env: Record<string, string | undefined> = process.env,
 ): HubConfig {
+  const brand = resolveBrandId(env[BRAND_ENV_KEY], "process environment");
+  const brandDefaults = getBrandProfile(brand).defaults;
   const isProduction =
     nonEmptyEnv(env["NODE_ENV"])?.toLowerCase() === "production";
   const rawSeedMockPrinters = nonEmptyEnv(env["LAPIN_SEED_MOCK_PRINTERS"]);
 
   return HubConfigSchema.parse({
+    brand,
     port: nonEmptyEnv(env["LAPIN_HUB_PORT"]),
     host: nonEmptyEnv(env["LAPIN_HUB_HOST"]),
     dbPath: nonEmptyEnv(env["LAPIN_DB_PATH"]),
@@ -76,7 +92,9 @@ export function loadHubConfig(
     maxCameraStreamsPerPrinter: nonEmptyEnv(env["LAPIN_MAX_CAMERA_STREAMS"]),
     bootstrapAdminUsername: nonEmptyEnv(env["LAPIN_ADMIN_USERNAME"]),
     bootstrapAdminPassword: env["LAPIN_ADMIN_PASSWORD"] || undefined,
-    bootstrapAdminDisplayName: nonEmptyEnv(env["LAPIN_ADMIN_DISPLAY_NAME"]),
+    bootstrapAdminDisplayName:
+      nonEmptyEnv(env["LAPIN_ADMIN_DISPLAY_NAME"]) ??
+      brandDefaults.adminDisplayName,
     webDistDir: nonEmptyEnv(env["LAPIN_WEB_DIST_DIR"]),
     serialDaemonIpcPath: nonEmptyEnv(env["LAPIN_SERIAL_IPC_PATH"]),
     serialDaemonUrl: nonEmptyEnv(env["LAPIN_SERIAL_DAEMON_URL"]),

@@ -156,6 +156,7 @@ export async function createHubApp(
     printerLocks,
     usersRepo,
     config.bedConfirmTtlHours,
+    config.brand,
   );
   printService = new PrintService(
     db,

@@ -10,7 +10,9 @@
     { "path": "../../packages/shared" }
   ],
   "include": [
+    "brand-profile.plugin.ts",
     "dev-fixtures.plugin.ts",
+    "src/brand-runtime.ts",
     "src/api/client.ts",
     "src/api/types.ts",
     "src/api/ws.ts",

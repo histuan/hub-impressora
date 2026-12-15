@@ -25,6 +25,11 @@ WEB_BACKUP_DIR=""
 WEB_DIST_DIR=""
 DEPLOY_LOCK_FILE=""
 DEPLOY_LOCK_DIR=""
+PROCESS_BRAND_SET=0
+PROCESS_BRAND_VALUE=""
+ENV_FILE_BRAND_SET=0
+ENV_FILE_BRAND_VALUE=""
+BRAND_SOURCE_LABEL="default"
 
 usage() {
   cat <<'EOF'
@@ -106,10 +111,30 @@ load_safe_env_defaults() {
   fi
 
   local line key val
+  local dq_re='^"([^"]*)"([[:space:]]*(#.*))?$'
+  local sq_re="^'([^']*)'([[:space:]]*(#.*))?\$"
+  local brand_re='^[[:space:]]*(export[[:space:]]+)?PRINT_HUB_BRAND[[:space:]]*=(.*)$'
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
+    line="${line#$'\xef\xbb\xbf'}"
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
     [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    if [[ "$line" =~ $brand_re ]]; then
+      val="${BASH_REMATCH[2]}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      val="${val%"${val##*[![:space:]]}"}"
+      if [[ "$val" =~ $dq_re ]]; then
+        val="${BASH_REMATCH[1]}"
+      elif [[ "$val" =~ $sq_re ]]; then
+        val="${BASH_REMATCH[1]}"
+      else
+        val="${val%%#*}"
+        val="${val%"${val##*[![:space:]]}"}"
+      fi
+      ENV_FILE_BRAND_SET=1
+      ENV_FILE_BRAND_VALUE="$val"
+      continue
+    fi
     if [[ "$line" =~ ^[[:space:]]*(LAPIN_SERIAL_IPC_PATH|LAPIN_SERIAL_DAEMON_URL|LAPIN_SERIAL_IPC_TOKEN|LAPIN_HUB_HOST|LAPIN_HUB_PORT|LAPIN_DB_PATH)=(.*)$ ]]; then
       key="${BASH_REMATCH[1]}"
       val="${BASH_REMATCH[2]}"
@@ -124,6 +149,49 @@ load_safe_env_defaults() {
       fi
     fi
   done < "$file"
+}
+
+resolve_and_export_brand() {
+  local raw=""
+  local is_set=0
+
+  if [[ "$PROCESS_BRAND_SET" -eq 1 ]]; then
+    is_set=1
+    raw="$PROCESS_BRAND_VALUE"
+    BRAND_SOURCE_LABEL="process environment"
+  elif [[ "$ENV_FILE_BRAND_SET" -eq 1 ]]; then
+    is_set=1
+    raw="$ENV_FILE_BRAND_VALUE"
+    BRAND_SOURCE_LABEL="$ENV_FILE"
+  else
+    BRAND_SOURCE_LABEL="default"
+  fi
+
+  if [[ "$is_set" -eq 0 ]]; then
+    export PRINT_HUB_BRAND="seal"
+    return 0
+  fi
+
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  local normalized=""
+  normalized="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+
+  if [[ -z "$normalized" ]]; then
+    err "Invalid PRINT_HUB_BRAND: empty value (from ${BRAND_SOURCE_LABEL}). Expected 'seal' or 'lapin', or unset PRINT_HUB_BRAND to use default 'seal'."
+    return 1
+  fi
+
+  case "$normalized" in
+    seal|lapin)
+      export PRINT_HUB_BRAND="$normalized"
+      return 0
+      ;;
+    *)
+      err "Unknown PRINT_HUB_BRAND='${raw}' (from ${BRAND_SOURCE_LABEL}). Expected 'seal' or 'lapin'."
+      return 1
+      ;;
+  esac
 }
 
 validate_loopback_url() {
@@ -676,6 +744,11 @@ main() {
     exit 2
   fi
 
+  if [[ -n "${PRINT_HUB_BRAND+x}" ]]; then
+    PROCESS_BRAND_SET=1
+    PROCESS_BRAND_VALUE="${PRINT_HUB_BRAND}"
+  fi
+
   if [[ -z "$ENV_FILE" ]]; then
     ENV_FILE="${REPO_DIR}/.env"
   fi
@@ -688,6 +761,9 @@ main() {
     fi
     exit 1
   fi
+
+  resolve_and_export_brand
+  log "Installation brand profile: ${PRINT_HUB_BRAND} (source: ${BRAND_SOURCE_LABEL})"
 
   if [[ ! -d "$REPO_DIR" ]]; then
     err "Repository directory does not exist: ${REPO_DIR}"

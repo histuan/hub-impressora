@@ -42,9 +42,16 @@
   align-items: center;
   gap: 12px;
 }
+.login-brand-copy {
+  min-width: 0;
+}
 .login-brand .brand-logo {
   width: 44px;
   height: 44px;
+}
+.login-brand-seal .brand-logo-seal {
+  width: 46px;
+  height: 46px;
 }
 .login-brand h1 {
   margin: 0;
@@ -52,6 +59,17 @@
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.22;
+}
+.login-brand-wordmark-heading {
+  display: flex;
+  align-items: center;
+  line-height: 1;
+}
+.login-wordmark {
+  display: block;
+  height: 22px;
+  width: auto;
+  max-width: 100%;
 }
 .login-brand p {
   margin: 2px 0 0;
@@ -90,5 +108,12 @@
   }
   .login-card::before {
     margin: -24px -18px 6px;
+  }
+  .login-brand-seal .brand-logo-seal {
+    width: 40px;
+    height: 40px;
+  }
+  .login-wordmark {
+    height: 19px;
   }
 }

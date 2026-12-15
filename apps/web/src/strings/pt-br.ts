@@ -1,34 +1,42 @@
-import type {
-  AdapterType,
-  BedState,
-  ErrorCode,
-  JobState,
-  PrinterOperationalState,
-  SlicerType,
-  UserRole,
+import {
+  AUTHOR_CREDIT,
+  type AdapterType,
+  type BedState,
+  type ErrorCode,
+  type JobState,
+  type PrinterOperationalState,
+  type PublicBrandProfile,
+  type SlicerType,
+  type UserRole,
 } from "@lapin/shared";
+import { ACTIVE_BRAND } from "../brand-runtime.js";
 
-export const STRINGS = {
+export function createStrings(brand: PublicBrandProfile) {
+  return {
   brand: {
-    lab: "LAPIN",
-    appShort: "Print Hub",
-    orgSuffix: "TEC Unifor",
-    fullTitle: "LAPIN Print Hub",
-    homeAria: "LAPIN Print Hub: início",
-    subtitle: "Laboratório de Pesquisa e Inovação · TEC Unifor",
-    institution: "Universidade de Fortaleza",
-    logoAlt: "Logo oficial do LAPIN",
+    id: brand.id,
+    lab: brand.brandName,
+    appShort: brand.appShort,
+    orgSuffix: brand.orgSuffix,
+    fullTitle: brand.productName,
+    homeAria: brand.homeAria,
+    subtitle: brand.subtitle,
+    institution: brand.institution,
+    logoAlt: brand.logoAlt,
+    wordmarkAlt: brand.wordmarkAlt,
+    logoStyle: brand.logoStyle,
   },
-  developerCredit: "Developed by Thiago Uchoa Gomes",
+  developerCredit: AUTHOR_CREDIT.label,
+  developerUrl: AUTHOR_CREDIT.url,
   developerLinkHint: "GitHub (abre em nova aba)",
   titles: {
-    login: "Entrar · LAPIN Print Hub",
-    dashboard: "Impressoras · LAPIN Print Hub",
-    upload: "Enviar arquivo · LAPIN Print Hub",
-    history: "Histórico · LAPIN Print Hub",
-    profile: "Meu perfil · LAPIN Print Hub",
-    admin: "Administração · LAPIN Print Hub",
-    printerDetail: (name: string) => `${name} · LAPIN Print Hub`,
+    login: `Entrar · ${brand.productName}`,
+    dashboard: `Impressoras · ${brand.productName}`,
+    upload: `Enviar arquivo · ${brand.productName}`,
+    history: `Histórico · ${brand.productName}`,
+    profile: `Meu perfil · ${brand.productName}`,
+    admin: `Administração · ${brand.productName}`,
+    printerDetail: (name: string) => `${name} · ${brand.productName}`,
   },
   common: {
     showPassword: "Mostrar senha",
@@ -51,7 +59,7 @@ export const STRINGS = {
     online: "Hub online",
     reconnecting: "Reconectando…",
     offline: "Sem conexão",
-    title: "Servidor do laboratório",
+    title: brand.uiCopy.hubPopoverTitle,
     badgeOnline: "Online",
     badgeReconnecting: "Reconectando",
     badgeOffline: "Desconectado",
@@ -103,15 +111,14 @@ export const STRINGS = {
     reloadBtn: "Recarregar painel",
   },
   login: {
-    heading: "Entrar no LAPIN Print Hub",
+    heading: brand.uiCopy.loginHeading,
     usernameLabel: "Usuário",
     usernamePlaceholder: "ex.: joao.silva",
     passwordLabel: "Senha",
     passwordPlaceholder: "Digite sua senha",
     submit: "Entrar",
     submitting: "Verificando…",
-    footerNote:
-      "Não há auto-cadastro público. Solicite a criação da conta a um administrador do LAPIN.",
+    footerNote: brand.uiCopy.loginFooterNote,
     loadingSession: "Verificando sessão…",
     sessionExpired: "Sua sessão expirou. Faça login novamente.",
     bootstrapErrorTitle: "Servidor do Hub indisponível",
@@ -510,7 +517,7 @@ export const STRINGS = {
     copiesLabel: "Cópias na fila",
     copiesHint: "1 a 10 cópias (mesmo arquivo no servidor, sem duplicar espaço permanente)",
     noteLabel: "Nota curta (opcional)",
-    notePlaceholder: "Ex.: usar PLA preto ou peça do TCC",
+    notePlaceholder: brand.uiCopy.uploadNotePlaceholder,
     duplicateInQueueWarn: (pos: number, modelLabel?: string | null) =>
       modelLabel
         ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}). Você ainda pode adicionar outra cópia.`
@@ -523,8 +530,7 @@ export const STRINGS = {
       "Ignorar a fila ativa e imprimir agora mesmo (apenas administrador)",
     verdictQueuedAheadTitle: (name: string, count: number) =>
       `${name} já tem ${count} ${count === 1 ? "item" : "itens"} na fila`,
-    verdictQueuedAheadDesc:
-      "Adicione esta peça à fila compatível para manter a ordem do laboratório.",
+    verdictQueuedAheadDesc: brand.uiCopy.uploadQueuedAheadDesc,
     verdictQueuePausedTitle: (name: string) => `Fila pausada em ${name}`,
     verdictQueuePausedDesc:
       "Você pode adicionar à fila agora; a peça aguardará até um administrador retomar a fila.",
@@ -740,7 +746,7 @@ export const STRINGS = {
   },
   admin: {
     title: "Administração",
-    subtitle: "Gerencie impressoras cadastradas, limites físicos e contas de usuários do LAPIN.",
+    subtitle: brand.uiCopy.adminSubtitle,
     forbiddenTitle: "Acesso restrito a administradores",
     forbiddenDesc: "Sua conta possui perfil de membro e não tem permissão para alterar cadastros.",
     printersTitle: "Impressoras cadastradas",
@@ -753,7 +759,7 @@ export const STRINGS = {
       `Remover "${name}" do Hub? O histórico de auditoria é preservado, mas a máquina deixará de aparecer no painel.`,
     printerSavedToast: (name: string) => `Impressora "${name}" salva com sucesso`,
     printerDeletedToast: (name: string) => `Impressora "${name}" removida`,
-    usersTitle: "Usuários do LAPIN",
+    usersTitle: brand.uiCopy.adminUsersTitle,
     usersDesc: "Provisionamento exclusivo por administradores (sem auto-cadastro público).",
     masterOnlyBanner:
       "Seu perfil é Administrador: você pode cadastrar e editar impressoras e membros. Apenas um Admin Mestre pode gerenciar administradores ou remover membros e impressoras.",
@@ -788,7 +794,7 @@ export const STRINGS = {
       moonrakerApiKeyHint: "Opcional. Deixe em branco para manter a chave atual.",
       moonrakerMinStorage: "Espaço livre mínimo (MB)",
       marlinDevicePath: "Caminho USB fixo",
-      marlinDevicePathHint: "Use /dev/serial/by-path/... ou /dev/lapin-...",
+      marlinDevicePathHint: brand.uiCopy.marlinDevicePathHint,
       marlinBaudRate: "Baud rate",
       marlinDaemonUrl: "URL do serial-daemon",
       marlinDaemonUrlHint:
@@ -854,7 +860,7 @@ export const STRINGS = {
     displayNameLabel: "Nome de exibição",
     displayNamePlaceholder: "Ex.: Maria Silva",
     usernameLabel: "Login",
-    usernameHint: "O login é definido pelo administrador do laboratório e não pode ser alterado aqui.",
+    usernameHint: brand.uiCopy.profileUsernameHint,
     saveProfileBtn: "Salvar nome",
     savingProfileBtn: "Salvando…",
     profileSavedToast: "Nome de exibição atualizado",
@@ -1031,7 +1037,10 @@ export const STRINGS = {
     INTERNAL_ERROR: "Erro interno no servidor do Hub. Tente novamente.",
     NETWORK_ERROR: "Não foi possível conectar ao servidor do Hub.",
   } satisfies Record<ErrorCode | "NETWORK_ERROR", string>,
-} as const;
+  } as const;
+}
+
+export const STRINGS = createStrings(ACTIVE_BRAND);
 
 export function formatErrorCodeMessage(
   code: ErrorCode | "NETWORK_ERROR",

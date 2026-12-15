@@ -11,6 +11,18 @@ A separação em dois serviços (`lapin-hub.service` e `lapin-serial-daemon.serv
    - **Nunca** reinicie `lapin-serial-daemon.service` enquanto houver qualquer impressora USB em estado `printing` ou `paused`.
    - O script `scripts/deploy-pi.sh` consulta `GET /v1/status` do daemon (via `/run/lapin-serial-daemon/ipc.sock` ou `LAPIN_SERIAL_DAEMON_URL`) em modo fail-closed e aborta automaticamente se houver job USB ativo ou se o daemon não responder HTTP `200` com `hasActiveJobs: false`.
 
+## Pré-requisito de perfil na instalação do laboratório
+
+A partir do suporte a perfis por instalação (`PRINT_HUB_BRAND`), o padrão quando a variável não está definida passa a ser `seal` (Seal Print Hub). **Antes da primeira atualização no Raspberry Pi do laboratório**, adicione ao arquivo `/opt/lapin-print-hub/.env`:
+
+```env
+PRINT_HUB_BRAND=lapin
+```
+
+- O `scripts/deploy-pi.sh` lê `PRINT_HUB_BRAND` respeitando a precedência do ambiente do processo sobre o arquivo indicado em `--env-file` (padrão `<repo-dir>/.env`) e exporta o valor validado para a compilação isolada do front-end.
+- Valores vazios ou desconhecidos abortam o deploy antes de alterar o Git ou substituir `apps/web/dist`.
+- Para trocar ou reverter o perfil no Pi, ajuste `PRINT_HUB_BRAND` no `.env` e rode `./scripts/deploy-pi.sh --skip-git --skip-npm-ci` (não altera dados existentes no SQLite nem interrompe impressões USB ativas).
+
 ## Fluxo automatizado recomendado
 
 ```bash
