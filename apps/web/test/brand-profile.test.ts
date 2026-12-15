@@ -12,6 +12,7 @@ import {
   AUTHOR_CREDIT,
   getPublicBrandProfile,
 } from "@lapin/shared";
+import { getBrandUiCopy } from "../src/strings/brand-copy.js";
 import { createStrings } from "../src/strings/pt-br.js";
 import {
   createBrandProfilePlugin,
@@ -191,10 +192,11 @@ describe("installation brand profile Vite plugin & build isolation", () => {
     }
   });
 
-  it("handles missing optional brand assets gracefully without breaking HTML transformation", () => {
+  it("handles missing optional Seal assets gracefully while failing closed when lapin-logo.png is missing", async () => {
     const emptyAssetsDir = fs.mkdtempSync(
       path.join(os.tmpdir(), "print-hub-empty-assets-"),
     );
+    const outDir = path.join(emptyAssetsDir, "dist");
     try {
       const sealAssets = resolveBrandAssetPaths("seal", emptyAssetsDir);
       assert.equal(sealAssets.logoPath, null);
@@ -217,9 +219,90 @@ describe("installation brand profile Vite plugin & build isolation", () => {
         false,
         "Missing favicon asset should omit broken <link rel=icon>",
       );
+
+      // LAPIN institutional logo is mandatory and must fail closed before Vite clears outDir
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(outDir, "index.html"),
+        "<!doctype html><title>Existing good build</title>",
+        "utf8",
+      );
+      const beforeSnapshot = snapshotDirHashes(outDir);
+
+      assert.throws(
+        () => resolveBrandAssetPaths("lapin", emptyAssetsDir),
+        /PRINT_HUB_BRAND=lapin requires .*lapin-logo\.png/i,
+      );
+
+      await assert.rejects(
+        async () =>
+          viteBuild({
+            configFile: false,
+            root: WEB_ROOT,
+            publicDir: false,
+            logLevel: "silent",
+            plugins: [
+              createBrandProfilePlugin({
+                env: { PRINT_HUB_BRAND: "lapin" },
+                assetsRootDir: emptyAssetsDir,
+              }),
+              react(),
+            ],
+            build: {
+              outDir,
+              emptyOutDir: true,
+            },
+          }),
+        /PRINT_HUB_BRAND=lapin requires .*lapin-logo\.png/i,
+      );
+      assert.deepEqual(snapshotDirHashes(outDir), beforeSnapshot);
     } finally {
       fs.rmSync(emptyAssetsDir, { recursive: true, force: true });
     }
+  });
+
+  it("refuses direct loading of src/brand-runtime.ts fallback inside Vite builds", () => {
+    const plugin = createBrandProfilePlugin({
+      env: { PRINT_HUB_BRAND: "lapin" },
+    });
+    const loadHook = plugin.load;
+    assert.equal(typeof loadHook, "function");
+
+    const runtimePath = path.resolve(WEB_ROOT, "src", "brand-runtime.ts");
+    const callLoad = (id: string): { result: unknown; errorMsg: string | null } => {
+      let errorMsg: string | null = null;
+      const ctx = {
+        error(message: string) {
+          errorMsg = message;
+          throw new Error(message);
+        },
+      };
+      try {
+        const result = (loadHook as (this: typeof ctx, id: string) => unknown).call(
+          ctx,
+          id,
+        );
+        return { result, errorMsg };
+      } catch {
+        return { result: null, errorMsg };
+      }
+    };
+
+    const direct = callLoad(runtimePath);
+    assert.match(
+      direct.errorMsg ?? "",
+      /brand-runtime\.ts was loaded directly/i,
+    );
+
+    const withQuery = callLoad(`${runtimePath}?import`);
+    assert.match(
+      withQuery.errorMsg ?? "",
+      /brand-runtime\.ts was loaded directly/i,
+    );
+
+    const unrelated = callLoad(path.resolve(WEB_ROOT, "src", "main.tsx"));
+    assert.equal(unrelated.errorMsg, null);
+    assert.equal(unrelated.result, null);
   });
 
   it("builds Seal -> LAPIN and LAPIN -> Seal in the same outDir with zero cross-brand residues and preserves dist on invalid brand", () => {
@@ -465,8 +548,14 @@ describe("installation brand profile Vite plugin & build isolation", () => {
   });
 
   it("produces clean pt-BR strings per profile, preserves identical author credit, and avoids direct lapin-logo imports in src/", () => {
-    const sealStrings = createStrings(getPublicBrandProfile("seal"));
-    const lapinStrings = createStrings(getPublicBrandProfile("lapin"));
+    const sealStrings = createStrings(
+      getPublicBrandProfile("seal"),
+      getBrandUiCopy("seal"),
+    );
+    const lapinStrings = createStrings(
+      getPublicBrandProfile("lapin"),
+      getBrandUiCopy("lapin"),
+    );
 
     assert.equal(sealStrings.developerCredit, AUTHOR_CREDIT.label);
     assert.equal(lapinStrings.developerCredit, AUTHOR_CREDIT.label);
@@ -520,6 +609,31 @@ describe("installation brand profile Vite plugin & build isolation", () => {
     assert.equal(lapinStrings.brand.institution, "Universidade de Fortaleza");
     assert.equal(lapinStrings.titles.dashboard, "Impressoras · LAPIN Print Hub");
     assert.equal(lapinStrings.admin.usersTitle, "Usuários do LAPIN");
+
+    // Ensure pt-br.ts only consumes type-only BrandUiCopy (runtime copy comes via brand-runtime virtual module)
+    // and login wordmark keeps the full login heading accessible name.
+    const ptBrSource = fs.readFileSync(
+      path.join(WEB_ROOT, "src", "strings", "pt-br.ts"),
+      "utf8",
+    );
+    assert.equal(
+      /from\s+["']\.\/brand-copy\.js["']/.test(ptBrSource),
+      true,
+    );
+    assert.equal(
+      /import\s+(?!type\b)[^;]*brand-copy\.js/.test(ptBrSource),
+      false,
+      "pt-br.ts must not runtime-import brand-copy.ts (would pull inactive brand prose into the bundle)",
+    );
+
+    const brandMarkSource = fs.readFileSync(
+      path.join(WEB_ROOT, "src", "components", "BrandMark.tsx"),
+      "utf8",
+    );
+    assert.match(
+      brandMarkSource,
+      /className="login-wordmark"[\s\S]*?alt=\{STRINGS\.login\.heading\}/,
+    );
 
     // Ensure zero source files under apps/web/src/ statically import lapin-logo.png
     // and apps/web/public/ does not hold a duplicate institutional favicon.png.

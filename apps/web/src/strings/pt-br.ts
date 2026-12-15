@@ -9,9 +9,13 @@ import {
   type SlicerType,
   type UserRole,
 } from "@lapin/shared";
-import { ACTIVE_BRAND } from "../brand-runtime.js";
+import { ACTIVE_BRAND, ACTIVE_BRAND_COPY } from "../brand-runtime.js";
+import type { BrandUiCopy } from "./brand-copy.js";
 
-export function createStrings(brand: PublicBrandProfile) {
+export function createStrings(
+  brand: PublicBrandProfile,
+  uiCopy: BrandUiCopy,
+) {
   return {
   brand: {
     id: brand.id,
@@ -59,7 +63,7 @@ export function createStrings(brand: PublicBrandProfile) {
     online: "Hub online",
     reconnecting: "Reconectando…",
     offline: "Sem conexão",
-    title: brand.uiCopy.hubPopoverTitle,
+    title: uiCopy.hubPopoverTitle,
     badgeOnline: "Online",
     badgeReconnecting: "Reconectando",
     badgeOffline: "Desconectado",
@@ -111,14 +115,14 @@ export function createStrings(brand: PublicBrandProfile) {
     reloadBtn: "Recarregar painel",
   },
   login: {
-    heading: brand.uiCopy.loginHeading,
+    heading: uiCopy.loginHeading,
     usernameLabel: "Usuário",
     usernamePlaceholder: "ex.: joao.silva",
     passwordLabel: "Senha",
     passwordPlaceholder: "Digite sua senha",
     submit: "Entrar",
     submitting: "Verificando…",
-    footerNote: brand.uiCopy.loginFooterNote,
+    footerNote: uiCopy.loginFooterNote,
     loadingSession: "Verificando sessão…",
     sessionExpired: "Sua sessão expirou. Faça login novamente.",
     bootstrapErrorTitle: "Servidor do Hub indisponível",
@@ -517,7 +521,7 @@ export function createStrings(brand: PublicBrandProfile) {
     copiesLabel: "Cópias na fila",
     copiesHint: "1 a 10 cópias (mesmo arquivo no servidor, sem duplicar espaço permanente)",
     noteLabel: "Nota curta (opcional)",
-    notePlaceholder: brand.uiCopy.uploadNotePlaceholder,
+    notePlaceholder: uiCopy.uploadNotePlaceholder,
     duplicateInQueueWarn: (pos: number, modelLabel?: string | null) =>
       modelLabel
         ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}). Você ainda pode adicionar outra cópia.`
@@ -530,7 +534,7 @@ export function createStrings(brand: PublicBrandProfile) {
       "Ignorar a fila ativa e imprimir agora mesmo (apenas administrador)",
     verdictQueuedAheadTitle: (name: string, count: number) =>
       `${name} já tem ${count} ${count === 1 ? "item" : "itens"} na fila`,
-    verdictQueuedAheadDesc: brand.uiCopy.uploadQueuedAheadDesc,
+    verdictQueuedAheadDesc: uiCopy.uploadQueuedAheadDesc,
     verdictQueuePausedTitle: (name: string) => `Fila pausada em ${name}`,
     verdictQueuePausedDesc:
       "Você pode adicionar à fila agora; a peça aguardará até um administrador retomar a fila.",
@@ -746,7 +750,7 @@ export function createStrings(brand: PublicBrandProfile) {
   },
   admin: {
     title: "Administração",
-    subtitle: brand.uiCopy.adminSubtitle,
+    subtitle: uiCopy.adminSubtitle,
     forbiddenTitle: "Acesso restrito a administradores",
     forbiddenDesc: "Sua conta possui perfil de membro e não tem permissão para alterar cadastros.",
     printersTitle: "Impressoras cadastradas",
@@ -759,7 +763,7 @@ export function createStrings(brand: PublicBrandProfile) {
       `Remover "${name}" do Hub? O histórico de auditoria é preservado, mas a máquina deixará de aparecer no painel.`,
     printerSavedToast: (name: string) => `Impressora "${name}" salva com sucesso`,
     printerDeletedToast: (name: string) => `Impressora "${name}" removida`,
-    usersTitle: brand.uiCopy.adminUsersTitle,
+    usersTitle: uiCopy.adminUsersTitle,
     usersDesc: "Provisionamento exclusivo por administradores (sem auto-cadastro público).",
     masterOnlyBanner:
       "Seu perfil é Administrador: você pode cadastrar e editar impressoras e membros. Apenas um Admin Mestre pode gerenciar administradores ou remover membros e impressoras.",
@@ -794,7 +798,7 @@ export function createStrings(brand: PublicBrandProfile) {
       moonrakerApiKeyHint: "Opcional. Deixe em branco para manter a chave atual.",
       moonrakerMinStorage: "Espaço livre mínimo (MB)",
       marlinDevicePath: "Caminho USB fixo",
-      marlinDevicePathHint: brand.uiCopy.marlinDevicePathHint,
+      marlinDevicePathHint: uiCopy.marlinDevicePathHint,
       marlinBaudRate: "Baud rate",
       marlinDaemonUrl: "URL do serial-daemon",
       marlinDaemonUrlHint:
@@ -860,7 +864,7 @@ export function createStrings(brand: PublicBrandProfile) {
     displayNameLabel: "Nome de exibição",
     displayNamePlaceholder: "Ex.: Maria Silva",
     usernameLabel: "Login",
-    usernameHint: brand.uiCopy.profileUsernameHint,
+    usernameHint: uiCopy.profileUsernameHint,
     saveProfileBtn: "Salvar nome",
     savingProfileBtn: "Salvando…",
     profileSavedToast: "Nome de exibição atualizado",
@@ -1040,7 +1044,7 @@ export function createStrings(brand: PublicBrandProfile) {
   } as const;
 }
 
-export const STRINGS = createStrings(ACTIVE_BRAND);
+export const STRINGS = createStrings(ACTIVE_BRAND, ACTIVE_BRAND_COPY);
 
 export function formatErrorCodeMessage(
   code: ErrorCode | "NETWORK_ERROR",

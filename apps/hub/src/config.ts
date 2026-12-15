@@ -45,12 +45,8 @@ export const HubConfigSchema = z.object({
   maxCameraStreamsPerPrinter: z.coerce.number().int().positive().default(4),
   bootstrapAdminUsername: UsernameSchema.optional(),
   bootstrapAdminPassword: z.string().min(8).max(128).optional(),
-  bootstrapAdminDisplayName: z
-    .string()
-    .trim()
-    .min(1)
-    .max(80)
-    .default(getBrandProfile(DEFAULT_BRAND_ID).defaults.adminDisplayName),
+  // Default display name is resolved per active brand in loadHubConfig().
+  bootstrapAdminDisplayName: z.string().trim().min(1).max(80),
   webDistDir: z.string().min(1).optional(),
   serialDaemonIpcPath: z.string().trim().min(1).optional(),
   serialDaemonUrl: z.string().trim().min(1).optional(),

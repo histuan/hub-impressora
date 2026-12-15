@@ -2134,19 +2134,20 @@ exit 1
     const altLapinEnv = path.join(tmpDir, "alt-lapin.env");
     fs.writeFileSync(
       altLapinEnv,
-      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND="lapin" # lab\n`,
+      `LAPIN_HUB_PORT=${healthAddr.port}\nPRINT_HUB_BRAND="lapin"\n`,
       "utf8",
     );
     let res = await runBrandDeploy(altLapinEnv, undefined);
     assert.equal(res.status, 0, `Alt lapin deploy failed: ${res.stderr}`);
     assert.equal(fs.readFileSync(distBrandFile, "utf8").trim(), "lapin");
 
-    // 2. Alternate --env-file WITHOUT PRINT_HUB_BRAND must default to seal (NOT leak repoDir/.env)
+    // 2. Alternate --env-file WITHOUT PRINT_HUB_BRAND must default to seal with explicit WARNING (NOT leak repoDir/.env)
     const altDefaultEnv = path.join(tmpDir, "alt-default.env");
     fs.writeFileSync(altDefaultEnv, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
     res = await runBrandDeploy(altDefaultEnv, undefined);
     assert.equal(res.status, 0, `Alt default deploy failed: ${res.stderr}`);
     assert.equal(fs.readFileSync(distBrandFile, "utf8").trim(), "seal");
+    assert.match(res.stdout, /WARNING: PRINT_HUB_BRAND is not set/i);
 
     // 3. Process env PRINT_HUB_BRAND=lapin overrides alt-default.env, and seal overrides alt-lapin.env
     res = await runBrandDeploy(altDefaultEnv, "lapin");
@@ -2196,7 +2197,29 @@ exit 1
     assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
     assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
 
-    // 7. Hostile shell injection in PRINT_HUB_BRAND -> fails closed without command execution
+    // 7. Inline '#' comments on PRINT_HUB_BRAND must fail closed (systemd EnvironmentFile treats them as part of the value)
+    for (const [label, line] of [
+      ["unquoted", "PRINT_HUB_BRAND=lapin # lab"],
+      ["quoted", 'PRINT_HUB_BRAND="lapin" # lab'],
+    ] as const) {
+      const inlineCommentEnv = path.join(tmpDir, `alt-inline-${label}.env`);
+      fs.writeFileSync(
+        inlineCommentEnv,
+        `LAPIN_HUB_PORT=${healthAddr.port}\n${line}\n`,
+        "utf8",
+      );
+      res = await runBrandDeploy(inlineCommentEnv, undefined);
+      assert.notEqual(
+        res.status,
+        0,
+        `Inline comment (${label}) should fail closed in deploy-pi.sh`,
+      );
+      assert.match(res.stderr, /PRINT_HUB_BRAND.*systemd/i);
+      assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
+      assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
+    }
+
+    // 8. Hostile shell injection in PRINT_HUB_BRAND -> fails closed without command execution
     const pwnMarker = path.join(tmpDir, "brand-pwned.txt");
     const hostileBrandEnv = path.join(tmpDir, "hostile-brand.env");
     fs.writeFileSync(

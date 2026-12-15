@@ -111,8 +111,8 @@ load_safe_env_defaults() {
   fi
 
   local line key val
-  local dq_re='^"([^"]*)"([[:space:]]*(#.*))?$'
-  local sq_re="^'([^']*)'([[:space:]]*(#.*))?\$"
+  local dq_re='^"([^"]*)"$'
+  local sq_re="^'([^']*)'\$"
   local brand_re='^[[:space:]]*(export[[:space:]]+)?PRINT_HUB_BRAND[[:space:]]*=(.*)$'
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
@@ -127,9 +127,6 @@ load_safe_env_defaults() {
         val="${BASH_REMATCH[1]}"
       elif [[ "$val" =~ $sq_re ]]; then
         val="${BASH_REMATCH[1]}"
-      else
-        val="${val%%#*}"
-        val="${val%"${val##*[![:space:]]}"}"
       fi
       ENV_FILE_BRAND_SET=1
       ENV_FILE_BRAND_VALUE="$val"
@@ -168,6 +165,7 @@ resolve_and_export_brand() {
   fi
 
   if [[ "$is_set" -eq 0 ]]; then
+    log "WARNING: PRINT_HUB_BRAND is not set (defaulting to 'seal'). Set PRINT_HUB_BRAND=lapin in ${ENV_FILE} for the LAPIN laboratory installation."
     export PRINT_HUB_BRAND="seal"
     return 0
   fi
@@ -182,13 +180,18 @@ resolve_and_export_brand() {
     return 1
   fi
 
+  # Keep in sync with SUPPORTED_BRAND_IDS in packages/shared/src/brand.ts
   case "$normalized" in
     seal|lapin)
       export PRINT_HUB_BRAND="$normalized"
       return 0
       ;;
     *)
-      err "Unknown PRINT_HUB_BRAND='${raw}' (from ${BRAND_SOURCE_LABEL}). Expected 'seal' or 'lapin'."
+      if [[ "$raw" == *"#"* ]]; then
+        err "Unknown PRINT_HUB_BRAND='${raw}' (from ${BRAND_SOURCE_LABEL}). Expected 'seal' or 'lapin' without inline '#' comments (systemd EnvironmentFile treats inline '#' as part of the value)."
+      else
+        err "Unknown PRINT_HUB_BRAND='${raw}' (from ${BRAND_SOURCE_LABEL}). Expected 'seal' or 'lapin'."
+      fi
       return 1
       ;;
   esac

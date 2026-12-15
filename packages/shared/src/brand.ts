@@ -13,18 +13,6 @@ export const AUTHOR_CREDIT = {
   url: "https://github.com/histuan",
 } as const;
 
-export interface BrandUiCopy {
-  readonly loginHeading: string;
-  readonly loginFooterNote: string;
-  readonly hubPopoverTitle: string;
-  readonly uploadNotePlaceholder: string;
-  readonly uploadQueuedAheadDesc: string;
-  readonly adminSubtitle: string;
-  readonly adminUsersTitle: string;
-  readonly marlinDevicePathHint: string;
-  readonly profileUsernameHint: string;
-}
-
 export interface PublicBrandProfile {
   readonly id: BrandId;
   readonly productName: string;
@@ -39,7 +27,6 @@ export interface PublicBrandProfile {
   readonly logoAlt: string;
   readonly wordmarkAlt: string | null;
   readonly logoStyle: "seal" | "institutional";
-  readonly uiCopy: BrandUiCopy;
 }
 
 export interface BrandInstallationDefaults {
@@ -70,22 +57,6 @@ const BRAND_PROFILES: Record<BrandId, BrandProfile> = {
     logoAlt: "Símbolo do Seal Print Hub",
     wordmarkAlt: "Seal Print Hub",
     logoStyle: "seal",
-    uiCopy: {
-      loginHeading: "Entrar no Seal Print Hub",
-      loginFooterNote:
-        "Não há auto-cadastro público. Solicite a criação da conta a um administrador.",
-      hubPopoverTitle: "Servidor do Hub",
-      uploadNotePlaceholder: "Ex.: usar PLA preto ou peça do projeto",
-      uploadQueuedAheadDesc:
-        "Adicione esta peça à fila compatível para manter a ordem das impressões.",
-      adminSubtitle:
-        "Gerencie impressoras cadastradas, limites físicos e contas de usuários do Hub.",
-      adminUsersTitle: "Usuários cadastrados",
-      marlinDevicePathHint:
-        "Use /dev/serial/by-path/... (caminho USB físico estável)",
-      profileUsernameHint:
-        "O login é definido por um administrador e não pode ser alterado aqui.",
-    },
     defaults: {
       adminDisplayName: "Administrador",
       mockPrinters: {
@@ -109,21 +80,6 @@ const BRAND_PROFILES: Record<BrandId, BrandProfile> = {
     logoAlt: "Logo oficial do LAPIN",
     wordmarkAlt: null,
     logoStyle: "institutional",
-    uiCopy: {
-      loginHeading: "Entrar no LAPIN Print Hub",
-      loginFooterNote:
-        "Não há auto-cadastro público. Solicite a criação da conta a um administrador do LAPIN.",
-      hubPopoverTitle: "Servidor do laboratório",
-      uploadNotePlaceholder: "Ex.: usar PLA preto ou peça do TCC",
-      uploadQueuedAheadDesc:
-        "Adicione esta peça à fila compatível para manter a ordem do laboratório.",
-      adminSubtitle:
-        "Gerencie impressoras cadastradas, limites físicos e contas de usuários do LAPIN.",
-      adminUsersTitle: "Usuários do LAPIN",
-      marlinDevicePathHint: "Use /dev/serial/by-path/... ou /dev/lapin-...",
-      profileUsernameHint:
-        "O login é definido pelo administrador do laboratório e não pode ser alterado aqui.",
-    },
     defaults: {
       adminDisplayName: "Administrador LAPIN",
       mockPrinters: {
@@ -133,6 +89,14 @@ const BRAND_PROFILES: Record<BrandId, BrandProfile> = {
     },
   },
 };
+
+function formatSupportedBrandIds(): string {
+  const quoted = SUPPORTED_BRAND_IDS.map((id) => `"${id}"`);
+  if (quoted.length <= 2) {
+    return quoted.join(" or ");
+  }
+  return `${quoted.slice(0, -1).join(", ")}, or ${quoted[quoted.length - 1]}`;
+}
 
 export function resolveBrandId(
   rawValue: string | undefined,
@@ -144,20 +108,22 @@ export function resolveBrandId(
 
   const normalized = rawValue.trim().toLowerCase();
   const originSuffix = sourceLabel ? ` (from ${sourceLabel})` : "";
+  const allowedList = formatSupportedBrandIds();
 
   if (normalized.length === 0) {
     throw new Error(
-      `Invalid ${BRAND_ENV_KEY}: empty value${originSuffix}. Use "seal" or "lapin", or unset ${BRAND_ENV_KEY} to use the default ("${DEFAULT_BRAND_ID}").`,
+      `Invalid ${BRAND_ENV_KEY}: empty value${originSuffix}. Use ${allowedList}, or unset ${BRAND_ENV_KEY} to use the default ("${DEFAULT_BRAND_ID}").`,
     );
   }
 
-  if (normalized === "seal" || normalized === "lapin") {
-    return normalized;
+  const parsed = BrandIdSchema.safeParse(normalized);
+  if (parsed.success) {
+    return parsed.data;
   }
 
   const safePreview = JSON.stringify(rawValue.trim().slice(0, 64));
   throw new Error(
-    `Unknown ${BRAND_ENV_KEY}=${safePreview}${originSuffix}. Expected "seal" or "lapin".`,
+    `Unknown ${BRAND_ENV_KEY}=${safePreview}${originSuffix}. Expected ${allowedList}.`,
   );
 }
 

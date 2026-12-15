@@ -97,7 +97,7 @@ export function BrandMark({ variant }: BrandMarkProps) {
                 src={wordmarkSrc}
                 width="198"
                 height="24"
-                alt={STRINGS.brand.fullTitle}
+                alt={STRINGS.login.heading}
                 onError={() => setWordmarkFailed(true)}
               />
             ) : (

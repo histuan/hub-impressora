@@ -142,6 +142,7 @@ describe("@lapin/shared installation brand profiles", () => {
 
     const publicSeal = getPublicBrandProfile("seal");
     assert.equal("defaults" in publicSeal, false);
+    assert.equal("uiCopy" in publicSeal, false);
     assert.equal(
       INSTITUTIONAL_FORBIDDEN_RE.test(JSON.stringify(publicSeal)),
       false,

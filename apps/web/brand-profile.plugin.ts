@@ -11,6 +11,7 @@ import {
   type BrandResolutionResult,
   type PublicBrandProfile,
 } from "@lapin/shared";
+import { getBrandUiCopy, type BrandUiCopy } from "./src/strings/brand-copy.js";
 
 export const BRAND_VIRTUAL_SPECIFIER = "virtual:print-hub-brand";
 const BRAND_VIRTUAL_RESOLVED_ID = "\0print-hub-brand-runtime";
@@ -113,9 +114,12 @@ export function resolveBrandAssetPaths(
   assetsRootDir: string = DEFAULT_BRAND_ASSETS_DIR,
 ): ResolvedBrandAssets {
   if (brand === "lapin") {
-    const lapinLogoPath = existingFileOrNull(
-      path.join(assetsRootDir, "lapin-logo.png"),
-    );
+    const lapinLogoPath = path.join(assetsRootDir, "lapin-logo.png");
+    if (!fs.existsSync(lapinLogoPath)) {
+      throw new Error(
+        `${BRAND_ENV_KEY}=lapin requires ${lapinLogoPath}, but the file is missing.`,
+      );
+    }
     return {
       logoPath: lapinLogoPath,
       wordmarkPath: null,
@@ -139,6 +143,7 @@ export function resolveBrandAssetPaths(
 
 export function buildBrandVirtualModuleCode(
   profile: PublicBrandProfile,
+  uiCopy: BrandUiCopy,
   assets: ResolvedBrandAssets,
 ): string {
   const lines: string[] = [];
@@ -159,6 +164,7 @@ export function buildBrandVirtualModuleCode(
   }
 
   lines.push(`export const ACTIVE_BRAND = ${escapeJsonForModule(profile)};`);
+  lines.push(`export const ACTIVE_BRAND_COPY = ${escapeJsonForModule(uiCopy)};`);
   lines.push(
     `export const ACTIVE_BRAND_ASSETS = {`,
     `  logoSrc,`,
@@ -226,11 +232,16 @@ export function createBrandProfilePlugin(
   // PRINT_HUB_BRAND fails before Vite clears outDir.
   const resolution = resolveBrandForBuild(options);
   const profile = getPublicBrandProfile(resolution.brand);
+  const uiCopy = getBrandUiCopy(resolution.brand);
   const assets = resolveBrandAssetPaths(
     resolution.brand,
     options.assetsRootDir,
   );
-  const virtualModuleCode = buildBrandVirtualModuleCode(profile, assets);
+  const virtualModuleCode = buildBrandVirtualModuleCode(
+    profile,
+    uiCopy,
+    assets,
+  );
 
   return {
     name: "print-hub-brand-profile",
@@ -259,6 +270,12 @@ export function createBrandProfilePlugin(
     load(id) {
       if (id === BRAND_VIRTUAL_RESOLVED_ID) {
         return virtualModuleCode;
+      }
+      const cleanId = id.split(/[?#]/, 1)[0] ?? id;
+      if (normalizeFsPath(cleanId) === NORMALIZED_BRAND_RUNTIME) {
+        this.error(
+          "src/brand-runtime.ts was loaded directly instead of the brand virtual module. Import it with a relative path.",
+        );
       }
       return null;
     },

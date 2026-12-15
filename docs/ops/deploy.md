@@ -20,7 +20,8 @@ PRINT_HUB_BRAND=lapin
 ```
 
 - O `scripts/deploy-pi.sh` lê `PRINT_HUB_BRAND` respeitando a precedência do ambiente do processo sobre o arquivo indicado em `--env-file` (padrão `<repo-dir>/.env`) e exporta o valor validado para a compilação isolada do front-end.
-- Valores vazios ou desconhecidos abortam o deploy antes de alterar o Git ou substituir `apps/web/dist`.
+- Não coloque comentários `#` na mesma linha de `PRINT_HUB_BRAND` no `.env` (o `EnvironmentFile` do `systemd` trata `#` inline como parte do valor); o `scripts/deploy-pi.sh` também rejeita comentários inline nessa linha antes do build.
+- Valores vazios ou desconhecidos abortam o deploy antes de alterar o Git ou substituir `apps/web/dist`. Quando `PRINT_HUB_BRAND` não está definida, o deploy registra um aviso explícito e assume `seal`.
 - Para trocar ou reverter o perfil no Pi, ajuste `PRINT_HUB_BRAND` no `.env` e rode `./scripts/deploy-pi.sh --skip-git --skip-npm-ci` (não altera dados existentes no SQLite nem interrompe impressões USB ativas).
 
 ## Fluxo automatizado recomendado
