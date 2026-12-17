@@ -22,6 +22,7 @@ Environment=LAPIN_HUB_HOST=127.0.0.1
 Environment=LAPIN_SEED_MOCK_PRINTERS=false
 Environment=LAPIN_SERIAL_IPC_PATH=/run/lapin-serial-daemon/ipc.sock
 EnvironmentFile=/opt/lapin-print-hub/.env
+EnvironmentFile=-/opt/lapin-print-hub/apps/web/dist/.print-hub-brand.env
 ExecStart=/usr/bin/node /opt/lapin-print-hub/apps/hub/dist/index.js
 Restart=on-failure
 RestartSec=5

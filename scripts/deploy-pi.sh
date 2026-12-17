@@ -23,6 +23,10 @@ DEFAULT_IPC_PATH="/run/lapin-serial-daemon/ipc.sock"
 WEB_STAGING_DIR=""
 WEB_BACKUP_DIR=""
 WEB_DIST_DIR=""
+WEB_HAD_PRIOR_DIST=0
+WEB_PROMOTED=0
+DEPLOY_VERIFIED=0
+HEALTH_MISMATCH_BRAND=""
 DEPLOY_LOCK_FILE=""
 DEPLOY_LOCK_DIR=""
 PROCESS_BRAND_SET=0
@@ -63,11 +67,52 @@ require_cmd() {
   fi
 }
 
+restore_web_dist_backup() {
+  if [[ "$WEB_PROMOTED" -ne 1 || "$DEPLOY_VERIFIED" -eq 1 || -z "$WEB_DIST_DIR" ]]; then
+    return 0
+  fi
+  # Only one recovery attempt, including when called from the EXIT trap.
+  WEB_PROMOTED=0
+  if [[ "$WEB_HAD_PRIOR_DIST" -eq 0 ]]; then
+    rm -rf "$WEB_DIST_DIR"
+    log "Removed unverified web bundle at ${WEB_DIST_DIR} (no prior bundle existed)"
+    return 0
+  fi
+
+  local failed_dir="${WEB_DIST_DIR%/*}/.dist-failed.$$"
+  local marker="$WEB_DIST_DIR/.print-hub-brand.env" prior_brand=""
+  if [[ ! -d "$WEB_BACKUP_DIR" ]] || ! mv -T "$WEB_DIST_DIR" "$failed_dir"; then
+    err "Could not prepare web recovery. Check backup at $WEB_BACKUP_DIR"
+    return 1
+  fi
+  if ! mv -T "$WEB_BACKUP_DIR" "$WEB_DIST_DIR"; then
+    mv -T "$failed_dir" "$WEB_DIST_DIR" || true
+    err "Failed to restore previous web bundle from $WEB_BACKUP_DIR"
+    return 1
+  fi
+  WEB_BACKUP_DIR=""
+  rm -rf "$failed_dir"
+  log "Restored previous web bundle to $WEB_DIST_DIR after failed Hub restart/health check"
+  if [[ -f "$marker" ]]; then
+    case "$(<"$marker")" in
+      PRINT_HUB_BRAND=seal) prior_brand=seal ;;
+      PRINT_HUB_BRAND=lapin) prior_brand=lapin ;;
+      *) err "Invalid restored brand marker"; return 1 ;;
+    esac
+  fi
+  if ! sudo systemctl restart "$HUB_SERVICE" || ! wait_for_hub_health "$prior_brand" restore; then
+    err "Previous files restored, but Hub recovery failed. Check $HUB_SERVICE and its fixed .env."
+    return 1
+  fi
+  log "Previous web bundle is serving again. The requested deployment failed."
+}
+
 cleanup_temp_dirs() {
+  restore_web_dist_backup || true
   if [[ -n "$WEB_STAGING_DIR" && -d "$WEB_STAGING_DIR" ]]; then
     rm -rf "$WEB_STAGING_DIR"
   fi
-  if [[ -n "$WEB_BACKUP_DIR" && -d "$WEB_BACKUP_DIR" && -n "$WEB_DIST_DIR" && -d "$WEB_DIST_DIR" ]]; then
+  if [[ "$DEPLOY_VERIFIED" -eq 1 && -n "$WEB_BACKUP_DIR" && -d "$WEB_BACKUP_DIR" && -n "$WEB_DIST_DIR" && -d "$WEB_DIST_DIR" ]]; then
     rm -rf "$WEB_BACKUP_DIR"
   fi
   if [[ -n "$DEPLOY_LOCK_DIR" && -d "$DEPLOY_LOCK_DIR" ]]; then
@@ -132,7 +177,7 @@ load_safe_env_defaults() {
       ENV_FILE_BRAND_VALUE="$val"
       continue
     fi
-    if [[ "$line" =~ ^[[:space:]]*(LAPIN_SERIAL_IPC_PATH|LAPIN_SERIAL_DAEMON_URL|LAPIN_SERIAL_IPC_TOKEN|LAPIN_HUB_HOST|LAPIN_HUB_PORT|LAPIN_DB_PATH)=(.*)$ ]]; then
+    if [[ "$line" =~ ^[[:space:]]*(LAPIN_SERIAL_IPC_PATH|LAPIN_SERIAL_DAEMON_URL|LAPIN_SERIAL_IPC_TOKEN|LAPIN_DB_PATH)=(.*)$ ]]; then
       key="${BASH_REMATCH[1]}"
       val="${BASH_REMATCH[2]}"
       # Trim surrounding whitespace and matching single/double quotes.
@@ -560,6 +605,26 @@ backup_sqlite_before_migration() {
   log "SQLite backup created: ${backup_path}"
 }
 
+# Write the effective PRINT_HUB_BRAND into the staged web bundle so lapin-hub.service
+# (via EnvironmentFile=-/opt/lapin-print-hub/apps/web/dist/.print-hub-brand.env)
+# always starts with the exact brand compiled into apps/web/dist.
+write_staged_brand_env() {
+  local staging_dir="$1"
+  local brand="$2"
+  case "$brand" in
+    seal|lapin)
+      ;;
+    *)
+      err "Refusing to write invalid brand '${brand}' to staged brand env file"
+      return 1
+      ;;
+  esac
+  local target="${staging_dir}/.print-hub-brand.env"
+  printf 'PRINT_HUB_BRAND=%s\n' "$brand" > "${target}.tmp"
+  chmod 640 "${target}.tmp" 2>/dev/null || true
+  mv "${target}.tmp" "$target"
+}
+
 # Build TypeScript workspaces and stage @lapin/web into a sibling temporary directory
 # so apps/web/dist stays untouched until all fail-closed checks pass.
 build_workspaces_with_staged_web() {
@@ -581,6 +646,8 @@ build_workspaces_with_staged_web() {
     err "Staged web build missing index.html at ${WEB_STAGING_DIR}; keeping existing ${WEB_DIST_DIR} untouched"
     return 1
   fi
+
+  write_staged_brand_env "$WEB_STAGING_DIR" "$PRINT_HUB_BRAND"
 }
 
 # Atomically swaps the staged web build into apps/web/dist on the same filesystem.
@@ -594,8 +661,10 @@ promote_staged_web_dist() {
 
   WEB_BACKUP_DIR="${web_dir}/.dist-prev.$$"
   rm -rf "$WEB_BACKUP_DIR"
+  WEB_HAD_PRIOR_DIST=0
 
   if [[ -e "$WEB_DIST_DIR" || -L "$WEB_DIST_DIR" ]]; then
+    WEB_HAD_PRIOR_DIST=1
     mv "$WEB_DIST_DIR" "$WEB_BACKUP_DIR"
   fi
 
@@ -614,46 +683,158 @@ promote_staged_web_dist() {
   fi
 
   WEB_STAGING_DIR=""
+  WEB_PROMOTED=1
   log "Atomically promoted staged web build to ${WEB_DIST_DIR}"
 }
 
-resolve_health_host() {
-  local host="${LAPIN_HUB_HOST:-127.0.0.1}"
-  case "$host" in
-    ""|"0.0.0.0"|"::"|"[::]"|"localhost"|"127.0.0.1"|"::1"|"[::1]")
-      printf '127.0.0.1\n'
-      ;;
-    *)
-      if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        printf '%s\n' "$host"
-      else
-        printf '127.0.0.1\n'
-      fi
-      ;;
-  esac
+# The deploy shell and --env-file need not describe the systemd service.
+# Only probe a single TCP listener owned by this unit's current main process.
+hub_health_target() {
+  local pid listeners state address owners host port endpoint=""
+  pid="$(systemctl show --property=MainPID --value "$HUB_SERVICE" 2>/dev/null)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  listeners="$(ss -H -ltnp 2>/dev/null)" || return 1
+  while read -r state _ _ address _ owners; do
+    [[ "$state" == LISTEN && "$owners" == *"pid=$pid,"* ]] || continue
+    [[ -z "$endpoint" ]] || return 1
+    host="${address%:*}"
+    port="${address##*:}"
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    case "$host" in
+      '*'|0.0.0.0) host="127.0.0.1" ;;
+      '[::]') host="[::1]" ;;
+      *) [[ "$host" =~ ^[0-9.]+$ || "$host" =~ ^\[[0-9a-fA-F:.]+\]$ ]] || return 1 ;;
+    esac
+    endpoint="http://${host}:${port}"
+  done <<< "$listeners"
+  [[ -n "$endpoint" ]] || return 1
+  printf '%s %s\n' "$pid" "$endpoint"
 }
 
+# 0: healthy, 1: retry, 2: mismatched brand.
 check_hub_health_once() {
-  local port="${LAPIN_HUB_PORT:-3000}"
-  local host
-  host="$(resolve_health_host)"
-  local url="http://${host}:${port}/api/health"
-  curl --silent --fail --max-time 2 "$url" >/dev/null 2>&1
+  local url="$1/api/health" expected="$2"
+  local response=""
+  local curl_status=0
+  response="$(curl --disable --noproxy "*" --silent --max-time 2 --output - --write-out $'\n%{http_code}' "$url" 2>/dev/null)" || curl_status=$?
+  if [[ "$curl_status" -ne 0 ]]; then
+    return 1
+  fi
+
+  local http_code body
+  http_code="${response##*$'\n'}"
+  http_code="${http_code%$'\r'}"
+  if [[ "$response" == *$'\n'* ]]; then
+    body="${response%$'\n'*}"
+  else
+    body=""
+  fi
+
+  if [[ "$http_code" != "200" ]]; then
+    return 1
+  fi
+
+  local reported_brand=""
+  local check_rc=0
+  reported_brand="$(printf '%s' "$body" | EXPECTED_BRAND="$expected" ALLOW_MISSING_BRAND="${ROLLBACK}" node -e '
+    const fs = require("node:fs");
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(0, "utf8"));
+    } catch {
+      process.exit(1);
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.status !== "ok") {
+      process.exit(1);
+    }
+    const expected = process.env.EXPECTED_BRAND || "";
+    const allowMissing = process.env.ALLOW_MISSING_BRAND === "1";
+    // A manually built pre-profile bundle may not have a brand marker.
+    if (!expected) process.exit(0);
+    if (data.brand === undefined) {
+      if (allowMissing) {
+        process.exit(0);
+      }
+      process.stdout.write("<missing>");
+      process.exit(2);
+    }
+    if (typeof data.brand !== "string" || data.brand !== expected) {
+      const safeReported = String(data.brand).replace(/[\r\n\x00-\x1f]/g, "").slice(0, 64);
+      process.stdout.write(safeReported);
+      process.exit(2);
+    }
+    process.exit(0);
+  ')" || check_rc=$?
+
+  if [[ "$check_rc" -eq 2 ]]; then
+    HEALTH_MISMATCH_BRAND="$reported_brand"
+    return 2
+  fi
+  if [[ "$check_rc" -ne 0 ]]; then
+    return 1
+  fi
+
+  HEALTH_MISMATCH_BRAND=""
+  return 0
+}
+
+# After restoring the directory, Fastify must register the old hashed paths
+# again. Check them via HTTP so a healthy API alone cannot certify recovery.
+check_restored_web() {
+  node -e '
+    const root = process.argv[1];
+    const get = async (file, method) => {
+      const response = await fetch(root + file, {
+        method, redirect: "error", signal: AbortSignal.timeout(3000),
+      });
+      if (response.status !== 200) throw Error(file + " HTTP " + response.status);
+      return response;
+    };
+    async function verify() {
+      const html = await (await get("/", "GET")).text();
+      const script = html.match(/<script\b[^>]*\bsrc="(\/assets\/[\w.-]+\.js)"/i);
+      if (!script) throw Error("Missing web entry script");
+      await get(script[1], "HEAD");
+      const favicon = html.match(/href="(\/favicon\.(?:svg|png))"/i);
+      if (favicon) await get(favicon[1], "HEAD");
+    }
+    verify().catch(err => { console.error(err.message); process.exitCode = 1; });
+  ' "$1"
 }
 
 wait_for_hub_health() {
-  local port="${LAPIN_HUB_PORT:-3000}"
-  local host
-  host="$(resolve_health_host)"
-  local url="http://${host}:${port}/api/health"
+  local expected="$1" mode="${2:-deploy}" target url rc mismatch_count=0
+  HEALTH_MISMATCH_BRAND=""
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if check_hub_health_once; then
-      log "Health check passed: ${url}"
-      return 0
+    rc=1
+    if target="$(hub_health_target)"; then
+      url="${target#* }"
+      rc=0
+      check_hub_health_once "$url" "$expected" || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        if [[ "$mode" == restore ]] && ! check_restored_web "$url"; then
+          return 1
+        fi
+        # Discard responses from a process that exited or changed while probing.
+        if [[ "$(hub_health_target)" == "$target" ]]; then
+          log "Health check passed: ${url}/api/health (brand=${expected:-legacy})"
+          return 0
+        fi
+      fi
+    fi
+    if [[ "$rc" -eq 2 ]]; then
+      mismatch_count=$((mismatch_count + 1))
+      if [[ "$mismatch_count" -ge 2 ]]; then
+        err "Brand mismatch after restart: lapin-hub reported brand='${HEALTH_MISMATCH_BRAND}' at ${url}/api/health, expected '${expected}'. Check the unit EnvironmentFile for .print-hub-brand.env and run 'sudo systemctl daemon-reload'."
+        return 1
+      fi
+    else
+      mismatch_count=0
     fi
     sleep 1
   done
-  err "lapin-hub did not pass health check at ${url} within 10s"
+
+  err "Could not verify the listener and health of ${HUB_SERVICE} after 10 attempts"
   return 1
 }
 
@@ -765,6 +946,9 @@ main() {
     exit 1
   fi
 
+  require_cmd ss
+  require_cmd curl
+  require_cmd node
   resolve_and_export_brand
   log "Installation brand profile: ${PRINT_HUB_BRAND} (source: ${BRAND_SOURCE_LABEL})"
 
@@ -882,12 +1066,15 @@ main() {
   log "Restarting ${HUB_SERVICE}..."
   sudo systemctl restart "$HUB_SERVICE"
 
-  if ! wait_for_hub_health; then
+  if ! wait_for_hub_health "$PRINT_HUB_BRAND"; then
+    restore_web_dist_backup || true
     if [[ "$ROLLBACK" -eq 0 && -f "${REPO_DIR}/.deploy-last-good" ]]; then
       err "Health check failed after restart. Roll back without touching active USB prints via: ./scripts/deploy-pi.sh --rollback"
     fi
     exit 1
   fi
+
+  DEPLOY_VERIFIED=1
 
   # Record the currently running commit as verified healthy ONLY AFTER wait_for_hub_health passes.
   if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then

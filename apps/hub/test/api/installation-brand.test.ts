@@ -77,6 +77,10 @@ describe("Hub installation brand profiles & data preservation", () => {
     );
     cleanups.push(() => sealCtx.close());
 
+    const sealHealth = await sealCtx.app.inject({ method: "GET", url: "/api/health" });
+    assert.equal(sealHealth.statusCode, 200);
+    assert.equal(sealHealth.json().brand, "seal");
+
     const sealAdmin = sealCtx.services.auth.listUsers()[0];
     assert.ok(sealAdmin);
     assert.equal(sealAdmin.displayName, "Administrador");
@@ -104,6 +108,10 @@ describe("Hub installation brand profiles & data preservation", () => {
       }),
     );
     cleanups.push(() => lapinCtx.close());
+
+    const lapinHealth = await lapinCtx.app.inject({ method: "GET", url: "/api/health" });
+    assert.equal(lapinHealth.statusCode, 200);
+    assert.equal(lapinHealth.json().brand, "lapin");
 
     const lapinAdmin = lapinCtx.services.auth.listUsers()[0];
     assert.ok(lapinAdmin);

@@ -335,7 +335,7 @@ export async function createHubApp(
     config,
   );
 
-  await registerHealthRoutes(app);
+  await registerHealthRoutes(app, config);
   await registerAuthRoutes(app, {
     authService,
     config,

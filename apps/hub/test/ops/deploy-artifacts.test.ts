@@ -3,10 +3,12 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
+import { createHubApp, loadHubConfig } from "../../dist/index.js";
 import {
   SerialDaemonConfigSchema,
   startSerialDaemon,
@@ -152,6 +154,12 @@ exec "$@"
   );
 
   writeExecutableScript(
+    path.join(binDir, "ss"),
+    `#!/usr/bin/env bash
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("node",pid=4243,fd=23))\\n' "$LAPIN_HUB_PORT"
+`,
+  );
+  writeExecutableScript(
     path.join(binDir, "systemctl"),
     `#!/usr/bin/env bash
 set -euo pipefail
@@ -159,6 +167,10 @@ cmd="\${1:-}"
 shift || true
 case "$cmd" in
   show)
+    if [[ "$*" == *"lapin-hub.service"* ]]; then
+      echo 4243
+      exit 0
+    fi
     if [[ "\${FAKE_SYSTEMCTL_FAIL_SHOW:-0}" == "1" ]]; then
       echo "System has not been booted with systemd" >&2
       exit 1
@@ -313,6 +325,10 @@ describe("Raspberry Pi production deploy artifacts", () => {
     );
     assert.doesNotMatch(unit, /^ExecStartPre=\+/m);
     assert.match(unit, /^EnvironmentFile=\/opt\/lapin-print-hub\/\.env$/m);
+    assert.match(
+      unit,
+      /^EnvironmentFile=-\/opt\/lapin-print-hub\/apps\/web\/dist\/\.print-hub-brand\.env$/m,
+    );
     assert.match(unit, /^Environment=LAPIN_SEED_MOCK_PRINTERS=false$/m);
     assert.match(unit, /^Environment=LAPIN_HUB_HOST=127\.0\.0\.1$/m);
     assert.match(unit, /^Restart=on-failure$/m);
@@ -321,12 +337,17 @@ describe("Raspberry Pi production deploy artifacts", () => {
       /^ExecStart=\/usr\/bin\/node \/opt\/lapin-print-hub\/apps\/hub\/dist\/index\.js$/m,
     );
 
-    // Production safe defaults must appear BEFORE EnvironmentFile so .env can override explicitly
+    // Production safe defaults must appear BEFORE EnvironmentFile so .env can override explicitly,
+    // and the optional staged brand env file must appear AFTER .env so deployed brand always matches web dist.
     const envFileIdx = unit.indexOf("EnvironmentFile=/opt/lapin-print-hub/.env");
+    const brandEnvFileIdx = unit.indexOf(
+      "EnvironmentFile=-/opt/lapin-print-hub/apps/web/dist/.print-hub-brand.env",
+    );
     const seedMockIdx = unit.indexOf("Environment=LAPIN_SEED_MOCK_PRINTERS=false");
     const hubHostIdx = unit.indexOf("Environment=LAPIN_HUB_HOST=127.0.0.1");
     assert.ok(seedMockIdx >= 0 && seedMockIdx < envFileIdx);
     assert.ok(hubHostIdx >= 0 && hubHostIdx < envFileIdx);
+    assert.ok(brandEnvFileIdx > envFileIdx);
 
     // Must never hard-bind restart/stop lifecycle to lapin-serial-daemon
     assert.doesNotMatch(unit, /^(Requires|BindsTo|PartOf)=.*lapin-serial-daemon/m);
@@ -654,10 +675,15 @@ describe("Raspberry Pi production deploy artifacts", () => {
     assert.notEqual(res.status, 0);
 
     // 7. Full deploy when serial-daemon is stopped: leaves it stopped unless --restart-serial-daemon is passed
+    const workDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        const brandEnvPath = path.join(workDir, "apps", "web", "dist", ".print-hub-brand.env");
+        const brandMatch = fs.existsSync(brandEnvPath)
+          ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
+          : null;
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok" }));
+        res.end(JSON.stringify({ status: "ok", brand: brandMatch?.[1]?.trim() ?? "seal" }));
         return;
       }
       res.writeHead(404).end();
@@ -672,7 +698,6 @@ describe("Raspberry Pi production deploy artifacts", () => {
     assert.ok(healthAddr && typeof healthAddr !== "string");
 
     const originDir = path.join(tmpDir, "origin.git");
-    const workDir = path.join(tmpDir, "repo");
     fs.mkdirSync(originDir, { recursive: true });
     runGit(originDir, ["init", "--bare", "-b", "main"]);
     runGit(tmpDir, ["clone", originDir, workDir]);
@@ -838,10 +863,21 @@ describe("Raspberry Pi production deploy artifacts", () => {
       res.writeHead(404).end();
     });
 
+    const workDirForHealth = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        const brandEnvPath = path.join(
+          workDirForHealth,
+          "apps",
+          "web",
+          "dist",
+          ".print-hub-brand.env",
+        );
+        const brandMatch = fs.existsSync(brandEnvPath)
+          ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
+          : null;
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok" }));
+        res.end(JSON.stringify({ status: "ok", brand: brandMatch?.[1]?.trim() ?? "seal" }));
         return;
       }
       res.writeHead(404).end();
@@ -962,6 +998,7 @@ describe("Raspberry Pi production deploy artifacts", () => {
         ],
         {
           ...process.env,
+          LAPIN_HUB_PORT: String(healthAddr.port),
           LAPIN_SERIAL_IPC_PATH: "",
           LAPIN_SERIAL_DAEMON_URL: "",
           LAPIN_SERIAL_IPC_TOKEN: "",
@@ -1522,10 +1559,15 @@ cat "${ssOutputFile.replace(/\\/g, "/")}"
       npmLogFile,
     });
 
+    const workDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        const brandEnvPath = path.join(workDir, "apps", "web", "dist", ".print-hub-brand.env");
+        const brandMatch = fs.existsSync(brandEnvPath)
+          ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
+          : null;
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok" }));
+        res.end(JSON.stringify({ status: "ok", brand: brandMatch?.[1]?.trim() ?? "seal" }));
         return;
       }
       res.writeHead(404).end();
@@ -1539,7 +1581,6 @@ cat "${ssOutputFile.replace(/\\/g, "/")}"
     const healthAddr = healthServer.address();
     assert.ok(healthAddr && typeof healthAddr !== "string");
 
-    const workDir = path.join(tmpDir, "repo");
     fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
     fs.mkdirSync(path.join(workDir, "apps", "web", "dist"), { recursive: true });
     fs.writeFileSync(path.join(workDir, ".gitignore"), "dist/\n.env\n");
@@ -1723,10 +1764,20 @@ exit 1
     });
 
     let hubHealthStatus = 200;
+    const workDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        const brandEnvPath = path.join(workDir, "apps", "web", "dist", ".print-hub-brand.env");
+        const brandMatch = fs.existsSync(brandEnvPath)
+          ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
+          : null;
         res.writeHead(hubHealthStatus, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: hubHealthStatus === 200 ? "ok" : "error" }));
+        res.end(
+          JSON.stringify({
+            status: hubHealthStatus === 200 ? "ok" : "error",
+            brand: brandMatch?.[1]?.trim() ?? "seal",
+          }),
+        );
         return;
       }
       res.writeHead(404).end();
@@ -1741,7 +1792,6 @@ exit 1
     assert.ok(healthAddr && typeof healthAddr !== "string");
 
     const originDir = path.join(tmpDir, "origin.git");
-    const workDir = path.join(tmpDir, "repo");
     fs.mkdirSync(originDir, { recursive: true });
     runGit(originDir, ["init", "--bare", "-b", "main"]);
     runGit(tmpDir, ["clone", originDir, workDir]);
@@ -1905,10 +1955,20 @@ exit 1
     });
 
     let hubHealthStatus = 500;
+    const workDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        const brandEnvPath = path.join(workDir, "apps", "web", "dist", ".print-hub-brand.env");
+        const brandMatch = fs.existsSync(brandEnvPath)
+          ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
+          : null;
         res.writeHead(hubHealthStatus, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: hubHealthStatus === 200 ? "ok" : "error" }));
+        res.end(
+          JSON.stringify({
+            status: hubHealthStatus === 200 ? "ok" : "error",
+            brand: brandMatch?.[1]?.trim() ?? "seal",
+          }),
+        );
         return;
       }
       res.writeHead(404).end();
@@ -1923,7 +1983,6 @@ exit 1
     assert.ok(healthAddr && typeof healthAddr !== "string");
 
     const originDir = path.join(tmpDir, "origin.git");
-    const workDir = path.join(tmpDir, "repo");
     fs.mkdirSync(originDir, { recursive: true });
     runGit(originDir, ["init", "--bare", "-b", "main"]);
     runGit(tmpDir, ["clone", originDir, workDir]);
@@ -2067,10 +2126,15 @@ exit 1
       npmLogFile,
     });
 
+    const repoDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        const brandEnvPath = path.join(repoDir, "apps", "web", "dist", ".print-hub-brand.env");
+        const brandMatch = fs.existsSync(brandEnvPath)
+          ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
+          : null;
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok" }));
+        res.end(JSON.stringify({ status: "ok", brand: brandMatch?.[1]?.trim() ?? "seal" }));
         return;
       }
       res.writeHead(404).end();
@@ -2084,7 +2148,6 @@ exit 1
     const healthAddr = healthServer.address();
     assert.ok(healthAddr && typeof healthAddr !== "string");
 
-    const repoDir = path.join(tmpDir, "repo");
     fs.mkdirSync(path.join(repoDir, "apps", "web", "src"), { recursive: true });
     fs.writeFileSync(
       path.join(repoDir, "apps", "web", "src", "version.txt"),
@@ -2232,5 +2295,765 @@ exit 1
     assert.equal(fs.existsSync(pwnMarker), false);
     assert.equal(fs.readFileSync(distBrandFile, "utf8"), prevBrand);
     assert.equal(fs.readFileSync(npmLogFile, "utf8"), npmLogBefore);
+  });
+
+  async function setupRealHubDeploy({ persistent = false } = {}) {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+    const realHubEntry = path.join(REPO_ROOT, "apps", "hub", "dist", "index.js");
+    const realUnitPath = path.join(REPO_ROOT, "deploy", "systemd", "lapin-hub.service");
+    assert.equal(
+      fs.existsSync(realHubEntry),
+      true,
+      `Compiled hub entrypoint must exist at ${realHubEntry}`,
+    );
+
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "lapin-deploy-real-hub-brand-"),
+    );
+    // On Windows a stopped Hub can briefly retain SQLite/log handles.
+    cleanups.push(() => fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 5 }));
+
+    const hubPidFile = path.join(tmpDir, "hub.pid");
+    const hubLogFile = path.join(tmpDir, "hub.log");
+    const systemctlLogFile = path.join(tmpDir, "systemctl.log");
+    const systemctlStateFile = path.join(tmpDir, "systemctl.state");
+    const npmLogFile = path.join(tmpDir, "npm.log");
+    const activeUnitFile = path.join(tmpDir, "active-unit-path.txt");
+
+    fs.writeFileSync(systemctlLogFile, "", "utf8");
+    fs.writeFileSync(npmLogFile, "", "utf8");
+    fs.writeFileSync(
+      systemctlStateFile,
+      "LoadState=loaded\nActiveState=inactive\nMainPID=0\n",
+      "utf8",
+    );
+    fs.writeFileSync(activeUnitFile, realUnitPath, "utf8");
+
+    const stopTrackedHub = async (): Promise<void> => {
+      if (!fs.existsSync(hubPidFile)) return;
+      const rawPid = fs.readFileSync(hubPidFile, "utf8").trim();
+      const pid = Number.parseInt(rawPid, 10);
+      fs.rmSync(hubPidFile, { force: true });
+      if (!Number.isInteger(pid) || pid <= 0) return;
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        return;
+      }
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          return;
+        }
+      }
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    };
+    cleanups.push(() => stopTrackedHub());
+
+    const getFreePort = (): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.unref();
+        srv.on("error", reject);
+        srv.listen(0, "127.0.0.1", () => {
+          const addr = srv.address();
+          if (!addr || typeof addr === "string") {
+            srv.close(() => reject(new Error("Failed to bind ephemeral port")));
+            return;
+          }
+          const { port } = addr;
+          srv.close((err) => (err ? reject(err) : resolve(port)));
+        });
+      });
+
+    const repoDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(path.join(repoDir, "apps", "web", "src"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "data", "gcodes"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "apps", "web", "src", "version.txt"),
+      "v1\n",
+      "utf8",
+    );
+
+    const restartHelperPath = path.join(tmpDir, "systemd-hub-runner.mjs");
+    fs.writeFileSync(
+      restartHelperPath,
+      `import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const [unitPointerPath, repoDir, hubEntry, pidFile, logFile] = process.argv.slice(2);
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function stopExisting() {
+  if (!fs.existsSync(pidFile)) return;
+  const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+  fs.rmSync(pidFile, { force: true });
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+      sleepMs(40);
+    } catch {
+      return;
+    }
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+}
+
+function parseSystemdEnvFile(filePath, targetEnv) {
+  const raw = fs.readFileSync(filePath, "utf8").replace(/^\\uFEFF/, "");
+  for (const rawLine of raw.split(/\\r?\\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    targetEnv[key] = val;
+  }
+}
+
+stopExisting();
+
+const unitFile = fs.readFileSync(unitPointerPath, "utf8").trim();
+const unitContent = fs.readFileSync(unitFile, "utf8");
+
+// Isolated systemd service environment: never inherit PRINT_HUB_BRAND or LAPIN_* from deploy-pi.sh
+const serviceEnv = {};
+for (const keepKey of [
+  "PATH",
+  "Path",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "COMSPEC",
+  "ComSpec",
+  "TEMP",
+  "TMP",
+  "HOME",
+  "USERPROFILE",
+  "WINDIR",
+]) {
+  if (process.env[keepKey] !== undefined) {
+    serviceEnv[keepKey] = process.env[keepKey];
+  }
+}
+
+let inService = false;
+for (const rawLine of unitContent.split(/\\r?\\n/)) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+  if (line.startsWith("[")) {
+    inService = line === "[Service]";
+    continue;
+  }
+  if (!inService) continue;
+
+  if (line.startsWith("Environment=")) {
+    const assign = line.slice("Environment=".length).trim();
+    const eq = assign.indexOf("=");
+    if (eq > 0) {
+      serviceEnv[assign.slice(0, eq).trim()] = assign.slice(eq + 1).trim();
+    }
+  } else if (line.startsWith("EnvironmentFile=")) {
+    let spec = line.slice("EnvironmentFile=".length).trim();
+    let optional = false;
+    if (spec.startsWith("-")) {
+      optional = true;
+      spec = spec.slice(1).trim();
+    }
+    const mappedPath = spec.startsWith("/opt/lapin-print-hub/")
+      ? path.join(repoDir, spec.slice("/opt/lapin-print-hub/".length))
+      : spec;
+    if (!fs.existsSync(mappedPath)) {
+      if (optional) continue;
+      console.error("Missing required systemd EnvironmentFile: " + mappedPath);
+      process.exit(1);
+    }
+    parseSystemdEnvFile(mappedPath, serviceEnv);
+  }
+}
+
+serviceEnv.LAPIN_WEB_DIST_DIR = path.join(repoDir, "apps", "web", "dist");
+
+const logFd = fs.openSync(logFile, "a");
+const child = spawn(process.execPath, [hubEntry], {
+  cwd: repoDir,
+  env: serviceEnv,
+  detached: true,
+  windowsHide: true,
+  stdio: ["ignore", logFd, logFd],
+});
+child.unref();
+fs.closeSync(logFd);
+fs.writeFileSync(pidFile, String(child.pid) + "\\n", "utf8");
+`,
+      "utf8",
+    );
+
+    const binDir = path.join(tmpDir, "fake-bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    writeExecutableScript(
+      path.join(binDir, "sudo"),
+      `#!/usr/bin/env bash
+exec "$@"
+`,
+    );
+
+    const nodeExePosix = process.execPath.replace(/\\/g, "/");
+    const pidPath = hubPidFile.replace(/\\/g, "/");
+    writeExecutableScript(
+      path.join(binDir, "ss"),
+      `#!/usr/bin/env bash
+set -eu
+pid="$(cat "${pidPath}")"
+port="$(sed -n 's/^LAPIN_HUB_PORT=//p' .env)"
+# The decoy has a PID with the same suffix. Never accept it as the target.
+echo "LISTEN 0 511 127.0.0.1:$FAKE_OTHER_PORT 0.0.0.0:* users:((node,pid=9$pid,fd=23))"
+echo "LISTEN 0 511 127.0.0.1:$port 0.0.0.0:* users:((node,pid=$pid,fd=24))"
+`,
+    );
+    writeExecutableScript(
+      path.join(binDir, "systemctl"),
+      `#!/usr/bin/env bash
+set -euo pipefail
+cmd="\${1:-}"
+shift || true
+case "$cmd" in
+  show)
+    if [[ "$*" == *"lapin-hub.service"* ]]; then
+      cat "${pidPath}"
+      exit 0
+    fi
+    cat "${systemctlStateFile.replace(/\\/g, "/")}"
+    ;;
+  is-active)
+    exit 3
+    ;;
+  restart)
+    printf '%s %s\\n' "$cmd" "$*" >> "${systemctlLogFile.replace(/\\/g, "/")}"
+    if [[ "$*" == *"lapin-hub.service"* ]]; then
+      "${nodeExePosix}" "${restartHelperPath.replace(/\\/g, "/")}" \\
+        "${activeUnitFile.replace(/\\/g, "/")}" \\
+        "${repoDir.replace(/\\/g, "/")}" \\
+        "${realHubEntry.replace(/\\/g, "/")}" \\
+        "${hubPidFile.replace(/\\/g, "/")}" \\
+        "${hubLogFile.replace(/\\/g, "/")}"
+    fi
+    ;;
+  *)
+    printf '%s %s\\n' "$cmd" "$*" >> "${systemctlLogFile.replace(/\\/g, "/")}"
+    ;;
+esac
+`,
+    );
+
+    writeExecutableScript(
+      path.join(binDir, "npm"),
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${npmLogFile.replace(/\\/g, "/")}"
+if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
+  out_dir=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--outDir" ]]; then
+      out_dir="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  target_dir="apps/web/\${out_dir}"
+  mkdir -p "$target_dir"
+  version_text="v1"
+  if [[ -f "apps/web/src/version.txt" ]]; then
+    version_text="$(cat apps/web/src/version.txt)"
+  fi
+  brand="\${PRINT_HUB_BRAND-__UNSET__}"
+  if [[ -d "${tmpDir.replace(/\\/g, "/")}/vite/$brand" ]]; then
+    cp -R "${tmpDir.replace(/\\/g, "/")}/vite/$brand/." "$target_dir/"
+    exit 0
+  fi
+  title="Seal Print Hub"
+  if [[ "$brand" == "lapin" ]]; then
+    title="LAPIN Print Hub"
+  fi
+  printf '<!doctype html><html data-brand="%s"><head><title>%s (%s)</title></head><body>%s</body></html>\\n' "$brand" "$title" "$version_text" "$version_text" > "\${target_dir}/index.html"
+  printf '%s\\n' "$brand" > "\${target_dir}/brand.txt"
+fi
+exit 0
+`,
+    );
+
+    const snapshotDir = (dir: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (!fs.existsSync(dir)) return out;
+      for (const file of listFilesRecursively(dir)) {
+        const rel = path.relative(dir, file).replace(/\\/g, "/");
+        out[rel] = fs.readFileSync(file, "utf8");
+      }
+      return out;
+    };
+
+    const httpGetText = (
+      port: number,
+      urlPath: string,
+    ): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = http.get(
+          { host: "127.0.0.1", port, path: urlPath },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              body += chunk;
+            });
+            res.on("end", () => {
+              resolve({ status: res.statusCode ?? 0, body });
+            });
+          },
+        );
+        req.on("error", reject);
+      });
+
+    const queryAdminDisplayName = (dbPath: string): string => {
+      const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      try {
+        const row = db
+          .prepare("SELECT display_name FROM users WHERE username = ?")
+          .get("admin") as { display_name?: string } | undefined;
+        assert.ok(row?.display_name, `Initial admin missing in ${dbPath}`);
+        return row.display_name;
+      } finally {
+        db.close();
+      }
+    };
+
+    const runScenario = async (opts: {
+      caseName: string;
+      fixedEnvLines: string[];
+      altEnvLines?: string[];
+      altPort?: number;
+      processBrand?: string;
+      unitFile?: string;
+      versionText?: string;
+    }) => {
+      await stopTrackedHub();
+      fs.writeFileSync(activeUnitFile, opts.unitFile ?? realUnitPath, "utf8");
+      fs.writeFileSync(
+        path.join(repoDir, "apps", "web", "src", "version.txt"),
+        `${opts.versionText ?? opts.caseName}\n`,
+        "utf8",
+      );
+
+      const port = await getFreePort();
+      const dbPath = persistent ? path.join(tmpDir, `${opts.caseName}.db`) : ":memory:";
+      const gcodeDir = path.join(tmpDir, `${opts.caseName}-gcodes`);
+      fs.mkdirSync(gcodeDir, { recursive: true });
+
+      const fixedEnvPath = path.join(repoDir, ".env");
+      const baseFixedLines = [
+        `LAPIN_HUB_HOST=127.0.0.1`,
+        `LAPIN_HUB_PORT=${port}`,
+        `LAPIN_DB_PATH=${dbPath}`,
+        `LAPIN_GCODE_DIR=${gcodeDir}`,
+        `LAPIN_COOKIE_SECURE=false`,
+        `LAPIN_ADMIN_USERNAME=admin`,
+        `LAPIN_ADMIN_PASSWORD=StrongDeployPassword1!`,
+        ...opts.fixedEnvLines,
+      ];
+      fs.writeFileSync(fixedEnvPath, `${baseFixedLines.join("\n")}\n`, "utf8");
+
+      const args = [
+        scriptPath,
+        "--skip-git",
+        "--skip-npm-ci",
+        "--repo-dir",
+        repoDir,
+      ];
+      if (opts.altEnvLines) {
+        const altPath = path.join(tmpDir, `${opts.caseName}-alt.env`);
+        fs.writeFileSync(
+          altPath,
+          [`LAPIN_HUB_HOST=127.0.0.1`, `LAPIN_HUB_PORT=${opts.altPort ?? port}`, ...opts.altEnvLines].join(
+            "\n",
+          ) + "\n",
+          "utf8",
+        );
+        args.push("--env-file", altPath);
+      }
+
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env["PRINT_HUB_BRAND"];
+      delete env["LAPIN_HUB_PORT"];
+      delete env["LAPIN_HUB_HOST"];
+      env["FAKE_OTHER_PORT"] = String(opts.altPort ?? 1);
+      if (opts.processBrand !== undefined) {
+        env["PRINT_HUB_BRAND"] = opts.processBrand;
+      }
+
+      const res = await runBashWithBinDir(bashExe, binDir, args, env);
+      return { res, port, dbPath };
+    };
+
+    const legacyUnitPath = path.join(tmpDir, "legacy-lapin-hub.service");
+    const legacyUnitContent = readRepoFile("deploy/systemd/lapin-hub.service")
+      .split(/\r?\n/)
+      .filter((line) => !line.includes(".print-hub-brand.env"))
+      .join("\n");
+    fs.writeFileSync(legacyUnitPath, legacyUnitContent, "utf8");
+    return {
+      runScenario, httpGetText, snapshotDir, queryAdminDisplayName, stopTrackedHub,
+      tmpDir, repoDir, hubPidFile, hubLogFile, activeUnitFile, realUnitPath,
+      restartHelperPath, realHubEntry, legacyUnitPath, systemctlLogFile, getFreePort,
+    };
+  }
+
+  it("serves the restored Vite entry and favicon after a failed brand switch", async () => {
+    const { runScenario, httpGetText, tmpDir, legacyUnitPath, systemctlLogFile } =
+      await setupRealHubDeploy();
+    const entries = new Map<string, string>();
+    for (const brand of ["seal", "lapin"]) {
+      const outDir = path.join(tmpDir, "vite", brand);
+      const build = spawnSync(process.execPath, [
+        path.join(REPO_ROOT, "node_modules", "vite", "bin", "vite.js"),
+        "build", "--outDir", outDir, "--emptyOutDir",
+      ], {
+        cwd: path.join(REPO_ROOT, "apps", "web"),
+        env: { ...process.env, PRINT_HUB_BRAND: brand },
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.equal(build.status, 0, build.stderr);
+      const html = fs.readFileSync(path.join(outDir, "index.html"), "utf8");
+      const entry = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+      assert.ok(entry);
+      entries.set(brand, entry);
+    }
+    assert.notEqual(entries.get("seal"), entries.get("lapin"));
+
+    for (const [prior, next] of [["seal", "lapin"], ["lapin", "seal"]] as const) {
+      const fixedEnvLines = [`PRINT_HUB_BRAND=${prior}`];
+      const good = await runScenario({ caseName: `good-${prior}`, fixedEnvLines });
+      assert.equal(good.res.status, 0, good.res.stderr);
+      const failed = await runScenario({
+        caseName: `failed-${next}`, fixedEnvLines,
+        altEnvLines: [`PRINT_HUB_BRAND=${next}`],
+        unitFile: legacyUnitPath,
+      });
+      assert.notEqual(failed.res.status, 0);
+      assert.match(failed.res.stderr, /brand mismatch/i);
+      assert.match(failed.res.stdout, /Previous web bundle is serving again/, failed.res.stderr);
+      const health = JSON.parse((await httpGetText(failed.port, "/api/health")).body);
+      assert.equal(health.brand, prior);
+      const page = await httpGetText(failed.port, "/");
+      const entry = entries.get(prior)!;
+      assert.ok(page.body.includes(entry));
+      assert.equal((await httpGetText(failed.port, entry)).status, 200, entry);
+      const favicon = prior === "seal" ? "/favicon.svg" : "/favicon.png";
+      assert.equal((await httpGetText(failed.port, favicon)).status, 200, favicon);
+    }
+    assert.doesNotMatch(fs.readFileSync(systemctlLogFile, "utf8"), /serial-daemon/);
+  });
+
+  it("never verifies a different healthy Hub named by the alternate env file", async () => {
+    const { runScenario, tmpDir } = await setupRealHubDeploy();
+    const other = await createHubApp(loadHubConfig({
+      PRINT_HUB_BRAND: "seal",
+      LAPIN_DB_PATH: ":memory:",
+      LAPIN_GCODE_DIR: path.join(tmpDir, "other-gcodes"),
+      LAPIN_SEED_MOCK_PRINTERS: "false",
+    }));
+    cleanups.push(() => other.close());
+    let probes = 0;
+    other.app.addHook("onRequest", async () => { probes++; });
+    const address = await other.app.listen({ host: "127.0.0.1", port: 0 });
+    const alternate = {
+      altEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altPort: Number(new URL(address).port),
+    };
+    const failed = await runScenario({
+      caseName: "offline-target",
+      fixedEnvLines: ["PRINT_HUB_BRAND=lapin", "LAPIN_SESSION_TTL_HOURS=0"],
+      ...alternate,
+    });
+    assert.notEqual(failed.res.status, 0, "Another Hub cannot certify a failed restart");
+    const good = await runScenario({
+      caseName: "healthy-target",
+      fixedEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      ...alternate,
+    });
+    assert.equal(good.res.status, 0, good.res.stderr);
+    assert.equal(probes, 0, "Health checks must target only the restarted service");
+  });
+
+  it("keeps compiled web brand and restarted real lapin-hub.service brand aligned across --env-file, process precedence, and fixed .env failures", async () => {
+    const {
+      runScenario, httpGetText, snapshotDir, queryAdminDisplayName, stopTrackedHub,
+      tmpDir, repoDir, hubPidFile, hubLogFile, activeUnitFile, realUnitPath,
+      restartHelperPath, realHubEntry, legacyUnitPath, getFreePort,
+    } = await setupRealHubDeploy({ persistent: true });
+    // 1a. Process PRINT_HUB_BRAND=seal overrides fixed repo/.env (PRINT_HUB_BRAND=lapin):
+    // both compiled UI and restarted real Hub initial admin MUST be Seal.
+    const s1a = await runScenario({
+      caseName: "proc-seal-over-fixed-lapin",
+      fixedEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      processBrand: "seal",
+    });
+    assert.equal(
+      s1a.res.status,
+      0,
+      `Deploy 1a failed:\nstdout: ${s1a.res.stdout}\nstderr: ${s1a.res.stderr}`,
+    );
+    const html1a = await httpGetText(s1a.port, "/");
+    assert.equal(html1a.status, 200);
+    assert.match(html1a.body, /data-brand="seal"/);
+    assert.equal(
+      queryAdminDisplayName(s1a.dbPath),
+      "Administrador",
+      "Restarted Hub must initialize Seal admin (not LAPIN) when process env selects seal",
+    );
+    const health1a = await httpGetText(s1a.port, "/api/health");
+    assert.equal(health1a.status, 200);
+    assert.equal(JSON.parse(health1a.body).brand, "seal");
+    // Dotfile .print-hub-brand.env must never be leaked over HTTP
+    const dotfileProbe = await httpGetText(s1a.port, "/.print-hub-brand.env");
+    assert.equal(
+      dotfileProbe.body.includes("PRINT_HUB_BRAND="),
+      false,
+      "/.print-hub-brand.env must never be served over HTTP",
+    );
+
+    // 1b. --env-file without PRINT_HUB_BRAND (defaults to seal) overrides fixed repo/.env (PRINT_HUB_BRAND=lapin)
+    const s1b = await runScenario({
+      caseName: "alt-default-seal-over-fixed-lapin",
+      fixedEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      altEnvLines: [],
+    });
+    assert.equal(
+      s1b.res.status,
+      0,
+      `Deploy 1b failed:\nstdout: ${s1b.res.stdout}\nstderr: ${s1b.res.stderr}`,
+    );
+    assert.match(s1b.res.stdout, /WARNING: PRINT_HUB_BRAND is not set/i);
+    assert.match((await httpGetText(s1b.port, "/")).body, /data-brand="seal"/);
+    assert.equal(
+      JSON.parse((await httpGetText(s1b.port, "/api/health")).body).brand,
+      "seal",
+    );
+    assert.equal(
+      queryAdminDisplayName(s1b.dbPath),
+      "Administrador",
+      "Restarted Hub must initialize Seal admin when --env-file defaults to seal",
+    );
+
+    // 2a. Inverse: process PRINT_HUB_BRAND=lapin overrides fixed repo/.env omitting PRINT_HUB_BRAND (Seal)
+    const s2a = await runScenario({
+      caseName: "proc-lapin-over-fixed-default",
+      fixedEnvLines: [],
+      processBrand: "lapin",
+    });
+    assert.equal(
+      s2a.res.status,
+      0,
+      `Deploy 2a failed:\nstdout: ${s2a.res.stdout}\nstderr: ${s2a.res.stderr}`,
+    );
+    assert.match((await httpGetText(s2a.port, "/")).body, /data-brand="lapin"/);
+    assert.equal(
+      JSON.parse((await httpGetText(s2a.port, "/api/health")).body).brand,
+      "lapin",
+    );
+    assert.equal(
+      queryAdminDisplayName(s2a.dbPath),
+      "Administrador LAPIN",
+      "Restarted Hub must initialize LAPIN admin when process env selects lapin",
+    );
+
+    // 2b. Inverse via --env-file: alt PRINT_HUB_BRAND=lapin overrides fixed repo/.env (PRINT_HUB_BRAND=seal)
+    const s2b = await runScenario({
+      caseName: "alt-lapin-over-fixed-seal",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+    });
+    assert.equal(
+      s2b.res.status,
+      0,
+      `Deploy 2b failed:\nstdout: ${s2b.res.stdout}\nstderr: ${s2b.res.stderr}`,
+    );
+    assert.match((await httpGetText(s2b.port, "/")).body, /data-brand="lapin"/);
+    assert.equal(
+      JSON.parse((await httpGetText(s2b.port, "/api/health")).body).brand,
+      "lapin",
+    );
+    assert.equal(
+      queryAdminDisplayName(s2b.dbPath),
+      "Administrador LAPIN",
+      "Restarted Hub must initialize LAPIN admin when --env-file selects lapin",
+    );
+
+    // 3a. Precedence over fixed repo/.env having invalid PRINT_HUB_BRAND:
+    // with the updated lapin-hub.service unit, valid --env-file / process env still aligns UI and Hub.
+    const s3a = await runScenario({
+      caseName: "alt-seal-over-fixed-invalid-brand",
+      fixedEnvLines: ["PRINT_HUB_BRAND=marca-invalida"],
+      altEnvLines: ["PRINT_HUB_BRAND=seal"],
+      versionText: "v-good-seal",
+    });
+    assert.equal(
+      s3a.res.status,
+      0,
+      `Deploy 3a failed:\nstdout: ${s3a.res.stdout}\nstderr: ${s3a.res.stderr}`,
+    );
+    assert.match((await httpGetText(s3a.port, "/")).body, /data-brand="seal"/);
+    assert.equal(queryAdminDisplayName(s3a.dbPath), "Administrador");
+
+    // Snapshot the verified apps/web/dist before failure/rollback tests
+    const distDir = path.join(repoDir, "apps", "web", "dist");
+    const goodDistSnapshot = snapshotDir(distDir);
+    assert.ok(goodDistSnapshot["index.html"], "Verified dist snapshot must include index.html");
+
+    // 3b. When fixed repo/.env causes the real Hub to fail on startup (e.g. legacy unit without
+    // staged brand EnvironmentFile + invalid PRINT_HUB_BRAND in fixed .env), deploy MUST fail
+    // AND restore the previous apps/web/dist bundle byte-for-byte.
+
+
+    const s3bLegacyInvalid = await runScenario({
+      caseName: "legacy-unit-fixed-invalid-brand",
+      fixedEnvLines: ["PRINT_HUB_BRAND=invalido"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: legacyUnitPath,
+      versionText: "v-should-rollback-legacy-invalid",
+    });
+    assert.notEqual(
+      s3bLegacyInvalid.res.status,
+      0,
+      "Deploy must fail when Hub fails to start with invalid fixed .env",
+    );
+    assert.deepEqual(
+      snapshotDir(distDir),
+      goodDistSnapshot,
+      "Previous apps/web/dist must be preserved byte-for-byte when Hub fails on startup",
+    );
+
+    // 3c. Defense in depth: even with a legacy unit whose fixed .env loads a DIFFERENT valid brand,
+    // deploy-pi.sh MUST detect the brand mismatch on /api/health, fail closed, and restore previous dist.
+    const s3cLegacyMismatch = await runScenario({
+      caseName: "legacy-unit-brand-mismatch",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: legacyUnitPath,
+      versionText: "v-should-rollback-mismatch",
+    });
+    assert.notEqual(
+      s3cLegacyMismatch.res.status,
+      0,
+      "Deploy must fail closed when restarted Hub reports a different brand than compiled",
+    );
+    assert.match(
+      s3cLegacyMismatch.res.stderr,
+      /brand/i,
+      "Mismatch error must explain the brand divergence",
+    );
+    assert.deepEqual(
+      snapshotDir(distDir),
+      goodDistSnapshot,
+      "Previous apps/web/dist must be restored byte-for-byte on post-restart brand mismatch",
+    );
+
+    // 3d. Fixed .env failing Hub startup for a non-brand reason (short admin password) with current unit:
+    // deploy MUST fail and restore previous apps/web/dist byte-for-byte.
+    const s3dBadFixedConfig = await runScenario({
+      caseName: "fixed-invalid-password",
+      fixedEnvLines: ["PRINT_HUB_BRAND=lapin", "LAPIN_ADMIN_PASSWORD=123"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      versionText: "v-should-rollback-bad-fixed-cfg",
+    });
+    assert.notEqual(
+      s3dBadFixedConfig.res.status,
+      0,
+      "Deploy must fail when fixed .env breaks Hub startup",
+    );
+    assert.deepEqual(
+      snapshotDir(distDir),
+      goodDistSnapshot,
+      "Previous apps/web/dist must be preserved when Hub crashes due to invalid fixed .env",
+    );
+
+    // 4. Manual build flow without .print-hub-brand.env: optional EnvironmentFile=-... is ignored
+    // and lapin-hub.service falls back cleanly to fixed repo/.env.
+    await stopTrackedHub();
+    fs.rmSync(path.join(distDir, ".print-hub-brand.env"), { force: true });
+    const manualPort = await getFreePort();
+    const manualDb = path.join(tmpDir, "manual-fallback.db");
+    const manualGcodes = path.join(tmpDir, "manual-fallback-gcodes");
+    fs.mkdirSync(manualGcodes, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, ".env"),
+      [
+        "LAPIN_HUB_HOST=127.0.0.1",
+        `LAPIN_HUB_PORT=${manualPort}`,
+        `LAPIN_DB_PATH=${manualDb}`,
+        `LAPIN_GCODE_DIR=${manualGcodes}`,
+        "LAPIN_COOKIE_SECURE=false",
+        "LAPIN_ADMIN_USERNAME=admin",
+        "LAPIN_ADMIN_PASSWORD=StrongDeployPassword1!",
+        "PRINT_HUB_BRAND=lapin",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(activeUnitFile, realUnitPath, "utf8");
+    const manualRestart = spawnSync(
+      process.execPath,
+      [restartHelperPath, activeUnitFile, repoDir, realHubEntry, hubPidFile, hubLogFile],
+      { encoding: "utf8" },
+    );
+    assert.equal(manualRestart.status, 0, `Manual restart failed: ${manualRestart.stderr}`);
+
+    let manualHealthOk = false;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const resp = await httpGetText(manualPort, "/api/health");
+        if (resp.status === 200 && JSON.parse(resp.body).brand === "lapin") {
+          manualHealthOk = true;
+          break;
+        }
+      } catch {
+        // wait for listen
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(
+      manualHealthOk,
+      true,
+      `Hub failed to start via lapin-hub.service without .print-hub-brand.env. Log:\n${fs.existsSync(hubLogFile) ? fs.readFileSync(hubLogFile, "utf8") : "(empty)"}`,
+    );
+    assert.equal(queryAdminDisplayName(manualDb), "Administrador LAPIN");
   });
 });

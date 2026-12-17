@@ -1,4 +1,5 @@
 import type {
+  BrandId,
   ErrorCode,
   GcodeValidationResult,
   PrintJob,
@@ -24,6 +25,7 @@ export interface AuditEntry {
 
 export interface HealthResponse {
   status: "ok";
+  brand?: BrandId;
   version: string;
   timestamp: string;
 }
