@@ -2529,15 +2529,23 @@ exec "$@"
 
     const nodeExePosix = process.execPath.replace(/\\/g, "/");
     const pidPath = hubPidFile.replace(/\\/g, "/");
+    const isPidAliveSnippet = `"${nodeExePosix}" -e 'const pid = Number(process.argv[1]); if (!Number.isInteger(pid) || pid <= 0) process.exit(1); try { process.kill(pid, 0); } catch { process.exit(1); }'`;
     writeExecutableScript(
       path.join(binDir, "ss"),
       `#!/usr/bin/env bash
 set -eu
-pid="$(cat "${pidPath}")"
-port="$(sed -n 's/^LAPIN_HUB_PORT=//p' .env)"
-# The decoy has a PID with the same suffix. Never accept it as the target.
-echo "LISTEN 0 511 127.0.0.1:$FAKE_OTHER_PORT 0.0.0.0:* users:((node,pid=9$pid,fd=23))"
-echo "LISTEN 0 511 127.0.0.1:$port 0.0.0.0:* users:((node,pid=$pid,fd=24))"
+pid=""
+if [[ -f "${pidPath}" ]]; then
+  pid="$(tr -d '\\r\\n' < "${pidPath}")"
+fi
+port="$(sed -n 's/^LAPIN_HUB_PORT=//p' .env | tr -d '\\r' | tail -n 1)"
+if [[ -n "$pid" ]] && ${isPidAliveSnippet} "$pid"; then
+  # The decoy has a PID with the same suffix. Never accept it as the target.
+  echo "LISTEN 0 511 127.0.0.1:$FAKE_OTHER_PORT 0.0.0.0:* users:((\\"node\\",pid=9$pid,fd=23))"
+  echo "LISTEN 0 511 127.0.0.1:$port 0.0.0.0:* users:((\\"node\\",pid=$pid,fd=24))"
+else
+  echo "LISTEN 0 511 127.0.0.1:$FAKE_OTHER_PORT 0.0.0.0:* users:((\\"node\\",pid=99999,fd=23))"
+fi
 `,
     );
     writeExecutableScript(
@@ -2549,17 +2557,40 @@ shift || true
 case "$cmd" in
   show)
     if [[ "$*" == *"lapin-hub.service"* ]]; then
-      cat "${pidPath}"
+      pid=""
+      if [[ -f "${pidPath}" ]]; then
+        pid="$(tr -d '\\r\\n' < "${pidPath}")"
+      fi
+      if [[ -n "$pid" ]] && ${isPidAliveSnippet} "$pid"; then
+        echo "$pid"
+      else
+        echo "0"
+      fi
       exit 0
     fi
     cat "${systemctlStateFile.replace(/\\/g, "/")}"
     ;;
   is-active)
+    if [[ "$*" == *"lapin-hub.service"* ]]; then
+      pid=""
+      if [[ -f "${pidPath}" ]]; then
+        pid="$(tr -d '\\r\\n' < "${pidPath}")"
+      fi
+      if [[ -n "$pid" ]] && ${isPidAliveSnippet} "$pid"; then
+        exit 0
+      fi
+      exit 3
+    fi
     exit 3
     ;;
   restart)
     printf '%s %s\\n' "$cmd" "$*" >> "${systemctlLogFile.replace(/\\/g, "/")}"
     if [[ "$*" == *"lapin-hub.service"* ]]; then
+      if [[ -n "\${FAKE_FAIL_FIRST_HUB_RESTART_MARKER:-}" && ! -f "\${FAKE_FAIL_FIRST_HUB_RESTART_MARKER}" ]]; then
+        printf 'failed-once\\n' > "\${FAKE_FAIL_FIRST_HUB_RESTART_MARKER}"
+        echo "Job for lapin-hub.service failed because the control process exited with error code." >&2
+        exit 1
+      fi
       "${nodeExePosix}" "${restartHelperPath.replace(/\\/g, "/")}" \\
         "${activeUnitFile.replace(/\\/g, "/")}" \\
         "${repoDir.replace(/\\/g, "/")}" \\
@@ -2594,7 +2625,7 @@ if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
   mkdir -p "$target_dir"
   version_text="v1"
   if [[ -f "apps/web/src/version.txt" ]]; then
-    version_text="$(cat apps/web/src/version.txt)"
+    version_text="$(tr -d '\\r\\n' < apps/web/src/version.txt)"
   fi
   brand="\${PRINT_HUB_BRAND-__UNSET__}"
   if [[ -d "${tmpDir.replace(/\\/g, "/")}/vite/$brand" ]]; then
@@ -2602,10 +2633,22 @@ if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
     exit 0
   fi
   title="Seal Print Hub"
+  favicon_file="favicon.svg"
+  favicon_type="image/svg+xml"
   if [[ "$brand" == "lapin" ]]; then
     title="LAPIN Print Hub"
+    favicon_file="favicon.png"
+    favicon_type="image/png"
   fi
-  printf '<!doctype html><html data-brand="%s"><head><title>%s (%s)</title></head><body>%s</body></html>\\n' "$brand" "$title" "$version_text" "$version_text" > "\${target_dir}/index.html"
+  safe_ver="$(printf '%s' "$version_text" | tr -c 'A-Za-z0-9._-' '-')"
+  js_name="index-\${brand}-\${safe_ver}.js"
+  css_name="index-\${brand}-\${safe_ver}.css"
+  mkdir -p "\${target_dir}/assets"
+  printf 'console.log("%s:%s");\\n' "$brand" "$version_text" > "\${target_dir}/assets/\${js_name}"
+  printf 'body{color:#141922;}\\n' > "\${target_dir}/assets/\${css_name}"
+  printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>\\n' > "\${target_dir}/\${favicon_file}"
+  printf '<!doctype html><html data-brand="%s"><head><title>%s (%s)</title><link rel="icon" type="%s" href="/%s" /><script type="module" crossorigin src="/assets/%s"></script><link rel="stylesheet" crossorigin href="/assets/%s"></head><body>%s</body></html>\\n' \\
+    "$brand" "$title" "$version_text" "$favicon_type" "$favicon_file" "$js_name" "$css_name" "$version_text" > "\${target_dir}/index.html"
   printf '%s\\n' "$brand" > "\${target_dir}/brand.txt"
 fi
 exit 0
@@ -2664,6 +2707,7 @@ exit 0
       processBrand?: string;
       unitFile?: string;
       versionText?: string;
+      extraEnv?: Record<string, string>;
     }) => {
       await stopTrackedHub();
       fs.writeFileSync(activeUnitFile, opts.unitFile ?? realUnitPath, "utf8");
@@ -2718,6 +2762,9 @@ exit 0
       if (opts.processBrand !== undefined) {
         env["PRINT_HUB_BRAND"] = opts.processBrand;
       }
+      if (opts.extraEnv) {
+        Object.assign(env, opts.extraEnv);
+      }
 
       const res = await runBashWithBinDir(bashExe, binDir, args, env);
       return { res, port, dbPath };
@@ -2740,6 +2787,7 @@ exit 0
     const { runScenario, httpGetText, tmpDir, legacyUnitPath, systemctlLogFile } =
       await setupRealHubDeploy();
     const entries = new Map<string, string>();
+    const stylesheets = new Map<string, string>();
     for (const brand of ["seal", "lapin"]) {
       const outDir = path.join(tmpDir, "vite", brand);
       const build = spawnSync(process.execPath, [
@@ -2754,8 +2802,11 @@ exit 0
       assert.equal(build.status, 0, build.stderr);
       const html = fs.readFileSync(path.join(outDir, "index.html"), "utf8");
       const entry = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+      const css = html.match(/rel="stylesheet"[^>]*href="(\/assets\/[^"]+\.css)"/)?.[1];
       assert.ok(entry);
+      assert.ok(css, `Expected stylesheet link in Vite build for ${brand}`);
       entries.set(brand, entry);
+      stylesheets.set(brand, css);
     }
     assert.notEqual(entries.get("seal"), entries.get("lapin"));
 
@@ -2775,8 +2826,11 @@ exit 0
       assert.equal(health.brand, prior);
       const page = await httpGetText(failed.port, "/");
       const entry = entries.get(prior)!;
+      const css = stylesheets.get(prior)!;
       assert.ok(page.body.includes(entry));
+      assert.ok(page.body.includes(css));
       assert.equal((await httpGetText(failed.port, entry)).status, 200, entry);
+      assert.equal((await httpGetText(failed.port, css)).status, 200, css);
       const favicon = prior === "seal" ? "/favicon.svg" : "/favicon.png";
       assert.equal((await httpGetText(failed.port, favicon)).status, 200, favicon);
     }
@@ -2963,7 +3017,8 @@ exit 0
     );
 
     // 3c. Defense in depth: even with a legacy unit whose fixed .env loads a DIFFERENT valid brand,
-    // deploy-pi.sh MUST detect the brand mismatch on /api/health, fail closed, and restore previous dist.
+    // deploy-pi.sh MUST detect the brand mismatch on /api/health, fail closed, restore previous dist,
+    // and verify functional HTTP recovery (health, HTML, entry JS, CSS, and favicon).
     const s3cLegacyMismatch = await runScenario({
       caseName: "legacy-unit-brand-mismatch",
       fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
@@ -2981,11 +3036,32 @@ exit 0
       /brand/i,
       "Mismatch error must explain the brand divergence",
     );
+    assert.match(
+      s3cLegacyMismatch.res.stdout,
+      /Previous web bundle is serving again/,
+      `Expected confirmed functional recovery in s3cLegacyMismatch.\nstdout: ${s3cLegacyMismatch.res.stdout}\nstderr: ${s3cLegacyMismatch.res.stderr}`,
+    );
     assert.deepEqual(
       snapshotDir(distDir),
       goodDistSnapshot,
       "Previous apps/web/dist must be restored byte-for-byte on post-restart brand mismatch",
     );
+    const s3cHealth = await httpGetText(s3cLegacyMismatch.port, "/api/health");
+    assert.equal(s3cHealth.status, 200);
+    assert.equal(JSON.parse(s3cHealth.body).brand, "seal");
+    const s3cPage = await httpGetText(s3cLegacyMismatch.port, "/");
+    assert.equal(s3cPage.status, 200);
+    assert.match(s3cPage.body, /data-brand="seal"/);
+    assert.match(s3cPage.body, /v-good-seal/);
+    const s3cEntryJs = s3cPage.body.match(/<script\b[^>]*\bsrc="(\/assets\/[^"]+\.js)"/)?.[1];
+    const s3cEntryCss = s3cPage.body.match(/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="(\/assets\/[^"]+\.css)"/)?.[1];
+    const s3cFavicon = s3cPage.body.match(/<link\b[^>]*\brel="icon"[^>]*\bhref="(\/favicon\.(?:svg|png))"/)?.[1];
+    assert.ok(s3cEntryJs, "Restored s3c HTML must reference entry JS");
+    assert.ok(s3cEntryCss, "Restored s3c HTML must reference entry CSS");
+    assert.ok(s3cFavicon, "Restored s3c HTML must reference favicon");
+    assert.equal((await httpGetText(s3cLegacyMismatch.port, s3cEntryJs)).status, 200);
+    assert.equal((await httpGetText(s3cLegacyMismatch.port, s3cEntryCss)).status, 200);
+    assert.equal((await httpGetText(s3cLegacyMismatch.port, s3cFavicon)).status, 200);
 
     // 3d. Fixed .env failing Hub startup for a non-brand reason (short admin password) with current unit:
     // deploy MUST fail and restore previous apps/web/dist byte-for-byte.
@@ -3055,5 +3131,801 @@ exit 0
       `Hub failed to start via lapin-hub.service without .print-hub-brand.env. Log:\n${fs.existsSync(hubLogFile) ? fs.readFileSync(hubLogFile, "utf8") : "(empty)"}`,
     );
     assert.equal(queryAdminDisplayName(manualDb), "Administrador LAPIN");
+  });
+
+  it("validates hub_health_target() for dual-stack IPv4+IPv6, multi-port ambiguity, MainPID=0, missing ss process metadata, PID spoofing in process names, and mid-probe PID changes", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+
+    interface TargetCaseResult {
+      status: number | null;
+      stdout: string;
+      stderr: string;
+      targetHits: number;
+      decoyHits: number;
+      port: number;
+    }
+
+    const runTargetCase = async (opts: {
+      name: string;
+      systemctlShowScript: string;
+      ssScript: (ports: { port: number; decoyPort: number }) => string;
+    }): Promise<TargetCaseResult> => {
+      const caseDir = fs.mkdtempSync(path.join(os.tmpdir(), `lapin-target-${opts.name}-`));
+      cleanups.push(() => fs.promises.rm(caseDir, { recursive: true, force: true, maxRetries: 5 }));
+
+      let targetHits = 0;
+      let decoyHits = 0;
+      const targetServer = http.createServer((req, res) => {
+        if (req.url === "/api/health") {
+          targetHits += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", brand: "seal" }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      const decoyServer = http.createServer((req, res) => {
+        if (req.url === "/api/health") {
+          decoyHits += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", brand: "seal" }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+
+      await Promise.all([
+        new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", () => resolve())),
+        new Promise<void>((resolve) => decoyServer.listen(0, "127.0.0.1", () => resolve())),
+      ]);
+      cleanups.push(() => new Promise<void>((resolve) => targetServer.close(() => resolve())));
+      cleanups.push(() => new Promise<void>((resolve) => decoyServer.close(() => resolve())));
+
+      const targetAddr = targetServer.address();
+      const decoyAddr = decoyServer.address();
+      assert.ok(targetAddr && typeof targetAddr !== "string");
+      assert.ok(decoyAddr && typeof decoyAddr !== "string");
+      const port = targetAddr.port;
+      const decoyPort = decoyAddr.port;
+
+      const repoDir = path.join(caseDir, "repo");
+      fs.mkdirSync(path.join(repoDir, "apps", "web", "src"), { recursive: true });
+      fs.writeFileSync(path.join(repoDir, "apps", "web", "src", "version.txt"), "v1\n", "utf8");
+      const envFile = path.join(repoDir, ".env");
+      fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${port}\nPRINT_HUB_BRAND=seal\n`, "utf8");
+
+      const binDir = path.join(caseDir, "fake-bin");
+      fs.mkdirSync(binDir, { recursive: true });
+      writeExecutableScript(path.join(binDir, "sudo"), "#!/usr/bin/env bash\nexec \"$@\"\n");
+      writeExecutableScript(
+        path.join(binDir, "npm"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"--workspace @lapin/web"* && "$*" == *"--outDir"* ]]; then
+  out_dir=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--outDir" ]]; then
+      out_dir="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  mkdir -p "apps/web/\${out_dir}"
+  printf '<!doctype html><title>v1</title>\\n' > "apps/web/\${out_dir}/index.html"
+fi
+exit 0
+`,
+      );
+      writeExecutableScript(
+        path.join(binDir, "systemctl"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+cmd="\${1:-}"
+shift || true
+case "$cmd" in
+  show)
+    if [[ "$*" == *"lapin-hub.service"* ]]; then
+      ${opts.systemctlShowScript}
+      exit 0
+    fi
+    printf 'LoadState=loaded\\nActiveState=inactive\\nMainPID=0\\n'
+    ;;
+  is-active)
+    exit 3
+    ;;
+  restart|start|stop)
+    exit 0
+    ;;
+esac
+`,
+      );
+      writeExecutableScript(
+        path.join(binDir, "ss"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+${opts.ssScript({ port, decoyPort })}
+`,
+      );
+
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env["PRINT_HUB_BRAND"];
+      delete env["LAPIN_HUB_PORT"];
+      delete env["LAPIN_HUB_HOST"];
+
+      const res = await runBashWithBinDir(
+        bashExe,
+        binDir,
+        [scriptPath, "--skip-git", "--skip-npm-ci", "--repo-dir", repoDir, "--env-file", envFile],
+        env,
+      );
+      return { ...res, targetHits, decoyHits, port };
+    };
+
+    const pidSwapCounterFile = path.join(
+      fs.mkdtempSync(path.join(os.tmpdir(), "lapin-pidswap-")),
+      "count.txt",
+    );
+    cleanups.push(() =>
+      fs.promises.rm(path.dirname(pidSwapCounterFile), { recursive: true, force: true, maxRetries: 5 }),
+    );
+    const pidOnceCounterFile = path.join(path.dirname(pidSwapCounterFile), "once.txt");
+    const pidSwapCounterPosix = pidSwapCounterFile.replace(/\\/g, "/");
+    const pidOnceCounterPosix = pidOnceCounterFile.replace(/\\/g, "/");
+
+    const [
+      dualStackLoopback,
+      dualStackWildcard,
+      multiPortSamePid,
+      mainPidZero,
+      ssNoProcessAll,
+      ssNoProcessPartial,
+      spoofOnly,
+      spoofWithReal,
+      pidSwapPersistent,
+      pidSwapTransient,
+    ] = await Promise.all([
+      // 1a. IPv4 + IPv6 loopback on same port ([::1] listed before 127.0.0.1) -> prefer 127.0.0.1
+      runTargetCase({
+        name: "dual-loopback",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port }) => `
+printf 'LISTEN 0 511 [::1]:%s [::]:* users:(("node",pid=4243,fd=23))\\n' "${port}"
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("node",pid=4243,fd=24))\\n' "${port}"
+`,
+      }),
+      // 1b. IPv4 + IPv6 wildcards on same port -> prefer 127.0.0.1
+      runTargetCase({
+        name: "dual-wildcard",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port }) => `
+printf 'LISTEN 0 511 [::]:%s [::]:* users:(("node",pid=4243,fd=23))\\n' "${port}"
+printf 'LISTEN 0 511 0.0.0.0:%s 0.0.0.0:* users:(("node",pid=4243,fd=24))\\n' "${port}"
+`,
+      }),
+      // 2. Same PID listening on two distinct ports -> reject
+      runTargetCase({
+        name: "multi-port",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port, decoyPort }) => `
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("node",pid=4243,fd=23))\\n' "${port}"
+printf 'LISTEN 0 511 [::1]:%s [::]:* users:(("node",pid=4243,fd=24))\\n' "${decoyPort}"
+`,
+      }),
+      // 3. MainPID=0 (stopped/exited service) -> reject even though a healthy server runs on .env port
+      runTargetCase({
+        name: "mainpid-zero",
+        systemctlShowScript: "echo 0",
+        ssScript: ({ port }) => `
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("node",pid=4243,fd=23))\\n' "${port}"
+`,
+      }),
+      // 4a. ss without process metadata on any LISTEN socket (permission / wrong user)
+      runTargetCase({
+        name: "ss-no-proc-all",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port }) => `
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:*\\n' "${port}"
+`,
+      }),
+      // 4b. ss with process metadata only for another user's socket, Hub socket missing users:(...)
+      runTargetCase({
+        name: "ss-no-proc-partial",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port, decoyPort }) => `
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("other",pid=9999,fd=12))\\n' "${decoyPort}"
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:*\\n' "${port}"
+`,
+      }),
+      // 5a. Process name spoofing pid=4243, while real PID is 9999 -> must never match
+      runTargetCase({
+        name: "spoof-only",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port, decoyPort }) => `
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("pid=4243,decoy",pid=9999,fd=23))\\n' "${port}"
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("x",pid=4243,fd=1",pid=9998,fd=24))\\n' "${decoyPort}"
+`,
+      }),
+      // 5b. Decoy with spoofed process name + real process with pid=4243 -> probe only real process
+      runTargetCase({
+        name: "spoof-and-real",
+        systemctlShowScript: "echo 4243",
+        ssScript: ({ port, decoyPort }) => `
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("pid=4243,decoy",pid=9999,fd=23))\\n' "${decoyPort}"
+printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("node",pid=4243,fd=24))\\n' "${port}"
+`,
+      }),
+      // 6a. MainPID changes between pre-HTTP and post-HTTP verification on every attempt -> fail
+      runTargetCase({
+        name: "pid-swap-persist",
+        systemctlShowScript: `
+n=0
+if [[ -f "${pidSwapCounterPosix}" ]]; then
+  n="$(cat "${pidSwapCounterPosix}")"
+fi
+n=$((n + 1))
+printf '%s\\n' "$n" > "${pidSwapCounterPosix}"
+echo $((4200 + n))
+`,
+        ssScript: ({ port }) => `
+n=1
+if [[ -f "${pidSwapCounterPosix}" ]]; then
+  n="$(cat "${pidSwapCounterPosix}")"
+fi
+echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=$((4200 + n)),fd=23))"
+`,
+      }),
+      // 6b. MainPID changes once mid-probe on attempt 1, then stabilizes on attempt 2 -> discards attempt 1 and passes on attempt 2
+      runTargetCase({
+        name: "pid-swap-once",
+        systemctlShowScript: `
+n=0
+if [[ -f "${pidOnceCounterPosix}" ]]; then
+  n="$(cat "${pidOnceCounterPosix}")"
+fi
+n=$((n + 1))
+printf '%s\\n' "$n" > "${pidOnceCounterPosix}"
+if [[ "$n" -eq 1 ]]; then
+  echo 4301
+else
+  echo 4302
+fi
+`,
+        ssScript: ({ port }) => `
+n=1
+if [[ -f "${pidOnceCounterPosix}" ]]; then
+  n="$(cat "${pidOnceCounterPosix}")"
+fi
+pid=4302
+if [[ "$n" -eq 1 ]]; then
+  pid=4301
+fi
+echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd=23))"
+`,
+      }),
+    ]);
+
+    assert.equal(dualStackLoopback.status, 0, `Dual-stack loopback failed: ${dualStackLoopback.stderr}`);
+    assert.ok(dualStackLoopback.targetHits >= 1);
+    assert.match(dualStackLoopback.stdout, new RegExp(`http://127\\.0\\.0\\.1:${dualStackLoopback.port}/api/health`));
+
+    assert.equal(dualStackWildcard.status, 0, `Dual-stack wildcard failed: ${dualStackWildcard.stderr}`);
+    assert.ok(dualStackWildcard.targetHits >= 1);
+    assert.match(dualStackWildcard.stdout, new RegExp(`http://127\\.0\\.0\\.1:${dualStackWildcard.port}/api/health`));
+
+    assert.notEqual(multiPortSamePid.status, 0, "Same PID listening on multiple ports must fail");
+    assert.equal(multiPortSamePid.targetHits, 0);
+    assert.match(multiPortSamePid.stderr, /multiple ports|ambiguous/i);
+
+    assert.notEqual(mainPidZero.status, 0, "MainPID=0 must fail");
+    assert.equal(mainPidZero.targetHits, 0);
+    assert.match(mainPidZero.stderr, /MainPID=0/);
+
+    assert.notEqual(ssNoProcessAll.status, 0, "ss output without process metadata must fail");
+    assert.equal(ssNoProcessAll.targetHits, 0);
+    assert.match(ssNoProcessAll.stderr, /no process info|process metadata|users:/i);
+    assert.match(ssNoProcessAll.stderr, /permission|user/i);
+
+    assert.notEqual(ssNoProcessPartial.status, 0, "ss output missing process metadata on Hub socket must fail");
+    assert.equal(ssNoProcessPartial.targetHits, 0);
+    assert.match(ssNoProcessPartial.stderr, /lacked process metadata|process/i);
+    assert.match(ssNoProcessPartial.stderr, /user|permission/i);
+
+    assert.notEqual(spoofOnly.status, 0, "Process name containing pid=<MainPID>, must never match real PID");
+    assert.equal(spoofOnly.targetHits, 0, "Must never probe decoy with spoofed process name");
+    assert.equal(spoofOnly.decoyHits, 0);
+
+    assert.equal(spoofWithReal.status, 0, `Spoof + real process failed: ${spoofWithReal.stderr}`);
+    assert.equal(spoofWithReal.decoyHits, 0, "Decoy with spoofed process name must never be probed");
+    assert.ok(spoofWithReal.targetHits >= 1);
+
+    assert.notEqual(pidSwapPersistent.status, 0, "Continuous PID swap during probe must fail");
+    assert.ok(pidSwapPersistent.targetHits >= 1);
+    assert.match(pidSwapPersistent.stderr, /changed during health verification|MainPID/i);
+
+    assert.equal(pidSwapTransient.status, 0, `Transient PID swap failed: ${pidSwapTransient.stderr}`);
+    assert.equal(
+      pidSwapTransient.targetHits,
+      2,
+      "Attempt 1 with mid-probe PID change must be discarded and retried once on attempt 2",
+    );
+  });
+
+  it("retries transient restored-JS errors, rejects missing/unavailable CSS and persistent asset failures, and recovers via EXIT trap when systemctl restart fails", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+
+    const runRestoreMockCase = async (opts: {
+      name: string;
+      jsHandler: (attempt: number) => number;
+      cssHandler: (attempt: number) => number;
+    }) => {
+      const caseDir = fs.mkdtempSync(path.join(os.tmpdir(), `lapin-restore-${opts.name}-`));
+      cleanups.push(() => fs.promises.rm(caseDir, { recursive: true, force: true, maxRetries: 5 }));
+
+      let jsHits = 0;
+      let cssHits = 0;
+      let faviconHits = 0;
+      const server = http.createServer((req, res) => {
+        if (req.url === "/api/health") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", brand: "seal" }));
+          return;
+        }
+        if (req.url === "/") {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            '<!doctype html><html data-brand="seal"><head>' +
+              '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />' +
+              '<script type="module" crossorigin src="/assets/index-old.js"></script>' +
+              '<link rel="stylesheet" crossorigin href="/assets/index-old.css">' +
+              "</head><body>ok</body></html>\n",
+          );
+          return;
+        }
+        if (req.url === "/assets/index-old.js") {
+          jsHits += 1;
+          res.writeHead(opts.jsHandler(jsHits)).end();
+          return;
+        }
+        if (req.url === "/assets/index-old.css") {
+          cssHits += 1;
+          res.writeHead(opts.cssHandler(cssHits)).end();
+          return;
+        }
+        if (req.url === "/favicon.svg") {
+          faviconHits += 1;
+          res.writeHead(200).end();
+          return;
+        }
+        res.writeHead(404).end();
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+
+      const repoDir = path.join(caseDir, "repo");
+      const distDir = path.join(repoDir, "apps", "web", "dist");
+      fs.mkdirSync(path.join(distDir, "assets"), { recursive: true });
+      fs.writeFileSync(
+        path.join(distDir, "index.html"),
+        '<!doctype html><html data-brand="seal"><head><link rel="icon" href="/favicon.svg" /><script type="module" src="/assets/index-old.js"></script><link rel="stylesheet" href="/assets/index-old.css"></head></html>\n',
+        "utf8",
+      );
+      fs.writeFileSync(path.join(distDir, "assets", "index-old.js"), "console.log('old');\n", "utf8");
+      fs.writeFileSync(path.join(distDir, "assets", "index-old.css"), "body{}\n", "utf8");
+      fs.writeFileSync(path.join(distDir, "favicon.svg"), "<svg></svg>\n", "utf8");
+      fs.writeFileSync(path.join(distDir, ".print-hub-brand.env"), "PRINT_HUB_BRAND=seal\n", "utf8");
+
+      const envFile = path.join(repoDir, ".env");
+      fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${addr.port}\nPRINT_HUB_BRAND=lapin\n`, "utf8");
+
+      const systemctlLogFile = path.join(caseDir, "systemctl.log");
+      const systemctlStateFile = path.join(caseDir, "systemctl.state");
+      const npmLogFile = path.join(caseDir, "npm.log");
+      fs.writeFileSync(systemctlLogFile, "", "utf8");
+      fs.writeFileSync(npmLogFile, "", "utf8");
+      fs.writeFileSync(systemctlStateFile, "LoadState=loaded\nActiveState=inactive\nMainPID=0\n", "utf8");
+      const fakeBinDir = createFakeDeployBinDir(caseDir, {
+        systemctlLogFile,
+        systemctlStateFile,
+        npmLogFile,
+      });
+
+      const env: NodeJS.ProcessEnv = { ...process.env, LAPIN_HUB_PORT: String(addr.port) };
+      delete env["PRINT_HUB_BRAND"];
+      const res = await runBashWithBinDir(
+        bashExe,
+        fakeBinDir,
+        [scriptPath, "--skip-git", "--skip-npm-ci", "--repo-dir", repoDir, "--env-file", envFile],
+        env,
+      );
+      return { res, jsHits, cssHits, faviconHits, systemctlLog: fs.readFileSync(systemctlLogFile, "utf8") };
+    };
+
+    // Run transient JS failure, persistent CSS 503, and persistent JS 500 in parallel
+    const [transientJs, unavailableCss, persistentJs] = await Promise.all([
+      runRestoreMockCase({
+        name: "transient-js",
+        jsHandler: (n) => (n <= 2 ? 503 : 200),
+        cssHandler: () => 200,
+      }),
+      runRestoreMockCase({
+        name: "unavailable-css",
+        jsHandler: () => 200,
+        cssHandler: () => 503,
+      }),
+      runRestoreMockCase({
+        name: "persistent-js",
+        jsHandler: () => 500,
+        cssHandler: () => 200,
+      }),
+    ]);
+
+    // 1. Transient JS error followed by success -> recovery confirmed, rejected deploy exit code preserved
+    assert.notEqual(transientJs.res.status, 0, "Rejected deploy must preserve non-zero exit status even when recovery succeeds");
+    assert.equal(transientJs.jsHits, 3, "check_restored_web must retry transient JS failures within the existing 10-attempt budget");
+    assert.equal(transientJs.cssHits, 1);
+    assert.equal(transientJs.faviconHits, 1);
+    assert.match(transientJs.res.stdout, /Previous web bundle is serving again/);
+    assert.match(transientJs.res.stdout, /compiled Hub code remains on the new version/i);
+    assert.doesNotMatch(transientJs.systemctlLog, /serial-daemon/);
+
+    // 2. Unavailable CSS (503) -> recovery must NOT be confirmed, capped at 10 attempts
+    assert.notEqual(unavailableCss.res.status, 0);
+    assert.doesNotMatch(unavailableCss.res.stdout, /Previous web bundle is serving again/);
+    assert.match(unavailableCss.res.stderr, /\/assets\/index-old\.css HTTP 503/);
+    assert.equal(unavailableCss.cssHits, 10, "Persistent CSS failure must reuse the 10-attempt limit without nested loops");
+
+    // 3. Persistent JS error (500) -> recovery must NOT be confirmed, capped at 10 attempts
+    assert.notEqual(persistentJs.res.status, 0);
+    assert.doesNotMatch(persistentJs.res.stdout, /Previous web bundle is serving again/);
+    assert.match(persistentJs.res.stderr, /\/assets\/index-old\.js HTTP 500/);
+    assert.equal(persistentJs.jsHits, 10, "Persistent JS failure must reuse the 10-attempt limit without nested loops");
+
+    // 4. Missing CSS file on disk (HTTP 404) with real Hub -> recovery must NOT be confirmed
+    const realCssMissing = await setupRealHubDeploy();
+    const cssGood = await realCssMissing.runScenario({
+      caseName: "css-missing-good",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      versionText: "v-css-good",
+    });
+    assert.equal(cssGood.res.status, 0, cssGood.res.stderr);
+    const distAssetsDir = path.join(realCssMissing.repoDir, "apps", "web", "dist", "assets");
+    const cssFiles = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith(".css"));
+    assert.ok(cssFiles.length >= 1, "Expected generated CSS file in prior bundle");
+    for (const cssFile of cssFiles) {
+      fs.rmSync(path.join(distAssetsDir, cssFile), { force: true });
+    }
+    const cssFailed = await realCssMissing.runScenario({
+      caseName: "css-missing-recover",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: realCssMissing.legacyUnitPath,
+      versionText: "v-css-next",
+    });
+    assert.notEqual(cssFailed.res.status, 0);
+    assert.doesNotMatch(
+      cssFailed.res.stdout,
+      /Previous web bundle is serving again/,
+      "Recovery must not be confirmed when restored CSS returns 404",
+    );
+    assert.match(cssFailed.res.stderr, /\.css HTTP 404/);
+
+    // 5. systemctl restart failure -> EXIT trap recovers previous bundle via real Hub without touching serial-daemon
+    const trapCtx = await setupRealHubDeploy();
+    const trapGood = await trapCtx.runScenario({
+      caseName: "trap-good-seal",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      versionText: "v-trap-good",
+    });
+    assert.equal(trapGood.res.status, 0, trapGood.res.stderr);
+    const trapDistDir = path.join(trapCtx.repoDir, "apps", "web", "dist");
+    const trapSnapshot = trapCtx.snapshotDir(trapDistDir);
+    fs.writeFileSync(trapCtx.systemctlLogFile, "", "utf8");
+
+    const failFirstMarker = path.join(trapCtx.tmpDir, "fail-first-restart.marker");
+    const trapFailed = await trapCtx.runScenario({
+      caseName: "trap-fail-restart",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      versionText: "v-trap-bad",
+      extraEnv: { FAKE_FAIL_FIRST_HUB_RESTART_MARKER: failFirstMarker.replace(/\\/g, "/") },
+    });
+    assert.notEqual(trapFailed.res.status, 0, "Deploy failing on systemctl restart must exit non-zero");
+    assert.match(trapFailed.res.stdout, /Previous web bundle is serving again/);
+    assert.match(trapFailed.res.stdout, /compiled Hub code remains on the new version/i);
+    assert.deepEqual(trapCtx.snapshotDir(trapDistDir), trapSnapshot);
+    const trapSysLog = fs.readFileSync(trapCtx.systemctlLogFile, "utf8");
+    const hubRestarts = trapSysLog.split(/\r?\n/).filter((l) => l.trim() === "restart lapin-hub.service");
+    assert.equal(hubRestarts.length, 2, `Expected failed restart + trap recovery restart, got:\n${trapSysLog}`);
+    assert.doesNotMatch(trapSysLog, /serial-daemon/);
+    const trapHealth = await trapCtx.httpGetText(trapFailed.port, "/api/health");
+    assert.equal(trapHealth.status, 200);
+    assert.equal(JSON.parse(trapHealth.body).brand, "seal");
+    const trapPage = await trapCtx.httpGetText(trapFailed.port, "/");
+    assert.equal(trapPage.status, 200);
+    const trapJs = trapPage.body.match(/<script\b[^>]*\bsrc="(\/assets\/[^"]+\.js)"/)?.[1];
+    const trapCss = trapPage.body.match(/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="(\/assets\/[^"]+\.css)"/)?.[1];
+    assert.ok(trapJs && trapCss);
+    assert.equal((await trapCtx.httpGetText(trapFailed.port, trapJs)).status, 200);
+    assert.equal((await trapCtx.httpGetText(trapFailed.port, trapCss)).status, 200);
+  });
+
+  it("handles CRLF and invalid restored brand markers, pre-profile manual bundles without marker, first deploy without prior bundle, and --rollback to a pre-profile commit", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+    const scriptPath = path.join(REPO_ROOT, "scripts", "deploy-pi.sh");
+
+    const ctx = await setupRealHubDeploy();
+    const distDir = path.join(ctx.repoDir, "apps", "web", "dist");
+    const markerPath = path.join(distDir, ".print-hub-brand.env");
+
+    // 1. Restored brand marker with CRLF line ending -> accepted and functionally recovered
+    const crlfGood = await ctx.runScenario({
+      caseName: "crlf-good",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      versionText: "v-crlf-good",
+    });
+    assert.equal(crlfGood.res.status, 0, crlfGood.res.stderr);
+    fs.writeFileSync(markerPath, "PRINT_HUB_BRAND=seal\r\n", "utf8");
+    const crlfFailed = await ctx.runScenario({
+      caseName: "crlf-recover",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: ctx.legacyUnitPath,
+      versionText: "v-crlf-rejected",
+    });
+    assert.notEqual(crlfFailed.res.status, 0);
+    assert.doesNotMatch(crlfFailed.res.stderr, /Invalid restored brand marker/i);
+    assert.match(crlfFailed.res.stdout, /Previous web bundle is serving again/);
+    const crlfPage = await ctx.httpGetText(crlfFailed.port, "/");
+    assert.equal(crlfPage.status, 200);
+    assert.match(crlfPage.body, /v-crlf-good/);
+    const crlfJs = crlfPage.body.match(/<script\b[^>]*\bsrc="(\/assets\/[^"]+\.js)"/)?.[1];
+    const crlfCss = crlfPage.body.match(/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="(\/assets\/[^"]+\.css)"/)?.[1];
+    assert.ok(crlfJs && crlfCss);
+    assert.equal((await ctx.httpGetText(crlfFailed.port, crlfJs)).status, 200);
+    assert.equal((await ctx.httpGetText(crlfFailed.port, crlfCss)).status, 200);
+
+    // 2a. Invalid restored brand marker (legacy unit): never accept silently, never confirm recovery,
+    // AND still restart Hub so stale asset routes from the rejected bundle are not kept serving.
+    const invalidGood = await ctx.runScenario({
+      caseName: "invalid-marker-good",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      versionText: "v-old-invalid-marker",
+    });
+    assert.equal(invalidGood.res.status, 0, invalidGood.res.stderr);
+    const oldAssetJs = fs
+      .readdirSync(path.join(distDir, "assets"))
+      .find((f) => f.endsWith(".js"));
+    assert.ok(oldAssetJs);
+    fs.writeFileSync(markerPath, "PRINT_HUB_BRAND=bogus\n", "utf8");
+    fs.writeFileSync(ctx.systemctlLogFile, "", "utf8");
+
+    const invalidLegacy = await ctx.runScenario({
+      caseName: "invalid-marker-legacy",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: ctx.legacyUnitPath,
+      versionText: "v-new-rejected",
+    });
+    assert.notEqual(invalidLegacy.res.status, 0);
+    assert.match(invalidLegacy.res.stderr, /Invalid restored brand marker/i);
+    assert.doesNotMatch(invalidLegacy.res.stdout, /Previous web bundle is serving again/);
+    const invalidLegacyRestarts = fs
+      .readFileSync(ctx.systemctlLogFile, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim() === "restart lapin-hub.service");
+    assert.equal(
+      invalidLegacyRestarts.length,
+      2,
+      "Hub must be restarted even with invalid restored marker so stale rejected-bundle routes are cleared",
+    );
+    // deploy-pi.sh intentionally exits without waiting on health for an invalid marker; wait for the restarted Hub to bind.
+    let oldAssetResp: { status: number; body: string } | null = null;
+    for (let i = 0; i < 40; i++) {
+      try {
+        oldAssetResp = await ctx.httpGetText(invalidLegacy.port, `/assets/${oldAssetJs}`);
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    assert.ok(oldAssetResp, "Restarted legacy-unit Hub did not finish binding after invalid-marker restart");
+    assert.equal(
+      oldAssetResp.status,
+      200,
+      "Hub must not stay stuck serving routes incompatible with the restored files",
+    );
+    assert.equal(
+      (await ctx.httpGetText(invalidLegacy.port, "/assets/index-lapin-v-new-rejected.js")).status,
+      404,
+    );
+
+    // 2b. Invalid restored brand marker (current unit): Hub restarts and exits fail-closed instead of serving stale routes
+    fs.writeFileSync(markerPath, "PRINT_HUB_BRAND=bogus\n", "utf8");
+    fs.writeFileSync(ctx.systemctlLogFile, "", "utf8");
+    const failRestartOnce = path.join(ctx.tmpDir, "invalid-current-fail-once.marker");
+    const invalidCurrent = await ctx.runScenario({
+      caseName: "invalid-marker-current",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: ctx.realUnitPath,
+      versionText: "v-new-current-rejected",
+      extraEnv: { FAKE_FAIL_FIRST_HUB_RESTART_MARKER: failRestartOnce.replace(/\\/g, "/") },
+    });
+    assert.notEqual(invalidCurrent.res.status, 0);
+    assert.match(invalidCurrent.res.stderr, /Invalid restored brand marker/i);
+    assert.doesNotMatch(invalidCurrent.res.stdout, /Previous web bundle is serving again/);
+    const invalidCurrentRestarts = fs
+      .readFileSync(ctx.systemctlLogFile, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim() === "restart lapin-hub.service");
+    assert.equal(invalidCurrentRestarts.length, 2);
+    // Confirm the restarted Hub process actually exited fail-closed (not merely still booting)
+    const invalidCurrentPid = fs.existsSync(ctx.hubPidFile)
+      ? Number.parseInt(fs.readFileSync(ctx.hubPidFile, "utf8").trim(), 10)
+      : 0;
+    assert.ok(Number.isInteger(invalidCurrentPid) && invalidCurrentPid > 0);
+    let exitedFailClosed = false;
+    for (let i = 0; i < 40; i++) {
+      try {
+        process.kill(invalidCurrentPid, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch {
+        exitedFailClosed = true;
+        break;
+      }
+    }
+    assert.equal(
+      exitedFailClosed,
+      true,
+      "Current unit Hub process must exit fail-closed on invalid restored brand marker",
+    );
+    await assert.rejects(
+      () => ctx.httpGetText(invalidCurrent.port, "/api/health"),
+      "Current unit Hub must not listen after exiting fail-closed on invalid restored brand marker",
+    );
+
+    // 3. Pre-profile / manual bundle without .print-hub-brand.env -> preserved and functionally recovered
+    const manualGood = await ctx.runScenario({
+      caseName: "manual-prior-good",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      versionText: "v-manual-prior",
+    });
+    assert.equal(manualGood.res.status, 0, manualGood.res.stderr);
+    fs.rmSync(markerPath, { force: true });
+    const manualFailed = await ctx.runScenario({
+      caseName: "manual-prior-recover",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: ctx.legacyUnitPath,
+      versionText: "v-manual-rejected",
+    });
+    assert.notEqual(manualFailed.res.status, 0);
+    assert.match(manualFailed.res.stdout, /Previous web bundle is serving again/);
+    assert.equal(fs.existsSync(markerPath), false, "Restored manual bundle must stay without brand marker");
+    const manualPage = await ctx.httpGetText(manualFailed.port, "/");
+    assert.equal(manualPage.status, 200);
+    assert.match(manualPage.body, /v-manual-prior/);
+
+    // 4. First deploy without any prior apps/web/dist -> unverified bundle removed, explicit non-recoverable diagnostic
+    await ctx.stopTrackedHub();
+    fs.rmSync(distDir, { recursive: true, force: true });
+    const firstDeployFail = await ctx.runScenario({
+      caseName: "first-deploy-no-prior",
+      fixedEnvLines: ["PRINT_HUB_BRAND=seal"],
+      altEnvLines: ["PRINT_HUB_BRAND=lapin"],
+      unitFile: ctx.legacyUnitPath,
+      versionText: "v-first-unverified",
+    });
+    assert.notEqual(firstDeployFail.res.status, 0);
+    assert.equal(fs.existsSync(distDir), false, "Unverified first deploy bundle must be removed");
+    assert.doesNotMatch(firstDeployFail.res.stdout, /Previous web bundle is serving again/);
+    assert.match(firstDeployFail.res.stderr, /no prior web bundle exists to recover/i);
+    assert.match(firstDeployFail.res.stderr, /no verified previous release/i);
+    assert.doesNotMatch(firstDeployFail.res.stderr, /--rollback/);
+
+    // 5. --rollback to a pre-profile commit whose /api/health omits 'brand' (while USB print is active)
+    const rbDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-rollback-preprofile-"));
+    cleanups.push(() => fs.promises.rm(rbDir, { recursive: true, force: true, maxRetries: 5 }));
+
+    const originDir = path.join(rbDir, "origin.git");
+    const workDir = path.join(rbDir, "repo");
+    fs.mkdirSync(originDir, { recursive: true });
+    runGit(originDir, ["init", "--bare", "-b", "main"]);
+    runGit(rbDir, ["clone", originDir, workDir]);
+
+    fs.mkdirSync(path.join(workDir, "apps", "web", "src"), { recursive: true });
+    fs.writeFileSync(path.join(workDir, ".gitignore"), "dist/\n.env\n", "utf8");
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v1-pre-profile\n", "utf8");
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v1 pre-profile"]);
+    runGit(workDir, ["push", "-u", "origin", "main"]);
+    const commitV1 = runGit(workDir, ["rev-parse", "HEAD"]);
+
+    fs.writeFileSync(path.join(workDir, "apps", "web", "src", "version.txt"), "v2-profiles\n", "utf8");
+    runGit(workDir, ["add", "."]);
+    runGit(workDir, ["commit", "-m", "v2 profiles"]);
+    runGit(workDir, ["push", "origin", "main"]);
+    const commitV2 = runGit(workDir, ["rev-parse", "HEAD"]);
+
+    let omitBrandInHealth = true;
+    const rbHealthServer = http.createServer((req, res) => {
+      if (req.url === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const htmlPath = path.join(workDir, "apps", "web", "dist", "index.html");
+        const isPreProfile =
+          omitBrandInHealth &&
+          fs.existsSync(htmlPath) &&
+          fs.readFileSync(htmlPath, "utf8").includes("v1-pre-profile");
+        if (isPreProfile) {
+          res.end(JSON.stringify({ status: "ok" }));
+        } else {
+          res.end(JSON.stringify({ status: "ok", brand: "lapin" }));
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => rbHealthServer.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => rbHealthServer.close(() => resolve())));
+    const rbAddr = rbHealthServer.address();
+    assert.ok(rbAddr && typeof rbAddr !== "string");
+
+    const rbEnvFile = path.join(workDir, ".env");
+    fs.writeFileSync(rbEnvFile, `LAPIN_HUB_PORT=${rbAddr.port}\nPRINT_HUB_BRAND=lapin\n`, "utf8");
+    fs.writeFileSync(path.join(workDir, ".deploy-last-good"), `${commitV1}\n`, "utf8");
+
+    const rbSysLog = path.join(rbDir, "systemctl.log");
+    const rbSysState = path.join(rbDir, "systemctl.state");
+    const rbNpmLog = path.join(rbDir, "npm.log");
+    fs.writeFileSync(rbSysLog, "", "utf8");
+    fs.writeFileSync(rbNpmLog, "", "utf8");
+    fs.writeFileSync(rbSysState, "LoadState=loaded\nActiveState=active\nMainPID=4242\n", "utf8");
+    const rbFakeBin = createFakeDeployBinDir(rbDir, {
+      systemctlLogFile: rbSysLog,
+      systemctlStateFile: rbSysState,
+      npmLogFile: rbNpmLog,
+    });
+
+    const rbEnv: NodeJS.ProcessEnv = { ...process.env, LAPIN_HUB_PORT: String(rbAddr.port) };
+    delete rbEnv["PRINT_HUB_BRAND"];
+
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV2);
+    const rbRes = await runBashWithBinDir(
+      bashExe,
+      rbFakeBin,
+      [scriptPath, "--rollback", "--skip-npm-ci", "--repo-dir", workDir, "--env-file", rbEnvFile],
+      rbEnv,
+    );
+    assert.equal(
+      rbRes.status,
+      0,
+      `Rollback to pre-profile commit failed:\nstdout: ${rbRes.stdout}\nstderr: ${rbRes.stderr}`,
+    );
+    assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV1);
+    assert.equal(
+      fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
+      commitV1,
+    );
+    assert.match(
+      fs.readFileSync(path.join(workDir, "apps", "web", "dist", "index.html"), "utf8"),
+      /v1-pre-profile/,
+    );
+    assert.match(rbRes.stdout, /brand=legacy/i);
+    const rbLogContent = fs.readFileSync(rbSysLog, "utf8");
+    assert.match(rbLogContent, /restart lapin-hub\.service/);
+    assert.doesNotMatch(
+      rbLogContent,
+      /lapin-serial-daemon\.service/,
+      "Pre-profile --rollback must never interrupt lapin-serial-daemon.service",
+    );
   });
 });
