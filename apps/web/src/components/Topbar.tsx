@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isAdminRole } from "@lapin/shared";
 import { HubApiError } from "../api/types.js";
-import lapinLogo from "../assets/lapin-logo.png";
 import { useHub } from "../context/HubContext.js";
 import { Link, useRouter } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
+import { BrandMark } from "./BrandMark.js";
 import { FontScaleControl } from "./FontScaleControl.js";
 import { Icon } from "./Icon.js";
 import { RoleBadge } from "./RoleBadge.js";
@@ -243,20 +243,7 @@ export function Topbar() {
             to={{ name: "dashboard" }}
             aria-label={STRINGS.brand.homeAria}
           >
-            <img
-              className="brand-logo"
-              src={lapinLogo}
-              width="34"
-              height="34"
-              alt={STRINGS.brand.logoAlt}
-            />
-            <span className="brand-txt">
-              <b>{STRINGS.brand.lab}</b>
-              <small className="brand-sub">
-                {STRINGS.brand.appShort}
-                <span className="brand-org"> · {STRINGS.brand.orgSuffix}</span>
-              </small>
-            </span>
+            <BrandMark variant="topbar" />
           </Link>
 
           <nav className="nav-links" aria-label={STRINGS.nav.ariaLabel}>

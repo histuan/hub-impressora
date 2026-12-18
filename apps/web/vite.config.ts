@@ -1,11 +1,13 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { createBrandProfilePlugin } from "./brand-profile.plugin.js";
 import {
   createDevFixturesPlugin,
   isDevFixturesEnabled,
   resolveDevApiTarget,
 } from "./dev-fixtures.plugin.js";
 
+const brandProfilePlugin = createBrandProfilePlugin();
 const devFixturesEnabled = isDevFixturesEnabled();
 const devFixturesPlugin = createDevFixturesPlugin({
   enabled: devFixturesEnabled,
@@ -13,7 +15,12 @@ const devFixturesPlugin = createDevFixturesPlugin({
 const apiTarget = resolveDevApiTarget(process.env["LAPIN_DEV_API_TARGET"]);
 
 export default defineConfig({
-  plugins: [react(), ...(devFixturesPlugin ? [devFixturesPlugin] : [])],
+  publicDir: false,
+  plugins: [
+    brandProfilePlugin,
+    react(),
+    ...(devFixturesPlugin ? [devFixturesPlugin] : []),
+  ],
   server: {
     ...(devFixturesEnabled ? { host: "127.0.0.1", strictPort: true } : {}),
     port: 5173,

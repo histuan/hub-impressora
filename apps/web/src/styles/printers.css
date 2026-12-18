@@ -56,7 +56,7 @@
   background: var(--text-primary);
 }
 .kpi-dot.warn {
-  background: var(--accent);
+  background: var(--warn-fill);
   box-shadow: 0 0 0 1px var(--ink-border-soft);
 }
 .kpi-dot.ok {
@@ -259,7 +259,7 @@
   --card-accent: var(--text-primary);
 }
 .printer-card[data-state="attention"] {
-  --card-accent: var(--accent);
+  --card-accent: var(--warn-fill);
 }
 .printer-card[data-state="ready"] {
   --card-accent: var(--ok);
@@ -565,7 +565,7 @@ progress.lab-progress::-moz-progress-bar {
   font-weight: 500;
 }
 .temp-lbl.hot svg {
-  color: var(--accent-text);
+  color: var(--warn);
 }
 .temp-val {
   font-size: 0.9375rem;
@@ -593,7 +593,7 @@ progress.lab-progress::-moz-progress-bar {
   transition: width 240ms var(--ease), background-color 180ms var(--ease);
 }
 .temp-bar.hot > i {
-  background: var(--accent-text);
+  background: var(--warn);
 }
 .temp-cell.is-stale {
   background: var(--warn-bg);

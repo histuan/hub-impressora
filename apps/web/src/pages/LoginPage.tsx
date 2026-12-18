@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
-import lapinLogo from "../assets/lapin-logo.png";
 import { HubApiError } from "../api/types.js";
 import { useHub } from "../context/HubContext.js";
+import { BrandMark } from "../components/BrandMark.js";
 import { Icon } from "../components/Icon.js";
 import { PasswordInput } from "../components/PasswordInput.js";
 import { STRINGS } from "../strings/pt-br.js";
@@ -37,19 +37,7 @@ export function LoginPage() {
   return (
     <div className="login-shell">
       <main className="login-card">
-        <div className="login-brand">
-          <img
-            className="brand-logo"
-            src={lapinLogo}
-            width="42"
-            height="42"
-            alt={STRINGS.brand.logoAlt}
-          />
-          <div>
-            <h1>{STRINGS.login.heading}</h1>
-            <p>{STRINGS.brand.subtitle}</p>
-          </div>
-        </div>
+        <BrandMark variant="login" />
 
         {sessionExpiredNotice && !errorMsg && (
           <div className="alert-box warn" role="status">

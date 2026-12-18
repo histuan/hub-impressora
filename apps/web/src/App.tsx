@@ -181,12 +181,15 @@ function AppShell() {
       <footer className="app-footer">
         <div className="app-footer-in">
           <span>
-            <strong>{STRINGS.brand.fullTitle}</strong> · {STRINGS.brand.subtitle}
+            <strong>{STRINGS.brand.fullTitle}</strong>
+            {STRINGS.brand.subtitle ? ` · ${STRINGS.brand.subtitle}` : null}
           </span>
-          <span>{STRINGS.brand.institution}</span>
+          {STRINGS.brand.institution && (
+            <span>{STRINGS.brand.institution}</span>
+          )}
           <a
             className="developer-credit"
-            href="https://github.com/histuan"
+            href={STRINGS.developerUrl}
             target="_blank"
             rel="noopener noreferrer"
           >

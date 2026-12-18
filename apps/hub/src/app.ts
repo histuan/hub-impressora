@@ -156,6 +156,7 @@ export async function createHubApp(
     printerLocks,
     usersRepo,
     config.bedConfirmTtlHours,
+    config.brand,
   );
   printService = new PrintService(
     db,
@@ -334,7 +335,7 @@ export async function createHubApp(
     config,
   );
 
-  await registerHealthRoutes(app);
+  await registerHealthRoutes(app, config);
   await registerAuthRoutes(app, {
     authService,
     config,

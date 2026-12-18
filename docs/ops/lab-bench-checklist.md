@@ -25,7 +25,8 @@ Roteiro único para levar o LAPIN Print Hub ao ar na sessão de laboratório na 
    cp .env.example .env
    chmod 600 .env
    ```
-5. Editar `/opt/lapin-print-hub/.env` antes do primeiro boot:
+5. Editar `/opt/lapin-print-hub/.env` antes do primeiro boot (e antes de qualquer atualização do laboratório):
+   - `PRINT_HUB_BRAND=lapin` (obrigatório na instalação do laboratório; sem esta variável o build usa o perfil padrão `seal`)
    - `LAPIN_HUB_HOST=127.0.0.1` (mantém a porta `3000` isolada da LAN `eth0` da UNIFOR; não usar `0.0.0.0` sem firewall)
    - `LAPIN_SEED_MOCK_PRINTERS=false` (já é o padrão da unit `lapin-hub.service` e de `NODE_ENV=production`)
    - `LAPIN_ADMIN_PASSWORD=<senha_forte>` (remover do `.env` após o primeiro boot)

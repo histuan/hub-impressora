@@ -69,7 +69,7 @@ Depois, conecte a **Creality K1 Max** na rede Wi-Fi `LAPIN-Printers`.
 
 ## 4. Acesso remoto via Tailscale (isolando `eth0`) e opção Tailscale Funnel
 
-Para nunca expor a porta `3000` na rede da universidade (`eth0`), mantenha `LAPIN_HUB_HOST=127.0.0.1` no `/opt/lapin-print-hub/.env` (padrão de produção da unit `lapin-hub.service` e do `.env.example`).
+Para nunca expor a porta `3000` na rede da universidade (`eth0`), mantenha `LAPIN_HUB_HOST=127.0.0.1` no `/opt/lapin-print-hub/.env` (padrão de produção da unit `lapin-hub.service` e do `.env.example`). Na instalação do laboratório, inclua também `PRINT_HUB_BRAND=lapin` nesse mesmo `.env` antes da compilação e antes de atualizar o Hub (sem essa variável, o padrão é `seal`).
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh

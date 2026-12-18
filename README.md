@@ -1,6 +1,6 @@
-# SEAL Print Hub
+# Seal Print Hub
 
-Projeto independente de **Thiago Uchoa Gomes** para gerenciar impressoras 3D a partir de um **Raspberry Pi 4**. A instalação principal foi planejada para uso no LAPIN. O projeto não tem vínculo oficial com o laboratório ou com a Universidade de Fortaleza.
+Projeto independente de **Thiago Uchoa Gomes** para gerenciar impressoras 3D a partir de um **Raspberry Pi 4**. A mesma base de código suporta a instalação independente (**Seal Print Hub**, padrão) e a instalação institucional planejada para uso no LAPIN (**LAPIN Print Hub**, via `PRINT_HUB_BRAND=lapin`). O projeto não tem vínculo oficial com o laboratório ou com a Universidade de Fortaleza.
 
 Permite escolher a impressora, validar e enviar arquivos `.gcode`, confirmar visualmente que a mesa está livre pela câmera e acompanhar impressões de qualquer lugar (via **Tailscale** / **Tailscale Funnel**), combinando impressoras em rede (Klipper/Moonraker) e impressoras USB sem internet (Marlin).
 
@@ -21,6 +21,16 @@ O sistema roda em **dois serviços `systemd` independentes** no Raspberry Pi 4 p
 - **`packages/shared`:** contratos TypeScript, schemas Zod e códigos de erro compartilhados.
 - **`packages/gcode`:** parser e validador de `.gcode` em streaming (não carrega arquivos grandes na RAM do Pi).
 - **`apps/web`:** interface web responsiva em português do Brasil.
+
+## Perfis por instalação (`PRINT_HUB_BRAND`)
+
+A identidade visual é escolhida na compilação do front-end e lida na inicialização do Hub por meio da variável `PRINT_HUB_BRAND`:
+
+- **`PRINT_HUB_BRAND=seal` (ou variável ausente):** compila e inicia o **Seal Print Hub**, sem logotipos, favicon ou textos institucionais do LAPIN/UNIFOR.
+- **`PRINT_HUB_BRAND=lapin`:** compila e inicia o **LAPIN Print Hub**, preservando logo, favicon, textos e amarelo institucional.
+- **Precedência e validação:** o valor definido no ambiente do processo prevalece sobre o arquivo `.env` na raiz. Valores vazios ou desconhecidos interrompem a compilação e o deploy antes de substituir o pacote válido anterior.
+- **Atualização da instalação do laboratório:** antes da primeira atualização ou recompilação no Raspberry Pi do LAPIN, defina `PRINT_HUB_BRAND=lapin` em `/opt/lapin-print-hub/.env`.
+- **Troca e reversão:** para alternar ou reverter o perfil, ajuste `PRINT_HUB_BRAND` no `.env` (ou no ambiente do processo), execute `npm run build` e reinicie o Hub (`npm start` localmente ou `./scripts/deploy-pi.sh` no Pi). Usuários, impressoras, histórico e fila já gravados no SQLite permanecem intactos; apenas os valores padrão de instalações novas mudam conforme o perfil.
 
 ## Requisitos para desenvolvimento
 
