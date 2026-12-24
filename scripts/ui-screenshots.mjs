@@ -31,8 +31,7 @@ const report = [];
 // Runs inside the page. Keep it self-contained.
 function inspectPage() {
   const root = document.documentElement;
-  const dialog = document.querySelector("dialog[open]");
-  const scope = dialog ?? document.body;
+  const scope = document.querySelector("dialog[open]") ?? document.body;
   const describe = (el) => {
     const text = (el.innerText || el.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ");
     return `${el.tagName.toLowerCase()}${[...el.classList].map((c) => `.${c}`).join("")} "${text.slice(0, 40)}"`;
@@ -116,7 +115,6 @@ function inspectPage() {
     clipped: clipped.map(describe),
     overlapped: [...overlapped],
     covered,
-    scrolls: !dialog && root.scrollHeight > root.clientHeight + 1,
   };
 }
 
@@ -125,8 +123,11 @@ async function shoot(view, name) {
   const file = path.join(OUT_DIR, size, name);
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   await page.screenshot({ path: `${file}.png`, animations: "disabled" });
-  const { scrolls, ...findings } = await page.evaluate(inspectPage);
-  if (scrolls) {
+  const continuesBelow = await page.evaluate(() => {
+    const { scrollHeight, clientHeight } = document.documentElement;
+    return !document.querySelector("dialog[open]") && scrollHeight > clientHeight + 1;
+  });
+  if (continuesBelow) {
     await page.screenshot({
       path: `${file}-full.png`,
       animations: "disabled",
@@ -135,6 +136,8 @@ async function shoot(view, name) {
       style: ".bnav { visibility: hidden; }",
     });
   }
+  // Last, because it scrolls the page.
+  const findings = await page.evaluate(inspectPage);
   report.push({ size, screen: name, ...findings, errors: errors.splice(0) });
 }
 
