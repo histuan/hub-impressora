@@ -299,7 +299,9 @@ try {
   throw err;
 } finally {
   fs.writeFileSync(path.join(OUT_DIR, "report.json"), JSON.stringify(report, null, 2));
-  fs.writeFileSync(path.join(OUT_DIR, "summary.md"), summarize());
+  const summary = summarize();
+  fs.writeFileSync(path.join(OUT_DIR, "summary.md"), summary);
+  console.log(summary);
   await browser?.close();
   await hub.close();
   fs.rmSync(gcodeDir, { recursive: true, force: true });
