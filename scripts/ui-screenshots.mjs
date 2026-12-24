@@ -1,0 +1,307 @@
+// Walks the compiled web UI against an in-memory Hub with mock printers and saves
+// one screenshot per screen and viewport, plus a report of measurable layout problems.
+//
+// Local use (needs Google Chrome; the package is not added to package.json):
+//   npm run build
+//   npm install --no-save playwright-core@1.66.0
+//   node scripts/ui-screenshots.mjs [output-dir]
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { chromium } from "playwright-core";
+import { createHubApp, loadHubConfig } from "../apps/hub/dist/index.js";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const FIXTURES = path.join(REPO_ROOT, "packages", "gcode", "test", "fixtures");
+const OUT_DIR = path.resolve(process.argv[2] ?? path.join(REPO_ROOT, "out", "ui-screenshots"));
+
+const K1 = "mock-k1-max";
+const ENDER = "mock-ender-3-v2";
+const PHONE = { isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
+const VIEWPORTS = [
+  { name: "1440x900", width: 1440, height: 900 },
+  { name: "1024x768", width: 1024, height: 768 },
+  { name: "390x844", width: 390, height: 844, ...PHONE },
+  { name: "320x568-font110", width: 320, height: 568, fontScale: "110", ...PHONE },
+];
+
+const report = [];
+
+// Runs inside the page. Keep it self-contained.
+function inspectPage() {
+  const root = document.documentElement;
+  const dialog = document.querySelector("dialog[open]");
+  const scope = dialog ?? document.body;
+  const describe = (el) => {
+    const text = (el.innerText || el.getAttribute("aria-label") || "").trim();
+    return `${el.tagName.toLowerCase()}${[...el.classList].map((c) => `.${c}`).join("")} "${text.replace(/\s+/g, " ").slice(0, 40)}"`;
+  };
+  // 2px also skips the 1px screen-reader-only elements.
+  const visible = (el) => {
+    const box = el.getBoundingClientRect();
+    return box.width > 2 && box.height > 2 && getComputedStyle(el).visibility === "visible";
+  };
+
+  const clipped = [...scope.querySelectorAll("*")].filter((el) => {
+    const { overflowX, textOverflow } = getComputedStyle(el);
+    return (
+      (overflowX === "hidden" || overflowX === "clip") &&
+      textOverflow !== "ellipsis" &&
+      el.scrollWidth > el.clientWidth + 1 &&
+      visible(el)
+    );
+  });
+
+  const scrollTop = window.scrollY;
+  const covered = [];
+  for (const el of scope.querySelectorAll("a[href], button, input, select, textarea")) {
+    if (!visible(el)) continue;
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    const box = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    const label = el.closest("label");
+    if (!hit || (!el.contains(hit) && !hit.contains(el) && !label?.contains(hit))) {
+      covered.push(`${describe(el)} under ${hit ? describe(hit) : "nothing (outside the viewport)"}`);
+    }
+  }
+  window.scrollTo({ top: scrollTop, behavior: "instant" });
+
+  return {
+    overflowX: root.scrollWidth - root.clientWidth,
+    clipped: clipped.map(describe),
+    covered,
+    scrolls: !dialog && root.scrollHeight > root.clientHeight + 1,
+  };
+}
+
+async function shoot(view, name) {
+  const { page, size, errors } = view;
+  const file = path.join(OUT_DIR, size, name);
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  await page.screenshot({ path: `${file}.png`, animations: "disabled" });
+  const { scrolls, ...findings } = await page.evaluate(inspectPage);
+  if (scrolls) {
+    await page.screenshot({ path: `${file}-full.png`, animations: "disabled", fullPage: true });
+  }
+  report.push({ size, screen: name, ...findings, errors: errors.splice(0) });
+}
+
+async function shootAll(views, name, prepare) {
+  for (const view of views) {
+    await prepare(view.page);
+    await shoot(view, name);
+  }
+}
+
+const open = (url) => (page) => page.goto(url, { waitUntil: "networkidle" });
+
+async function pickFile(page, fixture) {
+  await page.setInputFiles(".drop input[type=file]", path.join(FIXTURES, fixture));
+  await page.locator(".picked-file").waitFor();
+  await page.getByText("Validando arquivo no servidor…").waitFor({ state: "hidden" });
+}
+
+async function openBedModal(page) {
+  await page.locator(".report-card").getByRole("button", { name: "Confirmar mesa livre" }).click();
+  await page.locator("dialog[open] .chk").waitFor();
+}
+
+async function goToBedStep2(page) {
+  await page.locator("dialog[open] .chk").click();
+  await page.locator("dialog[open]").getByRole("button", { name: "Continuar" }).click();
+  await page.locator("dialog[open]").getByRole("button", { name: "Voltar" }).waitFor();
+}
+
+async function openView(browser, baseURL, { name, fontScale, width, height, ...options }) {
+  const context = await browser.newContext({
+    baseURL,
+    viewport: { width, height },
+    locale: "pt-BR",
+    timezoneId: "America/Fortaleza",
+    reducedMotion: "reduce",
+    ...(fontScale
+      ? {
+          storageState: {
+            cookies: [],
+            origins: [{ origin: baseURL, localStorage: [{ name: "lapin_font_scale", value: fontScale }] }],
+          },
+        }
+      : {}),
+    ...options,
+  });
+  await context.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (e) => {
+      console.error(`[csp] ${e.effectiveDirective} blocked ${e.blockedURI} at ${e.sourceFile}:${e.lineNumber}`);
+    });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const errors = [];
+  page.on("pageerror", (err) => errors.push(`uncaught: ${err.message}`));
+  page.on("console", (msg) => {
+    // The session probe before login always answers 401.
+    if (msg.type() === "error" && !msg.location().url.includes("/api/auth/me")) {
+      errors.push(msg.text());
+    }
+  });
+  return { page, size: name, errors };
+}
+
+async function call(request, method, url, options) {
+  const res = await request.fetch(url, { method, ...options });
+  if (!res.ok()) throw new Error(`${method} ${url} answered ${res.status()}: ${await res.text()}`);
+  return res.json();
+}
+
+const gcodePart = (fixture) => ({
+  multipart: {
+    file: {
+      name: path.basename(fixture),
+      mimeType: "text/plain",
+      buffer: fs.readFileSync(path.join(FIXTURES, fixture)),
+    },
+  },
+});
+
+async function waitForBedState(hub, printerId, bedState) {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const row = hub.db.prepare("SELECT bed_state FROM printers WHERE id = ?").get(printerId);
+    if (row?.bed_state === bedState) return;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`${printerId} did not reach bed state ${bedState}`);
+}
+
+async function walk(browser, hub, baseURL, password, views) {
+  for (const viewport of VIEWPORTS) {
+    fs.mkdirSync(path.join(OUT_DIR, viewport.name), { recursive: true });
+    views.push(await openView(browser, baseURL, viewport));
+  }
+
+  // 1. Fresh installation, both beds unconfirmed.
+  await shootAll(views, "01-login", open("/"));
+  await shootAll(views, "02-dashboard-idle", async (page) => {
+    await page.fill("#login-username", "admin");
+    await page.fill("#login-password", password);
+    await page.click(".login-form button[type=submit]");
+    await page.locator(".kpi-strip").waitFor();
+    await page.waitForLoadState("networkidle");
+  });
+  await shootAll(views, "03-upload-empty", open("/upload"));
+  await shootAll(views, "04-upload-approved", (page) => pickFile(page, "real/k1-max-orcaslicer-pla.gcode"));
+  await shootAll(views, "05-bed-confirm-step1", openBedModal);
+  await shootAll(views, "06-bed-confirm-step2", goToBedStep2);
+  await shootAll(views, "07-upload-rejected", async (page) => {
+    await open("/upload")(page);
+    await pickFile(page, "truncated.gcode");
+  });
+
+  // 2. K1 Max printing slowly (about two minutes), Ender finished, four items queued.
+  const { page } = views[0];
+  const admin = page.request;
+  await call(admin, "PATCH", `/api/printers/${K1}`, {
+    data: { connectionConfig: { type: "mock", preset: "k1-max", speedMultiplier: 1 } },
+  });
+  await call(admin, "POST", "/api/users", {
+    data: { username: "john.doe", displayName: "John Doe", password, role: "member" },
+  });
+  const memberContext = await browser.newContext({ baseURL });
+  const member = memberContext.request;
+  await call(member, "POST", "/api/auth/login", { data: { username: "john.doe", password } });
+
+  await call(member, "POST", `/api/printers/${ENDER}/bed/confirm`, {
+    data: { mode: "local", confirmedTwice: true },
+  });
+  await call(member, "POST", `/api/printers/${ENDER}/print?confirmWarnings=true`, gcodePart("real/ender3v2-cura-petg.gcode"));
+  await waitForBedState(hub, ENDER, "occupied");
+
+  await open("/upload")(page);
+  await pickFile(page, "real/k1-max-orcaslicer-pla.gcode");
+  await openBedModal(page);
+  await goToBedStep2(page);
+  await page.locator("dialog[open] .chk").click();
+  await page.locator("dialog[open]").getByRole("button", { name: "Confirmar mesa livre" }).click();
+  await page.getByRole("button", { name: "Iniciar impressão" }).click();
+  await page.waitForURL(`**/printers/${K1}`);
+
+  const enqueue = (request, query, fixture) =>
+    call(request, "POST", `/api/queue?targetScope=model&confirmWarnings=true&${query}`, gcodePart(fixture));
+  await enqueue(admin, "copies=2&note=ABS%20preto%2C%20porta%20fechada", "real/k1-max-creality-print-abs.gcode");
+  await enqueue(member, "copies=1", "k1-max-orca.gcode");
+  await enqueue(member, "copies=1", "real/ender3v2-orcaslicer-pla.gcode");
+
+  await shootAll(views, "08-dashboard-printing", open("/"));
+  await shootAll(views, "09-queue-drawer", async (page) => {
+    await page.locator(".ph-head-acts button").click();
+    await page.locator("#queue-drawer[open] [data-qid]").first().waitFor();
+  });
+  await shootAll(views, "10-printer-detail", open(`/printers/${K1}`));
+
+  // 3. The running print fails.
+  hub.registry.getMockAdapter(K1).injectFault("Thermal runaway detected on extruder");
+  await shootAll(views, "11-dashboard-fault", open("/"));
+  await shootAll(views, "12-history", open("/history"));
+  await shootAll(views, "13-profile", open("/profile"));
+  await shootAll(views, "14-admin", open("/admin"));
+}
+
+function summarize() {
+  const lines = [
+    `## UI screenshots (${process.env.PRINT_HUB_BRAND ?? "seal"})`,
+    "",
+    `${report.length} screens captured. Measured problems (they do not fail the run):`,
+    "",
+    "| Size | Screen | Problem |",
+    "| :--- | :--- | :--- |",
+  ];
+  for (const { size, screen, overflowX, clipped, covered, errors } of report) {
+    const problems = [
+      ...(overflowX > 0 ? [`horizontal overflow: ${overflowX}px`] : []),
+      ...clipped.map((c) => `clipped: ${c}`),
+      ...covered.map((c) => `covered: ${c}`),
+      ...[...new Set(errors)].map((e) => `console: ${e}`),
+    ];
+    for (const problem of problems) {
+      lines.push(`| ${size} | ${screen} | ${problem.replace(/[|\n]/g, " ").slice(0, 300)} |`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+const gcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ui-screenshots-"));
+const password = crypto.randomBytes(18).toString("base64url");
+fs.rmSync(OUT_DIR, { recursive: true, force: true });
+fs.mkdirSync(OUT_DIR, { recursive: true });
+
+// Only these values reach the Hub, so a local .env or a real printer is never used.
+const hub = await createHubApp(
+  loadHubConfig({
+    PRINT_HUB_BRAND: process.env.PRINT_HUB_BRAND,
+    LAPIN_DB_PATH: ":memory:",
+    LAPIN_GCODE_DIR: gcodeDir,
+    LAPIN_SEED_MOCK_PRINTERS: "true",
+    LAPIN_ADMIN_USERNAME: "admin",
+    LAPIN_ADMIN_PASSWORD: password,
+  }),
+);
+const views = [];
+let browser;
+try {
+  const baseURL = await hub.app.listen({ host: "127.0.0.1", port: 0 });
+  browser = await chromium.launch({ channel: "chrome" });
+  await walk(browser, hub, baseURL, password, views);
+} catch (err) {
+  for (const { page, size } of views) {
+    await page.screenshot({ path: path.join(OUT_DIR, `error-${size}.png`) }).catch(() => undefined);
+  }
+  throw err;
+} finally {
+  fs.writeFileSync(path.join(OUT_DIR, "report.json"), JSON.stringify(report, null, 2));
+  fs.writeFileSync(path.join(OUT_DIR, "summary.md"), summarize());
+  await browser?.close();
+  await hub.close();
+  fs.rmSync(gcodeDir, { recursive: true, force: true });
+}
+console.log(`Saved ${report.length} screens to ${OUT_DIR}`);

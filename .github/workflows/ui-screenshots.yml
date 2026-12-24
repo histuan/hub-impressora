@@ -1,0 +1,64 @@
+name: UI screenshots
+
+on:
+  pull_request:
+    paths:
+      - "apps/web/**"
+      - "apps/hub/**"
+      - "packages/**"
+      - "scripts/ui-screenshots.mjs"
+      - ".github/workflows/ui-screenshots.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  screenshots:
+    name: Screenshots (${{ matrix.brand }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        brand: [seal, lapin]
+    env:
+      PRINT_HUB_BRAND: ${{ matrix.brand }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # Drives the Chrome already installed on the runner. Not a project dependency.
+      - name: Install the browser driver
+        run: npm install --no-save --ignore-scripts playwright-core@1.66.0
+
+      - name: Take screenshots
+        run: node scripts/ui-screenshots.mjs out/ui-screenshots
+
+      - name: Publish the summary
+        if: always()
+        run: cat out/ui-screenshots/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots-${{ matrix.brand }}
+          path: out/ui-screenshots
+          retention-days: 7
