@@ -1,0 +1,586 @@
+[
+  {
+    "size": "1440x900",
+    "screen": "01-login",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "01-login",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "01-login",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "01-login",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "02-dashboard-idle",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1024x768",
+    "screen": "02-dashboard-idle",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "390x844",
+    "screen": "02-dashboard-idle",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "02-dashboard-idle",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1440x900",
+    "screen": "03-upload-empty",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "03-upload-empty",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "03-upload-empty",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "03-upload-empty",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "04-upload-approved",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1024x768",
+    "screen": "04-upload-approved",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "390x844",
+    "screen": "04-upload-approved",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "04-upload-approved",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1440x900",
+    "screen": "05-bed-confirm-step1",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1024x768",
+    "screen": "05-bed-confirm-step1",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "390x844",
+    "screen": "05-bed-confirm-step1",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "05-bed-confirm-step1",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1440x900",
+    "screen": "06-bed-confirm-step2",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1024x768",
+    "screen": "06-bed-confirm-step2",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "390x844",
+    "screen": "06-bed-confirm-step2",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "06-bed-confirm-step2",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1440x900",
+    "screen": "07-upload-rejected",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "07-upload-rejected",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "07-upload-rejected",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "07-upload-rejected",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "08-dashboard-printing",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49",
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "08-dashboard-printing",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "08-dashboard-printing",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "08-dashboard-printing",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "09-queue-drawer",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1024x768",
+    "screen": "09-queue-drawer",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "390x844",
+    "screen": "09-queue-drawer",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "09-queue-drawer",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": []
+  },
+  {
+    "size": "1440x900",
+    "screen": "10-printer-detail",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "10-printer-detail",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "10-printer-detail",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "10-printer-detail",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "11-dashboard-fault",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "11-dashboard-fault",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "11-dashboard-fault",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "11-dashboard-fault",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "12-history",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "12-history",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "12-history",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [
+      "span.note-sub \"Erro de comunicação com a impressora.\" behind a.btn.sec.xs \"Detalhes\""
+    ],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "12-history",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [
+      "span.badge.b-err \"Falhou\" behind button.btn.sec.xs \"Colocar na fila novamente\"",
+      "span.note-sub \"Erro de comunicação com a impressora.\" behind a.btn.sec.xs \"Detalhes\"",
+      "span.badge.b-ok \"Concluída\" behind button.btn.sec.xs \"Colocar na fila novamente\"",
+      "span.badge.b-ok \"Concluída\" behind a.btn.sec.xs \"Detalhes\""
+    ],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "13-profile",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "13-profile",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "13-profile",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "13-profile",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1440x900",
+    "screen": "14-admin",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "1024x768",
+    "screen": "14-admin",
+    "overflowX": -15,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "390x844",
+    "screen": "14-admin",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  },
+  {
+    "size": "320x568-font110",
+    "screen": "14-admin",
+    "overflowX": 0,
+    "clipped": [],
+    "overlapped": [],
+    "covered": [],
+    "errors": [
+      "[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"
+    ]
+  }
+]
