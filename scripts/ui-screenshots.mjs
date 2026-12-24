@@ -57,8 +57,9 @@ function inspectPage() {
     );
   });
 
-  // Text drawn behind a control it does not belong to. Fixed and sticky bars are
-  // skipped because content is meant to scroll under them.
+  // Text drawn behind a button or link it does not belong to. Inputs are left out
+  // because icons and hints sit over them on purpose, and so are fixed and sticky
+  // bars because content is meant to scroll under them.
   const inFloatingBar = (el) => {
     for (let n = el; n && n !== scope; n = n.parentElement) {
       if (["fixed", "sticky"].includes(getComputedStyle(n).position)) return true;
@@ -78,7 +79,7 @@ function inspectPage() {
     return area;
   };
   const controlAreas = controls
-    .filter((el) => !inFloatingBar(el))
+    .filter((el) => el.matches("a, button") && !inFloatingBar(el))
     .map((el) => ({ el, area: clipToAncestors(el.getBoundingClientRect(), el) }));
   const overlapped = new Set();
   const texts = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
