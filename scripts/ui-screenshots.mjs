@@ -133,7 +133,7 @@ async function shoot(view, name) {
       animations: "disabled",
       fullPage: true,
       // The fixed bottom bar would be drawn over the middle of the long image.
-      style: ".bnav { visibility: hidden; }",
+      style: ".bnav { display: none !important; }",
     });
   }
   // Last, because it scrolls the page.
