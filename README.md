@@ -4,7 +4,7 @@
 
 [Read this in English](./README.en.md)
 
-Um painel web para usar várias impressoras 3D a partir do navegador. Ele roda num Raspberry Pi 4 e atende tanto as impressoras de rede (Klipper) quanto as que só têm cabo USB (Marlin).
+Um hub para laboratórios com várias impressoras 3D. Ele conecta máquinas diferentes, de rede (Klipper) ou só com cabo USB (Marlin), e reúne o controle num lugar só, que as pessoas do laboratório acessam pelo navegador. Foi feito para rodar num Raspberry Pi 4.
 
 ![Tela de envio: o arquivo passou nas checagens de temperatura, tamanho e modelo, mas a impressão espera a confirmação de que a mesa está vazia](./docs/images/upload.png)
 

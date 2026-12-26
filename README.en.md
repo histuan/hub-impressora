@@ -4,7 +4,7 @@
 
 [Leia em português](./README.md)
 
-A web dashboard for running several 3D printers from the browser. It runs on a Raspberry Pi 4 and handles both network printers (Klipper) and printers that only have a USB cable (Marlin).
+A hub for labs with several 3D printers. It connects different machines, over the network (Klipper) or with only a USB cable (Marlin), and people in the lab control all of them from one place in the browser. It is made to run on a Raspberry Pi 4.
 
 ![Upload screen in Portuguese: the file passed the temperature, size and model checks, but the print waits for someone to confirm the bed is empty](./docs/images/upload.png)
 
@@ -60,7 +60,7 @@ Open `.env`, set `LAPIN_ADMIN_PASSWORD` (8 characters or more) and run:
 npm run dev
 ```
 
-The dashboard opens at `http://localhost:3000`; the user is `admin`. Sample `.gcode` files are in [`packages/gcode/test/fixtures/real`](./packages/gcode/test/fixtures/real).
+The dashboard opens at `http://localhost:3000`, and the user is `admin`. Sample `.gcode` files are in [`packages/gcode/test/fixtures/real`](./packages/gcode/test/fixtures/real).
 
 ## Tests
 
