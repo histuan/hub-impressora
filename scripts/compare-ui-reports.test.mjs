@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +29,7 @@ function makeEntry(overrides = {}) {
 
 function withTempReports(baseObj, candidateObj, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compare-ui-reports-"));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     const basePath = path.join(dir, "base.json");
     const candPath = path.join(dir, "candidate.json");
@@ -46,9 +47,15 @@ function withTempReports(baseObj, candidateObj, fn) {
         "utf8",
       );
     }
-    return fn(basePath, candPath, dir);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    const result = fn(basePath, candPath, dir);
+    if (result && typeof result.finally === "function") {
+      return result.finally(cleanup);
+    }
+    cleanup();
+    return result;
+  } catch (err) {
+    cleanup();
+    throw err;
   }
 }
 
@@ -305,13 +312,24 @@ test("flags malformed structures, sparse arrays, non-finite overflowX, and contr
 });
 
 test("CSP comparison ignores bundle hashes and loopback ports while distinguishing directive, resource, and source diffs", () => {
-  // Same directive, resource, and bundle stem with different Vite hashes (including hyphen/underscore) and line numbers.
-  const sameHashA = compareReports(
-    [makeEntry({ errors: ["[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"] })],
-    [makeEntry({ errors: ["[csp] script-src blocked eval at index-B1r-3VhJ.js:51:12"] })],
+  // Same directive, resource, and bundle stem with different Vite hashes (including hyphen, all-lower, all-upper) and line numbers.
+  for (const candBundle of ["index-B1r-3VhJ.js:51:12", "index-qwtzvkpz.js:49", "index-QWTZVKPZ.js:49", "INDEX-B1rJ3VhJ.js:49"]) {
+    const sameHash = compareReports(
+      [makeEntry({ errors: ["[csp] script-src blocked eval at index-B1rJ3VhJ.js:49"] })],
+      [makeEntry({ errors: [`[csp] script-src blocked eval at ${candBundle}`] })],
+    );
+    assert.equal(sameHash.status, "ok", `Expected ok for ${candBundle}`);
+    assert.equal(sameHash.existingProblems[0].summary, "csp: script-src blocked eval at index-<hash>.js");
+  }
+
+  // Unknown stems with ordinary 8-letter words must still distinguish distinct resource names.
+  const distinctNamedResources = compareReports(
+    [makeEntry({ errors: ["[csp] script-src blocked eval at my-app-settings.js:10"] })],
+    [makeEntry({ errors: ["[csp] script-src blocked eval at my-app-profiles.js:10"] })],
   );
-  assert.equal(sameHashA.status, "ok");
-  assert.equal(sameHashA.existingProblems[0].summary, "csp: script-src blocked eval at index-<hash>.js");
+  assert.equal(distinctNamedResources.status, "regression");
+  assert.equal(distinctNamedResources.summary.newCount, 1);
+  assert.equal(distinctNamedResources.summary.resolvedCount, 1);
 
   // Same local asset URL with different ephemeral port and Vite hash matches; different path is detected.
   const sameLocalUrl = compareReports(
@@ -389,36 +407,82 @@ test("never leaks fictional private markers from screen, size, URLs, domains, pa
     "MARKER_DUP_SCREEN",
     "MARKER_MISSING_SIZE",
     "private-tag",
+    "marcador-privado",
+    "marcadorprivado",
+    "user-card",
   ];
 
-  // 1. Regression report with fictional markers across all fields (matched + non-technical screen/size).
+  // 1. Regression report with fictional markers across all fields (matched + non-technical screen/size/directive/selector).
   const baseMatched = [
     makeEntry({
       screen: "MARKER_SCREEN_JOHN",
       size: "MARKER_SIZE_IPHONE",
+    }),
+    makeEntry({
+      screen: "99-marcador-privado",
+      size: "320x568-font110",
     }),
   ];
   const candMatched = [
     makeEntry({
       screen: "MARKER_SCREEN_JOHN",
       size: "MARKER_SIZE_IPHONE",
-      clipped: ['div.user-card "MARKER_DOM_NOTE"'],
+      clipped: [
+        'div.user-card "MARKER_DOM_NOTE"',
+        "marcadorprivado",
+        "div.marcador-privado",
+        'div.marcador-privado "MARKER_DOM_NOTE"',
+      ],
       overlapped: ['span.email "MARKER_EMAIL_JOHN" behind button.btn.sec "MARKER_SESSION_COOKIE"'],
       covered: ['button.btn.pri "MARKER_DOM_NOTE" under nothing (outside the viewport)'],
       errors: [
         "[csp] img-src blocked https://user:pass@private-lab.internal/john-doe-secret-path/pic.png?token=secret-query-token-777#frag at MARKER_SOURCE_FILE-B1rJ3VhJ.js:10",
         "[csp] connect-src blocked /john-doe-secret-path/api?k=secret-query-token-777 at <script>MARKER_SOURCE_FILE</script>:12",
+        "[csp] marcador-privado blocked eval at index-B1rJ3VhJ.js:49",
         "uncaught: TypeError: MARKER_UNCAUGHT_BODY MARKER_SESSION_COOKIE",
         'MARKER_CONSOLE_PAYLOAD {"cookie":"MARKER_SESSION_COOKIE"}',
       ],
+    }),
+    makeEntry({
+      screen: "99-marcador-privado",
+      size: "320x568-font110",
+      overflowX: 12,
     }),
   ];
 
   const regResult = compareReports(baseMatched, candMatched);
   assert.equal(regResult.status, "regression");
-  assert.equal(regResult.summary.newCount, 7);
+  assert.equal(regResult.summary.newCount, 12);
   assert.match(regResult.newProblems[0].screen, /^screen#[0-9a-f]{10}$/);
-  assert.match(regResult.newProblems[0].size, /^size#[0-9a-f]{10}$/);
+  assert.ok(
+    regResult.newProblems.some((p) => /^csp: directive#[0-9a-f]{10} blocked eval at index-<hash>\.js$/.test(p.summary)),
+  );
+  assert.ok(
+    regResult.newProblems.some((p) => /^clipped: div#[0-9a-f]{10}$/.test(p.summary)),
+  );
+  assert.ok(
+    regResult.newProblems.filter((p) => /^clipped: unparsed#[0-9a-f]{10}$/.test(p.summary)).length === 2,
+  );
+
+  // Unknown directives and unknown-class described selectors still compare accurately internally.
+  const internalMatch = compareReports(
+    [
+      makeEntry({
+        screen: "99-marcador-privado",
+        clipped: ['div.marcador-privado "old text"'],
+        errors: ["[csp] marcador-privado blocked eval at index-B1rJ3VhJ.js:49"],
+      }),
+    ],
+    [
+      makeEntry({
+        screen: "99-marcador-privado",
+        clipped: ['div.marcador-privado "new text"'],
+        errors: ["[csp] marcador-privado blocked eval at index-qwtzvkpz.js:52"],
+      }),
+    ],
+  );
+  assert.equal(internalMatch.status, "ok");
+  assert.equal(internalMatch.summary.existingCount, 2);
 
   // 2. Inconclusive report with fictional markers in missing, duplicate, and invalid-field entries.
   const incResult = compareReports(
@@ -497,4 +561,61 @@ test("file and CLI integration return documented exit codes (0, 1, 2) and valid 
   const badArgs = spawnSync(process.execPath, [SCRIPT_PATH, "--secret-flag-marker"], { encoding: "utf8" });
   assert.equal(badArgs.status, EXIT_CODES.INCONCLUSIVE);
   assert.doesNotMatch(badArgs.stderr, /secret-flag-marker/);
+});
+
+test("CLI streams complete --json output substantially larger than 64 KiB over an async pipe", async () => {
+  const entryCount = 600;
+  const base = [];
+  const candidate = [];
+  for (let i = 0; i < entryCount; i += 1) {
+    const size = `${320 + i}x568`;
+    base.push(makeEntry({ screen: "10-printer-detail", size, overflowX: 0 }));
+    candidate.push(
+      makeEntry({
+        screen: "10-printer-detail",
+        size,
+        overflowX: 0,
+        clipped: ['div.temp-strip "Synthetic"'],
+      }),
+    );
+  }
+
+  await withTempReports(base, candidate, async (basePath, candPath) => {
+    const child = spawn(process.execPath, [SCRIPT_PATH, basePath, candPath, "--json"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
+
+    const exitCode = await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+
+    const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+    const stderr = Buffer.concat(stderrChunks).toString("utf8");
+    assert.equal(stderr, "");
+    assert.equal(exitCode, EXIT_CODES.REGRESSION);
+    assert.ok(
+      Buffer.byteLength(stdout, "utf8") > 96 * 1024,
+      `Expected > 96 KiB JSON output, got ${Buffer.byteLength(stdout, "utf8")} bytes`,
+    );
+
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.status, "regression");
+    assert.equal(parsed.exitCode, EXIT_CODES.REGRESSION);
+    assert.equal(parsed.summary.matchedEntries, entryCount);
+    assert.equal(parsed.summary.newCount, entryCount);
+    assert.equal(parsed.newProblems.length, entryCount);
+    assert.deepEqual(parsed.newProblems.at(-1), {
+      screen: "10-printer-detail",
+      size: `${320 + entryCount - 1}x568`,
+      category: "clipped",
+      summary: "clipped: div.temp-strip",
+      count: 1,
+      detail: "internal clipping with normal page width (overflowX <= 0)",
+    });
+  });
 });

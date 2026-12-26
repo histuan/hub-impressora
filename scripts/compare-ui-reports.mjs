@@ -35,17 +35,64 @@ const MAX_REPORT_BYTES = 20 * 1024 * 1024;
 const KEY_SEP = "\u0000";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
-const TECH_SCREEN_RE = /^\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SCREEN_SLUG_RE = /^\d{2}-[a-z0-9-]+$/;
 const TECH_SIZE_RE = /^\d{2,5}x\d{2,5}(?:-font\d{2,3})?$/;
 const SELECTOR_RE = /^[a-z][a-z0-9-]*(?:\.[a-z0-9_-]+){0,6}$/;
 const DIRECTIVE_RE = /^[a-z][a-z0-9-]{0,40}$/;
 const ASSET_EXT_RE = /\.(?:m?js|css)(?:\.map)?$/i;
+const VITE_HASH_RE = /^[A-Za-z0-9_-]{8}$/;
 const HASH_CHARS_RE = /^[A-Za-z0-9_-]{8,32}$/;
 const NON_HYPHEN_HASH_RE = /^[A-Za-z0-9_]{8,32}$/;
 const HEX_HASH_RE = /^(?:[0-9a-f]{8,32}|[0-9A-F]{8,32})$/;
 const LINE_COL_RE = /:\d+(?::\d+)?$/;
 const HTTP_STATUS_RE =
   /^Failed to load resource: the server responded with a status of (\d{3})\b/;
+
+const KNOWN_SCREEN_TOKENS = new Set([
+  "login",
+  "dashboard",
+  "upload",
+  "bed",
+  "confirm",
+  "step1",
+  "step2",
+  "queue",
+  "drawer",
+  "printer",
+  "detail",
+  "history",
+  "profile",
+  "admin",
+  "idle",
+  "empty",
+  "approved",
+  "rejected",
+  "printing",
+  "fault",
+]);
+
+const CSP_DIRECTIVES = new Set([
+  "base-uri",
+  "child-src",
+  "connect-src",
+  "default-src",
+  "fenced-frame-src",
+  "font-src",
+  "form-action",
+  "frame-ancestors",
+  "frame-src",
+  "img-src",
+  "manifest-src",
+  "media-src",
+  "object-src",
+  "script-src",
+  "script-src-attr",
+  "script-src-elem",
+  "style-src",
+  "style-src-attr",
+  "style-src-elem",
+  "worker-src",
+]);
 
 const CSP_KEYWORDS = new Set([
   "eval",
@@ -57,6 +104,22 @@ const CSP_KEYWORDS = new Set([
   "blob",
   "filesystem",
   "self",
+]);
+
+const HTML_TAGS = new Set([
+  "a", "article", "aside", "b", "button", "canvas", "code", "dd", "details",
+  "dialog", "div", "dl", "dt", "em", "fieldset", "figcaption", "figure", "footer",
+  "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i", "iframe", "img",
+  "input", "label", "legend", "li", "main", "menu", "nav", "ol", "option", "output",
+  "p", "pre", "progress", "section", "select", "small", "span", "strong", "summary",
+  "svg", "table", "tbody", "td", "textarea", "tfoot", "th", "thead", "time", "tr", "ul",
+]);
+
+const KNOWN_UI_CLASSES = new Set([
+  "badge", "b-err", "b-ok", "b-warn", "b-info", "bnav", "btn", "cam", "card",
+  "chk", "danger", "drop", "kpi-strip", "login-form", "modal", "note-sub",
+  "ph-head-acts", "picked-file", "pri", "queue-drawer", "report-card", "sec",
+  "sm", "tab", "table", "temp-strip", "topbar", "xs",
 ]);
 
 const TECH_BUNDLE_STEMS = new Set([
@@ -78,9 +141,13 @@ function shortHash(value) {
 }
 
 function safeScreenLabel(screen) {
-  return screen.length <= 40 && TECH_SCREEN_RE.test(screen)
-    ? screen
-    : `screen#${shortHash(screen)}`;
+  if (screen.length <= 40 && SCREEN_SLUG_RE.test(screen)) {
+    const tokens = screen.slice(3).split("-");
+    if (tokens.length > 0 && tokens.every((token) => KNOWN_SCREEN_TOKENS.has(token))) {
+      return screen;
+    }
+  }
+  return `screen#${shortHash(screen)}`;
 }
 
 function safeSizeLabel(size) {
@@ -105,11 +172,17 @@ function normalizeAssetName(filename) {
   const ext = extMatch[0].toLowerCase();
   const stem = filename.slice(0, -ext.length);
 
-  // Vite/Rollup default base64url hash: 8 chars after "-", which may contain "-".
+  // Vite/Rollup default base64url hash: 8 chars after "-", which may be all-lower/upper for known stems or contain "-".
   if (stem.length >= 10 && stem[stem.length - 9] === "-") {
     const prefix = stem.slice(0, -9);
-    if (prefix.length > 0 && isLikelyHash(stem.slice(-8))) {
-      return { normalized: `${prefix}-<hash>${ext}`, stem: prefix, ext, hashed: true };
+    const viteHash = stem.slice(-8);
+    const knownStem = TECH_BUNDLE_STEMS.has(prefix.toLowerCase());
+    if (
+      prefix.length > 0 &&
+      ((knownStem && VITE_HASH_RE.test(viteHash)) || isLikelyHash(viteHash))
+    ) {
+      const normPrefix = knownStem ? prefix.toLowerCase() : prefix;
+      return { normalized: `${normPrefix}-<hash>${ext}`, stem: normPrefix, ext, hashed: true };
     }
   }
 
@@ -119,11 +192,15 @@ function normalizeAssetName(filename) {
       const prefix = stem.slice(0, idx);
       const tail = stem.slice(idx + 1);
       if (NON_HYPHEN_HASH_RE.test(tail) && isLikelyHash(tail)) {
-        return { normalized: `${prefix}${sep}<hash>${ext}`, stem: prefix, ext, hashed: true };
+        const knownStem = TECH_BUNDLE_STEMS.has(prefix.toLowerCase());
+        const normPrefix = knownStem ? prefix.toLowerCase() : prefix;
+        return { normalized: `${normPrefix}${sep}<hash>${ext}`, stem: normPrefix, ext, hashed: true };
       }
     }
   }
-  return { normalized: `${stem}${ext}`, stem, ext, hashed: false };
+  const knownStem = TECH_BUNDLE_STEMS.has(stem.toLowerCase());
+  const normStem = knownStem ? stem.toLowerCase() : stem;
+  return { normalized: `${normStem}${ext}`, stem: normStem, ext, hashed: false };
 }
 
 function normalizeBlockedResource(rawUri) {
@@ -198,11 +275,14 @@ function normalizeError(raw) {
     const atIdx = blockedIdx >= 0 ? rest.lastIndexOf(" at ") : -1;
     const directive = blockedIdx > 0 ? rest.slice(0, blockedIdx).trim().toLowerCase() : "";
     if (atIdx >= blockedIdx + 9 && DIRECTIVE_RE.test(directive)) {
+      const directiveLabel = CSP_DIRECTIVES.has(directive)
+        ? directive
+        : `directive#${shortHash(directive)}`;
       const resource = normalizeBlockedResource(rest.slice(blockedIdx + 9, atIdx));
       const source = normalizeCspSource(rest.slice(atIdx + 4));
       return {
         key: `csp|${directive}|${resource.key}|${source.key}`,
-        summary: `csp: ${directive} blocked ${resource.label} at ${source.label}`,
+        summary: `csp: ${directiveLabel} blocked ${resource.label} at ${source.label}`,
       };
     }
     const digest = shortHash(trimmed);
@@ -224,12 +304,21 @@ function normalizeError(raw) {
   return { key: `console|${digest}`, summary: `console: error#${digest}` };
 }
 
-function extractSelector(segment) {
+function parseDescribedSelector(segment) {
   const trimmed = segment.trim();
-  if (!trimmed) return null;
   const quoteIdx = trimmed.indexOf(' "');
-  const selector = quoteIdx === -1 ? trimmed : trimmed.endsWith('"') && quoteIdx + 2 < trimmed.length ? trimmed.slice(0, quoteIdx) : "";
-  return selector.length > 0 && selector.length <= 80 && SELECTOR_RE.test(selector) ? selector : null;
+  if (quoteIdx <= 0 || !trimmed.endsWith('"') || quoteIdx + 2 >= trimmed.length) {
+    return null;
+  }
+  const selector = trimmed.slice(0, quoteIdx);
+  if (selector.length > 80 || !SELECTOR_RE.test(selector)) return null;
+  const [tag, ...classes] = selector.split(".");
+  if (!HTML_TAGS.has(tag)) return null;
+  const allKnown = classes.every((cls) => KNOWN_UI_CLASSES.has(cls));
+  return {
+    key: selector,
+    label: allKnown ? selector : `${tag}#${shortHash(selector)}`,
+  };
 }
 
 function splitRelation(raw, relation, allowOutsideViewport) {
@@ -237,13 +326,16 @@ function splitRelation(raw, relation, allowOutsideViewport) {
   for (let from = 0; from < raw.length; ) {
     const idx = raw.indexOf(marker, from);
     if (idx === -1) return null;
-    const left = extractSelector(raw.slice(0, idx + 1));
+    const left = parseDescribedSelector(raw.slice(0, idx + 1));
     const rightRaw = raw.slice(idx + marker.length);
     if (left) {
       if (allowOutsideViewport && rightRaw.trim() === "nothing (outside the viewport)") {
-        return { left, right: "nothing (outside the viewport)" };
+        return {
+          left,
+          right: { key: "nothing (outside the viewport)", label: "nothing (outside the viewport)" },
+        };
       }
-      const right = extractSelector(rightRaw);
+      const right = parseDescribedSelector(rightRaw);
       if (right) return { left, right };
     }
     from = idx + 1;
@@ -254,22 +346,22 @@ function splitRelation(raw, relation, allowOutsideViewport) {
 function normalizeDom(category, raw) {
   const trimmed = raw.trim();
   if (category === "clipped") {
-    const sel = extractSelector(trimmed);
-    if (sel) return { key: `clipped|${sel}`, summary: `clipped: ${sel}` };
+    const sel = parseDescribedSelector(trimmed);
+    if (sel) return { key: `clipped|${sel.key}`, summary: `clipped: ${sel.label}` };
   } else if (category === "overlapped") {
     const pair = splitRelation(trimmed, "behind", false);
     if (pair) {
       return {
-        key: `overlapped|${pair.left}|${pair.right}`,
-        summary: `overlap: ${pair.left} behind ${pair.right}`,
+        key: `overlapped|${pair.left.key}|${pair.right.key}`,
+        summary: `overlap: ${pair.left.label} behind ${pair.right.label}`,
       };
     }
   } else if (category === "covered") {
     const pair = splitRelation(trimmed, "under", true);
     if (pair) {
       return {
-        key: `covered|${pair.left}|${pair.right}`,
-        summary: `covered: ${pair.left} under ${pair.right}`,
+        key: `covered|${pair.left.key}|${pair.right.key}`,
+        summary: `covered: ${pair.left.label} under ${pair.right.label}`,
       };
     }
   }
@@ -741,5 +833,5 @@ if (isDirectExecution()) {
   const { exitCode, stdout, stderr } = runCli(process.argv.slice(2));
   if (stdout) process.stdout.write(stdout);
   if (stderr) process.stderr.write(stderr);
-  process.exit(exitCode);
+  process.exitCode = exitCode;
 }
