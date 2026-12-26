@@ -1,0 +1,93 @@
+name: UI screenshots
+
+on:
+  pull_request:
+    paths:
+      - "apps/web/**"
+      - "apps/hub/**"
+      - "packages/**"
+      - "scripts/ui-screenshots.mjs"
+      - ".github/workflows/ui-screenshots.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  screenshots:
+    name: Screenshots (${{ matrix.brand }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        brand: [seal, lapin]
+    env:
+      PRINT_HUB_BRAND: ${{ matrix.brand }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # Drives the Chrome already installed on the runner. Not a project dependency.
+      - name: Install the browser driver
+        run: npm install --no-save --ignore-scripts playwright-core@1.66.0
+
+      - name: Take screenshots
+        run: node scripts/ui-screenshots.mjs out/ui-screenshots
+
+      - name: Publish the summary
+        if: always()
+        run: cat out/ui-screenshots/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots-${{ matrix.brand }}
+          path: out/ui-screenshots
+          retention-days: 7
+
+  # Runs no project code, so the write token never reaches the steps above.
+  # A single commit outside refs/heads is replaced on every run: clones and the
+  # branch list stay clean, and tools that only have git access can read it with
+  #   git fetch origin refs/ui-screenshots/latest
+  publish:
+    name: Publish images over git
+    needs: screenshots
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download screenshots
+        uses: actions/download-artifact@v4
+        with:
+          path: images
+
+      - name: Replace the previous images
+        working-directory: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q
+          git add .
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "UI screenshots for ${GITHUB_SHA}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/ui-screenshots/latest
