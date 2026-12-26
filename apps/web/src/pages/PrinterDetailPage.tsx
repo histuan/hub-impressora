@@ -233,6 +233,7 @@ export function PrinterDetailPage({ printerId }: { printerId: string }) {
         profile.id,
         nextQueued.confirmWarnings,
       );
+      if (!res) return;
       showToast(STRINGS.upload.startedToast(res.job.filename, profile.name));
       void loadAudit();
     } catch (err) {

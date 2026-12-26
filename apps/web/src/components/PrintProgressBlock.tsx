@@ -1,4 +1,5 @@
 import type { PrinterStatus } from "@lapin/shared";
+import { useThermalClock } from "../hooks/useThermalClock.js";
 import { formatEtaSummary } from "../core/printer-view-model.js";
 import { STRINGS } from "../strings/pt-br.js";
 
@@ -14,7 +15,10 @@ export function PrintProgressBlock({
   showFilename = false,
 }: PrintProgressBlockProps) {
   const pct = Math.round(status.progress * 100);
-  const eta = formatEtaSummary(status);
+  const now = useThermalClock(
+    status.state === "paused" || status.state === "heating" ? status : undefined,
+  );
+  const eta = formatEtaSummary(status, now);
   const isPaused = status.state === "paused";
 
   return (

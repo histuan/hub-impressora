@@ -44,42 +44,6 @@
   border: 1px solid var(--err-border);
 }
 
-/* Right-edge drawer trigger tab (visible ONLY on wide viewports > 720px) */
-.edge-tab {
-  position: fixed;
-  inset-inline-end: 0;
-  inset-block-start: 50%;
-  translate: 0 -50%;
-  z-index: 18;
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 12px 9px;
-  border: 1px solid var(--border-control);
-  border-inline-end: 0;
-  border-radius: var(--r-md) 0 0 var(--r-md);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-card);
-  font-size: max(12px, 0.78125rem);
-  font-weight: 700;
-  transition:
-    background-color var(--m-out) var(--ease),
-    translate var(--m-in) var(--ease);
-}
-
-.edge-tab:hover {
-  background: var(--bg-subtle);
-  translate: -2px -50%;
-}
-
-.edge-tab-label {
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
-  letter-spacing: 0.02em;
-}
-
 /* Native top-layer drawer (<dialog> showModal + blur scrim + scroll containment) */
 dialog.q-drawer {
   position: fixed;
@@ -332,6 +296,11 @@ dialog.q-drawer[open] .q-drawer-sheet {
   background: var(--warn-bg);
 }
 
+.q-filter-mine[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-surface));
+  box-shadow: inset 0 -3px var(--accent);
+}
+
 /* Status banner inside drawer (Ready / Bed confirm needed / Paused / Stale error) */
 .q-banner {
   margin: 2px 6px 6px;
@@ -412,6 +381,7 @@ dialog.q-drawer[open] .q-drawer-sheet {
 
 /* Spotify-style queue row + native <details> accordion (chevron before title) */
 .q-item {
+  flex: none;
   border-radius: var(--r-md);
   border: 1px solid transparent;
   background: transparent;
@@ -435,41 +405,38 @@ dialog.q-drawer[open] .q-drawer-sheet {
   opacity: 0.72;
 }
 
+.q-body.q-dragging {
+  overflow-anchor: none;
+  user-select: none;
+  cursor: grabbing;
+}
+.q-dragging .q-item:not(.is-dragging) {
+  transition: transform 145ms var(--ease);
+}
 .q-item.is-dragging {
   background: var(--bg-surface);
   border-color: var(--text-primary);
   box-shadow: var(--shadow-card);
-  opacity: 0.94;
+  outline: 1px solid var(--text-primary);
+  outline-offset: -1px;
+  transition: none;
   z-index: 4;
 }
-
-.q-item.drop-before::before {
-  content: "";
-  position: absolute;
-  inset-inline: 8px;
-  inset-block-start: -2px;
-  height: 3px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 0 1px var(--lapin-ink);
+.q-item.is-selected.is-dragging { background: var(--err-bg); }
+.q-item:has(.q-drag-handle:focus-visible) {
+  outline: 2px solid var(--text-primary);
+  outline-offset: -2px;
 }
-
-.q-item.drop-after::after {
-  content: "";
-  position: absolute;
-  inset-inline: 8px;
-  inset-block-end: -2px;
-  height: 3px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 0 1px var(--lapin-ink);
-}
-
 .q-row-shell {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   padding: 6px;
+}
+
+.q-row-shell:has(.q-details[open]) { align-items: flex-start; }
+.q-row-shell:has(.q-details[open]) :is(.q-drag-handle, .q-select-slot) {
+  margin-block-start: max(0px, calc((var(--q-summary-height, 0px) - var(--q-control-height, 38px)) / 2));
 }
 
 /* Selection radio circle (empty -> red on click) */
@@ -547,7 +514,7 @@ dialog.q-drawer[open] .q-drawer-sheet {
 .q-summary {
   list-style: none;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 7px;
   cursor: pointer;
   padding: 3px 4px;
@@ -562,7 +529,6 @@ dialog.q-drawer[open] .q-drawer-sheet {
 .q-chevron {
   width: 16px;
   height: 16px;
-  margin-top: 3px;
   flex: none;
   color: var(--text-muted);
   rotate: -90deg;
@@ -920,6 +886,11 @@ select.q-mini-btn {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.dashboard .card-queue-foot-txt :is(strong, span) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .card-queue-foot-acts {
@@ -1282,10 +1253,6 @@ select.q-mini-btn {
 }
 
 @media (max-width: 720px) {
-  .edge-tab {
-    display: none;
-  }
-
   .q-drawer-sheet {
     width: 100%;
     border-inline-start: 0;
@@ -1310,6 +1277,7 @@ select.q-mini-btn {
 }
 
 @media (pointer: coarse) {
+  .q-row-shell { --q-control-height: 44px; }
   .q-drag-handle,
   .q-select-btn {
     min-inline-size: 44px;
@@ -1330,7 +1298,6 @@ select.q-mini-btn {
 
 @media (forced-colors: active) {
   .q-drawer-sheet,
-  .edge-tab,
   .q-item.is-selected,
   .q-tab[aria-selected="true"],
   .q-tag,
@@ -1340,8 +1307,5 @@ select.q-mini-btn {
     border: 1px solid CanvasText;
   }
 
-  .q-item.drop-before::before,
-  .q-item.drop-after::after {
-    background: Highlight;
-  }
+  .q-item.is-dragging { outline-color: Highlight; }
 }

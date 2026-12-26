@@ -29,6 +29,21 @@
 .detail-cam-foot {
   margin-top: auto;
 }
+.detail-cam-foot .temp-top {
+  flex-wrap: wrap;
+}
+.detail-cam-foot .temp-bar {
+  margin-top: auto;
+}
+@container (max-width: 410px) {
+  .detail-cam-foot .temp-strip {
+    grid-template-columns: 1fr;
+  }
+  .detail-cam-foot .temp-cell + .temp-cell {
+    border-inline-start: 0;
+    border-top: 1px solid var(--border-subtle);
+  }
+}
 .detail-info-card {
   display: flex;
   flex-direction: column;

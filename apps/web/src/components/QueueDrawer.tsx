@@ -4,7 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
+  useLayoutEffect,
 } from "react";
 import {
   isAdminRole,
@@ -28,27 +28,15 @@ import {
   isPrinterReadyForQueueStart,
   isQueueSyncHealthy,
   pruneSelectedQueueIds,
-  reorderIdList,
   resolveQueueClockAnchorMs,
   resolveQueueViewState,
 } from "../core/queue-view-model.js";
+import { useQueueDrag } from "../hooks/useQueueDrag.js";
 import { useRouter } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { BedConfirmModal } from "./BedConfirmModal.js";
 import { ConfirmDangerModal } from "./ConfirmDangerModal.js";
 import { Icon } from "./Icon.js";
-
-const DRAG_THRESHOLD_PX = 4;
-
-interface DragState {
-  itemId: string;
-  modelKey: string;
-  pointerId: number;
-  startY: number;
-  active: boolean;
-  targetId: string | null;
-  position: "before" | "after";
-}
 
 export function QueueDrawer() {
   const {
@@ -77,7 +65,6 @@ export function QueueDrawer() {
   const startingRef = useRef(false);
   const deletingRef = useRef(false);
   const actionPendingRef = useRef(false);
-  const dragRef = useRef<DragState | null>(null);
   const appliedDrawerModelRef = useRef<string | null>(null);
 
   const [activeModel, setActiveModel] = useState<string>("");
@@ -86,11 +73,6 @@ export function QueueDrawer() {
   const [optimisticOrderByModel, setOptimisticOrderByModel] = useState<
     Record<string, string[]>
   >({});
-  const [dragVisual, setDragVisual] = useState<{
-    draggedId: string;
-    targetId: string | null;
-    position: "before" | "after";
-  } | null>(null);
 
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
@@ -183,8 +165,6 @@ export function QueueDrawer() {
       setDeleteModalOpen(false);
       setResumeConfirmPrinter(null);
       setBedModalPrinterId(null);
-      setDragVisual(null);
-      dragRef.current = null;
     }
   }, [queueDrawerOpen]);
 
@@ -200,11 +180,6 @@ export function QueueDrawer() {
       }
       if (skippingId !== null) {
         setSkippingId(null);
-        return;
-      }
-      if (dragRef.current?.active) {
-        dragRef.current = null;
-        setDragVisual(null);
         return;
       }
       if (selectedIds.size > 0) {
@@ -419,6 +394,7 @@ export function QueueDrawer() {
         readyCandidate.printer.profile.id,
         readyCandidate.next.confirmWarnings,
       );
+      if (!res) return;
       showToast(
         STRINGS.upload.startedToast(
           res.job.filename,
@@ -643,14 +619,35 @@ export function QueueDrawer() {
     }
   };
 
+  const eligibleIds = useMemo(() => modelItems
+    .filter(item => item.status === "queued" && !item.skipped)
+    .map(item => item.id), [modelItems]);
+
+  const handleGripPointerDown = useQueueDrag(
+    bodyListRef, eligibleIds, activeModel,
+    isAdmin && queueDrawerOpen && !onlyMine && !reordering && queueSyncHealthy,
+    commitReorder,
+  );
+
+  // When details expand the controls still belong to the summary, not the whole editor.
+  useLayoutEffect(() => {
+    const body = bodyListRef.current;
+    if (!queueDrawerOpen || !body) return;
+    const observer = new ResizeObserver(entries => {
+      for (const { target } of entries) {
+        const shell = target.closest<HTMLElement>(".q-row-shell");
+        shell?.style.setProperty("--q-summary-height", target.getBoundingClientRect().height + "px");
+      }
+    });
+    body.querySelectorAll(".q-summary").forEach(summary => observer.observe(summary));
+    return () => observer.disconnect();
+  }, [queueDrawerOpen, visibleItems]);
+
   const handleMoveRelative = async (
     item: QueueTimelineItem,
     direction: -1 | 1,
   ) => {
-    if (onlyMine || actionPendingRef.current) return;
-    const eligibleIds = modelItems
-      .filter((i) => i.status === "queued" && !i.skipped)
-      .map((i) => i.id);
+    if (onlyMine || !queueSyncHealthy || actionPendingRef.current) return;
     const idx = eligibleIds.indexOf(item.id);
     if (idx === -1) return;
     const swapWith = idx + direction;
@@ -660,110 +657,6 @@ export function QueueDrawer() {
     next[idx] = next[swapWith]!;
     next[swapWith] = tmp;
     await commitReorder(item.targetModel, next);
-  };
-
-  // Pointer Events drag-and-drop captured strictly on the handle `≡` (R6)
-  const handleGripPointerDown = (
-    e: ReactPointerEvent<HTMLButtonElement>,
-    item: QueueTimelineItem,
-  ) => {
-    if (
-      !isAdmin ||
-      onlyMine ||
-      actionPendingRef.current ||
-      item.status !== "queued" ||
-      item.skipped
-    ) {
-      return;
-    }
-    if (e.button !== 0 && e.pointerType === "mouse") return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = {
-      itemId: item.id,
-      modelKey: item.targetModel,
-      pointerId: e.pointerId,
-      startY: e.clientY,
-      active: false,
-      targetId: null,
-      position: "before",
-    };
-  };
-
-  const handleGripPointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    const d = dragRef.current;
-    if (!d || d.pointerId !== e.pointerId) return;
-    if (!d.active) {
-      if (Math.abs(e.clientY - d.startY) < DRAG_THRESHOLD_PX) {
-        return;
-      }
-      d.active = true;
-    }
-
-    const container = bodyListRef.current;
-    if (!container) return;
-    const rowEls = Array.from(
-      container.querySelectorAll<HTMLElement>("[data-qid][data-draggable='true']"),
-    );
-    let targetId: string | null = null;
-    let position: "before" | "after" = "before";
-    for (const el of rowEls) {
-      const qid = el.dataset["qid"];
-      if (!qid || qid === d.itemId) continue;
-      const rect = el.getBoundingClientRect();
-      if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
-        targetId = qid;
-        position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-        break;
-      }
-    }
-    if (!targetId && rowEls.length > 0) {
-      const first = rowEls[0]!;
-      const last = rowEls[rowEls.length - 1]!;
-      const firstRect = first.getBoundingClientRect();
-      const lastRect = last.getBoundingClientRect();
-      if (e.clientY < firstRect.top && first.dataset["qid"] !== d.itemId) {
-        targetId = first.dataset["qid"] ?? null;
-        position = "before";
-      } else if (e.clientY > lastRect.bottom && last.dataset["qid"] !== d.itemId) {
-        targetId = last.dataset["qid"] ?? null;
-        position = "after";
-      }
-    }
-    d.targetId = targetId;
-    d.position = position;
-    setDragVisual({
-      draggedId: d.itemId,
-      targetId,
-      position,
-    });
-  };
-
-  const handleGripPointerUpOrCancel = (
-    e: ReactPointerEvent<HTMLButtonElement>,
-    canceled: boolean,
-  ) => {
-    const d = dragRef.current;
-    if (!d || d.pointerId !== e.pointerId) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    dragRef.current = null;
-    setDragVisual(null);
-    if (canceled || !d.active || !d.targetId || d.targetId === d.itemId) {
-      return;
-    }
-    const eligibleIds = modelItems
-      .filter((i) => i.status === "queued" && !i.skipped)
-      .map((i) => i.id);
-    const reordered = reorderIdList(
-      eligibleIds,
-      d.itemId,
-      d.targetId,
-      d.position,
-    );
-    if (reordered.join(",") !== eligibleIds.join(",")) {
-      void commitReorder(d.modelKey, reordered);
-    }
   };
 
   const selectedItemsList = useMemo(
@@ -906,7 +799,7 @@ export function QueueDrawer() {
                     <div className="q-tabs-tools">
                       <button
                         type="button"
-                        className="q-filter-toggle"
+                        className="q-filter-toggle q-filter-mine"
                         aria-pressed={onlyMine}
                         onClick={() => setOnlyMine((v) => !v)}
                       >
@@ -1115,24 +1008,13 @@ export function QueueDrawer() {
                       item.expiresAt,
                       expiryNowMs,
                     );
-                    const isDragging = dragVisual?.draggedId === item.id;
-                    const dropClass =
-                      dragVisual?.targetId === item.id
-                        ? dragVisual.position === "before"
-                          ? " drop-before"
-                          : " drop-after"
-                        : "";
-                    const eligibleIndex = modelItems
-                      .filter((x) => x.status === "queued" && !x.skipped)
-                      .findIndex((x) => x.id === item.id);
-                    const eligibleTotal = modelItems.filter(
-                      (x) => x.status === "queued" && !x.skipped,
-                    ).length;
+                    const eligibleIndex = eligibleIds.indexOf(item.id);
+                    const eligibleTotal = eligibleIds.length;
 
                     return (
                       <div
                         key={item.id}
-                        className={`q-item${selected ? " is-selected" : ""}${item.skipped ? " is-skipped" : ""}${isDragging ? " is-dragging" : ""}${dropClass}`}
+                        className={`q-item${selected ? " is-selected" : ""}${item.skipped ? " is-skipped" : ""}`}
                         data-qid={item.id}
                         data-draggable={
                           isAdmin && item.status === "queued" && !item.skipped
@@ -1423,7 +1305,7 @@ export function QueueDrawer() {
                                         <button
                                           type="button"
                                           className="q-mini-btn"
-                                          disabled={reordering || eligibleIndex <= 0}
+                                          disabled={!queueSyncHealthy || reordering || eligibleIndex <= 0}
                                           onClick={() =>
                                             void handleMoveRelative(item, -1)
                                           }
@@ -1435,7 +1317,7 @@ export function QueueDrawer() {
                                           type="button"
                                           className="q-mini-btn"
                                           disabled={
-                                            reordering ||
+                                            !queueSyncHealthy || reordering ||
                                             eligibleIndex < 0 ||
                                             eligibleIndex >= eligibleTotal - 1
                                           }
@@ -1505,21 +1387,14 @@ export function QueueDrawer() {
                               <button
                                 type="button"
                                 className="q-drag-handle"
-                                disabled={reordering}
+                                disabled={reordering || !queueSyncHealthy}
                                 aria-label={STRINGS.queue.dragHandleAria(
                                   item.filename,
                                 )}
                                 title={STRINGS.queue.dragHandleTitle}
-                                onPointerDown={(e) =>
-                                  handleGripPointerDown(e, item)
-                                }
-                                onPointerMove={handleGripPointerMove}
-                                onPointerUp={(e) =>
-                                  handleGripPointerUpOrCancel(e, false)
-                                }
-                                onPointerCancel={(e) =>
-                                  handleGripPointerUpOrCancel(e, true)
-                                }
+                                onPointerDown={(e) => {
+                                  if (!actionPendingRef.current) handleGripPointerDown(e, item.id);
+                                }}
                               >
                                 <Icon name="grip" size="sm" />
                               </button>

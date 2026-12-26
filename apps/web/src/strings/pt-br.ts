@@ -139,23 +139,17 @@ export function createStrings(
       "Não foi possível obter a lista atual de impressoras. Verifique a conexão e tente novamente.",
     retryBtn: "Tentar novamente",
     openQueueBtn: "Abrir fila",
-    edgeQueueLabel: "Fila",
-    edgeQueueAria: (count: number) =>
-      count === 1 ? "Abrir fila de impressão (1 item)" : `Abrir fila de impressão (${count} itens)`,
-    edgeQueueStaleAria: (count: number) =>
-      count === 1
-        ? "Fila de impressão desatualizada (último estado conhecido: 1 item)"
-        : `Fila de impressão desatualizada (último estado conhecido: ${count} itens)`,
-    sendCta: "Enviar .gcode",
+    openQueueShort: "Fila",
+    sendCta: "Enviar G-code",
     filterAria: "Resumo e filtro de impressoras por estado",
     filters: {
       all: "Todas",
       printing: "Imprimindo",
-      attention: "Ação necessária",
+      attention: "Atenção",
       ready: "Prontas",
     },
     fleetToolsAria: "Busca e ordenação das impressoras",
-    searchPlaceholder: "Buscar por bancada, impressora ou arquivo…",
+    searchPlaceholder: "Buscar…",
     searchAria: "Buscar impressora por bancada, modelo ou arquivo",
     searchClearAria: "Limpar busca de impressoras",
     searchSuggestionsAria: "Sugestões de impressoras",
@@ -166,10 +160,10 @@ export function createStrings(
         : `${count} impressoras sugeridas`,
     sortAria: "Ordenar impressoras",
     sortOptions: {
-      bay: "Ordenar: Bancada",
-      attention: "Ação necessária primeiro",
-      printing: "Imprimindo primeiro",
-      ready: "Prontas primeiro",
+      bay: "Bancada",
+      attention: "Atenção",
+      printing: "Imprimindo",
+      ready: "Prontas",
     },
     resultCount: (shown: number, total: number) =>
       `${shown} de ${total} impressoras`,
@@ -221,7 +215,18 @@ export function createStrings(
     cancel: "Cancelar",
     confirmBed: "Confirmar mesa livre",
     sendGcode: "Enviar .gcode",
-    details: "Mais detalhes",
+    details: "Detalhes",
+    unknownJob: "Trabalho desconhecido",
+    pickup: "Aguardando retirada",
+    completedAt: (time: string) => `Concluída ${time}`,
+    duration: (duration: string) => `Duração de ${duration}`,
+    noCameraCheck: "Sem câmera. Confira a mesa presencialmente antes de liberar.",
+    noCurrentPhoto: "Sem foto atual. Confira a mesa presencialmente antes de liberar.",
+    photoCheck: "Use apenas uma foto atual para conferir a mesa. Em caso de dúvida, confira presencialmente.",
+    nextJob: (user: string, duration: string) => `Próxima · ${user} · ${duration}`,
+    emptyQueue: "Fila vazia",
+    noEligible: "Sem arquivos elegíveis",
+    tomorrow: (clock: string) => `Termina amanhã às ${clock}`,
     detailsAria: (name: string) => `Mais detalhes de ${name}`,
     progressAria: (name: string, pct: number) => `Progresso da impressão em ${name}: ${pct}%`,
     tempsAria: (name: string) => `Temperaturas de ${name}`,
@@ -244,6 +249,8 @@ export function createStrings(
       errorDesc: "Inspecione a máquina fisicamente e limpe a mesa antes de reiniciar.",
       occupiedTitle: "Retire a peça antes de imprimir",
       occupiedDesc: "Novas partidas remotas ficam bloqueadas até a confirmação de mesa livre.",
+      pickupCheck: "Retire a peça e confira presencialmente se a mesa está livre antes de confirmar.",
+      pickupPhoto: "Retire a peça e confira a mesa na foto atual ou na bancada.",
       unknownTitle: "Estado da mesa não verificado",
       unknownDesc: "Confira pela câmera ou na bancada se o vidro está livre antes de iniciar.",
       unknownDescNoCamera:
@@ -275,8 +282,10 @@ export function createStrings(
     live: "Ao vivo",
     paused: "Pausada",
     snapshot: "Snapshot",
+    loading: "Carregando",
     verified: "Verificada",
     noSignal: "Sem sinal",
+    stale: "Foto antiga",
     imageAlt: (name: string) => `Câmera de ${name}`,
     pausedSuffix: " (pausada)",
     noCameraTitle: "Sem câmera conectada",
@@ -313,6 +322,7 @@ export function createStrings(
     modeLocal: "Presencial (na bancada)",
     step1: "Inspeção",
     step2: "Confirmação final",
+    camStale: "Foto antiga. Atualize a imagem antes de conferir a mesa.",
     camHint: "Confira se não restam peças, clipes soltos ou linha de purga sobre o vidro.",
     camLoadingHint: "Carregando imagem atual da câmera…",
     camFailedWarn:
@@ -697,7 +707,7 @@ export function createStrings(
     cardQueueView: (count: number) => `Ver fila (${count})`,
     cardQueueNextLabel: (filename: string) => `Próxima: ${filename}`,
     cardQueueReadyTitle: "Pronto para iniciar da fila",
-    cardQueuePausedTitle: (count: number) => `Fila pausada (${count})`,
+    cardQueuePausedTitle: "Fila pausada",
     cardQueueStaleTitle: "Fila desatualizada (último estado conhecido)",
     cardQueueStaleSub: (filename: string) => `${filename} · início pela fila bloqueado`,
     cardQueueRefreshBtn: "Atualizar",
@@ -1087,6 +1097,12 @@ export function formatErrorCodeMessage(
   ) {
     return "Espaço livre insuficiente no armazenamento local do servidor (Raspberry Pi).";
   }
+  if (code === "FORBIDDEN" && params?.["reason"] === "SESSION_RECHECK_REQUIRED") {
+    return "A sessão mudou em outra aba. Recarregue a página para conferir a conta antes de continuar.";
+  }
+  if (code === "QUEUE_NOT_HEAD" && params?.["reason"] === "QUEUE_RECHECK_DISCARDED") {
+    return "Não foi possível confirmar a ordem da fila. Confira a fila e tente novamente.";
+  }
   if (
     code === "QUEUE_NOT_HEAD" &&
     params &&
@@ -1103,6 +1119,9 @@ export function formatErrorCodeMessage(
     params &&
     typeof params["reason"] === "string"
   ) {
+    if (params["reason"] === "QUEUE_PRINTER_ERROR") {
+      return "A impressora está em estado de erro. Verifique a máquina antes de iniciar.";
+    }
     if (
       params["reason"].includes("MARLIN_CANCEL_UNCONFIRMED") ||
       params["reason"].includes("HEATERS_MAY_BE_ON")

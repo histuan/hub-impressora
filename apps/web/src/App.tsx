@@ -9,7 +9,7 @@ import { Topbar } from "./components/Topbar.js";
 import { HubProvider, useHub } from "./context/HubContext.js";
 import { RouterProvider, useRouter } from "./lib/router.js";
 import { AdminPage } from "./pages/AdminPage.js";
-import { DashboardPage } from "./pages/DashboardPage.js";
+import { DashboardPage, type DashboardView } from "./pages/DashboardPage.js";
 import { HistoryPage } from "./pages/HistoryPage.js";
 import { LoginPage } from "./pages/LoginPage.js";
 import { PrinterDetailPage } from "./pages/PrinterDetailPage.js";
@@ -21,6 +21,7 @@ function AppShell() {
   const { authChecked, bootstrapError, retryBootstrap, user, printers } = useHub();
   const { route, navigate } = useRouter();
   const mainRef = useRef<HTMLElement | null>(null);
+  const dashboard = useRef<DashboardView | null>(null);
   const firstRouteRenderRef = useRef(true);
 
   // Accessible modifier keyboard navigation shortcuts (Alt+1..4), disabled while typing or in modal
@@ -101,6 +102,10 @@ function AppShell() {
   const routeKey =
     route.name === "printer-detail" ? `printer-detail:${route.printerId}` : route.name;
   useEffect(() => {
+    if (!user || user.id !== dashboard.current?.userId ||
+        (route.name !== "dashboard" && route.name !== "printer-detail")) {
+      dashboard.current = null;
+    }
     if (!isAuthenticated) {
       firstRouteRenderRef.current = true;
       return;
@@ -110,8 +115,9 @@ function AppShell() {
       return;
     }
     mainRef.current?.focus({ preventScroll: true });
-    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
-  }, [routeKey, isAuthenticated]);
+    const top = route.name === "dashboard" ? dashboard.current?.scrollY ?? 0 : 0;
+    window.scrollTo({ top, behavior: "instant" as ScrollBehavior });
+  }, [routeKey, isAuthenticated, user?.id]);
 
   if (!authChecked) {
     return (
@@ -167,7 +173,7 @@ function AppShell() {
       </a>
       <Topbar />
       <main id="conteudo" ref={mainRef} tabIndex={-1}>
-        {route.name === "dashboard" && <DashboardPage />}
+        {route.name === "dashboard" && <DashboardPage view={dashboard} userId={user.id} />}
         {route.name === "printer-detail" && (
           <PrinterDetailPage key={route.printerId} printerId={route.printerId} />
         )}
