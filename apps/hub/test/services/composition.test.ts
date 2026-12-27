@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import net from "node:net";
 import os from "node:os";
@@ -10,6 +10,9 @@ import { afterEach, describe, it, mock } from "node:test";
 import type { SessionUser } from "@lapin/shared";
 import type { HubServices } from "../../dist/composition.js";
 import type { SessionRevocationScope } from "../../dist/services/auth.service.js";
+import type { PrintService } from "../../dist/services/print.service.js";
+import type { PrinterService } from "../../dist/services/printer.service.js";
+import type { QueueService } from "../../dist/services/queue.service.js";
 
 // node:test runs this file in its own process, so these guards reach no other suite.
 // They come before any Hub module loads, which is why the Hub is imported dynamically.
@@ -51,6 +54,59 @@ const K1_GCODE = [
   "M140 S0",
   "M84",
 ].join("\n");
+
+/**
+ * Compiled with this suite and never called. Each directive breaks the build if its
+ * dependency can be left out again, and the complete call above it must keep compiling.
+ */
+export function incompleteWiringMustNotCompile(
+  Printer: typeof PrinterService,
+  printerArgs: ConstructorParameters<typeof PrinterService>,
+  Print: typeof PrintService,
+  printArgs: ConstructorParameters<typeof PrintService>,
+  Queue: typeof QueueService,
+  queueArgs: ConstructorParameters<typeof QueueService>,
+): void {
+  {
+    const [db, printers, jobs, audit, registry, bus, locks, users] = printerArgs;
+    const rest = [db, printers, jobs, audit, registry, bus, locks] as const;
+    new Printer(...rest, users);
+    // @ts-expect-error usersRepo is required
+    new Printer(...rest, undefined);
+  }
+  {
+    const [
+      db, printers, jobs, audit, printer, registry, files, bus, config, locks,
+      users, sessions, queue, staged,
+    ] = printArgs;
+    const rest = [
+      db, printers, jobs, audit, printer, registry, files, bus, config, locks,
+    ] as const;
+    new Print(...rest, users, sessions, queue, staged);
+    // @ts-expect-error usersRepo is required
+    new Print(...rest, undefined, sessions, queue, staged);
+    // @ts-expect-error sessionsRepo is required
+    new Print(...rest, users, undefined, queue, staged);
+    // @ts-expect-error queueRepo is required
+    new Print(...rest, users, sessions, undefined, staged);
+    // @ts-expect-error stagedUploadStore is required
+    new Print(...rest, users, sessions, queue, undefined);
+  }
+  {
+    const [
+      db, printers, jobs, queue, audit, printer, print, files, staged, bus, config,
+      users, sessions,
+    ] = queueArgs;
+    const rest = [
+      db, printers, jobs, queue, audit, printer, print, files, staged, bus, config,
+    ] as const;
+    new Queue(...rest, users, sessions);
+    // @ts-expect-error usersRepo is required
+    new Queue(...rest, undefined, sessions);
+    // @ts-expect-error sessionsRepo is required
+    new Queue(...rest, users, undefined);
+  }
+}
 
 describe("Hub services without an HTTP server", () => {
   const cleanups: Array<() => unknown> = [];
@@ -98,6 +154,27 @@ describe("Hub services without an HTTP server", () => {
     assert.ok(item);
     return item;
   }
+
+  const upload = () => Readable.from([Buffer.from(K1_GCODE)]);
+
+  async function stage(hub: HubServices, user: SessionUser) {
+    const { stagedUploadId } = await hub.queueService.analyzeMultiPrinterUpload(
+      user,
+      "staged.gcode",
+      upload(),
+    );
+    assert.ok(stagedUploadId);
+    return stagedUploadId;
+  }
+
+  /** Sends the same bytes again, so the refusal has to decide whether to delete the file. */
+  const refusedUpload = (hub: HubServices, user: SessionUser) =>
+    hub.queueService.enqueueUploaded(user, "refused.gcode", upload(), {
+      targetScope: "printer",
+      targetPrinterId: "missing-printer",
+      copies: 1,
+      confirmWarnings: false,
+    });
 
   const confirmBed = (hub: HubServices, user: SessionUser) =>
     hub.printerService.confirmBedClear(user, K1, { mode: "local", confirmedTwice: true });
@@ -228,4 +305,71 @@ describe("Hub services without an HTTP server", () => {
     });
     assert.equal((await confirming).bedState, "clear_confirmed");
   });
+
+  for (const last of ["staged upload", "queued copy"]) {
+    it(`keeps a shared file until its last reference, a ${last}, is gone`, async () => {
+      const { gcodeDir, start } = await openStorage();
+      const hub = await start();
+      const { user } = await login(hub);
+      const copies = await hub.queueService.enqueueUploaded(user, "copies.gcode", upload(), {
+        targetScope: "printer",
+        targetPrinterId: K1,
+        copies: 2,
+        confirmWarnings: false,
+      });
+      const stagedId = await stage(hub, user);
+      const stored = await readdir(gcodeDir);
+      assert.equal(copies.length, 2);
+      assert.equal(stored.length, 1, "Equal uploads must share one file");
+
+      // Checked after each path: a refused upload writes the file again if pruning took it.
+      const assertStoredAfterCleanup = async (expected: string[]) => {
+        await hub.printService.pruneStoredGcodeFiles(0);
+        assert.deepEqual(await readdir(gcodeDir), expected, "Wrong files after pruning");
+        await assert.rejects(refusedUpload(hub, user), { code: "PRINTER_NOT_FOUND" });
+        assert.deepEqual(await readdir(gcodeDir), expected, "Wrong files after a refusal");
+      };
+      const dropCopies = copies.map(
+        ({ id }) => async () => void hub.queueService.deleteItem(user, id),
+      );
+      const dropStaged = () => hub.queueService.releaseStagedUpload(user, stagedId);
+      const drops =
+        last === "staged upload" ? [...dropCopies, dropStaged] : [dropStaged, ...dropCopies];
+
+      for (const drop of drops) {
+        await assertStoredAfterCleanup(stored);
+        await drop();
+      }
+      await assertStoredAfterCleanup([]);
+    });
+  }
+
+  // The types reject these omissions. Forced here, they must still never cost a file in use.
+  for (const missing of ["queueRepo", "stagedUploadStore"]) {
+    async function startWithout() {
+      const { gcodeDir, start } = await openStorage();
+      const hub = await start();
+      const { user } = await login(hub);
+      await (missing === "queueRepo" ? enqueue(hub, user, "queued.gcode") : stage(hub, user));
+      const stored = await readdir(gcodeDir);
+      assert.equal(stored.length, 1);
+      assert.ok(missing in hub.printService);
+      Reflect.set(hub.printService, missing, undefined);
+      return { gcodeDir, hub, user, stored };
+    }
+
+    it(`prunes nothing when ${missing} is missing`, async () => {
+      const { gcodeDir, hub, stored } = await startWithout();
+      const removed = await hub.printService.pruneStoredGcodeFiles(0);
+      assert.deepEqual(await readdir(gcodeDir), stored, "A file in use was deleted");
+      assert.equal(removed, 0);
+    });
+
+    it(`keeps the file of a refused upload when ${missing} is missing`, async () => {
+      const { gcodeDir, hub, user, stored } = await startWithout();
+      const failure = await refusedUpload(hub, user).catch((err: unknown) => err);
+      assert.deepEqual(await readdir(gcodeDir), stored, "A file in use was deleted");
+      assert.ok(failure instanceof TypeError);
+    });
+  }
 });

@@ -87,7 +87,7 @@ export class PrinterService {
     private readonly registry: AdapterRegistry,
     private readonly eventBus: HubEventBus,
     private readonly printerLocks: Set<string>,
-    private readonly usersRepo?: UsersRepository,
+    private readonly usersRepo: UsersRepository,
     private readonly bedConfirmTtlHours: number = 24,
     private readonly brand: BrandId = DEFAULT_BRAND_ID,
   ) {

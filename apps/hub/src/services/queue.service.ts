@@ -76,8 +76,8 @@ export class QueueService {
     private readonly stagedUploadStore: StagedUploadStore,
     private readonly eventBus: HubEventBus,
     private readonly config: HubConfig,
-    private readonly usersRepo?: UsersRepository,
-    private readonly sessionsRepo?: SessionsRepository,
+    private readonly usersRepo: UsersRepository,
+    private readonly sessionsRepo: SessionsRepository,
   ) {}
 
   async analyzeMultiPrinterUpload(
