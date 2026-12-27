@@ -19,7 +19,8 @@
     "dev:upload": "tsc -b && node --env-file-if-exists=.env scripts/dev-upload.mjs",
     "typecheck": "tsc -b --emitDeclarationOnly",
     "test": "npm run build && npm run test --workspaces --if-present",
-    "check": "npm run typecheck && npm test && npm audit --audit-level=moderate",
+    "check:architecture": "node --test scripts/check-architecture.test.mjs && node scripts/check-architecture.mjs",
+    "check": "npm run check:architecture && npm run typecheck && npm test && npm audit --audit-level=moderate",
     "clean": "tsc -b --clean"
   },
   "devDependencies": {
