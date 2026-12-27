@@ -249,6 +249,26 @@ th.col-act {
     flex: 1;
     min-inline-size: 0;
   }
+  .resp-table tbody tr:has(.hist-acts) td.hc-status {
+    grid-column: 1 / -1;
+  }
+  .resp-table td.hc-act:has(.hist-acts) {
+    grid-column: 1 / -1;
+    justify-self: stretch;
+    padding-top: 6px;
+    white-space: normal;
+  }
+  .resp-table td.hc-act:has(.hist-acts) .hist-acts {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .resp-table td.hc-act:has(.hist-acts) .hist-acts .btn {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    text-align: center;
+  }
   .resp-table tbody tr.empty-row {
     display: block;
     padding: 0;
