@@ -6,22 +6,17 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { DatabaseSync } from "node:sqlite";
 import { ZodError } from "zod";
 import { AppError } from "@lapin/shared";
-import { AdapterRegistry } from "./adapters/registry.js";
+import type { AdapterRegistry } from "./adapters/registry.js";
 import {
   applySecurityHeaders,
   assertSameOriginRequest,
   shouldCheckCsrf,
 } from "./auth/security-guards.js";
 import { createAuthHooks } from "./auth/session.js";
+import { createHubServices } from "./composition.js";
 import type { HubConfig } from "./config.js";
-import { AuditRepository } from "./db/audit.repo.js";
 import { openDatabase } from "./db/database.js";
-import { JobsRepository } from "./db/jobs.repo.js";
-import { PrintersRepository } from "./db/printers.repo.js";
-import { QueueRepository } from "./db/queue.repo.js";
-import { SessionsRepository } from "./db/sessions.repo.js";
-import { UsersRepository } from "./db/users.repo.js";
-import { HubEventBus } from "./events/event-bus.js";
+import type { HubEventBus } from "./events/event-bus.js";
 import { registerAuthRoutes } from "./routes/auth.routes.js";
 import { registerCameraRoutes } from "./routes/cameras.routes.js";
 import { registerHealthRoutes } from "./routes/health.routes.js";
@@ -30,13 +25,12 @@ import { registerPrinterRoutes } from "./routes/printers.routes.js";
 import { registerQueueRoutes } from "./routes/queue.routes.js";
 import { registerStaticRoutes } from "./routes/static.routes.js";
 import { registerWsRoutes, WsSessionRegistry } from "./routes/ws.routes.js";
-import { AuthService } from "./services/auth.service.js";
-import { CameraProxyService } from "./services/camera-proxy.service.js";
-import { PrintService } from "./services/print.service.js";
-import { PrinterService } from "./services/printer.service.js";
-import { QueueService } from "./services/queue.service.js";
-import { GcodeStore } from "./storage/gcode-store.js";
-import { StagedUploadStore } from "./storage/staged-upload.store.js";
+import type { AuthService } from "./services/auth.service.js";
+import type { CameraProxyService } from "./services/camera-proxy.service.js";
+import type { PrintService } from "./services/print.service.js";
+import type { PrinterService } from "./services/printer.service.js";
+import type { QueueService } from "./services/queue.service.js";
+import type { StagedUploadStore } from "./storage/staged-upload.store.js";
 
 export interface HubAppContext {
   app: FastifyInstance;
@@ -66,137 +60,24 @@ export async function createHubApp(
   options?: CreateHubAppOptions,
 ): Promise<HubAppContext> {
   const db = openDatabase(config.dbPath);
-
-  const usersRepo = new UsersRepository(db);
-  const sessionsRepo = new SessionsRepository(db);
-  const printersRepo = new PrintersRepository(db);
-  const jobsRepo = new JobsRepository(db);
-  const queueRepo = new QueueRepository(db);
-  const auditRepo = new AuditRepository(db);
-
-  const eventBus = new HubEventBus();
   const wsRegistry = new WsSessionRegistry();
-  const printerLocks = new Set<string>();
-  const gcodeStore = new GcodeStore(
-    config.gcodeStorageDir,
-    config.maxUploadBytes,
-    options?.uploadChunkIdleTimeoutMs,
-  );
-  const stagedUploadStore = new StagedUploadStore(
-    gcodeStore,
-    {
-      ttlMs: config.stagedUploadTtlSec * 1000,
-      maxPerUser: config.stagedUploadMaxPerUser,
-      maxGlobalEntries: config.stagedUploadMaxGlobalEntries,
-      maxTotalBytes: config.stagedUploadMaxTotalMb * 1024 * 1024,
-    },
-    (sha) => jobsRepo.countBySha256(sha) > 0 || queueRepo.hasActiveSha256(sha),
-  );
-
-  let printerService!: PrinterService;
-  let printService!: PrintService;
-
-  const registry = new AdapterRegistry(
-    {
-      onStatusChange: (status) => {
-        eventBus.emit({ type: "printer.status", status });
-      },
-      onJobPaused: (printerId, jobId) => {
-        printService.handleAdapterJobPaused(printerId, jobId);
-      },
-      onJobResumed: (printerId, jobId) => {
-        printService.handleAdapterJobResumed(printerId, jobId);
-      },
-      onJobCompleted: (printerId, jobId) => {
-        printService.handleAdapterJobCompleted(printerId, jobId);
-      },
-      onJobFailed: (printerId, jobId, reason) => {
-        printService.handleAdapterJobFailed(printerId, jobId, reason);
-      },
-      onJobCanceled: (printerId, jobId) => {
-        printService.handleAdapterJobCanceled(printerId, jobId);
-      },
-      onExternalPrintDetected: (printerId, filename) => {
-        printerService.handleExternalPrintDetected(printerId, filename);
-      },
-      stampObservedStatus: (status) => eventBus.stampObservedStatus(status),
-      cloneTrustedStatus: (status) => eventBus.cloneTrustedStatus(status),
-    },
-    {
-      resolveLiveProfile: (printerId) => printersRepo.findById(printerId),
-      serialDaemon: {
-        ...(config.serialDaemonIpcPath
-          ? { ipcPath: config.serialDaemonIpcPath }
-          : {}),
-        ...(config.serialDaemonUrl
-          ? { daemonUrl: config.serialDaemonUrl }
-          : {}),
-        ...(config.serialDaemonToken
-          ? { ipcToken: config.serialDaemonToken }
-          : {}),
-      },
-    },
-  );
-
-  const authService = new AuthService(
-    db,
-    usersRepo,
-    sessionsRepo,
-    auditRepo,
-    config,
-    (scope) => wsRegistry.revoke(scope),
-  );
-  printerService = new PrinterService(
-    db,
-    printersRepo,
-    jobsRepo,
-    auditRepo,
+  const {
     registry,
     eventBus,
-    printerLocks,
-    usersRepo,
-    config.bedConfirmTtlHours,
-    config.brand,
-  );
-  printService = new PrintService(
-    db,
-    printersRepo,
-    jobsRepo,
-    auditRepo,
-    printerService,
-    registry,
-    gcodeStore,
-    eventBus,
-    config,
-    printerLocks,
     usersRepo,
     sessionsRepo,
-    queueRepo,
     stagedUploadStore,
-  );
-  const queueService = new QueueService(
-    db,
-    printersRepo,
-    jobsRepo,
-    queueRepo,
-    auditRepo,
+    authService,
     printerService,
     printService,
-    gcodeStore,
-    stagedUploadStore,
-    eventBus,
-    config,
-    usersRepo,
-    sessionsRepo,
-  );
-  const cameraService = new CameraProxyService(printerService, registry, config);
-
-  await gcodeStore.cleanupStaleTempFiles();
-  const bootstrappedAdmin = await authService.bootstrapInitialAdminIfNeeded();
-  if (config.seedMockPrinters) {
-    printerService.seedDefaultMockPrintersIfEmpty();
-  }
-  await printService.reconcileInterruptedJobsOnStartup();
+    queueService,
+    cameraService,
+    bootstrappedAdmin,
+    dispose: disposeServices,
+  } = await createHubServices(config, db, {
+    onSessionsRevoked: (scope) => wsRegistry.revoke(scope),
+    uploadChunkIdleTimeoutMs: options?.uploadChunkIdleTimeoutMs,
+  });
 
   const app = Fastify({
     logger: options?.logger ?? false,
@@ -389,7 +270,7 @@ export async function createHubApp(
       await app.close();
     } finally {
       try {
-        await registry.disposeAll();
+        await disposeServices();
       } finally {
         db.close();
       }
