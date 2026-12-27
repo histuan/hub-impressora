@@ -6,16 +6,12 @@ const apps = ["hub", "serial-daemon", "web"];
 const roots = [...apps.map((app) => `apps/${app}/src`), "packages/shared/src", "packages/gcode/src"];
 const core = "apps/hub/src/core/";
 const shared = "packages/shared/src/";
-const upstream = core + "upstream-network.ts";
 
 // The G-code entry point also exports file and stream readers.
 const validators = new Set(["validateGcodeForPrinter", "validateGcodeMetadataForPrinter"]);
 
-// Each entry covers one import. Moving the network helper out of core retires both.
-export const exceptions = [
-  { file: upstream, rule: "hub-core-no-io", target: "node:dns/promises", reason: "Resolve upstream hostnames for DNS pinning." },
-  { file: upstream, rule: "hub-core-no-io", target: "node:net", reason: "Classify the resolved IP addresses." },
-];
+// Each entry covers one import: { file, rule, target, reason }. Production code needs none.
+export const exceptions = [];
 
 const guidance = {
   "workspace-boundary": "Keep applications independent. Put shared contracts in @lapin/shared or use HTTP/IPC.",
@@ -50,9 +46,7 @@ function dependencyRule(file, node, specifier) {
   if (targetApp && !file.startsWith(`apps/${targetApp}/`)) return "workspace-boundary";
 
   if (file.startsWith(core)) {
-    // The one network helper still in core must not become a dependency of other policies.
-    const source = target.replace(/\.[cm]?[jt]sx?$/, "").replace(/\/index$/, "");
-    if (target.startsWith(core) && source + ".ts" !== upstream) return;
+    if (target.startsWith(core)) return;
     if (specifier === "@lapin/shared") return;
     if (specifier === "@lapin/gcode" && isValidatorImport(node)) return;
     return "hub-core-no-io";

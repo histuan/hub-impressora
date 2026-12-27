@@ -142,7 +142,7 @@ test("verbatimModuleSyntax erases whole type declarations but retains inline typ
   ]);
 });
 
-test("core can use named G-code validators and local policies, services can use the network helper", () => {
+test("core can use named G-code validators and local policies, adapters and services can use net", () => {
   expectAllowed(
     source("apps/hub/src/core/queue-policy.ts",
       "import {",
@@ -152,17 +152,22 @@ test("core can use named G-code validators and local policies, services can use 
       '} from "@lapin/gcode";',
       'import { AppError, type PrinterProfile } from "@lapin/shared";',
       'import type http from "node:http";',
-      'import type { ValidatedUpstreamTarget } from "./upstream-network.js";',
+      'import type { ValidatedUpstreamTarget } from "../net/upstream.js";',
       'import { evaluateBedForPrint } from "./bed-state.js";',
-      'import { helper } from "./upstream-network-helpers.js";',
+      'import { helper } from "./net-helpers.js";',
       'export { validateGcodeForPrinter } from "@lapin/gcode";',
       "export const ok = [validateMeta, AppError, evaluateBedForPrint, helper];",
       "export type Keep = [GcodeAnalysis, PrinterProfile, http.IncomingMessage, ValidatedUpstreamTarget];",
     ),
-    source("apps/hub/src/services/camera-proxy.service.ts",
-      'import { validateUpstreamUrlWithDnsPinning } from "../core/upstream-network.js";',
-      "export const ok = validateUpstreamUrlWithDnsPinning;",
+    source("apps/hub/src/net/upstream.ts",
+      'import { lookup } from "node:dns/promises";',
+      'import net from "node:net";',
+      "export const ok = [lookup, net];",
     ),
+    ...["adapters/moonraker-http.ts", "services/camera-proxy.service.ts"].map((file) => source(`apps/hub/src/${file}`,
+      'import { validateUpstreamUrlWithDnsPinning } from "../net/upstream.js";',
+      "export const ok = validateUpstreamUrlWithDnsPinning;",
+    )),
   );
 });
 
@@ -172,8 +177,12 @@ test("core blocks I/O, infrastructure and file readers even through aliases", ()
     'import { z } from "zod";',
     'import { db } from "../db/database.js";',
     'import { util } from "../core-extra/util.js";',
-    'import { validateUpstreamUrlWithDnsPinning } from "./upstream-network.js";',
-    'import { isBlockedUpstreamIp } from "./sub/../upstream-network.ts";',
+    'import { lookup } from "node:dns/promises";',
+    'import net from "node:net";',
+    'import { validateUpstreamUrlWithDnsPinning } from "../net/upstream.js";',
+    'import { isBlockedUpstreamIp } from "./sub/../../net/upstream.ts";',
+    'export { createPinnedLookup } from "@lapin/hub/src/net/upstream.js";',
+    'const pinned = () => import("../net/upstream.js");',
     'import { analyzeGcodeFile } from "@lapin/gcode";',
     'import { analyzeGcodeFile as validateGcodeForPrinter } from "@lapin/gcode";',
     'import * as gcode from "@lapin/gcode";',
@@ -294,7 +303,8 @@ test("routes cannot load SQLite or repositories through relative or package path
   ]);
 });
 
-const networkFile = "apps/hub/src/core/upstream-network.ts";
+// Production has no exceptions, so these fixtures supply their own to cover the mechanism.
+const networkFile = "apps/hub/src/core/network-fixture.ts";
 const network = source(networkFile,
   'import { lookup } from "node:dns/promises";',
   'import type http from "node:http";',
@@ -303,39 +313,42 @@ const network = source(networkFile,
   "export const ok = [lookup, net, AppError];",
   "export type Req = http.RequestOptions;",
 );
+const allowed = ["node:dns/promises", "node:net"].map((target) => (
+  { file: networkFile, rule: "hub-core-no-io", target, reason: "Exercise the exception list." }
+));
 
-test("only the two existing network imports have a documented exception", () => {
-  assert.deepEqual(exceptions.map(({ file, rule, target }) => [file, rule, target]), [
-    [networkFile, "hub-core-no-io", "node:dns/promises"],
-    [networkFile, "hub-core-no-io", "node:net"],
+test("production has no exceptions, so network imports in core are rejected by default", () => {
+  assert.deepEqual(exceptions, []);
+  const { active, violations } = analyzeArchitecture([network]);
+  assert.equal(active, 0);
+  assert.deepEqual(violations.map((v) => [v.line, v.rule, v.target]), [
+    [1, "hub-core-no-io", "node:dns/promises"], [3, "hub-core-no-io", "node:net"],
   ]);
-  for (const { reason } of exceptions) assert.ok(reason.trim());
-  assert.deepEqual(analyzeArchitecture([network]), { files: 1, active: 2, violations: [] });
-  assert.equal(analyzeArchitecture([network], []).violations.length, 2);
+  assert.deepEqual(analyzeArchitecture([network], allowed), { files: 1, active: 2, violations: [] });
 });
 
 test("an exception applies only once to its own file, rule and target", () => {
   const result = analyzeArchitecture([
     source(networkFile, network.content, 'import netAgain from "node:net";', 'import "node:fs";'),
     source("apps/hub/src/core/bed-state.ts", 'import "node:net";'),
-  ]);
+  ], allowed);
   assert.deepEqual(result.violations.map(({ file, line, target }) => [file, line, target]), [
     [networkFile, 7, "node:net"], [networkFile, 8, "node:fs"], ["apps/hub/src/core/bed-state.ts", 1, "node:net"],
   ]);
-  const wrongRule = exceptions.map((item) => ({ ...item, rule: "shared-no-io" }));
+  const wrongRule = allowed.map((item) => ({ ...item, rule: "shared-no-io" }));
   assert.equal(analyzeArchitecture([network], wrongRule).active, 0);
 });
 
 test("stale and duplicate exceptions must be removed", () => {
-  const stale = analyzeArchitecture([source(networkFile, 'import "node:net";')]);
+  const stale = analyzeArchitecture([source(networkFile, 'import "node:net";')], allowed);
   assert.deepEqual(stale.violations.map((v) => [v.rule, v.target]), [["exemption-obsolete", "node:dns/promises"]]);
-  const duplicate = analyzeArchitecture([network], [...exceptions, exceptions[0]]);
+  const duplicate = analyzeArchitecture([network], [...allowed, allowed[0]]);
   assert.deepEqual(duplicate.violations.map((v) => v.rule), ["exemption-duplicate"]);
 });
 
 test("diagnostics include a portable path, line, rule, target and next step", () => {
   const bad = source(".\\apps\\hub\\src\\routes\\example.routes.ts", '\r\nimport { DatabaseSync } from "node:sqlite";');
-  const message = formatArchitectureReport(analyzeArchitecture([network, bad]));
+  const message = formatArchitectureReport(analyzeArchitecture([network, bad], allowed));
   assert.ok(message.includes("apps/hub/src/routes/example.routes.ts:2 [hub-routes-no-db] node:sqlite"));
   assert.match(message, /Delegate database access/);
   assert.match(message, /2 active exceptions/);

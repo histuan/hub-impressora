@@ -8,7 +8,7 @@ import {
   validateUpstreamUrlWithDnsPinning,
   type UpstreamDnsLookup,
   type ValidatedUpstreamTarget,
-} from "../core/upstream-network.js";
+} from "../net/upstream.js";
 
 export const DEFAULT_MOONRAKER_REQUEST_TIMEOUT_MS = 5_000;
 export const DEFAULT_MOONRAKER_PAUSE_CANCEL_TIMEOUT_MS = 60_000; // Klipper PAUSE/CANCEL_PRINT macros & gcode_mutex
