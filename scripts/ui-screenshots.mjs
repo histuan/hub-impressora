@@ -5,16 +5,16 @@
 //   npm run build
 //   npm install --no-save playwright-core@1.66.0
 //   node scripts/ui-screenshots.mjs [output-dir]
+//
+// The output directory must not exist yet. Without an argument, a new one is created under out/.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { chromium } from "playwright-core";
-import { createHubApp, loadHubConfig } from "../apps/hub/dist/index.js";
+import { createOutputDir, resolveOutputDir } from "./ui-screenshots-output.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const FIXTURES = path.join(REPO_ROOT, "packages", "gcode", "test", "fixtures");
-const OUT_DIR = path.resolve(process.argv[2] ?? path.join(REPO_ROOT, "out", "ui-screenshots"));
 
 const K1 = "mock-k1-max";
 const ENDER = "mock-ender-3-v2";
@@ -25,8 +25,6 @@ const VIEWPORTS = [
   { name: "390x844", width: 390, height: 844, ...PHONE },
   { name: "320x568-font110", width: 320, height: 568, fontScale: "110", ...PHONE },
 ];
-
-const report = [];
 
 // Runs inside the page. Keep it self-contained.
 function inspectPage() {
@@ -118,18 +116,22 @@ function inspectPage() {
   };
 }
 
+async function saveScreenshot(page, file, options = {}) {
+  const png = await page.screenshot({ type: "png", ...options });
+  fs.writeFileSync(file, png, { flag: "wx" });
+}
+
 async function shoot(view, name) {
-  const { page, size, errors } = view;
-  const file = path.join(OUT_DIR, size, name);
+  const { page, size, errors, outDir, report } = view;
+  const file = path.join(outDir, size, name);
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
-  await page.screenshot({ path: `${file}.png`, animations: "disabled" });
+  await saveScreenshot(page, `${file}.png`, { animations: "disabled" });
   const continuesBelow = await page.evaluate(() => {
     const { scrollHeight, clientHeight } = document.documentElement;
     return !document.querySelector("dialog[open]") && scrollHeight > clientHeight + 1;
   });
   if (continuesBelow) {
-    await page.screenshot({
-      path: `${file}-full.png`,
+    await saveScreenshot(page, `${file}-full.png`, {
       animations: "disabled",
       fullPage: true,
       // The fixed bottom bar would be drawn over the middle of the long image.
@@ -202,10 +204,14 @@ async function openView(browser, baseURL, { name, fontScale, width, height, ...o
   return { page, size: name, errors };
 }
 
-async function call(request, method, url, options) {
+export async function call(request, method, url, options) {
   const res = await request.fetch(url, { method, ...options });
-  if (!res.ok()) throw new Error(`${method} ${url} answered ${res.status()}: ${await res.text()}`);
-  return res.json();
+  if (!res.ok()) throw new Error(`${method} ${url.split("?")[0]} answered ${res.status()}`);
+  try {
+    return await res.json();
+  } catch {
+    throw new Error(`${method} ${url.split("?")[0]} returned invalid JSON`);
+  }
 }
 
 const gcodePart = (fixture) => ({
@@ -227,10 +233,10 @@ async function waitUntil(description, check) {
   throw new Error(`Timed out waiting until ${description}`);
 }
 
-async function walk(browser, hub, baseURL, password, views) {
+async function walk({ browser, hub, baseURL, password, views, outDir, report }) {
   for (const viewport of VIEWPORTS) {
-    fs.mkdirSync(path.join(OUT_DIR, viewport.name), { recursive: true });
-    views.push(await openView(browser, baseURL, viewport));
+    fs.mkdirSync(path.join(outDir, viewport.name));
+    views.push({ ...(await openView(browser, baseURL, viewport)), outDir, report });
   }
 
   // 1. Fresh installation, both beds unconfirmed.
@@ -307,7 +313,7 @@ async function walk(browser, hub, baseURL, password, views) {
   await shootAll(views, "14-admin", open("/admin"));
 }
 
-function summarize() {
+function summarize(report, brand) {
   const screensByProblem = new Map();
   for (const { size, screen, overflowX, clipped, overlapped, covered, errors } of report) {
     const problems = new Set([
@@ -326,7 +332,7 @@ function summarize() {
     const where = screens.length > 8 ? `${screens.length} of ${report.length} screens` : screens.join("<br>");
     return `| ${problem} | ${where} |`;
   });
-  return `## UI screenshots (${process.env.PRINT_HUB_BRAND ?? "seal"})
+  return `## UI screenshots (${brand})
 
 ${report.length} screens captured. Problems measured (they do not fail the run): ${rows.length}
 
@@ -336,40 +342,83 @@ ${rows.join("\n")}
 `;
 }
 
-const gcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ui-screenshots-"));
-const password = crypto.randomBytes(18).toString("base64url");
-fs.rmSync(OUT_DIR, { recursive: true, force: true });
-fs.mkdirSync(OUT_DIR, { recursive: true });
+const loadRuntime = async () => ({
+  ...(await import("playwright-core")),
+  ...(await import("../apps/hub/dist/index.js")),
+});
 
-// Only these values reach the Hub, so a local .env or a real printer is never used.
-const hub = await createHubApp(
-  loadHubConfig({
-    PRINT_HUB_BRAND: process.env.PRINT_HUB_BRAND,
-    LAPIN_DB_PATH: ":memory:",
-    LAPIN_GCODE_DIR: gcodeDir,
-    LAPIN_SEED_MOCK_PRINTERS: "true",
-    LAPIN_ADMIN_USERNAME: "admin",
-    LAPIN_ADMIN_PASSWORD: password,
-  }),
-);
-const views = [];
-let browser;
-try {
-  const baseURL = await hub.app.listen({ host: "127.0.0.1", port: 0 });
-  browser = await chromium.launch({ channel: "chrome" });
-  await walk(browser, hub, baseURL, password, views);
-} catch (err) {
-  for (const { page, size } of views) {
-    await page.screenshot({ path: path.join(OUT_DIR, `error-${size}.png`) }).catch(() => undefined);
+export async function run({
+  argv = process.argv.slice(2),
+  cwd = process.cwd(),
+  repoRoot = REPO_ROOT,
+  brand = process.env.PRINT_HUB_BRAND,
+  load = loadRuntime,
+  capture = walk,
+} = {}) {
+  // Refused before the Hub, Chrome or any directory is touched.
+  const outDir = resolveOutputDir(argv, { repoRoot, cwd });
+  const { chromium, createHubApp, loadHubConfig } = await load();
+  createOutputDir(outDir, { repoRoot });
+  console.log(`Saving screenshots to ${outDir}`);
+
+  const gcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ui-screenshots-"));
+  const password = crypto.randomBytes(18).toString("base64url");
+  // Playwright quotes typed values and request headers in its errors. These two are the
+  // only credentials of the run.
+  const redact = (text) =>
+    text.replaceAll(password, "[REDACTED]").replace(/(lapin_session=)[^;\s"'\\]+/g, "$1[REDACTED]");
+
+  const report = [];
+  const views = [];
+  let hub;
+  let browser;
+  let failure;
+  try {
+    // Only these values reach the Hub, so a local .env or a real printer is never used.
+    hub = await createHubApp(
+      loadHubConfig({
+        PRINT_HUB_BRAND: brand,
+        LAPIN_DB_PATH: ":memory:",
+        LAPIN_GCODE_DIR: gcodeDir,
+        LAPIN_SEED_MOCK_PRINTERS: "true",
+        LAPIN_ADMIN_USERNAME: "admin",
+        LAPIN_ADMIN_PASSWORD: password,
+      }),
+    );
+    const baseURL = await hub.app.listen({ host: "127.0.0.1", port: 0 });
+    browser = await chromium.launch({ channel: "chrome" });
+    await capture({ browser, hub, baseURL, password, views, outDir, report });
+  } catch (err) {
+    failure = err;
+    for (const { page, size } of views) {
+      await saveScreenshot(page, path.join(outDir, `error-${size}.png`)).catch(() => undefined);
+    }
   }
-  throw err;
-} finally {
-  fs.writeFileSync(path.join(OUT_DIR, "report.json"), JSON.stringify(report, null, 2));
-  const summary = summarize();
-  fs.writeFileSync(path.join(OUT_DIR, "summary.md"), summary);
+  // Every step runs, and the first failure is the one reported.
+  for (const release of [
+    () => browser?.close(),
+    () => hub?.close(),
+    () => fs.rmSync(gcodeDir, { recursive: true, force: true }),
+  ]) {
+    try {
+      await release();
+    } catch (err) {
+      failure ??= err;
+    }
+  }
+
+  const reportJson = redact(JSON.stringify(report, null, 2));
+  fs.writeFileSync(path.join(outDir, "report.json"), reportJson, { flag: "wx" });
+  const summary = summarize(JSON.parse(reportJson), brand ?? "seal");
+  fs.writeFileSync(path.join(outDir, "summary.md"), summary, { flag: "wx" });
   console.log(summary);
-  await browser?.close();
-  await hub.close();
-  fs.rmSync(gcodeDir, { recursive: true, force: true });
+
+  if (failure) {
+    failure.message = redact(failure.message);
+    failure.stack = redact(failure.stack);
+    throw failure;
+  }
+  console.log(`Saved ${report.length} screens to ${outDir}`);
 }
-console.log(`Saved ${report.length} screens to ${OUT_DIR}`);
+
+if (import.meta.main) await run();
