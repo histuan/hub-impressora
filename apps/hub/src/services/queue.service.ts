@@ -35,7 +35,7 @@ import {
 } from "../core/queue-policy.js";
 import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
-import type { JobsRepository } from "../db/jobs.repo.js";
+import type { JobsRepository, StoredJob } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import {
   toPublicQueueItem,
@@ -434,18 +434,31 @@ export class QueueService {
       });
     }
 
+    // Nothing else protects the file of an old finished job until its new queue items are saved.
+    return this.gcodeStore.runWithShaHeld(job.sha256, () =>
+      this.enqueueHeldJobFile(actor, job, input, sessionTokenHash),
+    );
+  }
+
+  /** Second half of `enqueueFromJob`: the caller has authorized the actor and holds the file. */
+  private async enqueueHeldJobFile(
+    actor: SessionUser,
+    job: StoredJob,
+    input: EnqueueFromJobInput,
+    sessionTokenHash?: string,
+  ): Promise<QueueItem[]> {
     let analysis: GcodeAnalysis;
     try {
       analysis = await analyzeGcodeFile(job.filePath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-        throw new AppError("QUEUE_FILE_MISSING", 409, { jobId });
+        throw new AppError("QUEUE_FILE_MISSING", 409, { jobId: job.id });
       }
       throw err;
     }
 
     if (analysis.sha256 !== job.sha256) {
-      throw new AppError("GCODE_CHECKSUM_MISMATCH", 409, { jobId });
+      throw new AppError("GCODE_CHECKSUM_MISMATCH", 409, { jobId: job.id });
     }
 
     const detectedModel =

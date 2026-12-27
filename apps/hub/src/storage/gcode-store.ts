@@ -291,14 +291,9 @@ export class GcodeStore {
       const sha = analysis.sha256;
       const finalPath = path.join(this.storageDir, `${sha}.gcode`);
 
-      // Wait for any in-flight unlink of this SHA before acquiring ref so an async unlink
+      // Acquire in-flight ref BEFORE checking/renaming finalPath so an async unlink
       // can never delete `finalPath` right after we check `existsSync(finalPath)`.
-      while (this.pendingUnlinks.has(sha)) {
-        await this.pendingUnlinks.get(sha);
-      }
-
-      // Acquire in-flight ref synchronously BEFORE checking/renaming finalPath.
-      this.acquireShaRef(sha);
+      await this.acquireShaRef(sha);
       let createdNewFile = false;
       try {
         if (existsSync(finalPath)) {
@@ -408,6 +403,20 @@ export class GcodeStore {
   }
 
   /**
+   * Runs `use` while holding an in-flight reference to this SHA-256, so no cleanup can remove
+   * the stored file before `use` settles. A removal already in progress finishes first, and
+   * `use` then finds the file missing. Files with another SHA-256 never wait.
+   */
+  async runWithShaHeld<T>(sha: string, use: () => Promise<T>): Promise<T> {
+    await this.acquireShaRef(sha);
+    try {
+      return await use();
+    } finally {
+      this.decrementShaRef(sha);
+    }
+  }
+
+  /**
    * Serializes orphan cleanup through `GcodeStore`'s in-flight SHA reference
    * counter and `pendingUnlinks` map so eviction/expiry in `StagedUploadStore`
    * can never race with a concurrent `ingestStream()` of the same `.gcode`.
@@ -485,7 +494,14 @@ export class GcodeStore {
     }
   }
 
-  private acquireShaRef(sha: string): void {
+  /**
+   * Waits for any in-flight unlink of this SHA, then takes the reference. Nothing may be awaited
+   * between the last check and the count, or a new unlink could start in the gap.
+   */
+  private async acquireShaRef(sha: string): Promise<void> {
+    while (this.pendingUnlinks.has(sha)) {
+      await this.pendingUnlinks.get(sha);
+    }
     this.inflightShaRefs.set(sha, (this.inflightShaRefs.get(sha) ?? 0) + 1);
   }
 

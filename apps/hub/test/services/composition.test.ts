@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { afterEach, describe, it, mock } from "node:test";
-import type { SessionUser } from "@lapin/shared";
+import { afterEach, describe, it, mock, type TestContext } from "node:test";
+import type { AppError, EnqueueFromJobInput, SessionUser } from "@lapin/shared";
 import type { HubServices } from "../../dist/composition.js";
 import type { SessionRevocationScope } from "../../dist/services/auth.service.js";
 import type { PrintService } from "../../dist/services/print.service.js";
@@ -37,6 +38,8 @@ const { hashSessionToken } = await import("../../dist/auth/session.js");
 const { createHubServices } = await import("../../dist/composition.js");
 const { loadHubConfig } = await import("../../dist/config.js");
 const { openDatabase } = await import("../../dist/db/database.js");
+const { JobsRepository } = await import("../../dist/db/jobs.repo.js");
+const { GcodeStore } = await import("../../dist/storage/gcode-store.js");
 
 const K1 = "mock-k1-max";
 const CREDENTIALS = { username: "admin", password: "admin-password-123" };
@@ -53,6 +56,14 @@ const K1_GCODE = [
   "M104 S0",
   "M140 S0",
   "M84",
+].join("\n");
+const PNG_1X1 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const THUMBNAIL_GCODE = [
+  `; thumbnail begin 1x1 ${PNG_1X1.length}`,
+  `; ${PNG_1X1}`,
+  "; thumbnail end",
+  K1_GCODE,
 ].join("\n");
 
 /**
@@ -144,18 +155,18 @@ describe("Hub services without an HTTP server", () => {
     return { user, tokenHash: hashSessionToken(token) };
   }
 
-  async function enqueue(hub: HubServices, user: SessionUser, filename: string) {
+  const upload = (gcode = K1_GCODE) => Readable.from([Buffer.from(gcode)]);
+
+  async function enqueue(hub: HubServices, user: SessionUser, filename: string, gcode?: string) {
     const [item] = await hub.queueService.enqueueUploaded(
       user,
       filename,
-      Readable.from([Buffer.from(K1_GCODE)]),
+      upload(gcode),
       { targetScope: "printer", targetPrinterId: K1, copies: 1, confirmWarnings: false },
     );
     assert.ok(item);
     return item;
   }
-
-  const upload = () => Readable.from([Buffer.from(K1_GCODE)]);
 
   async function stage(hub: HubServices, user: SessionUser) {
     const { stagedUploadId } = await hub.queueService.analyzeMultiPrinterUpload(
@@ -168,8 +179,8 @@ describe("Hub services without an HTTP server", () => {
   }
 
   /** Sends the same bytes again, so the refusal has to decide whether to delete the file. */
-  const refusedUpload = (hub: HubServices, user: SessionUser) =>
-    hub.queueService.enqueueUploaded(user, "refused.gcode", upload(), {
+  const refusedUpload = (hub: HubServices, user: SessionUser, gcode?: string) =>
+    hub.queueService.enqueueUploaded(user, "refused.gcode", upload(gcode), {
       targetScope: "printer",
       targetPrinterId: "missing-printer",
       copies: 1,
@@ -372,4 +383,215 @@ describe("Hub services without an HTTP server", () => {
       assert.ok(failure instanceof TypeError);
     });
   }
+
+  describe("requeueing a finished job while cleanup runs", () => {
+    const REFUSED = { copies: 1, targetScope: "printer", targetPrinterId: "missing-printer" } as const;
+
+    async function openHistory() {
+      const { db, gcodeDir, start } = await openStorage();
+      const hub = await start();
+      const { user, tokenHash } = await login(hub);
+      const events: string[] = [];
+      hub.eventBus.subscribe(({ type }) => events.push(type));
+
+      /** Old enough that only a queue item or a reference in use can keep its file. */
+      const finishedJob = async (name: string) => {
+        const gcode = `${THUMBNAIL_GCODE}\n; ${name}`;
+        const sha256 = createHash("sha256").update(gcode).digest("hex");
+        const filePath = path.join(gcodeDir, `${sha256}.gcode`);
+        await mkdir(gcodeDir, { recursive: true });
+        await writeFile(filePath, gcode);
+        const { id } = new JobsRepository(db).create({
+          printerId: K1,
+          userId: user.id,
+          userDisplayName: user.displayName,
+          filename: `${name}.gcode`,
+          sha256,
+          filePath,
+          state: "completed",
+          metadata: null,
+        });
+        db.prepare("UPDATE jobs SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(id);
+        return { id, gcode, sha256, filePath };
+      };
+      /** Resolves to the number of queued copies, or to the refusal. */
+      const requeue = (
+        jobId: string,
+        input: EnqueueFromJobInput = { copies: 1 },
+        actor = user,
+        actorTokenHash?: string,
+      ) =>
+        hub.queueService.enqueueFromJob(actor, jobId, input, actorTokenHash).then(
+          (items) => items.length,
+          (err: AppError) => `${err.statusCode} ${err.code}`,
+        );
+      const assertSaved = async (expected: { files: string[]; queued: string[]; requeues: number }) => {
+        const names = (await readdir(gcodeDir)).filter((name) => name.endsWith(".gcode"));
+        const queued = db.prepare("SELECT sha256 FROM print_queue WHERE status = 'queued'").all();
+        const audits = db
+          .prepare("SELECT 1 FROM audit_log WHERE action = 'queue.reenqueued_from_job'")
+          .all();
+        assert.deepEqual(names.sort(), expected.files.map((sha) => `${sha}.gcode`).sort(), "Files");
+        assert.deepEqual(queued.map(({ sha256 }) => sha256), expected.queued, "Queue items");
+        assert.equal(audits.length, expected.requeues, "Audit rows");
+        assert.deepEqual(events, Array(expected.requeues).fill("queue.updated"), "Events");
+      };
+      const cleanUp = () => hub.printService.pruneStoredGcodeFiles(0);
+      return { hub, user, tokenHash, finishedJob, requeue, assertSaved, cleanUp };
+    }
+
+    /** Runs `step` once, after a requeue has read the file and before it saves the items. */
+    function beforeSaving(t: TestContext, step: () => Promise<unknown>) {
+      const { saveThumbnail } = GcodeStore.prototype;
+      const hook = t.mock.method(
+        GcodeStore.prototype,
+        "saveThumbnail",
+        async function (this: InstanceType<typeof GcodeStore>, sha: string, png: string) {
+          if (hook.mock.callCount() === 0) await step();
+          return saveThumbnail.call(this, sha, png);
+        },
+      );
+      return hook;
+    }
+
+    /** Stops the removal of one file after cleanup has decided on it and before the disk changes. */
+    function pauseRemoval(t: TestContext, filePath: string, diskRefuses = false) {
+      const { removeFile } = GcodeStore.prototype;
+      let markStarted!: () => void;
+      let finish!: () => void;
+      const started = new Promise<void>((resolve) => (markStarted = resolve));
+      const paused = new Promise<void>((resolve) => (finish = resolve));
+      t.mock.method(
+        GcodeStore.prototype,
+        "removeFile",
+        async function (this: InstanceType<typeof GcodeStore>, target: string) {
+          if (target === filePath) {
+            markStarted();
+            await paused;
+            if (diskRefuses) return;
+          }
+          return removeFile.call(this, target);
+        },
+      );
+      return { started, finish };
+    }
+
+    it("keeps the file of a requeue in progress and still removes an unrelated one", async (t) => {
+      const { finishedJob, requeue, assertSaved, cleanUp } = await openHistory();
+      const job = await finishedJob("requeued");
+      await finishedJob("unrelated");
+      const hook = beforeSaving(t, cleanUp);
+
+      assert.equal(await requeue(job.id, { copies: 2 }), 2);
+      assert.equal(hook.mock.callCount(), 1);
+      await assertSaved({ files: [job.sha256], queued: [job.sha256, job.sha256], requeues: 1 });
+    });
+
+    // Waiting on the wrong thing would never end, so these tests fail instead of hanging.
+    const NO_HANG = { timeout: 10_000 };
+
+    it("refuses a requeue whose file cleanup is already removing", NO_HANG, async (t) => {
+      const { hub, finishedJob, requeue, assertSaved, cleanUp } = await openHistory();
+      const job = await finishedJob("removed");
+      const removal = pauseRemoval(t, job.filePath);
+      const cleanup = cleanUp();
+      await removal.started;
+
+      const outcome = requeue(job.id);
+      // Neither an unrelated file nor someone without access to the job waits for the removal.
+      const unrelated = await finishedJob("unrelated");
+      assert.equal(await requeue(unrelated.id), 1);
+      const stranger = hub.usersRepo.create({
+        username: "stranger",
+        displayName: "Stranger",
+        passwordHash: "unused",
+        role: "member",
+      });
+      assert.equal(await requeue(job.id, { copies: 1 }, stranger), "403 FORBIDDEN");
+
+      removal.finish();
+      assert.equal(await outcome, "409 QUEUE_FILE_MISSING");
+      await cleanup;
+      await assertSaved({ files: [unrelated.sha256], queued: [unrelated.sha256], requeues: 1 });
+    });
+
+    for (const session of ["live", "ended"]) {
+      it(`waits for a removal the disk refuses, then checks the ${session} session`, NO_HANG, async (t) => {
+        const { hub, user, tokenHash, finishedJob, requeue, assertSaved, cleanUp } =
+          await openHistory();
+        const job = await finishedJob("kept");
+        const removal = pauseRemoval(t, job.filePath, true);
+        const cleanup = cleanUp();
+        await removal.started;
+
+        const outcome = requeue(job.id, { copies: 1 }, user, tokenHash);
+        if (session === "ended") hub.authService.logout(tokenHash, user.id);
+        removal.finish();
+        await cleanup;
+        const saved = session === "live";
+        assert.equal(await outcome, saved ? 1 : "401 UNAUTHORIZED");
+        await assertSaved({
+          files: [job.sha256],
+          queued: saved ? [job.sha256] : [],
+          requeues: saved ? 1 : 0,
+        });
+      });
+    }
+
+    it("stores an upload whose content cleanup is already removing", NO_HANG, async (t) => {
+      const { hub, user, finishedJob, cleanUp } = await openHistory();
+      const job = await finishedJob("uploaded again");
+      const removal = pauseRemoval(t, job.filePath);
+      const cleanup = cleanUp();
+      await removal.started;
+
+      const accepted = enqueue(hub, user, "again.gcode", job.gcode);
+      await enqueue(hub, user, "unrelated.gcode");
+      removal.finish();
+      await cleanup;
+      assert.equal((await accepted).sha256, job.sha256);
+      assert.ok(existsSync(job.filePath), "Queued without its file");
+    });
+
+    for (const other of ["requeue", "upload"]) {
+      it(`keeps the file when a refused ${other} of the same content ends first`, async (t) => {
+        const { hub, user, finishedJob, requeue, assertSaved, cleanUp } = await openHistory();
+        const job = await finishedJob("shared");
+        const hook = beforeSaving(t, async () => {
+          if (other === "requeue") {
+            assert.equal(await requeue(job.id, REFUSED), "404 PRINTER_NOT_FOUND");
+          } else {
+            await assert.rejects(refusedUpload(hub, user, job.gcode), { code: "PRINTER_NOT_FOUND" });
+          }
+          await cleanUp();
+        });
+
+        assert.equal(await requeue(job.id), 1);
+        assert.equal(hook.mock.callCount(), 1);
+        await assertSaved({ files: [job.sha256], queued: [job.sha256], requeues: 1 });
+      });
+    }
+
+    for (const ending of ["saved", "refused", "missing its file"]) {
+      it(`lets cleanup remove the file again after a requeue ${ending}`, async () => {
+        const { hub, user, finishedJob, requeue, cleanUp } = await openHistory();
+        const job = await finishedJob("released");
+        if (ending === "saved") {
+          assert.equal(await requeue(job.id), 1);
+          for (const { id } of (await hub.queueService.getQueueSnapshot("member")).items) {
+            hub.queueService.deleteItem(user, id);
+          }
+        } else if (ending === "refused") {
+          assert.equal(await requeue(job.id, REFUSED), "404 PRINTER_NOT_FOUND");
+        } else {
+          await rm(job.filePath);
+          assert.equal(await requeue(job.id), "409 QUEUE_FILE_MISSING");
+          await writeFile(job.filePath, job.gcode);
+        }
+
+        await cleanUp();
+        assert.equal(existsSync(job.filePath), false);
+      });
+    }
+  });
 });
