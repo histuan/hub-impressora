@@ -50,8 +50,8 @@ apps/web            ← React + Vite SPA, pt-BR strings (depends only on shared)
 - Split code by **responsibility**, never by arbitrary line limits.
 - A cohesive file handling one clear domain may grow naturally as needed; combining unrelated concerns (e.g., HTTP handlers + SQL + domain rules + serial I/O) in one file is prohibited.
 - Inside `apps/hub/src/`:
-  - `app.ts` → opens the database and owns everything HTTP: Fastify, routes, WebSocket sessions and the staged-upload sweep timer. Shutdown closes HTTP, then the printer adapters, then the database.
-  - `composition.ts` → the only place that wires repositories, event bus, adapter registry and services. Loads no Fastify or routes. Hands the services over once interrupted jobs are reconciled, and reports revoked sessions through a required callback.
+  - `app.ts` → opens the database and owns everything HTTP: Fastify, routes, WebSocket sessions and the staged-upload sweep timer. Shutdown closes HTTP, then the printer adapters, then the database. A failed start releases what it had opened in the same order and still reports its own error.
+  - `composition.ts` → the only place that wires repositories, event bus, adapter registry and services. Loads no Fastify or routes. Hands the services over once interrupted jobs are reconciled, or disposes the adapters if that fails, and reports revoked sessions through a required callback.
   - `routes/` → HTTP parsing, Zod validation, delegate to `services/`, return HTTP response.
   - `services/` → use-case orchestration, SQLite transactions, adapter calls, audit logging.
   - `core/` → pure deterministic logic (bed-state transitions, print start guards, queue/dedup rules). Zero I/O imports.
