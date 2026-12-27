@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  BoundedLineSplitter,
   computeMarlinChecksum,
   MarlinPrinterSession,
   SerialDaemonConfigSchema,
@@ -12,6 +13,7 @@ import {
   type SerialDaemonConfig,
   type SerialTransport,
 } from "../dist/index.js";
+import { SimulatedMarlinBoard } from "./simulated-marlin-board.js";
 
 const VALID_DEVICE = "/dev/lapin-ender-1";
 
@@ -37,6 +39,7 @@ class FakeMarlinTransport implements SerialTransport {
   public stallWriteOn: ((data: string) => boolean) | null = null;
   private openFlag = false;
   private lastAcceptedLine = 0;
+  private readonly rxSplitter = new BoundedLineSplitter(8192);
   private readonly lineListeners = new Set<(line: string) => void>();
   private readonly errorListeners = new Set<(err: Error) => void>();
   private readonly closeListeners = new Set<() => void>();
@@ -50,6 +53,7 @@ class FakeMarlinTransport implements SerialTransport {
     public readonly devicePath: string,
     public readonly baudRate: number,
     onWriteBehavior?: (frame: FakeFrame, transport: FakeMarlinTransport) => void,
+    private readonly emitBootOnOpen = true,
   ) {
     this.onWriteBehavior =
       onWriteBehavior ??
@@ -84,8 +88,9 @@ class FakeMarlinTransport implements SerialTransport {
 
   async open(): Promise<void> {
     this.openFlag = true;
+    this.rxSplitter.reset();
     queueMicrotask(() => {
-      if (this.openFlag) {
+      if (this.openFlag && this.emitBootOnOpen) {
         this.emitLine("start");
         this.emitLine("echo:Marlin 2.1.2");
       }
@@ -114,6 +119,7 @@ class FakeMarlinTransport implements SerialTransport {
     this.closeCalled = true;
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.rxSplitter.reset();
     for (const listener of this.closeListeners) {
       listener();
     }
@@ -128,6 +134,7 @@ class FakeMarlinTransport implements SerialTransport {
 
   simulateUsbUnplug(err?: Error): void {
     this.openFlag = false;
+    this.rxSplitter.reset();
     if (err) {
       for (const listener of this.errorListeners) {
         listener(err);
@@ -148,6 +155,10 @@ class FakeMarlinTransport implements SerialTransport {
     for (const listener of this.lineListeners) {
       listener(line);
     }
+  }
+
+  pushRawChunk(chunk: string): void {
+    for (const line of this.rxSplitter.push(chunk)) this.emitLine(line);
   }
 
   onLine(listener: (line: string) => void): () => void {
@@ -2480,6 +2491,173 @@ describe("MarlinPrinterSession state machine & fault injection", () => {
       await session.dispose();
     }
   });
+
+  for (const { timing, applyBedOff, expectedTarget } of [
+    { timing: "before applying M140 S0", applyBedOff: false, expectedTarget: 60 },
+    { timing: "after applying M140 S0 but before ok", applyBedOff: true, expectedTarget: 0 },
+  ]) {
+    it(`T23-03: keeps cancel unconfirmed across reconnect after EIO ${timing}`, async () => {
+      const heldMove = "G1 X30 Y30 Z0.2 F1500";
+      const prefix = ["G28", "M140 S60", "M104 S210", "G1 X15 Y15 Z0.2 F1500"];
+      const { dir, filePath } = await writeTempGcode([...prefix, heldMove, "G1 X60 Y60 F1500"]);
+      const jobId = "job-mid-cancel";
+      const board = new SimulatedMarlinBoard();
+      const cables: FakeMarlinTransport[] = [];
+      const events: string[] = [];
+      const terminalStates: string[] = [];
+      let releaseMove: (() => void) | undefined;
+      let bedTargetAtReceipt: number | undefined;
+
+      const session = new MarlinPrinterSession(
+        "ender-mid-cancel",
+        VALID_DEVICE,
+        115200,
+        { bedX: 220, bedY: 220, bedZ: 250 },
+        makeTestConfig({
+          gcodeBaseDir: dir, dtrSettleMs: 0, commandTimeoutMs: 2000,
+          cancelMacroTimeoutMs: 3000, tempPollIntervalMs: 0, statusEmitThrottleMs: 0,
+        }),
+        (dev, baud) => {
+          const cable = new FakeMarlinTransport(dev, baud, (frame, link) => {
+            const cmd = board.receive(frame.command, link);
+            if (frame.command === heldMove) {
+              releaseMove = () => {
+                cmd.apply();
+                cmd.deliverAck();
+              };
+              return;
+            }
+            if (frame.command === "M140 S0") {
+              bedTargetAtReceipt = board.temperatures.bedTarget;
+              if (applyBedOff) cmd.apply();
+              link.simulateUsbUnplug(new Error("EIO: disconnected during bed shutdown"));
+              if (applyBedOff) cmd.deliverAck();
+              return;
+            }
+            cmd.apply();
+            if (frame.command === "M104 S210") link.emitLine(board.formatTemperatureReport());
+            cmd.deliverAck();
+          }, /* emitBootOnOpen */ false);
+          cables.push(cable);
+          return cable;
+        },
+        {
+          onJobFailed: (_printer, id, reason) => events.push(`failed ${id} ${reason}`),
+          onJobCanceled: () => events.push("canceled"),
+          onJobCompleted: () => events.push("completed"),
+          onStatusChange: ({ status, lastTerminalJob }) => {
+            if (lastTerminalJob && terminalStates.at(-1) !== status.state) {
+              terminalStates.push(status.state);
+            }
+          },
+        },
+      );
+
+      const handshake = ["M110 N0", "M115", "M155 S2"];
+      const beforeHold = [...handshake, "M110 N0", ...prefix];
+      const confirmed = [...beforeHold, heldMove, "M110 N0", "M104 S0"];
+      const received = [...confirmed, "M140 S0"];
+      const initial = { nozzleCurrent: 192.5, nozzleTarget: 210, bedCurrent: 48.5, bedTarget: 60 };
+      const afterDrop = { ...initial, nozzleTarget: 0, bedTarget: expectedTarget };
+
+      function checkBoardHistory(reconnect: string[]) {
+        assert.deepEqual(board.received, [...received, ...reconnect]);
+        assert.deepEqual(board.applied, [...(applyBedOff ? received : confirmed), ...reconnect]);
+        assert.deepEqual(board.confirmed, [...confirmed, ...reconnect]);
+        assert.deepEqual([...board.pending], applyBedOff ? [] : [{ command: "M140 S0" }]);
+        assert.deepEqual(board.lostResponses, applyBedOff ? ["M140 S0"] : []);
+        assert.deepEqual(board.processedMoves, ["G1 X15 Y15 Z0.2 F1500", heldMove]);
+      }
+
+      function checkTelemetry(expected: typeof initial, available: boolean) {
+        const { status } = session.getSnapshot();
+        assert.deepEqual(status.temperatures, expected);
+        assert.equal(status.temperaturesAvailable, available);
+        assert.equal(status.nozzleTempAvailable, available);
+        assert.equal(status.bedTempAvailable, available);
+        for (const timestamp of [status.nozzleTempUpdatedAt, status.bedTempUpdatedAt]) {
+          if (available) assert.ok(timestamp);
+          else assert.equal(timestamp, null);
+        }
+      }
+
+      function checkFailure(state: "offline" | "error") {
+        const { activeJobId, lastTerminalJob, status } = session.getSnapshot();
+        assert.equal(activeJobId, null);
+        assert.ok(lastTerminalJob);
+        assert.equal(lastTerminalJob.jobId, jobId);
+        assert.equal(lastTerminalJob.outcome, "failed");
+        assert.match(lastTerminalJob.reason ?? "", /^MARLIN_CANCEL_UNCONFIRMED/);
+        assert.deepEqual(events, [`failed ${jobId} ${lastTerminalJob.reason}`]);
+        assert.equal(status.state, state);
+        assert.equal(status.message, lastTerminalJob.reason);
+      }
+
+      try {
+        await session.startPrint({
+          jobId, filename: "mid-cancel.gcode", filePath, sha256: await sha256File(filePath),
+        });
+        await waitFor(() => releaseMove !== undefined);
+        const before = session.getSnapshot();
+        assert.equal(before.activeJobId, jobId);
+        assert.equal(before.status.state, "printing");
+        checkTelemetry(initial, true);
+        assert.deepEqual(board.received, [...beforeHold, heldMove]);
+        assert.deepEqual(board.applied, beforeHold);
+        assert.deepEqual(board.confirmed, beforeHold);
+        assert.deepEqual(board.lostResponses, []);
+        assert.deepEqual(board.temperatures, initial);
+        assert.deepEqual([...board.pending], [{ command: heldMove }]);
+        assert.deepEqual(board.processedMoves, ["G1 X15 Y15 Z0.2 F1500"]);
+
+        const cancel = session.cancel();
+        releaseMove!();
+        await cancel;
+        const [dead] = cables;
+        assert.ok(dead && !dead.isOpen());
+        assert.equal(bedTargetAtReceipt, 60);
+        checkBoardHistory([]);
+        assert.deepEqual(board.temperatures, afterDrop);
+        checkFailure("offline");
+        // Without an acknowledgement the daemon still has the previous thermal report.
+        checkTelemetry(initial, true);
+
+        await session.ensureConnected();
+        const live = cables[1];
+        assert.ok(live && live !== dead && live.isOpen());
+        checkBoardHistory(handshake);
+        assert.deepEqual(board.temperatures, afterDrop);
+        checkFailure("error");
+        checkTelemetry(initial, false);
+
+        // Split the last CRLF. Only a complete report from the new cable is current.
+        board.temperatures.nozzleCurrent = 188.25;
+        board.temperatures.bedCurrent = 51.75;
+        const fresh = { ...afterDrop, nozzleCurrent: 188.25, bedCurrent: 51.75 };
+        live.pushRawChunk(`${board.formatTemperatureReport()}\r`);
+        checkTelemetry(initial, false);
+        live.pushRawChunk("\n");
+        checkTelemetry(fresh, true);
+        checkFailure("error");
+
+        // A buffered reply from the old cable must not overwrite the new readings.
+        dead.emitLine("ok T:19 /0 B:18 /0");
+        dead.simulateUsbUnplug(new Error("EIO: stale disconnect"));
+        await assert.rejects(session.resume(), /PRINTER_NOT_PAUSED/);
+        checkFailure("error");
+        checkTelemetry(fresh, true);
+        assert.deepEqual(terminalStates, ["offline", "error"]);
+        assert.equal(cables.length, 2);
+        assert.deepEqual(dead.sentFrames.map((f) => f.command), received);
+        assert.deepEqual(live.sentFrames.map((f) => f.command), handshake);
+        assert.ok(cables.every((c) => c.sentFrames.every((f) => f.checksumValid && !f.truncated)));
+        checkBoardHistory(handshake);
+        assert.deepEqual(board.temperatures, fresh);
+      } finally {
+        await session.dispose();
+      }
+    });
+  }
 
   it("T23-04: rejects resume() cleanly on firmware reboot during M190/M109 reheat, clears resuming, and cancels without unhomed XY park", async () => {
     for (const rebootOnCmd of ["M190 S60", "M109 S210"] as const) {
