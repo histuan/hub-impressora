@@ -5,6 +5,7 @@ import ts from "typescript";
 const apps = ["hub", "serial-daemon", "web"];
 const roots = [...apps.map((app) => `apps/${app}/src`), "packages/shared/src", "packages/gcode/src"];
 const core = "apps/hub/src/core/";
+const net = "apps/hub/src/net/";
 const shared = "packages/shared/src/";
 
 // The G-code entry point also exports file and stream readers.
@@ -15,7 +16,8 @@ export const exceptions = [];
 
 const guidance = {
   "workspace-boundary": "Keep applications independent. Put shared contracts in @lapin/shared or use HTTP/IPC.",
-  "hub-core-no-io": "Keep I/O in services or adapters. Core can use local policies, @lapin/shared and named G-code validators.",
+  "hub-core-no-io": "Keep I/O in net, services or adapters. Core can use local policies, @lapin/shared and named G-code validators.",
+  "hub-net-isolated": "Keep net independent of other Hub modules. Pass what it needs from the adapter or service that calls it.",
   "shared-no-io": "Keep shared contracts independent of I/O. Use local modules or zod.",
   "core-no-global-fetch": "Perform HTTP requests outside pure modules and pass the result in.",
   "hub-routes-no-db": "Delegate database access to a service. Use import type for erased references.",
@@ -51,6 +53,10 @@ function dependencyRule(file, node, specifier) {
     if (specifier === "@lapin/gcode" && isValidatorImport(node)) return;
     return "hub-core-no-io";
   }
+
+  // Adapters and services load net, so a runtime import back would tie the guard to them.
+  // Any remaining app target is the Hub itself. Packages and Node built-ins stay available.
+  if (file.startsWith(net) && targetApp && !target.startsWith(net)) return "hub-net-isolated";
 
   if (file.startsWith(shared) && !target.startsWith(shared) && specifier !== "zod") {
     return "shared-no-io";

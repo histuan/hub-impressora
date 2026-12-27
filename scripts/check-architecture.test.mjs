@@ -198,6 +198,45 @@ test("core blocks I/O, infrastructure and file readers even through aliases", ()
   ]);
 });
 
+test("net can use network I/O, shared contracts, its own modules and erased Hub types", () => {
+  expectAllowed(
+    source("apps/hub/src/net/upstream.ts",
+      'import { lookup } from "node:dns/promises";',
+      'import https from "node:https";',
+      'import net from "node:net";',
+      'import WsClient from "ws";',
+      'import { AppError } from "@lapin/shared";',
+      'import type { HubConfig } from "../config.js";',
+      'import { parseAddress } from "./address.js";',
+      'export { formatAddress } from "@lapin/hub/src/net/address.js";',
+      'export const probe = () => fetch("http://127.0.0.1");',
+      "export const ok = [lookup, https, net, WsClient, AppError, parseAddress];",
+      "export type Keep = HubConfig;",
+    ),
+  );
+});
+
+test("net cannot load other Hub modules at runtime", () => {
+  const file = "apps/hub/src/net/bad-net.ts";
+  expectBlocked(file, "hub-net-isolated", [
+    'import { openDatabase } from "../db/database.js";',
+    'import { registerQueueRoutes } from "../routes/queue.routes.js";',
+    'import { AdapterRegistry } from "../adapters/registry.js";',
+    'import { type PrintService } from "../services/print.service.js";',
+    'import { evaluateBedForPrint } from "../core/bed-state.js";',
+    'import { loadHubConfig } from "../config.js";',
+    'import { helper } from "../net-extra/helper.js";',
+    'import "./sub/../../db/database.js";',
+    'import "../../dist/db/database.js";',
+    'import "@lapin/hub";',
+    'export { GcodeStore } from "@lapin/hub/src/storage/gcode-store.js";',
+    'const lazy = () => import("../services/print.service.js");',
+    'const legacy = require("../adapters/registry.js");',
+  ]);
+  const report = formatArchitectureReport(analyzeArchitecture([source(file, 'import "../db/database.js";')]));
+  assert.match(report, /bad-net\.ts:1 \[hub-net-isolated\] \.\.\/db\/database\.js  Keep net independent/);
+});
+
 test("shared contracts can use zod and local modules without loading infrastructure", () => {
   expectAllowed(
     source("packages/shared/src/types/job.ts",
