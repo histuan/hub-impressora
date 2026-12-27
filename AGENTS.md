@@ -28,6 +28,7 @@ Do not read `node_modules/`, `dist/`, `out/`, or `data/`.
 
 ## Commands (Repo Root)
 
+- `node scripts/ui-screenshots.mjs [new-directory]` captures 56 mock UI scenarios after a build. See [UI screenshots](docs/ops/ui-screenshots.md) for Chrome setup, offline tests and retrieving a specific run over Git.
 - `npm install` — install workspace dependencies
 - `npm run typecheck` — typecheck all workspaces (`tsc -b --emitDeclarationOnly`)
 - `npm run build` — compile all workspaces (`tsc -b` + Vite web build)

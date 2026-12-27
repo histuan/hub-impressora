@@ -1,0 +1,292 @@
+name: UI screenshots
+
+on:
+  pull_request:
+    paths:
+      - "apps/web/**"
+      - "apps/hub/**"
+      - "packages/**"
+      - "scripts/ui-screenshots*"
+      - ".github/workflows/ui-screenshots.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ui-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Pull requests are checked out as the merge with the base branch, so branches created
+  # before these scripts existed are captured too.
+  screenshots:
+    name: Screenshots (${{ matrix.brand }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        brand: [seal, lapin]
+    env:
+      PRINT_HUB_BRAND: ${{ matrix.brand }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Test the generator and the publishing checks
+        if: matrix.brand == 'seal'
+        run: |
+          node --test scripts/ui-screenshots.test.mjs
+          python3 -I scripts/ui-screenshots-workflow.test.py
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # Drives the Chrome already installed on the runner. Not a project dependency.
+      - name: Install the browser driver
+        run: npm install --no-save --ignore-scripts playwright-core@1.66.0
+
+      - name: Take screenshots
+        id: capture
+        run: node scripts/ui-screenshots.mjs "$RUNNER_TEMP/ui-screenshots"
+
+      - name: Publish the summary
+        if: ${{ !cancelled() && steps.capture.outcome != 'skipped' }}
+        run: |
+          summary="$RUNNER_TEMP/ui-screenshots/summary.md"
+          test ! -f "$summary" || cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+      # After a failure this holds the error screenshots and is not published over git.
+      - name: Upload screenshots
+        if: ${{ !cancelled() && steps.capture.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-screenshots-${{ matrix.brand }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ui-screenshots
+            !${{ runner.temp }}/ui-screenshots/summary.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # Holds the write token, so it runs no project code: the validator is inline and the
+  # artifacts are read as untrusted ZIPs. Each run gets its own ref outside refs/heads,
+  # never forced, which keeps clones and the branch list clean. With only git access:
+  #   git ls-remote origin "refs/ui-screenshots/*"
+  #   git fetch origin <ref> && git show FETCH_HEAD:source.json
+  # To retry, use "Re-run all jobs": artifact names belong to one attempt.
+  publish:
+    name: Publish images over git
+    needs: screenshots
+    if: >-
+      ${{
+        success() && needs.screenshots.result == 'success' &&
+        github.event.repository.fork == false &&
+        github.actor != 'dependabot[bot]' &&
+        github.triggering_actor != 'dependabot[bot]' &&
+        (
+          (github.event_name == 'workflow_dispatch' &&
+           github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.user.login != 'dependabot[bot]' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           github.event.pull_request.base.ref == github.event.repository.default_branch)
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      TARGET_REF: >-
+        refs/ui-screenshots/${{
+          github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || 'manual'
+        }}/${{ github.event.pull_request.head.sha || github.sha }}/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Download seal screenshots
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-screenshots-seal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/seal
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Download lapin screenshots
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-screenshots-lapin-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lapin
+          skip-decompress: true
+          digest-mismatch: error
+
+      # Only bytes that pass are written, under names from the fixed list below.
+      - name: Validate both artifacts
+        shell: python3 -I {0}
+        run: |
+          import json, os, stat, sys, zipfile, zlib
+          from pathlib import Path
+
+          # Image size in pixels: phones are captured at twice their CSS size.
+          VIEWPORTS = {
+              "1440x900": (1440, 900),
+              "1024x768": (1024, 768),
+              "390x844": (780, 1688),
+              "320x568-font110": (640, 1136),
+          }
+          SCREENS = (
+              "01-login", "02-dashboard-idle", "03-upload-empty", "04-upload-approved",
+              "05-bed-confirm-step1", "06-bed-confirm-step2", "07-upload-rejected",
+              "08-dashboard-printing", "09-queue-drawer", "10-printer-detail",
+              "11-dashboard-fault", "12-history", "13-profile", "14-admin",
+          )
+          CAPTURES = sorted((viewport, screen) for viewport in VIEWPORTS for screen in SCREENS)
+          REQUIRED = {"report.json"} | {f"{v}/{s}.png" for v, s in CAPTURES}
+          ALLOWED = REQUIRED | {f"{v}/{s}-full.png" for v, s in CAPTURES}
+          FINDINGS = ("clipped", "overlapped", "covered", "errors")
+          MAX_BRAND, MAX_PNG, MAX_REPORT, MAX_HEIGHT = 32 << 20, 2 << 20, 512 << 10, 16384
+
+          class Refused(Exception):
+              pass
+
+          def check(ok, reason):
+              if not ok:
+                  raise Refused(reason)
+
+          def check_png(data, viewport, full):
+              check(data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG")
+              kinds, bodies, pos = [], [], 8
+              while pos < len(data):
+                  end = pos + 8 + int.from_bytes(data[pos:pos + 4], "big")
+                  kind, body, crc = data[pos + 4:pos + 8], data[pos + 8:end], data[end:end + 4]
+                  check(crc == zlib.crc32(kind + body).to_bytes(4, "big"), "corrupt PNG chunk")
+                  kinds.append(kind)
+                  bodies.append(body)
+                  pos = end + 4
+              # No other chunk is accepted, because they can carry text or extra data.
+              pixels = len(kinds) - 2
+              check(pixels > 0 and kinds == [b"IHDR", *[b"IDAT"] * pixels, b"IEND"], "unexpected PNG chunk")
+
+              width, viewport_height = VIEWPORTS[viewport]
+              height = int.from_bytes(bodies[0][4:8], "big")
+              check(viewport_height < height <= MAX_HEIGHT if full else height == viewport_height, "wrong PNG height")
+              # 8-bit RGB, not interlaced.
+              header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+              check(bodies[0] == header and bodies[-1] == b"", "wrong PNG format")
+
+              # Each row is one filter byte plus three bytes per pixel.
+              row = 1 + width * 3
+              inflate = zlib.decompressobj()
+              raw = inflate.decompress(b"".join(bodies[1:-1]), row * height + 1)
+              check(len(raw) == row * height and inflate.eof and not inflate.unused_data, "wrong PNG data")
+              check(max(raw[::row]) <= 4, "wrong PNG filter")
+
+          def unique_fields(pairs):
+              fields = dict(pairs)
+              check(len(fields) == len(pairs), "duplicate report field")
+              return fields
+
+          def check_report(data):
+              report = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+              check(type(report) is list, "report is not a list")
+              for entry in report:
+                  check(type(entry) is dict and entry.keys() == {"size", "screen", "overflowX", *FINDINGS}, "wrong report fields")
+                  # Negative when the page reserves room for a scrollbar.
+                  check(type(entry["overflowX"]) is int, "wrong overflowX")
+                  check(all(type(entry[key]) is list for key in FINDINGS), "wrong report findings")
+                  check(all(type(text) is str for key in FINDINGS for text in entry[key]), "wrong report findings")
+              check(sorted((entry["size"], entry["screen"]) for entry in report) == CAPTURES, "wrong report captures")
+
+          def read_brand(folder):
+              check(not folder.is_symlink(), "linked download directory")
+              found = list(os.scandir(folder))
+              check(len(found) == 1 and found[0].is_file(follow_symlinks=False), "expected one ZIP file")
+              check(found[0].stat(follow_symlinks=False).st_size <= MAX_BRAND, "ZIP too large")
+              files = {}
+              with zipfile.ZipFile(found[0].path) as archive:
+                  for info in archive.infolist():
+                      name = info.filename
+                      check(name == info.orig_filename and name in ALLOWED and name not in files, "unexpected ZIP entry")
+                      # Some ZIP writers omit Unix type bits. Never follow or extract a link.
+                      kind = stat.S_IFMT(info.external_attr >> 16)
+                      special = info.external_attr & 0x410  # DOS directory or reparse point
+                      check(kind in (0, stat.S_IFREG) and not special, "not a regular file")
+                      check(info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unexpected ZIP compression")
+                      limit = MAX_REPORT if name == "report.json" else MAX_PNG
+                      with archive.open(info) as entry:
+                          data = entry.read(limit + 1)
+                      check(len(data) == info.file_size <= limit, "ZIP entry too large")
+                      if name == "report.json":
+                          check_report(data)
+                      else:
+                          check_png(data, name.split("/")[0], name.endswith("-full.png"))
+                      files[name] = data
+                      check(sum(map(len, files.values())) <= MAX_BRAND, "brand too large")
+              check(REQUIRED <= files.keys(), "missing captures")
+              return files
+
+          def main():
+              temp = Path(os.environ["RUNNER_TEMP"])
+              brands = {brand: read_brand(temp / brand) for brand in ("seal", "lapin")}
+              source = {
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "event": os.environ["GITHUB_EVENT_NAME"],
+                  "sha": os.environ["SOURCE_SHA"],
+                  "capturedSha": os.environ["GITHUB_SHA"],
+                  "ref": os.environ["TARGET_REF"],
+                  "run": "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}"
+                         "/attempts/{GITHUB_RUN_ATTEMPT}".format_map(os.environ),
+              }
+              stage = temp / "stage"
+              stage.mkdir()
+              (stage / "source.json").write_text(json.dumps(source, indent=2) + "\n", encoding="utf-8")
+              for brand, files in brands.items():
+                  for name, data in files.items():
+                      target = stage / brand / name
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.write_bytes(data)
+
+          try:
+              main()
+          except Exception as error:
+              # Library messages may quote the artifact, so only their type is printed.
+              sys.exit(f"validation failed: {error if type(error) is Refused else type(error).__name__}")
+
+      - name: Commit the validated files
+        env:
+          GIT_DIR: ${{ runner.temp }}/snapshot.git
+          GIT_WORK_TREE: ${{ runner.temp }}/stage
+        run: |
+          git init -q
+          git add --all
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "UI screenshots for ${SOURCE_SHA}"
+
+      - name: Push a new ref
+        env:
+          GIT_DIR: ${{ runner.temp }}/snapshot.git
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Git runs the helper in a shell that reads the token from the environment.
+          git -c credential.helper= -c credential.helper='!f() { if [ "$1" = get ]; then echo username=x-access-token; echo "password=$GH_TOKEN"; fi; }; f' \
+            push -q "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "HEAD:$TARGET_REF"
+          {
+            echo "Source \`$SOURCE_SHA\`, captured commit \`$GITHUB_SHA\`."
+            echo '```bash'
+            echo "git fetch origin $TARGET_REF"
+            echo "git show FETCH_HEAD:source.json"
+            echo "git archive --format=zip --output=ui-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip FETCH_HEAD"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
