@@ -33,11 +33,22 @@ import {
 } from "../api/types.js";
 import { HubSocketClient } from "../api/ws.js";
 import {
+  beginReconcileRefresh,
+  clearReconcileState,
+  completeReconcileRefresh,
   createAuthSyncBus,
+  createReconcileState,
+  endReconcileRefresh,
+  hasPendingReconcile,
+  markMutationDuringRefresh,
+  markReconcileNeeded,
   mergeCurrentUser,
+  needsReconcileRetry,
   resolveSnapshotIdentity,
+  shouldTriggerReconcile,
   type AuthSyncBus,
   type CurrentUserPatch,
+  type ReconcileState,
 } from "../core/auth-sync.js";
 import { computeNextBedExpiryDelayMs } from "../core/queue-view-model.js";
 import { queueActionSession, startInSession } from "./queue-start.js";
@@ -178,6 +189,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const reconciledHelloKeyRef = useRef<string | null>(null);
   const loggingOutRef = useRef(false);
   const identityPendingRef = useRef(false);
+  const reconcileRef = useRef<ReconcileState>(createReconcileState());
   const authSyncBusRef = useRef<AuthSyncBus | null>(null);
   const revalidateAbortRef = useRef<AbortController | null>(null);
   const revalidateDebounceTimerRef = useRef<number | null>(null);
@@ -195,6 +207,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
     queueDirtyDuringRefreshRef.current = false;
     pendingHelloCursorRef.current = null;
     reconciledHelloKeyRef.current = null;
+    clearReconcileState(reconcileRef.current);
   }, []);
 
   const hideToast = useCallback(() => {
@@ -327,71 +340,6 @@ export function HubProvider({ children }: { children: ReactNode }) {
     [clearWsOverlay, resetSyncCursors],
   );
 
-  const revalidateSession = useCallback(
-    async (source: "broadcast" | "focus") => {
-      if (loggingOutRef.current) return;
-      // Another tab may already have replaced the cookie. A failed /me does
-      // not authorize the still-mounted view to confirm a bed or start a job.
-      if (source === "broadcast") identityPendingRef.current = true;
-      if (source === "focus") {
-        if (currentUserIdRef.current === null) return;
-        const now = Date.now();
-        if (now - lastFocusRevalidateAtRef.current < 1500) {
-          return;
-        }
-        lastFocusRevalidateAtRef.current = now;
-      } else {
-        if (revalidateDebounceTimerRef.current !== null) {
-          window.clearTimeout(revalidateDebounceTimerRef.current);
-          revalidateDebounceTimerRef.current = null;
-        }
-        lastFocusRevalidateAtRef.current = Date.now();
-      }
-
-      const epoch = authEpochRef.current;
-      const session = getSessionEpoch();
-      revalidateAbortRef.current?.abort();
-      const controller = new AbortController();
-      revalidateAbortRef.current = controller;
-      try {
-        const me = await hubApi.getMe(controller.signal, {
-          preserveCookieOn401: source === "focus",
-        });
-        if (
-          controller.signal.aborted ||
-          epoch !== authEpochRef.current ||
-          session !== getSessionEpoch() ||
-          loggingOutRef.current
-        ) {
-          return;
-        }
-        if (me === null) {
-          if (currentUserIdRef.current !== null) {
-            clearAuthenticatedState(true);
-          }
-          return;
-        }
-        identityPendingRef.current = false;
-        if (currentUserIdRef.current !== me.id) {
-          hideToast();
-          setBootstrapError(null);
-          setSessionExpiredNotice(false);
-          switchAuthenticatedUser(me);
-          return;
-        }
-        currentUserIdRef.current = me.id;
-        setUser((prev) => (prev && prev.id === me.id ? me : prev));
-      } catch {
-        // Transient network / 5xx error during background revalidation must not log out
-      } finally {
-        if (revalidateAbortRef.current === controller) {
-          revalidateAbortRef.current = null;
-        }
-      }
-    },
-    [clearAuthenticatedState, hideToast, switchAuthenticatedUser],
-  );
-
   const readQueue = useCallback(async (forStart = false) => {
     if (identityPendingRef.current) return;
     const epoch = authEpochRef.current;
@@ -496,6 +444,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
     const epoch = authEpochRef.current;
     const session = getSessionEpoch();
     const verifyIdentity = identityPendingRef.current;
+    const reconcileToken = beginReconcileRefresh(reconcileRef.current, epoch);
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
@@ -524,7 +473,11 @@ export function HubProvider({ children }: { children: ReactNode }) {
             .getMe(controller.signal, { preserveCookieOn401: true })
             .catch(() => undefined),
         ]);
-      if (epoch !== authEpochRef.current || controller.signal.aborted) {
+      if (
+        epoch !== authEpochRef.current ||
+        controller.signal.aborted ||
+        loggingOutRef.current
+      ) {
         return;
       }
       if (session !== getSessionEpoch()) {
@@ -532,8 +485,20 @@ export function HubProvider({ children }: { children: ReactNode }) {
         reconcileAfterFinally = true;
         return;
       }
-      const identity = resolveSnapshotIdentity(currentUserIdRef.current, meRes, verifyIdentity);
-      if (identity === "discard") return;
+      const identity = resolveSnapshotIdentity(
+        currentUserIdRef.current,
+        meRes,
+        verifyIdentity || identityPendingRef.current,
+      );
+      if (identity === "discard") {
+        if (
+          !identityPendingRef.current &&
+          hasPendingReconcile(reconcileRef.current, epoch)
+        ) {
+          reconcileAfterFinally = true;
+        }
+        return;
+      }
       if (identity === "expired") {
         clearAuthenticatedState(true);
         return;
@@ -547,6 +512,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
         }
         currentUserIdRef.current = meRes.id;
         setUser(meRes);
+      }
+      if (needsReconcileRetry(reconcileRef.current, reconcileToken)) {
+        reconcileAfterFinally = true;
+        return;
       }
       const mergedPrinters = mergePrintersWithOverlay(
         printersRes.printers,
@@ -626,6 +595,9 @@ export function HubProvider({ children }: { children: ReactNode }) {
       if (healthRes) setHealth(healthRes);
       setDataError(null);
       setInitialDataLoaded(true);
+      if (queueOutcome.ok) {
+        completeReconcileRefresh(reconcileRef.current, reconcileToken);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -638,13 +610,18 @@ export function HubProvider({ children }: { children: ReactNode }) {
       );
       throw err;
     } finally {
+      endReconcileRefresh(reconcileRef.current, reconcileToken);
       if (refreshAbortRef.current === controller) {
         refreshAbortRef.current = null;
         clearWsOverlay();
         if (epoch === authEpochRef.current && queueReadRef.current === null) {
           setQueueLoading(false);
         }
-        if (reconcileAfterFinally && epoch === authEpochRef.current) {
+        if (
+          reconcileAfterFinally &&
+          epoch === authEpochRef.current &&
+          !loggingOutRef.current
+        ) {
           void refreshAll().catch(() => undefined);
         } else if (refreshQueueAfterFinally && epoch === authEpochRef.current) {
           scheduleQueueRefresh();
@@ -652,6 +629,74 @@ export function HubProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [clearAuthenticatedState, clearWsOverlay, hideToast, scheduleQueueRefresh, switchAuthenticatedUser]);
+
+  const revalidateSession = useCallback(
+    async (source: "broadcast" | "focus") => {
+      if (loggingOutRef.current) return;
+      // Another tab may already have replaced the cookie. A failed /me does
+      // not authorize the still-mounted view to confirm a bed or start a job.
+      if (source === "broadcast") identityPendingRef.current = true;
+      if (source === "focus") {
+        if (currentUserIdRef.current === null) return;
+        const now = Date.now();
+        if (now - lastFocusRevalidateAtRef.current < 1500) {
+          return;
+        }
+        lastFocusRevalidateAtRef.current = now;
+      } else {
+        if (revalidateDebounceTimerRef.current !== null) {
+          window.clearTimeout(revalidateDebounceTimerRef.current);
+          revalidateDebounceTimerRef.current = null;
+        }
+        lastFocusRevalidateAtRef.current = Date.now();
+      }
+
+      const epoch = authEpochRef.current;
+      const session = getSessionEpoch();
+      revalidateAbortRef.current?.abort();
+      const controller = new AbortController();
+      revalidateAbortRef.current = controller;
+      try {
+        const me = await hubApi.getMe(controller.signal, {
+          preserveCookieOn401: source === "focus",
+        });
+        if (
+          controller.signal.aborted ||
+          epoch !== authEpochRef.current ||
+          session !== getSessionEpoch() ||
+          loggingOutRef.current
+        ) {
+          return;
+        }
+        if (me === null) {
+          if (currentUserIdRef.current !== null) {
+            clearAuthenticatedState(true);
+          }
+          return;
+        }
+        identityPendingRef.current = false;
+        if (currentUserIdRef.current !== me.id) {
+          hideToast();
+          setBootstrapError(null);
+          setSessionExpiredNotice(false);
+          switchAuthenticatedUser(me);
+          return;
+        }
+        currentUserIdRef.current = me.id;
+        setUser((prev) => (prev && prev.id === me.id ? me : prev));
+        if (shouldTriggerReconcile(reconcileRef.current, epoch)) {
+          void refreshAll().catch(() => undefined);
+        }
+      } catch {
+        // Transient network / 5xx error during background revalidation must not log out
+      } finally {
+        if (revalidateAbortRef.current === controller) {
+          revalidateAbortRef.current = null;
+        }
+      }
+    },
+    [clearAuthenticatedState, hideToast, refreshAll, switchAuthenticatedUser],
+  );
 
   const upsertJob = useCallback((job: PrintJob) => {
     setJobs((prev) => upsertJobInList(prev, job));
@@ -946,6 +991,9 @@ export function HubProvider({ children }: { children: ReactNode }) {
           }
           currentUserIdRef.current = me.id;
           setUser(me);
+          if (shouldTriggerReconcile(reconcileRef.current, probeEpoch)) {
+            void refreshAll().catch(() => undefined);
+          }
           return true;
         } catch {
           // Network unreachable (e.g., Pi restarting) — keep retrying only for the same session epoch
@@ -983,6 +1031,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     if (loggingOutRef.current) return;
+    const epoch = authEpochRef.current;
     loggingOutRef.current = true;
     setLoggingOut(true);
     try {
@@ -997,16 +1046,21 @@ export function HubProvider({ children }: { children: ReactNode }) {
         return;
       }
       // Do NOT fake logout if server could not confirm cookie/session revocation
-      identityPendingRef.current = true;
-      queueReadRef.current?.controller.abort();
-      showToast(STRINGS.hubPopover.logoutFailed, "err", 7500);
+      if (epoch === authEpochRef.current) {
+        identityPendingRef.current = true;
+        markReconcileNeeded(reconcileRef.current, epoch);
+        queueReadRef.current?.controller.abort();
+        showToast(STRINGS.hubPopover.logoutFailed, "err", 7500);
+      }
     } finally {
       loggingOutRef.current = false;
       setLoggingOut(false);
     }
     // A command may have completed while logout suppressed its result. Read
     // the current account and machine state, never replay the command.
-    await refreshAll().catch(() => undefined);
+    if (epoch === authEpochRef.current) {
+      await refreshAll().catch(() => undefined);
+    }
   }, [clearAuthenticatedState, refreshAll, showToast]);
 
   const invalidateSession = useCallback(
@@ -1047,22 +1101,46 @@ export function HubProvider({ children }: { children: ReactNode }) {
     confirmedIn,
   ), []);
 
+  const noteSuppressedMutation = useCallback(
+    (epoch: number) => {
+      if (epoch !== authEpochRef.current) return;
+      markReconcileNeeded(reconcileRef.current, epoch);
+      if (
+        !loggingOutRef.current &&
+        !identityPendingRef.current &&
+        shouldTriggerReconcile(reconcileRef.current, epoch)
+      ) {
+        void refreshAll().catch(() => undefined);
+      }
+    },
+    [refreshAll],
+  );
+
   const confirmBedClear = useCallback(
     async (
       printerId: string,
       input: ConfirmBedInput,
       options?: { silentToast?: boolean },
     ) => {
+      const epoch = authEpochRef.current;
       const session = actionSession();
       if (session === null) return null;
       let updatedProfile;
       try {
         updatedProfile = await hubApi.confirmBedClear(printerId, input);
       } catch (err) {
-        if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) return null;
+        if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) {
+          if (!(err instanceof HubApiError && err.statusCode >= 400 && err.statusCode < 500)) {
+            noteSuppressedMutation(epoch);
+          }
+          return null;
+        }
         throw err;
       }
-      if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) return null;
+      if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) {
+        noteSuppressedMutation(epoch);
+        return null;
+      }
       setPrinters((prev) =>
         prev.map((item) =>
           item.profile.id === printerId
@@ -1071,13 +1149,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
         ),
       );
       setBedClockMs(Date.now());
+      markMutationDuringRefresh(reconcileRef.current, epoch);
       void refreshQueue();
       if (!options?.silentToast) {
         showToast(STRINGS.bedModal.successToast(updatedProfile.name));
       }
       return session;
     },
-    [actionSession, showToast, refreshQueue],
+    [actionSession, noteSuppressedMutation, showToast, refreshQueue],
   );
 
   const startQueuedItem = useCallback(
@@ -1087,6 +1166,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       confirmWarnings = false,
       confirmedIn?: number,
     ): Promise<{ job: PrintJob; item: QueueItem } | null> => {
+      const epoch = authEpochRef.current;
       const session = actionSession(confirmedIn);
       if (session === null) return null;
       const isCurrent = () =>
@@ -1100,15 +1180,19 @@ export function HubProvider({ children }: { children: ReactNode }) {
             sent = true;
             return hubApi.startQueuedItem(itemId, { printerId, confirmWarnings });
           },
+          () => noteSuppressedMutation(epoch),
         );
         if (!result || !isCurrent()) return null;
         upsertJob(result.job);
         return result;
       } finally {
-        if (sent && isCurrent()) void refreshQueue();
+        if (sent && isCurrent()) {
+          markMutationDuringRefresh(reconcileRef.current, epoch);
+          void refreshQueue();
+        }
       }
     },
-    [actionSession, upsertJob, refreshQueue, readQueue],
+    [actionSession, noteSuppressedMutation, upsertJob, refreshQueue, readQueue],
   );
 
   const setPrinterQueuePaused = useCallback(

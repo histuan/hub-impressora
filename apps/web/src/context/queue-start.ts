@@ -23,8 +23,10 @@ export async function startInSession<T>(
   isCurrent: () => boolean,
   recheck: (() => Promise<QueueSnapshotResponse | undefined>) | null,
   dispatch: () => Promise<T>,
+  onSuppressedDispatch?: () => void,
 ): Promise<T | null> {
   if (!isCurrent()) return null;
+  let dispatched = false;
   try {
     if (recheck) {
       const snapshot = await recheck();
@@ -42,10 +44,18 @@ export async function startInSession<T>(
         });
       }
     }
+    dispatched = true;
     const result = await dispatch();
-    return isCurrent() ? result : null;
+    if (!isCurrent()) {
+      onSuppressedDispatch?.();
+      return null;
+    }
+    return result;
   } catch (err) {
-    if (!isCurrent()) return null;
+    if (!isCurrent()) {
+      if (dispatched) onSuppressedDispatch?.();
+      return null;
+    }
     throw err;
   }
 }

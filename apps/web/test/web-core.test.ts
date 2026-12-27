@@ -32,10 +32,20 @@ import {
 } from "../src/api/ws.js";
 import {
   AUTH_SYNC_STORAGE_KEY,
+  beginReconcileRefresh,
+  clearReconcileState,
+  completeReconcileRefresh,
   createAuthSyncBus,
+  createReconcileState,
+  endReconcileRefresh,
+  hasPendingReconcile,
+  markMutationDuringRefresh,
+  markReconcileNeeded,
   mergeCurrentUser,
+  needsReconcileRetry,
   parseAuthSyncMessage,
   resolveSnapshotIdentity,
+  shouldTriggerReconcile,
   type AuthSyncMessage,
   type BroadcastChannelLike,
   type StorageEventLike,
@@ -2520,6 +2530,177 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     assert.equal(resolveSnapshotIdentity("a", null, true), "expired");
     assert.equal(resolveSnapshotIdentity("a", undefined, true), "discard");
     assert.equal(resolveSnapshotIdentity("a", undefined, false), "apply");
+  });
+
+  it("reconciles suppressed starts after failed logout and /me 503 without looping or applying pre-accept snapshots", async () => {
+    const state = createReconcileState();
+    const epoch = 1;
+    let identityPending = false;
+    let dispatches = 0;
+    let releasePost!: (value: string) => void;
+    const postPromise = new Promise<string>((resolve) => {
+      releasePost = resolve;
+    });
+
+    // 1. Principal sequence: POST in flight, logout 503, refreshAll /me 503 -> discard,
+    //    POST confirms while identityPending is true (suppressed), then focus/probe /me 200 same account.
+    let suppressedCount = 0;
+    const pendingStart = startInSession(
+      "k1",
+      "item-x",
+      () => !identityPending,
+      null,
+      () => {
+        dispatches += 1;
+        return postPromise;
+      },
+      () => {
+        suppressedCount += 1;
+        markReconcileNeeded(state, epoch);
+      },
+    );
+
+    // Logout 503 locks identity and marks reconciliation needed before refreshAll starts.
+    identityPending = true;
+    markReconcileNeeded(state, epoch);
+    const firstRefresh = beginReconcileRefresh(state, epoch);
+
+    // refreshAll /me also fails -> discard; identity remains locked and pending stays set (no loop).
+    assert.equal(resolveSnapshotIdentity("user-a", undefined, identityPending), "discard");
+    endReconcileRefresh(state, firstRefresh);
+    assert.equal(hasPendingReconcile(state, epoch), true);
+
+    // POST confirms while identityPending is still true -> result suppressed, newer mark recorded.
+    releasePost("job-x");
+    assert.equal(await pendingStart, null);
+    assert.equal(dispatches, 1);
+    assert.equal(suppressedCount, 1);
+    assert.equal(hasPendingReconcile(state, epoch), true);
+
+    // Another /me 503 on focus keeps identity locked and does not clear pending.
+    assert.equal(resolveSnapshotIdentity("user-a", undefined, identityPending), "discard");
+    assert.equal(hasPendingReconcile(state, epoch), true);
+
+    // Same-account /me 200 on focus or WS auth probe clears lock and requests reconciliation.
+    assert.equal(resolveSnapshotIdentity("user-a", { id: "user-a" }, identityPending), "apply");
+    identityPending = false;
+    assert.equal(shouldTriggerReconcile(state, epoch), true);
+
+    // Fresh refresh started after the suppression satisfies and clears pending reconciliation.
+    const recoveryRefresh = beginReconcileRefresh(state, epoch);
+    assert.equal(shouldTriggerReconcile(state, epoch), false, "must not overlap an in-flight valid refresh");
+    assert.equal(needsReconcileRetry(state, recoveryRefresh), false);
+    assert.equal(completeReconcileRefresh(state, recoveryRefresh), true);
+    endReconcileRefresh(state, recoveryRefresh);
+    assert.equal(shouldTriggerReconcile(state, epoch), false);
+    assert.equal(hasPendingReconcile(state, epoch), false);
+    assert.equal(dispatches, 1, "reconciliation must never replay the print start");
+
+    // 2. Variant: refreshAll data was read before POST acceptance while /me was slow.
+    const variantState = createReconcileState();
+    let variantIdentityPending = false;
+    let releaseVariantPost!: (value: string) => void;
+    const variantPost = new Promise<string>((resolve) => {
+      releaseVariantPost = resolve;
+    });
+    const variantStart = startInSession(
+      "k1",
+      "item-x",
+      () => !variantIdentityPending,
+      null,
+      () => variantPost,
+      () => {
+        markReconcileNeeded(variantState, epoch);
+      },
+    );
+    // Logout 503 happens while POST is in flight; refreshAll starts and reads pre-accept snapshots.
+    variantIdentityPending = true;
+    markReconcileNeeded(variantState, epoch);
+    const slowRefresh = beginReconcileRefresh(variantState, epoch);
+
+    // POST arrives while slowRefresh's /me is still pending -> bumps required version past slowRefresh.
+    releaseVariantPost("job-x");
+    assert.equal(await variantStart, null);
+
+    // Slow /me now returns 200 same account: slowRefresh predates the suppression so it MUST retry
+    // instead of applying stale data or clearing the pending mark.
+    assert.equal(needsReconcileRetry(variantState, slowRefresh), true);
+    assert.equal(completeReconcileRefresh(variantState, slowRefresh), false);
+    assert.equal(shouldTriggerReconcile(variantState, epoch), true, "superseded in-flight refresh may be replaced");
+    endReconcileRefresh(variantState, slowRefresh);
+
+    const postAcceptRefresh = beginReconcileRefresh(variantState, epoch);
+    assert.equal(needsReconcileRetry(variantState, postAcceptRefresh), false);
+    assert.equal(completeReconcileRefresh(variantState, postAcceptRefresh), true);
+    endReconcileRefresh(variantState, postAcceptRefresh);
+    assert.equal(hasPendingReconcile(variantState, epoch), false);
+
+    // 2b. Mutation completing normally while an older refresh is still in flight
+    //     bumps the mark so the in-flight refresh retries instead of overwriting fresher state.
+    const overlapState = createReconcileState();
+    assert.equal(markMutationDuringRefresh(overlapState, epoch), false);
+    assert.equal(hasPendingReconcile(overlapState, epoch), false);
+    const inFlightPreMutation = beginReconcileRefresh(overlapState, epoch);
+    assert.equal(markMutationDuringRefresh(overlapState, epoch), true);
+    assert.equal(needsReconcileRetry(overlapState, inFlightPreMutation), true);
+    assert.equal(completeReconcileRefresh(overlapState, inFlightPreMutation), false);
+    endReconcileRefresh(overlapState, inFlightPreMutation);
+    const postMutationRefresh = beginReconcileRefresh(overlapState, epoch);
+    assert.equal(needsReconcileRetry(overlapState, postMutationRefresh), false);
+    assert.equal(completeReconcileRefresh(overlapState, postMutationRefresh), true);
+    endReconcileRefresh(overlapState, postMutationRefresh);
+
+    // 3. Account switch / session expiry discards pending reconciliation; stale tokens cannot clear newer in-flight.
+    const switchState = createReconcileState();
+    markReconcileNeeded(switchState, 1);
+    const olderInFlight = beginReconcileRefresh(switchState, 1);
+    const newerInFlight = beginReconcileRefresh(switchState, 1);
+    endReconcileRefresh(switchState, olderInFlight);
+    assert.equal(shouldTriggerReconcile(switchState, 1), false, "older token ending must not clear newer in-flight");
+    assert.equal(shouldTriggerReconcile(switchState, 2), false, "other epoch must ignore epoch 1 pending mark");
+    clearReconcileState(switchState);
+    assert.equal(hasPendingReconcile(switchState, 1), false);
+    assert.equal(shouldTriggerReconcile(switchState, 1), false);
+    assert.equal(needsReconcileRetry(switchState, newerInFlight), false);
+    assert.equal(completeReconcileRefresh(switchState, newerInFlight), false);
+
+    // 4. Pre-dispatch recheck failure/session loss must NOT invoke onSuppressedDispatch,
+    //    whereas a post-dispatch error while locked DOES invoke onSuppressedDispatch and returns null.
+    let preDispatchSuppressed = 0;
+    let sessionAlive = true;
+    const blockedBeforeDispatch = startInSession(
+      "k1",
+      "item-x",
+      () => sessionAlive,
+      async () => {
+        sessionAlive = false;
+        return undefined;
+      },
+      async () => assert.fail("must not dispatch"),
+      () => {
+        preDispatchSuppressed += 1;
+      },
+    );
+    assert.equal(await blockedBeforeDispatch, null);
+    assert.equal(preDispatchSuppressed, 0);
+
+    let postDispatchErrorSuppressed = 0;
+    sessionAlive = true;
+    const failedAfterDispatch = startInSession(
+      "k1",
+      "item-x",
+      () => sessionAlive,
+      null,
+      async () => {
+        sessionAlive = false;
+        throw new HubApiError("INTERNAL_ERROR", 503);
+      },
+      () => {
+        postDispatchErrorSuppressed += 1;
+      },
+    );
+    assert.equal(await failedAfterDispatch, null);
+    assert.equal(postDispatchErrorSuppressed, 1);
   });
 
   it("requires a verified identity for bed confirmation and the same session for the following start", () => {
