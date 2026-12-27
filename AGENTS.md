@@ -35,7 +35,8 @@ Do not read `node_modules/`, `dist/`, `out/`, or `data/`.
 - `npm run dev` — rebuild all workspaces and start the Hub in one command
 - `npm run dev:upload`: start an isolated `:memory:` mock Hub + Vite on `127.0.0.1:5173` with in-memory G-code fixture buttons on `/upload` for functional browser tests (keep `:3000` for production UI/CSP checks; details in `docs/GOTCHAS.md`)
 - `npm test` — build and run all unit, integration, and security-hardening tests via `node:test`
-- `npm run check` — **mandatory phase gate**: runs `typecheck` + `build` + `test` + `npm audit --audit-level=moderate`
+- `npm run check:architecture` tests and runs [the dependency rules](scripts/check-architecture.mjs) on production TypeScript. Apps stay independent, packages cannot load apps, Hub routes cannot import repositories or SQLite, and Hub core and shared restrict imports and global `fetch`. Only direct, literal module references are checked. Remove each exception with its import.
+- `npm run check` runs `check:architecture`, typecheck, build, tests and `npm audit --audit-level=moderate`. All must pass before closing a phase.
 
 ## Architecture Summary
 
