@@ -54,6 +54,8 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
 - **Separate by responsibility, not by arbitrary line caps.** A cohesive module focused on one domain may grow naturally; dumping unrelated concerns (HTTP routing + SQL + domain logic + hardware I/O) into one file is forbidden.
 - **Trace a shared rule through its callers.** Identify where the decision is made, where it is enforced and which screens or adapters consume it. For state that can change during an async operation, check the final effect after the state changes. Keep the authoritative check at the point of action.
 - **Layer boundaries:**
+  - `app.ts` — opens and closes the database. Owns Fastify, routes, WebSocket sessions and timers.
+  - `composition.ts` — builds and starts the services with no HTTP server. Test service rules through it instead of copying the wiring.
   - `routes/` — HTTP parsing, schema validation, call service, return response. No SQL, no business logic.
   - `services/` — orchestrate use cases, transactions, and adapters.
   - `core/` — pure deterministic domain logic (zero `fs`, `fetch`, SQL, or hardware imports).
