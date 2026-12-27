@@ -92,10 +92,10 @@ export class PrintService {
     private readonly eventBus: HubEventBus,
     private readonly config: HubConfig,
     private readonly printerLocks: Set<string>,
-    private readonly usersRepo?: UsersRepository,
-    private readonly sessionsRepo?: SessionsRepository,
-    private readonly queueRepo?: QueueRepository,
-    private readonly stagedUploadStore?: StagedUploadStore,
+    private readonly usersRepo: UsersRepository,
+    private readonly sessionsRepo: SessionsRepository,
+    private readonly queueRepo: QueueRepository,
+    private readonly stagedUploadStore: StagedUploadStore,
   ) {}
 
   /**
@@ -339,10 +339,10 @@ export class PrintService {
     if (this.jobsRepo.countBySha256(sha) > 0) {
       return true;
     }
-    if (this.queueRepo?.hasActiveSha256(sha)) {
+    if (this.queueRepo.hasActiveSha256(sha)) {
       return true;
     }
-    if (this.stagedUploadStore?.hasActiveSha256(sha)) {
+    if (this.stagedUploadStore.hasActiveSha256(sha)) {
       return true;
     }
     return false;
@@ -377,8 +377,8 @@ export class PrintService {
     return this.gcodeStore.pruneOldGcodeFiles(
       (sha) =>
         this.jobsRepo.isSha256Protected(sha, dedupCutoff) ||
-        (this.queueRepo?.hasActiveSha256(sha) ?? false) ||
-        (this.stagedUploadStore?.hasActiveSha256(sha) ?? false),
+        this.queueRepo.hasActiveSha256(sha) ||
+        this.stagedUploadStore.hasActiveSha256(sha),
       keepRecentCount,
       (sha) => this.jobsRepo.countBySha256(sha) > 0,
     );
