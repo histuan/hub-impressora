@@ -32,9 +32,20 @@ import {
 } from "../src/api/ws.js";
 import {
   AUTH_SYNC_STORAGE_KEY,
+  beginReconcileRefresh,
+  clearReconcileState,
+  completeReconcileRefresh,
   createAuthSyncBus,
+  createReconcileState,
+  endReconcileRefresh,
+  hasPendingReconcile,
+  markMutationDuringRefresh,
+  markReconcileNeeded,
   mergeCurrentUser,
+  needsReconcileRetry,
   parseAuthSyncMessage,
+  resolveSnapshotIdentity,
+  shouldTriggerReconcile,
   type AuthSyncMessage,
   type BroadcastChannelLike,
   type StorageEventLike,
@@ -81,6 +92,7 @@ import {
   resolvePrinterCallout,
   sortDashboardPrinters,
   splitHighlightSegments,
+  splitCardFilename,
   TEMPERATURE_STALE_MS,
 } from "../src/core/printer-view-model.js";
 import {
@@ -96,8 +108,10 @@ import {
   formatStagedUnavailableMessage,
   isPrinterReadyForQueueStart,
   isQueueSyncHealthy,
+  queueStartRecheckError,
   pruneSelectedQueueIds,
   reorderIdList,
+  queueDragTarget,
   resolveLiveQueueDuplicate,
   resolveQueueClockAnchorMs,
   resolveQueueViewState,
@@ -128,6 +142,7 @@ import {
   resolveLivePrinterAvailability,
 } from "../src/pages/upload/upload-view-model.js";
 import { formatErrorCodeMessage, STRINGS } from "../src/strings/pt-br.js";
+import { queueActionSession, startInSession } from "../src/context/queue-start.js";
 
 const SAMPLE_PROFILE: PrinterProfile = {
   id: "mock-k1-max",
@@ -167,6 +182,31 @@ const SAMPLE_STATUS: PrinterStatus = {
 };
 
 describe("@lapin/web pure core and pt-BR strings", () => {
+  it("preserves the model prefix, combining accents and numbered filename suffix", () => {
+    const name = "[K1] Suporte da pec\u0327a principal (2).gcode";
+    const [prefix, suffix] = splitCardFilename(name);
+    assert.ok(prefix.startsWith("[K1]"));
+    assert.ok(suffix.endsWith("(2).gcode"));
+    assert.equal(prefix + suffix, name.normalize("NFC"));
+    assert.deepEqual(splitCardFilename("peça.gcode"), ["peça.gcode", ""]);
+  });
+
+  it("distinguishes stale heating and pause readings from missing sensors", () => {
+    const now = Date.parse(SAMPLE_STATUS.updatedAt) + TEMPERATURE_STALE_MS + 1;
+    const old = { ...SAMPLE_STATUS, bedTempAvailable: true, nozzleTempAvailable: true,
+      bedTempUpdatedAt: SAMPLE_STATUS.updatedAt, nozzleTempUpdatedAt: SAMPLE_STATUS.updatedAt };
+    for (const state of ["heating", "paused"] as const) {
+      assert.equal(formatEtaSummary({ ...old, state }, now).sub, STRINGS.printerCard.tempStaleTag);
+    }
+  });
+
+  it("discards an invalid finish time instead of throwing or showing a fictitious ETA", () => {
+    for (const estimatedTotalSec of [Infinity, 1e15, NaN]) {
+      assert.equal(formatEtaSummary({ ...SAMPLE_STATUS, state: "printing", estimatedTotalSec }).main,
+        STRINGS.printerCard.etaEstimating);
+    }
+  });
+
   it("parses and builds SPA routes safely", () => {
     assert.deepEqual(parseRoute("/"), { name: "dashboard" });
     assert.deepEqual(parseRoute("/upload", "?printer=mock-k1-max"), {
@@ -293,6 +333,19 @@ describe("@lapin/web pure core and pt-BR strings", () => {
 
     const eta = formatEtaSummary(printing, Date.parse("2026-12-04T20:00:00.000Z"));
     assert.equal(eta.main, "10 min restantes");
+  });
+
+  it("distinguishes tomorrow, missing estimates and unavailable heaters", () => {
+    const now = new Date(2026, 11, 31, 23, 55).getTime();
+    const job: PrinterStatus = {
+      ...SAMPLE_STATUS, state: "printing", estimatedTotalSec: 600, printDurationSec: 0,
+    };
+    assert.match(formatEtaSummary(job, now).sub, /amanhã/i);
+    assert.doesNotMatch(formatEtaSummary({ ...job, estimatedTotalSec: null }, now).sub, /amanhã/i);
+    assert.equal(formatEtaSummary({ ...job, state: "paused", bedTempAvailable: false }, now).sub,
+      STRINGS.printerCard.tempUnavailable);
+    assert.equal(formatEtaSummary({ ...job, state: "heating", nozzleTempAvailable: false }, now).sub,
+      STRINGS.printerCard.tempUnavailable);
   });
 
   it("provides Brazilian Portuguese messages for every ErrorCode", () => {
@@ -1904,6 +1957,19 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     );
   });
 
+  it("moves queue rows at the midpoint of each neighbour, including wrapped copies", () => {
+    const sizes = [60, 96, 56, 60];
+    assert.equal(queueDragTarget(sizes, 0, 47), 0);
+    assert.equal(queueDragTarget(sizes, 0, 49), 1);
+    assert.equal(queueDragTarget(sizes, 0, 125), 2);
+    assert.equal(queueDragTarget(sizes, 2, -47), 2);
+    assert.equal(queueDragTarget(sizes, 2, -49), 1);
+    assert.equal(queueDragTarget(sizes, 2, -500), 0);
+    assert.equal(queueDragTarget(sizes, 0, 500), 3);
+    assert.equal(queueDragTarget(sizes, 1, 0), 1);
+    assert.equal(queueDragTarget([60], 0, 80), 0);
+  });
+
   it("Q3 queue-view-model: computes human clocks, permissions, QOL-6 pruning, readiness, and drag reorder safely", () => {
     const baseNow = new Date(2026, 11, 13, 14, 0, 0).getTime(); // 13/12/2026 14:00 local
     assert.equal(formatHumanFinishClock(3600, baseNow), "hoje ~15:00");
@@ -2458,7 +2524,229 @@ describe("@lapin/web pure core and pt-BR strings", () => {
     );
   });
 
-  it("A06 regression: blocks stale queue starts across helpers and distinguishes QUEUE_NOT_HEAD queue conflict copy and Moonraker ambiguous errors", () => {
+  it("applies a snapshot after failed logout only to a verified account", () => {
+    assert.equal(resolveSnapshotIdentity("a", { id: "a" }, true), "apply");
+    assert.equal(resolveSnapshotIdentity("a", { id: "b" }, true), "switch");
+    assert.equal(resolveSnapshotIdentity("a", null, true), "expired");
+    assert.equal(resolveSnapshotIdentity("a", undefined, true), "discard");
+    assert.equal(resolveSnapshotIdentity("a", undefined, false), "apply");
+  });
+
+  it("reconciles suppressed starts after failed logout and /me 503 without looping or applying pre-accept snapshots", async () => {
+    const state = createReconcileState();
+    const epoch = 1;
+    let identityPending = false;
+    let dispatches = 0;
+    let releasePost!: (value: string) => void;
+    const postPromise = new Promise<string>((resolve) => {
+      releasePost = resolve;
+    });
+
+    // 1. Principal sequence: POST in flight, logout 503, refreshAll /me 503 -> discard,
+    //    POST confirms while identityPending is true (suppressed), then focus/probe /me 200 same account.
+    let suppressedCount = 0;
+    const pendingStart = startInSession(
+      "k1",
+      "item-x",
+      () => !identityPending,
+      null,
+      () => {
+        dispatches += 1;
+        return postPromise;
+      },
+      () => {
+        suppressedCount += 1;
+        markReconcileNeeded(state, epoch);
+      },
+    );
+
+    // Logout 503 locks identity and marks reconciliation needed before refreshAll starts.
+    identityPending = true;
+    markReconcileNeeded(state, epoch);
+    const firstRefresh = beginReconcileRefresh(state, epoch);
+
+    // refreshAll /me also fails -> discard; identity remains locked and pending stays set (no loop).
+    assert.equal(resolveSnapshotIdentity("user-a", undefined, identityPending), "discard");
+    endReconcileRefresh(state, firstRefresh);
+    assert.equal(hasPendingReconcile(state, epoch), true);
+
+    // POST confirms while identityPending is still true -> result suppressed, newer mark recorded.
+    releasePost("job-x");
+    assert.equal(await pendingStart, null);
+    assert.equal(dispatches, 1);
+    assert.equal(suppressedCount, 1);
+    assert.equal(hasPendingReconcile(state, epoch), true);
+
+    // Another /me 503 on focus keeps identity locked and does not clear pending.
+    assert.equal(resolveSnapshotIdentity("user-a", undefined, identityPending), "discard");
+    assert.equal(hasPendingReconcile(state, epoch), true);
+
+    // Same-account /me 200 on focus or WS auth probe clears lock and requests reconciliation.
+    assert.equal(resolveSnapshotIdentity("user-a", { id: "user-a" }, identityPending), "apply");
+    identityPending = false;
+    assert.equal(shouldTriggerReconcile(state, epoch), true);
+
+    // Fresh refresh started after the suppression satisfies and clears pending reconciliation.
+    const recoveryRefresh = beginReconcileRefresh(state, epoch);
+    assert.equal(shouldTriggerReconcile(state, epoch), false, "must not overlap an in-flight valid refresh");
+    assert.equal(needsReconcileRetry(state, recoveryRefresh), false);
+    assert.equal(completeReconcileRefresh(state, recoveryRefresh), true);
+    endReconcileRefresh(state, recoveryRefresh);
+    assert.equal(shouldTriggerReconcile(state, epoch), false);
+    assert.equal(hasPendingReconcile(state, epoch), false);
+    assert.equal(dispatches, 1, "reconciliation must never replay the print start");
+
+    // 2. Variant: refreshAll data was read before POST acceptance while /me was slow.
+    const variantState = createReconcileState();
+    let variantIdentityPending = false;
+    let releaseVariantPost!: (value: string) => void;
+    const variantPost = new Promise<string>((resolve) => {
+      releaseVariantPost = resolve;
+    });
+    const variantStart = startInSession(
+      "k1",
+      "item-x",
+      () => !variantIdentityPending,
+      null,
+      () => variantPost,
+      () => {
+        markReconcileNeeded(variantState, epoch);
+      },
+    );
+    // Logout 503 happens while POST is in flight; refreshAll starts and reads pre-accept snapshots.
+    variantIdentityPending = true;
+    markReconcileNeeded(variantState, epoch);
+    const slowRefresh = beginReconcileRefresh(variantState, epoch);
+
+    // POST arrives while slowRefresh's /me is still pending -> bumps required version past slowRefresh.
+    releaseVariantPost("job-x");
+    assert.equal(await variantStart, null);
+
+    // Slow /me now returns 200 same account: slowRefresh predates the suppression so it MUST retry
+    // instead of applying stale data or clearing the pending mark.
+    assert.equal(needsReconcileRetry(variantState, slowRefresh), true);
+    assert.equal(completeReconcileRefresh(variantState, slowRefresh), false);
+    assert.equal(shouldTriggerReconcile(variantState, epoch), true, "superseded in-flight refresh may be replaced");
+    endReconcileRefresh(variantState, slowRefresh);
+
+    const postAcceptRefresh = beginReconcileRefresh(variantState, epoch);
+    assert.equal(needsReconcileRetry(variantState, postAcceptRefresh), false);
+    assert.equal(completeReconcileRefresh(variantState, postAcceptRefresh), true);
+    endReconcileRefresh(variantState, postAcceptRefresh);
+    assert.equal(hasPendingReconcile(variantState, epoch), false);
+
+    // 2b. Mutation completing normally while an older refresh is still in flight
+    //     bumps the mark so the in-flight refresh retries instead of overwriting fresher state.
+    const overlapState = createReconcileState();
+    assert.equal(markMutationDuringRefresh(overlapState, epoch), false);
+    assert.equal(hasPendingReconcile(overlapState, epoch), false);
+    const inFlightPreMutation = beginReconcileRefresh(overlapState, epoch);
+    assert.equal(markMutationDuringRefresh(overlapState, epoch), true);
+    assert.equal(needsReconcileRetry(overlapState, inFlightPreMutation), true);
+    assert.equal(completeReconcileRefresh(overlapState, inFlightPreMutation), false);
+    endReconcileRefresh(overlapState, inFlightPreMutation);
+    const postMutationRefresh = beginReconcileRefresh(overlapState, epoch);
+    assert.equal(needsReconcileRetry(overlapState, postMutationRefresh), false);
+    assert.equal(completeReconcileRefresh(overlapState, postMutationRefresh), true);
+    endReconcileRefresh(overlapState, postMutationRefresh);
+
+    // 3. Account switch / session expiry discards pending reconciliation; stale tokens cannot clear newer in-flight.
+    const switchState = createReconcileState();
+    markReconcileNeeded(switchState, 1);
+    const olderInFlight = beginReconcileRefresh(switchState, 1);
+    const newerInFlight = beginReconcileRefresh(switchState, 1);
+    endReconcileRefresh(switchState, olderInFlight);
+    assert.equal(shouldTriggerReconcile(switchState, 1), false, "older token ending must not clear newer in-flight");
+    assert.equal(shouldTriggerReconcile(switchState, 2), false, "other epoch must ignore epoch 1 pending mark");
+    clearReconcileState(switchState);
+    assert.equal(hasPendingReconcile(switchState, 1), false);
+    assert.equal(shouldTriggerReconcile(switchState, 1), false);
+    assert.equal(needsReconcileRetry(switchState, newerInFlight), false);
+    assert.equal(completeReconcileRefresh(switchState, newerInFlight), false);
+
+    // 4. Pre-dispatch recheck failure/session loss must NOT invoke onSuppressedDispatch,
+    //    whereas a post-dispatch error while locked DOES invoke onSuppressedDispatch and returns null.
+    let preDispatchSuppressed = 0;
+    let sessionAlive = true;
+    const blockedBeforeDispatch = startInSession(
+      "k1",
+      "item-x",
+      () => sessionAlive,
+      async () => {
+        sessionAlive = false;
+        return undefined;
+      },
+      async () => assert.fail("must not dispatch"),
+      () => {
+        preDispatchSuppressed += 1;
+      },
+    );
+    assert.equal(await blockedBeforeDispatch, null);
+    assert.equal(preDispatchSuppressed, 0);
+
+    let postDispatchErrorSuppressed = 0;
+    sessionAlive = true;
+    const failedAfterDispatch = startInSession(
+      "k1",
+      "item-x",
+      () => sessionAlive,
+      null,
+      async () => {
+        sessionAlive = false;
+        throw new HubApiError("INTERNAL_ERROR", 503);
+      },
+      () => {
+        postDispatchErrorSuppressed += 1;
+      },
+    );
+    assert.equal(await failedAfterDispatch, null);
+    assert.equal(postDispatchErrorSuppressed, 1);
+  });
+
+  it("requires a verified identity for bed confirmation and the same session for the following start", () => {
+    assert.equal(queueActionSession(null, false), null);
+    assert.throws(() => queueActionSession(4, true),
+      (err: unknown) => err instanceof HubApiError && /outra aba/.test(err.userMessage));
+    const confirmedIn = queueActionSession(4, false);
+    assert.equal(confirmedIn, 4);
+    assert.equal(queueActionSession(5, false, confirmedIn), null);
+    assert.equal(queueActionSession(null, false, confirmedIn), null);
+    assert.equal(queueActionSession(4, false, confirmedIn), 4);
+  });
+
+  it("drops a queue start on session change before dispatch and ignores late results and errors", async () => {
+    let current = true;
+    let sent = 0;
+    const dispatch = async () => ++sent;
+    const pending = startInSession("k1", "x", () => current,
+      async () => { throw new HubApiError("UNAUTHORIZED", 401); }, dispatch);
+    current = false;
+    assert.equal(await pending, null);
+    assert.equal(sent, 0);
+    assert.equal(await startInSession("k1", "x", () => current, null, dispatch), null);
+    assert.equal(sent, 0);
+
+    for (const success of [true, false]) {
+      current = true;
+      const result = startInSession("k1", "x", () => current, null, async () => {
+        if (success) return "previous-session.gcode";
+        throw new HubApiError("FORBIDDEN", 403);
+      });
+      current = false;
+      assert.equal(await result, null);
+    }
+  });
+
+  it("fails closed on a discarded queue read and preserves HTTP errors", async () => {
+    const send = async () => assert.fail("unexpected dispatch");
+    await assert.rejects(startInSession("k1", "x", () => true, async () => undefined, send),
+      (err: unknown) => err instanceof HubApiError && /confirmar a ordem/.test(err.userMessage));
+    const limited = new HubApiError("RATE_LIMITED", 429);
+    await assert.rejects(startInSession("k1", "x", () => true, async () => { throw limited; }, send),
+      (err: unknown) => err === limited);
+  });
+
+  it("A06 regression: blocks stale queue starts across helpers and distinguishes QUEUE_NOT_HEAD queue conflict copy and Moonraker ambiguous errors", async () => {
     assert.equal(isQueueSyncHealthy(true, null), true);
     assert.equal(isQueueSyncHealthy(false, null), false);
     assert.equal(isQueueSyncHealthy(true, "Erro interno"), false);
@@ -2491,6 +2779,18 @@ describe("@lapin/web pure core and pt-BR strings", () => {
       eligibleCount: 1,
     };
 
+    assert.equal(queueStartRecheckError(nextItem, nextItem.itemId), null);
+    assert.equal(queueStartRecheckError(null, nextItem.itemId), "QUEUE_NOT_HEAD");
+    assert.equal(queueStartRecheckError(nextItem, "reordered"), "QUEUE_NOT_HEAD");
+    const blocked = { ...nextItem, canStartNow: false };
+    assert.equal(queueStartRecheckError({ ...blocked, blockedReason: "bed_expired" }, nextItem.itemId),
+      "BED_CONFIRMATION_EXPIRED");
+    assert.equal(queueStartRecheckError({ ...blocked, blockedReason: "queue_paused" }, nextItem.itemId),
+      "QUEUE_PAUSED");
+    assert.equal(queueStartRecheckError({ ...blocked, blockedReason: "error" }, nextItem.itemId),
+      "ADAPTER_ERROR");
+    assert.ok(queueStartRecheckError(blocked, nextItem.itemId));
+
     assert.equal(
       isPrinterReadyForQueueStart(readyPrinter, nextItem, validNowMs, true),
       true,
@@ -2521,6 +2821,20 @@ describe("@lapin/web pure core and pt-BR strings", () => {
       nextByPrinterId: { "mock-k1-max": nextItem },
       serverTime: "2026-12-04T21:00:00.000Z",
     };
+    let current = true;
+    let dispatches = 0;
+    const start = (id: string) => startInSession(nextItem.printerId, id, () => current,
+      async () => staleSnap, async () => ++dispatches);
+    const lostSession = start(nextItem.itemId);
+    current = false;
+    assert.equal(await lostSession, null);
+    current = true;
+    await assert.rejects(start("previous-head"),
+      (err: unknown) => err instanceof HubApiError && err.code === "QUEUE_NOT_HEAD");
+    assert.equal(dispatches, 0);
+    assert.equal(await start(nextItem.itemId), 1);
+    assert.equal(dispatches, 1);
+
     const staleTabs = buildQueueModelTabs([readyPrinter], staleSnap, validNowMs, false);
     assert.equal(
       staleTabs[0]?.hasReadyPrinter,

@@ -10,7 +10,7 @@
 
   /* Core base colors: edit a single token here to retheme its entire color family */
   --lapin-yellow: #ffcc3d;          /* Preserved institutional yellow base */
-  --brand-accent: var(--lapin-yellow); /* Brand accent highlight (<= 4% area · 12.2:1 w/ ink) */
+  --brand-accent: var(--lapin-yellow); /* Brand accent highlight */
   --status-warn-base: #ffcc3d;      /* Dedicated warning/attention status base (independent from --brand-accent) */
   --lapin-ink: #141922;             /* Deep cool graphite ink (17.6:1 white · 15.6:1 canvas) */
   --lapin-surface: #ffffff;         /* Elevated card & dialog surface */
@@ -187,9 +187,23 @@ body {
   overflow-x: clip;
 }
 
-html {
-  scrollbar-gutter: stable;
-  scrollbar-color: var(--border-strong) transparent;
+@media (min-width: 721px) and (pointer: fine) {
+  html {
+    scrollbar-width: thin;
+    scrollbar-color: var(--lapin-paused) var(--lapin-ink);
+  }
+  body { scrollbar-color: auto; }
+}
+
+/* Keep native scrolling, including in drawers, without a mobile gutter. */
+@media (max-width: 720px), (pointer: coarse) {
+  * {
+    scrollbar-width: none;
+    scrollbar-gutter: auto;
+  }
+  ::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 body {
@@ -284,4 +298,8 @@ p {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+:root[data-brand="seal"] {
+  --brand-accent: #70c0f5;
 }

@@ -308,12 +308,9 @@ svg.i.xs {
   border-color: var(--border-strong);
 }
 .b-master {
-  background: var(--warn-bg);
+  background: var(--bg-subtle);
   color: var(--text-primary);
-  border-color: var(--accent);
-}
-.b-master svg {
-  color: var(--accent-text);
+  border-color: var(--border-default);
 }
 .b-warn {
   background: var(--warn-bg);

@@ -580,6 +580,13 @@ export function computeThermalBarPercent(
   return Math.max(0, Math.min(100, Math.round((current / denom) * 100)));
 }
 
+/** Split only the display label. Keep the original name for titles and file operations. */
+export function splitCardFilename(name: string): [string, string] {
+  const chars = Array.from(name.normalize("NFC"));
+  if (chars.length <= 24) return [name, ""];
+  return [chars.slice(0, -14).join(""), chars.slice(-14).join("")];
+}
+
 export function formatTemperatureSubLabel(
   current: number,
   target: number,
@@ -599,38 +606,56 @@ export function formatEtaSummary(
   nowMs: number = Date.now(),
 ): { main: string; sub: string } {
   if (status.state === "paused") {
-    const bedTarget = Math.round(status.temperatures.bedTarget);
+    const bed = classifyThermalSensor(status, "bed", nowMs);
+    if (bed.state === "stale") {
+      return { main: STRINGS.printerCard.etaPaused, sub: STRINGS.printerCard.tempStaleTag };
+    }
     return {
       main: STRINGS.printerCard.etaPaused,
       sub:
-        bedTarget > 0
-          ? STRINGS.printerCard.etaPausedBedTemp(bedTarget)
-          : STRINGS.printerCard.heaterOff,
+        bed.state !== "current" || bed.target === null
+          ? STRINGS.printerCard.tempUnavailable
+          : bed.target > 0
+            ? STRINGS.printerCard.etaPausedBedTemp(Math.round(bed.target))
+            : STRINGS.printerCard.heaterOff,
     };
   }
   if (status.state === "heating") {
+    const nozzle = classifyThermalSensor(status, "nozzle", nowMs);
+    if (nozzle.state === "stale") {
+      return { main: STRINGS.printerCard.etaHeating, sub: STRINGS.printerCard.tempStaleTag };
+    }
     return {
       main: STRINGS.printerCard.etaHeating,
-      sub: STRINGS.printerCard.etaHeatingNozzleTarget(
-        Math.round(status.temperatures.nozzleTarget),
-      ),
+      sub: nozzle.state === "current" && nozzle.target !== null
+        ? STRINGS.printerCard.etaHeatingNozzleTarget(Math.round(nozzle.target))
+        : STRINGS.printerCard.tempUnavailable,
     };
   }
+  const elapsed = Number.isFinite(status.printDurationSec) ? Math.max(0, status.printDurationSec) : 0;
+  const estimating = {
+    main: STRINGS.printerCard.etaEstimating,
+    sub: STRINGS.printerCard.etaElapsed(formatDuration(elapsed)),
+  };
   if (status.estimatedTotalSec !== null && status.estimatedTotalSec > 0) {
     const remainingSec = Math.max(
       0,
-      status.estimatedTotalSec - status.printDurationSec,
+      status.estimatedTotalSec - elapsed,
     );
     const endsAt = new Date(nowMs + remainingSec * 1000);
+    if (!Number.isFinite(endsAt.getTime())) return estimating;
+    const tomorrow = new Date(nowMs);
+    tomorrow.setHours(24, 0, 0, 0);
     return {
       main: STRINGS.printerCard.etaRemaining(formatDuration(remainingSec)),
-      sub: STRINGS.printerCard.etaEndsAt(formatClock(endsAt)),
+      sub: endsAt < tomorrow
+        ? STRINGS.printerCard.etaEndsAt(formatClock(endsAt))
+        : endsAt.toDateString() === tomorrow.toDateString()
+          ? STRINGS.printerCard.tomorrow(formatClock(endsAt))
+          : STRINGS.printerCard.etaEndsAt(formatRelativeDateTime(endsAt.toISOString(), nowMs)),
     };
   }
-  return {
-    main: STRINGS.printerCard.etaEstimating,
-    sub: STRINGS.printerCard.etaElapsed(formatDuration(status.printDurationSec)),
-  };
+  return estimating;
 }
 
 export interface PrinterCalloutModel {

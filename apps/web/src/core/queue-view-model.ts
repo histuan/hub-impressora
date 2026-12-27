@@ -2,6 +2,7 @@ import {
   isAdminRole,
   normalizePrinterModel,
   type EventCursor,
+  type ErrorCode,
   type GcodeMultiAnalyzeResponse,
   type PrinterProfile,
   type PrinterStatus,
@@ -179,6 +180,25 @@ export function isQueueSyncHealthy(
   queueError: string | null,
 ): boolean {
   return queueLoaded && queueError === null;
+}
+
+/** Recheck the operator's original choice after a fresh HTTP read without live events. */
+export function queueStartRecheckError(
+  next: QueueNextForPrinter | null | undefined,
+  itemId: string,
+): ErrorCode | null {
+  if (!next || next.itemId !== itemId) return "QUEUE_NOT_HEAD";
+  if (next.canStartNow) return null;
+  switch (next.blockedReason) {
+    case "bed_expired": return "BED_CONFIRMATION_EXPIRED";
+    case "bed_not_confirmed": return "BED_NOT_CONFIRMED";
+    case "queue_paused": return "QUEUE_PAUSED";
+    case "maintenance": return "PRINTER_MAINTENANCE";
+    case "busy": return "PRINTER_BUSY";
+    case "offline": return "PRINTER_OFFLINE";
+    case "error": return "ADAPTER_ERROR";
+    default: return "INTERNAL_ERROR";
+  }
 }
 
 export interface QueueSnapshotPrecedenceInput {
@@ -525,6 +545,20 @@ export function buildQueueModelTabs(
 
 export function formatShortModelLabel(raw: string): string {
   return raw.replace(/^Creality\s+/i, "").trim() || raw;
+}
+
+/** Row strides include the list gap. A tall dragged row must still fit in the last slot. */
+export function queueDragTarget(strides: readonly number[], from: number, dy: number): number {
+  const step = dy < 0 ? -1 : 1;
+  let remaining = Math.abs(dy);
+  let target = from;
+  for (let i = from + step; i >= 0 && i < strides.length; i += step) {
+    const stride = strides[i]!;
+    if (remaining < stride / 2) break;
+    target = i;
+    remaining -= stride;
+  }
+  return target;
 }
 
 export function reorderIdList(

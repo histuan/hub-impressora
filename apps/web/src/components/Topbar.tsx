@@ -203,13 +203,6 @@ export function Topbar() {
     }
   };
 
-  const dotClass =
-    wsState === "connected"
-      ? "dot-online"
-      : wsState === "reconnecting" || wsState === "connecting"
-        ? "dot-online warn"
-        : "dot-online err";
-
   const hubBtnLabel =
     wsState === "connected"
       ? STRINGS.hubPopover.online
@@ -254,7 +247,6 @@ export function Topbar() {
             >
               <Icon name="printer" size="sm" />
               {STRINGS.nav.printers}
-              <span className="tab-count">{printers.length}</span>
             </Link>
 
             <Link
@@ -263,7 +255,7 @@ export function Topbar() {
               aria-current={route.name === "upload" ? "page" : undefined}
             >
               <Icon name="upload" size="sm" />
-              {STRINGS.nav.upload}
+              {STRINGS.nav.uploadShort}
             </Link>
 
             <Link
@@ -308,7 +300,18 @@ export function Topbar() {
               aria-label={STRINGS.hubPopover.buttonAriaStatus(hubBtnLabel)}
               title={STRINGS.hubPopover.buttonAriaStatus(hubBtnLabel)}
             >
-              <span className={dotClass} aria-hidden="true" />
+              <svg className="hub-signal" data-state={wsState} viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                {wsState === "connected" ? (
+                  <>
+                    <path className="hub-wifi" d="M2 8Q12 -1 22 8M6 12Q12 6 18 12M9 16Q12 13 15 16M12 20h.01" />
+                    <path className="hub-more" strokeWidth="4" d="M4 12h.01M12 12h.01M20 12h.01" />
+                  </>
+                ) : wsState === "connecting" || wsState === "reconnecting" ? (
+                  <path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6" />
+                ) : (
+                  <path d="M3 3l18 18M2 8l2-1M9 4q7-2 13 4M6 12l2-1M15 10l3 2M9 16q3-3 6 0M12 20h.01" />
+                )}
+              </svg>
               <span className="hub-lbl">{hubBtnLabel}</span>
             </button>
 

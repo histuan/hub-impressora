@@ -156,7 +156,7 @@ export function BedConfirmModal({
     setErrorMsg(null);
     let bedConfirmedOk = false;
     try {
-      await confirmBedClear(
+      const confirmedIn = await confirmBedClear(
         printer.profile.id,
         {
           mode,
@@ -164,13 +164,16 @@ export function BedConfirmModal({
         },
         { silentToast: willStartNext },
       );
+      if (confirmedIn === null) return;
       bedConfirmedOk = true;
       if (willStartNext && nextQueuedItem) {
         const res = await startQueuedItem(
           nextQueuedItem.itemId,
           printer.profile.id,
           nextQueuedItem.confirmWarnings,
+          confirmedIn,
         );
+        if (!res) return;
         showToast(
           STRINGS.bedModal.confirmedAndStartedToast(
             res.job.filename,
@@ -312,6 +315,8 @@ export function BedConfirmModal({
                       <Icon name="alert" size="sm" />
                       <span>{STRINGS.bedModal.camFailedWarn}</span>
                     </div>
+                  ) : camState === "stale" ? (
+                    <p className="dlg-cam-hint" role="status">{STRINGS.bedModal.camStale}</p>
                   ) : camState === "loading" ? (
                     <p className="dlg-cam-hint" role="status">
                       {STRINGS.bedModal.camLoadingHint}

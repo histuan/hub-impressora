@@ -11,10 +11,13 @@ import { formatClock } from "../core/formatters.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { Icon } from "./Icon.js";
 
-export type CameraLoadState = "loading" | "loaded" | "error" | "unavailable";
+const FRAME_STALE_MS = 30_000;
+
+export type CameraLoadState = "loading" | "loaded" | "stale" | "error" | "unavailable";
 
 export interface CameraViewProps {
   printer: PrinterWithStatus;
+  compact?: boolean;
   autoRefreshMs?: number | undefined;
   onExpand?: (() => void) | undefined;
   showRefreshButton?: boolean | undefined;
@@ -32,6 +35,7 @@ export function printerHasCamera(printer: PrinterWithStatus): boolean {
 
 export function CameraView({
   printer,
+  compact = false,
   autoRefreshMs = 0,
   onExpand,
   showRefreshButton = false,
@@ -41,19 +45,22 @@ export function CameraView({
 }: CameraViewProps) {
   const hasCamera = printerHasCamera(printer);
   const [tick, setTick] = useState(() => Date.now());
+  const [receivedAt, setReceivedAt] = useState<number | null>(null);
+  const [stale, setStale] = useState(false);
   const [failed, setFailed] = useState(false);
   const [spinning, setSpinning] = useState(false);
   const spinTimerRef = useRef<number | null>(null);
   const prevExternalTickRef = useRef(externalTick);
   const manualRefreshPendingRef = useRef(false);
 
+  useEffect(() => {
+    if (compact && hasCamera) onLoadStateChange?.("loading");
+  }, [compact, hasCamera, printer.profile.id, onLoadStateChange]);
+
   const effectiveTick = tick + externalTick;
   const isActive =
     printer.status.state === "printing" || printer.status.state === "heating";
   const isPaused = printer.status.state === "paused";
-  const isVerified =
-    printer.status.state === "idle" &&
-    printer.profile.bedState === "clear_confirmed";
 
   useEffect(() => {
     return () => {
@@ -74,24 +81,37 @@ export function CameraView({
 
   useEffect(() => {
     if (!hasCamera) {
+      setReceivedAt(null);
+      setStale(false);
       setFailed(false);
       onLoadStateChange?.("unavailable");
       return;
     }
     setFailed(false);
-    onLoadStateChange?.("loading");
-  }, [printer.profile.id, effectiveTick, hasCamera, onLoadStateChange]);
+    if (!compact) onLoadStateChange?.("loading");
+  }, [printer.profile.id, effectiveTick, hasCamera, compact, onLoadStateChange]);
 
   useEffect(() => {
-    if (!hasCamera || autoRefreshMs <= 0 || printer.status.state === "offline") {
-      return;
-    }
-    const id = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        setTick(Date.now());
-      }
-    }, autoRefreshMs);
-    return () => window.clearInterval(id);
+    if (!hasCamera || receivedAt === null) return;
+    // Age of the last successfully received frame, not a camera capture time.
+    const id = window.setTimeout(() => {
+      setStale(true);
+      onLoadStateChange?.("stale");
+    }, Math.max(0, receivedAt + FRAME_STALE_MS - Date.now()));
+    return () => window.clearTimeout(id);
+  }, [receivedAt, hasCamera, onLoadStateChange]);
+
+  useEffect(() => {
+    if (!hasCamera || printer.status.state === "offline") return;
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") setTick(Date.now());
+    };
+    document.addEventListener("visibilitychange", refreshVisible);
+    const timer = autoRefreshMs > 0 ? window.setInterval(refreshVisible, autoRefreshMs) : undefined;
+    return () => {
+      document.removeEventListener("visibilitychange", refreshVisible);
+      window.clearInterval(timer);
+    };
   }, [autoRefreshMs, printer.status.state, hasCamera]);
 
   const handleManualRefresh = useCallback(
@@ -136,13 +156,15 @@ export function CameraView({
   }
 
   const snapshotUrl = hubApi.cameraSnapshotUrl(printer.profile.id, effectiveTick);
-  const updatedClock = formatClock(new Date(tick));
+  const updatedClock = receivedAt === null ? null : formatClock(new Date(receivedAt));
+  const isVerified = printer.status.state === "idle" &&
+    printer.profile.bedState === "clear_confirmed";
   const clickable = Boolean(onExpand && !failed);
 
   return (
     <div
       className={clickable ? "cam cam-clickable" : "cam"}
-      onClick={clickable ? onExpand : undefined}
+      onClick={clickable && !compact ? onExpand : undefined}
     >
       {failed ? (
         <div
@@ -161,13 +183,14 @@ export function CameraView({
             type="button"
             className="cam-btn"
             onClick={handleManualRefresh}
+            aria-label={STRINGS.camera.retryFrame}
           >
             <Icon
               name="refresh"
               size="sm"
               className={spinning ? "spin-once" : ""}
             />
-            {STRINGS.camera.retryFrame}
+            {!compact && STRINGS.camera.retryFrame}
           </button>
         </div>
       ) : (
@@ -176,6 +199,8 @@ export function CameraView({
           src={snapshotUrl}
           alt={STRINGS.camera.imageAlt(printer.profile.name)}
           onLoad={() => {
+            setReceivedAt(Date.now());
+            setStale(false);
             onLoadStateChange?.("loaded");
             if (manualRefreshPendingRef.current) {
               manualRefreshPendingRef.current = false;
@@ -184,6 +209,8 @@ export function CameraView({
           }}
           onError={() => {
             manualRefreshPendingRef.current = false;
+            setReceivedAt(null);
+            setStale(false);
             setFailed(true);
             onLoadStateChange?.("error");
           }}
@@ -193,8 +220,13 @@ export function CameraView({
       <span className={failed ? "cam-tag cam-tag-off" : "cam-tag"}>
         {failed ? (
           <>
-            <Icon name="camera-off" size="sm" />
+            {!compact && <Icon name="camera-off" size="sm" />}
             {STRINGS.camera.noSignal}
+          </>
+        ) : stale ? STRINGS.camera.stale : compact || !updatedClock ? (
+          <>
+            {updatedClock && <Icon name="camera" size="sm" />}
+            {updatedClock ?? STRINGS.camera.loading}
           </>
         ) : isActive ? (
           <>
@@ -215,7 +247,15 @@ export function CameraView({
         )}
       </span>
 
-      {(showRefreshButton || clickable) && (
+      {compact && clickable && (
+        <button
+          className="cam-expand"
+          type="button"
+          onClick={handleExpandClick}
+          aria-label={STRINGS.camera.expandAria(printer.profile.name)}
+        />
+      )}
+      {!compact && (showRefreshButton || clickable) && (
         <div className="cam-tools">
           {showRefreshButton && (
             <button

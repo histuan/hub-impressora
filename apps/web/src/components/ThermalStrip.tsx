@@ -1,13 +1,11 @@
-import { useEffect, useState } from "react";
+import { useThermalClock } from "../hooks/useThermalClock.js";
 import type { PrinterProfile, PrinterStatus } from "@lapin/shared";
 import { formatRelativeDateTime } from "../core/formatters.js";
 import {
   classifyThermalSensor,
-  computeNextThermalStaleDelayMs,
   computeThermalBarPercent,
   formatTemperatureSubLabel,
   getOldestStaleTemperatureTimestamp,
-  TEMPERATURE_STALE_MS,
   type ThermalSensorStatusLike,
   type ThermalStatusLike,
 } from "../core/printer-view-model.js";
@@ -25,53 +23,7 @@ export function ThermalStrip({
   temperatures,
   status,
 }: ThermalStripProps) {
-  const [clockMs, setClockMs] = useState<number>(() => Date.now());
-  const hasStatus = Boolean(status);
-
-  useEffect(() => {
-    if (!hasStatus) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setClockMs(Date.now());
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [hasStatus]);
-
-  useEffect(() => {
-    if (!status || status.state === "offline") {
-      return;
-    }
-    const nowMs = Date.now();
-    const delayMs = computeNextThermalStaleDelayMs(
-      status,
-      nowMs,
-      TEMPERATURE_STALE_MS,
-      clockMs,
-    );
-    if (delayMs === null) {
-      return;
-    }
-    if (delayMs === 0) {
-      setClockMs(nowMs);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setClockMs(Date.now());
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [
-    status?.state,
-    status?.temperaturesAvailable,
-    status?.temperaturesUpdatedAt,
-    status?.nozzleTempAvailable,
-    status?.bedTempAvailable,
-    status?.nozzleTempUpdatedAt,
-    status?.bedTempUpdatedAt,
-    clockMs,
-  ]);
-
-  const nowMs = Math.max(clockMs, Date.now());
+  const nowMs = useThermalClock(status, 30_000);
   const sensorStatus: ThermalSensorStatusLike = status
     ? { ...status, temperatures }
     : {
@@ -165,7 +117,7 @@ export function ThermalStrip({
               <small>{STRINGS.printerCard.tempUnavailable}</small>
             ) : (
               <>
-                {Math.round(nozzle.current)}°
+                <span>{Math.round(nozzle.current)} °C</span>
                 <small>
                   {nozzleStale
                     ? STRINGS.printerCard.tempStaleTag
@@ -195,7 +147,7 @@ export function ThermalStrip({
               <small>{STRINGS.printerCard.tempUnavailable}</small>
             ) : (
               <>
-                {Math.round(bed.current)}°
+                <span>{Math.round(bed.current)} °C</span>
                 <small>
                   {bedStale
                     ? STRINGS.printerCard.tempStaleTag
