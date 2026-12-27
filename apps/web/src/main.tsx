@@ -1,3 +1,5 @@
+import "./zod-csp.js";
+
 import "@fontsource-variable/plus-jakarta-sans";
 import "@fontsource-variable/jetbrains-mono";
 
