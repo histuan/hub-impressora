@@ -53,6 +53,7 @@ apps/web            ← React + Vite SPA, pt-BR strings (depends only on shared)
   - `routes/` → HTTP parsing, Zod validation, delegate to `services/`, return HTTP response.
   - `services/` → use-case orchestration, SQLite transactions, adapter calls, audit logging.
   - `core/` → pure deterministic logic (bed-state transitions, print start guards, queue/dedup rules). Zero I/O imports.
+  - `net/` → outbound network guard for `adapters/` and `services/`: host resolution, address blocking and IP pinning. Loads no other Hub module at runtime and is never loaded by `core/`.
   - `db/` → isolated SQLite repositories and numbered SQL migrations (`001_init.sql`, ...).
   - `adapters/` → implementations of `PrinterAdapter` (`mock`, `moonraker`, `marlin-ipc`).
   - `storage/` → streaming G-code storage with atomic temp-file writes and SHA-256 hashing.

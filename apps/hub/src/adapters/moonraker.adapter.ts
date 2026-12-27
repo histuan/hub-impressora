@@ -15,7 +15,7 @@ import {
   validateUpstreamUrlWithDnsPinning,
   type UpstreamDnsLookup,
   type ValidatedUpstreamTarget,
-} from "../core/upstream-network.js";
+} from "../net/upstream.js";
 import {
   DEFAULT_MOONRAKER_MAX_RESPONSE_BYTES,
   DEFAULT_MOONRAKER_PAUSE_CANCEL_TIMEOUT_MS,

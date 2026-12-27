@@ -15,7 +15,7 @@ import {
   isBlockedUpstreamIp,
   isLoopbackHostnameOrIp,
   validateUpstreamUrlWithDnsPinning,
-} from "../../dist/core/upstream-network.js";
+} from "../../dist/net/upstream.js";
 import { validateCameraUpstreamUrl } from "../../dist/services/camera-proxy.service.js";
 import { GcodeStore } from "../../dist/storage/gcode-store.js";
 

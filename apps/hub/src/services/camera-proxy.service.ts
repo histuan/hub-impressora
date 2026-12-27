@@ -7,7 +7,7 @@ import {
   createPinnedLookup,
   validateUpstreamUrlWithDnsPinning,
   type ValidatedUpstreamTarget,
-} from "../core/upstream-network.js";
+} from "../net/upstream.js";
 import type { PrinterService } from "./printer.service.js";
 
 const MAX_CAMERA_SNAPSHOT_BYTES = 5 * 1024 * 1024; // 5 MiB cap against OOM on Pi 4

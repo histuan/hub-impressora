@@ -1748,7 +1748,7 @@ describe("@lapin/hub deep security & reliability hardening", () => {
       assert.equal(existsSync(path.join(gcodeDir, `${protectedSha}.gcode`)), true);
 
       // 8. DNS pinning preserves dual-stack resolvedAddresses (IPv6 + IPv4 fallback for localhost/*.local)
-      const { createPinnedLookup } = await import("../../dist/core/upstream-network.js");
+      const { createPinnedLookup } = await import("../../dist/net/upstream.js");
       const dualLookup = createPinnedLookup({
         url: new URL("http://localhost:8080/snap"),
         resolvedAddress: "::1",

@@ -57,6 +57,7 @@ Two independent `systemd` services on the Pi so web/API deploys never abort acti
   - `routes/` — HTTP parsing, schema validation, call service, return response. No SQL, no business logic.
   - `services/` — orchestrate use cases, transactions, and adapters.
   - `core/` — pure deterministic domain logic (zero `fs`, `fetch`, SQL, or hardware imports).
+  - `net/` — outbound network guard: resolves upstream hosts, blocks unsafe addresses and pins the validated IP for `services/` and `adapters/`. Never imported by `core/`.
   - `db/` — isolated SQLite repositories and numbered SQL migrations.
   - `adapters/` — the only layer talking to Moonraker, the serial daemon, or mocks.
 - **UI strings:** keep all user-facing labels (including `aria-label` and `alt`) in `apps/web/src/strings/pt-br.ts` (with per-brand copy isolated in `apps/web/src/strings/brand-copy.ts`). The backend returns structured error codes (`ErrorCode`), never localized UI prose.
