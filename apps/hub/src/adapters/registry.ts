@@ -65,10 +65,13 @@ export class AdapterRegistry {
     }
   }
 
+  /** Waits for every adapter before reporting a failure, so none outlives this call. */
   async disposeAll(): Promise<void> {
     const all = Array.from(this.adapters.values());
     this.adapters.clear();
-    await Promise.all(all.map((adapter) => adapter.dispose()));
+    const results = await Promise.allSettled(all.map((adapter) => adapter.dispose()));
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
   }
 
   /**

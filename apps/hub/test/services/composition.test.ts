@@ -34,11 +34,13 @@ const refuseSocket = (): never => {
 const listen = mock.method(net.Server.prototype, "listen", refuseSocket);
 const connect = mock.method(net.Socket.prototype, "connect", refuseSocket);
 
+const { MockPrinterAdapter } = await import("../../dist/adapters/mock.adapter.js");
 const { hashSessionToken } = await import("../../dist/auth/session.js");
 const { createHubServices } = await import("../../dist/composition.js");
 const { loadHubConfig } = await import("../../dist/config.js");
 const { openDatabase } = await import("../../dist/db/database.js");
 const { JobsRepository } = await import("../../dist/db/jobs.repo.js");
+const { QueueRepository } = await import("../../dist/db/queue.repo.js");
 const { GcodeStore } = await import("../../dist/storage/gcode-store.js");
 
 const K1 = "mock-k1-max";
@@ -282,6 +284,31 @@ describe("Hub services without an HTTP server", () => {
     assert.equal(recovered?.id, job.id);
     assert.equal(recovered.state, "failed");
     assert.equal(after.printerService.requirePrinter(K1).bedState, "unknown");
+  });
+
+  it("disposes the adapters but not the database when recovery fails", async (t) => {
+    const { db, gcodeDir, start } = await openStorage();
+    const before = await start();
+    const { user } = await login(before);
+    await before.dispose();
+    new JobsRepository(db).create({
+      printerId: K1,
+      userId: user.id,
+      userDisplayName: user.displayName,
+      filename: "interrupted.gcode",
+      sha256: "a".repeat(64),
+      filePath: path.join(gcodeDir, "interrupted.gcode"),
+      state: "printing",
+      metadata: null,
+    });
+
+    t.mock.method(QueueRepository.prototype, "resetOrphanDispatchingOnStartup", () => {
+      throw new Error("recovery failed");
+    });
+    const dispose = t.mock.method(MockPrinterAdapter.prototype, "dispose");
+    await assert.rejects(start(), /recovery failed/);
+    assert.equal(dispose.mock.callCount(), 1);
+    assert.ok(db.isOpen, "A failed start must leave the database to its owner");
   });
 
   it("revokes the bed before later subscribers hear that a printer went offline", async () => {

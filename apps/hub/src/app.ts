@@ -13,7 +13,7 @@ import {
   shouldCheckCsrf,
 } from "./auth/security-guards.js";
 import { createAuthHooks } from "./auth/session.js";
-import { createHubServices } from "./composition.js";
+import { createHubServices, type HubServices } from "./composition.js";
 import type { HubConfig } from "./config.js";
 import { openDatabase } from "./db/database.js";
 import type { HubEventBus } from "./events/event-bus.js";
@@ -61,40 +61,97 @@ export async function createHubApp(
 ): Promise<HubAppContext> {
   const db = openDatabase(config.dbPath);
   const wsRegistry = new WsSessionRegistry();
-  const {
-    registry,
+  let services: HubServices | undefined;
+  let app: FastifyInstance | undefined;
+  let stagedSweepTimer: NodeJS.Timeout | undefined;
+
+  // Also releases a failed start, so it closes only what was already open.
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    clearInterval(stagedSweepTimer);
+    try {
+      wsRegistry.dispose();
+      await app?.close();
+    } finally {
+      try {
+        await services?.dispose();
+      } finally {
+        db.close();
+      }
+    }
+  };
+
+  try {
+    services = await createHubServices(config, db, {
+      onSessionsRevoked: (scope) => wsRegistry.revoke(scope),
+      uploadChunkIdleTimeoutMs: options?.uploadChunkIdleTimeoutMs,
+    });
+
+    app = Fastify({
+      logger: options?.logger ?? false,
+      bodyLimit: 1024 * 1024,
+      // Defensive HTTP server timeouts compatible with 150-200 MB Pi Wi-Fi/Tailscale uploads
+      // and long-running POST /print (up to 300 s Moonraker upload) / POST /resume (up to 600 s
+      // Marlin reheat) responses. Keep connectionTimeout at 0 so idle response waits are never
+      // destroyed mid-print; stalled request streams are bounded by headersTimeout, requestTimeout,
+      // and per-chunk/multipart idle timeouts.
+      keepAliveTimeout: 15_000,
+      requestTimeout: 10 * 60 * 1000,
+      // Trust X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host only from local loopback
+      // (Tailscale Serve/Funnel or local reverse proxy).
+      trustProxy: ["127.0.0.1", "::1"],
+    });
+    app.server.headersTimeout = 30_000;
+    await registerHttp(app, config, services, wsRegistry, options);
+
+    const { stagedUploadStore } = services;
+    stagedSweepTimer = setInterval(() => {
+      void stagedUploadStore.sweepExpired().catch(() => undefined);
+    }, 60_000);
+    stagedSweepTimer.unref();
+
+    return {
+      app,
+      db,
+      config,
+      registry: services.registry,
+      eventBus: services.eventBus,
+      services: {
+        auth: services.authService,
+        printers: services.printerService,
+        prints: services.printService,
+        queue: services.queueService,
+        cameras: services.cameraService,
+      },
+      stagedUploads: stagedUploadStore,
+      close,
+    };
+  } catch (err) {
+    // Ignore a secondary close error so the caller sees why the Hub did not start.
+    await close().catch(() => undefined);
+    throw err;
+  }
+}
+
+async function registerHttp(
+  app: FastifyInstance,
+  config: HubConfig,
+  {
     eventBus,
     usersRepo,
     sessionsRepo,
-    stagedUploadStore,
     authService,
     printerService,
     printService,
     queueService,
     cameraService,
     bootstrappedAdmin,
-    dispose: disposeServices,
-  } = await createHubServices(config, db, {
-    onSessionsRevoked: (scope) => wsRegistry.revoke(scope),
-    uploadChunkIdleTimeoutMs: options?.uploadChunkIdleTimeoutMs,
-  });
-
-  const app = Fastify({
-    logger: options?.logger ?? false,
-    bodyLimit: 1024 * 1024,
-    // Defensive HTTP server timeouts compatible with 150-200 MB Pi Wi-Fi/Tailscale uploads
-    // and long-running POST /print (up to 300 s Moonraker upload) / POST /resume (up to 600 s
-    // Marlin reheat) responses. Keep connectionTimeout at 0 so idle response waits are never
-    // destroyed mid-print; stalled request streams are bounded by headersTimeout, requestTimeout,
-    // and per-chunk/multipart idle timeouts.
-    keepAliveTimeout: 15_000,
-    requestTimeout: 10 * 60 * 1000,
-    // Trust X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host only from local loopback
-    // (Tailscale Serve/Funnel or local reverse proxy).
-    trustProxy: ["127.0.0.1", "::1"],
-  });
-  app.server.headersTimeout = 30_000;
-
+  }: HubServices,
+  wsRegistry: WsSessionRegistry,
+  options: CreateHubAppOptions | undefined,
+): Promise<void> {
   if (bootstrappedAdmin) {
     app.log.info(
       { username: bootstrappedAdmin.username },
@@ -254,43 +311,4 @@ export async function createHubApp(
     requireAuth,
   });
   await registerStaticRoutes(app, config);
-
-  const stagedSweepTimer = setInterval(() => {
-    void stagedUploadStore.sweepExpired().catch(() => undefined);
-  }, 60_000);
-  stagedSweepTimer.unref();
-
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    clearInterval(stagedSweepTimer);
-    try {
-      wsRegistry.dispose();
-      await app.close();
-    } finally {
-      try {
-        await disposeServices();
-      } finally {
-        db.close();
-      }
-    }
-  };
-
-  return {
-    app,
-    db,
-    config,
-    registry,
-    eventBus,
-    services: {
-      auth: authService,
-      printers: printerService,
-      prints: printService,
-      queue: queueService,
-      cameras: cameraService,
-    },
-    stagedUploads: stagedUploadStore,
-    close,
-  };
 }

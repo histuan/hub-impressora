@@ -45,7 +45,8 @@ export interface HubServices {
 /**
  * Wires the Hub services and runs their start-up steps, with no HTTP server. Resolves
  * only after interrupted jobs are reconciled, so callers never hold unready services.
- * The caller owns `db` and closes it after `dispose()`.
+ * A failed start disposes the printer adapters before rejecting. The caller owns `db` and
+ * closes it after `dispose()` or a rejection.
  */
 export async function createHubServices(
   config: HubConfig,
@@ -177,12 +178,19 @@ export async function createHubServices(
   );
   const cameraService = new CameraProxyService(printerService, registry, config);
 
-  await gcodeStore.cleanupStaleTempFiles();
-  const bootstrappedAdmin = await authService.bootstrapInitialAdminIfNeeded();
-  if (config.seedMockPrinters) {
-    printerService.seedDefaultMockPrintersIfEmpty();
+  let bootstrappedAdmin: SessionUser | null;
+  try {
+    await gcodeStore.cleanupStaleTempFiles();
+    bootstrappedAdmin = await authService.bootstrapInitialAdminIfNeeded();
+    if (config.seedMockPrinters) {
+      printerService.seedDefaultMockPrintersIfEmpty();
+    }
+    await printService.reconcileInterruptedJobsOnStartup();
+  } catch (err) {
+    // Recovery connects printers, and the caller never gets a handle to disconnect them.
+    await registry.disposeAll().catch(() => undefined);
+    throw err;
   }
-  await printService.reconcileInterruptedJobsOnStartup();
 
   return {
     registry,
