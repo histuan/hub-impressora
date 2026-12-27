@@ -35,6 +35,7 @@ import {
   createAuthSyncBus,
   mergeCurrentUser,
   parseAuthSyncMessage,
+  resolveSnapshotIdentity,
   type AuthSyncMessage,
   type BroadcastChannelLike,
   type StorageEventLike,
@@ -2511,6 +2512,14 @@ describe("@lapin/web pure core and pt-BR strings", () => {
       formatStagedUnavailableMessage("capacity_full"),
       /capacidade.*enviado novamente/i,
     );
+  });
+
+  it("applies a snapshot after failed logout only to a verified account", () => {
+    assert.equal(resolveSnapshotIdentity("a", { id: "a" }, true), "apply");
+    assert.equal(resolveSnapshotIdentity("a", { id: "b" }, true), "switch");
+    assert.equal(resolveSnapshotIdentity("a", null, true), "expired");
+    assert.equal(resolveSnapshotIdentity("a", undefined, true), "discard");
+    assert.equal(resolveSnapshotIdentity("a", undefined, false), "apply");
   });
 
   it("requires a verified identity for bed confirmation and the same session for the following start", () => {

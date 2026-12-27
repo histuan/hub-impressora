@@ -3,6 +3,18 @@ import type { SessionUser } from "@lapin/shared";
 export const AUTH_SYNC_CHANNEL_NAME = "lapin-auth-sync";
 export const AUTH_SYNC_STORAGE_KEY = "lapin.auth.sync.v1";
 
+/** Do not apply a snapshot to a previous account when logout was inconclusive. */
+export function resolveSnapshotIdentity(
+  currentId: string | null,
+  me: Pick<SessionUser, "id"> | null | undefined,
+  verificationRequired: boolean,
+): "apply" | "discard" | "expired" | "switch" {
+  if (me === null) return "expired";
+  if (me === undefined) return verificationRequired ? "discard" : "apply";
+  if (currentId !== null && currentId !== me.id) return "switch";
+  return "apply";
+}
+
 export type AuthSyncEventType = "login" | "logout" | "password_changed";
 
 export interface AuthSyncMessage {

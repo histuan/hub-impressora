@@ -35,6 +35,7 @@ import { HubSocketClient } from "../api/ws.js";
 import {
   createAuthSyncBus,
   mergeCurrentUser,
+  resolveSnapshotIdentity,
   type AuthSyncBus,
   type CurrentUserPatch,
 } from "../core/auth-sync.js";
@@ -348,6 +349,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       }
 
       const epoch = authEpochRef.current;
+      const session = getSessionEpoch();
       revalidateAbortRef.current?.abort();
       const controller = new AbortController();
       revalidateAbortRef.current = controller;
@@ -358,6 +360,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
         if (
           controller.signal.aborted ||
           epoch !== authEpochRef.current ||
+          session !== getSessionEpoch() ||
           loggingOutRef.current
         ) {
           return;
@@ -390,6 +393,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   );
 
   const readQueue = useCallback(async (forStart = false) => {
+    if (identityPendingRef.current) return;
     const epoch = authEpochRef.current;
     const session = getSessionEpoch();
     // Opening the drawer or expiring a bed must not abort the operator's check.
@@ -397,7 +401,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
     while (queueReadRef.current?.checking) {
       // Only the original operator handles this request's error.
       await queueReadRef.current.checking.catch(() => undefined);
-      if (session !== getSessionEpoch() || loggingOutRef.current) return;
+      if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) return;
     }
     queueReadRef.current?.controller.abort();
     const controller = new AbortController();
@@ -490,6 +494,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const refreshAll = useCallback(async () => {
     const epoch = authEpochRef.current;
+    const session = getSessionEpoch();
+    const verifyIdentity = identityPendingRef.current;
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
@@ -521,15 +527,21 @@ export function HubProvider({ children }: { children: ReactNode }) {
       if (epoch !== authEpochRef.current || controller.signal.aborted) {
         return;
       }
-      if (meRes === null) {
+      if (session !== getSessionEpoch()) {
+        // A login broadcast superseded this snapshot, including its /me probe.
+        reconcileAfterFinally = true;
+        return;
+      }
+      const identity = resolveSnapshotIdentity(currentUserIdRef.current, meRes, verifyIdentity);
+      if (identity === "discard") return;
+      if (identity === "expired") {
         clearAuthenticatedState(true);
         return;
       }
-      if (meRes !== undefined) {
-        if (
-          currentUserIdRef.current !== null &&
-          currentUserIdRef.current !== meRes.id
-        ) {
+      if (meRes) {
+        identityPendingRef.current = false;
+        if (identity === "switch") {
+          hideToast();
           switchAuthenticatedUser(meRes);
           return;
         }
@@ -639,7 +651,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-  }, [clearAuthenticatedState, clearWsOverlay, scheduleQueueRefresh, switchAuthenticatedUser]);
+  }, [clearAuthenticatedState, clearWsOverlay, hideToast, scheduleQueueRefresh, switchAuthenticatedUser]);
 
   const upsertJob = useCallback((job: PrintJob) => {
     setJobs((prev) => upsertJobInList(prev, job));
@@ -907,6 +919,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       },
       onAuthProbe: async (probeContext) => {
         const probeEpoch = authEpochRef.current;
+        const session = getSessionEpoch();
         if (loggingOutRef.current) {
           return false;
         }
@@ -917,6 +930,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
           if (loggingOutRef.current || probeEpoch !== authEpochRef.current) {
             return false;
           }
+          if (session !== getSessionEpoch()) return true;
           if (!me) {
             if (probeContext?.allowRetry) {
               return "retry";
@@ -924,6 +938,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
             clearAuthenticatedState(true);
             return false;
           }
+          identityPendingRef.current = false;
           if (me.id !== userId) {
             // Another tab logged in as a different user: reset scoped state and let useEffect([userId]) reconnect
             switchAuthenticatedUser(me);
@@ -974,6 +989,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       await hubApi.logout();
       clearAuthenticatedState(false);
       authSyncBusRef.current?.publish("logout", null);
+      return;
     } catch (err) {
       if (err instanceof HubApiError && err.statusCode === 401) {
         clearAuthenticatedState(false);
@@ -981,12 +997,17 @@ export function HubProvider({ children }: { children: ReactNode }) {
         return;
       }
       // Do NOT fake logout if server could not confirm cookie/session revocation
+      identityPendingRef.current = true;
+      queueReadRef.current?.controller.abort();
       showToast(STRINGS.hubPopover.logoutFailed, "err", 7500);
     } finally {
       loggingOutRef.current = false;
       setLoggingOut(false);
     }
-  }, [clearAuthenticatedState, showToast]);
+    // A command may have completed while logout suppressed its result. Read
+    // the current account and machine state, never replay the command.
+    await refreshAll().catch(() => undefined);
+  }, [clearAuthenticatedState, refreshAll, showToast]);
 
   const invalidateSession = useCallback(
     (expired = false) => {
@@ -1034,10 +1055,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
     ) => {
       const session = actionSession();
       if (session === null) return null;
-      const updatedProfile = await hubApi.confirmBedClear(printerId, input);
-      if (session !== getSessionEpoch() || loggingOutRef.current) {
-        return null;
+      let updatedProfile;
+      try {
+        updatedProfile = await hubApi.confirmBedClear(printerId, input);
+      } catch (err) {
+        if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) return null;
+        throw err;
       }
+      if (session !== getSessionEpoch() || loggingOutRef.current || identityPendingRef.current) return null;
       setPrinters((prev) =>
         prev.map((item) =>
           item.profile.id === printerId
@@ -1064,7 +1089,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
     ): Promise<{ job: PrintJob; item: QueueItem } | null> => {
       const session = actionSession(confirmedIn);
       if (session === null) return null;
-      const isCurrent = () => session === getSessionEpoch() && !loggingOutRef.current;
+      const isCurrent = () =>
+        session === getSessionEpoch() && !loggingOutRef.current && !identityPendingRef.current;
       let sent = false;
       try {
         const result = await startInSession(
