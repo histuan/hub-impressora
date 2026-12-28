@@ -115,7 +115,16 @@ describe("what the page says after sending", () => {
   it("asks to check first only when the outcome is unknown", () => {
     for (const [name, err] of Object.entries(UNCLEAR)) assert.equal(say(err), "check first", name);
     for (const [name, err] of Object.entries({ ...SENT_BEFORE, ...REFUSED })) {
-      assert.equal(say(err), err.userMessage, name);
+      if (name !== "preview used" && name !== "expired preview") {
+        assert.equal(say(err), err.userMessage, name);
+      }
+    }
+  });
+
+  it("leaves a refused preview to the report, which says how to go on", () => {
+    for (const err of [SENT_BEFORE["preview used"], REFUSED["expired preview"]]) {
+      assert.equal(say(err), null, err.code);
+      assert.notEqual(previewProblemAfter(err, null, true), null, err.code);
     }
   });
 
@@ -124,7 +133,7 @@ describe("what the page says after sending", () => {
       reason: "MOONRAKER_PRINT_QUEUED",
       sentToPrinter: true,
     });
-    assert.match(say(queued), /fila interna da impressora/);
+    assert.match(say(queued) ?? "", /fila interna da impressora/);
     // The printer got the file and answered that it did not start: known, but already sent.
     const refusedByPrinter = new HubApiError("PRINTER_OFFLINE", 503, {
       preStartConfirmedNotStarted: true,
@@ -200,7 +209,7 @@ describe("what the page says after sending", () => {
     assert.match(upload.enqueueUnconfirmed, /Confira a fila antes de enviar de novo/);
     const inUse = new HubApiError("PRINTER_START_CONFLICT", 409, { stagedUploadId: "p1" });
     assert.match(inUse.userMessage, /ainda está em andamento\. Confira a impressora e a fila/);
-    for (const text of [upload.sendAttemptedHint, errors.STAGED_UPLOAD_USED, errors.STAGED_UPLOAD_EXPIRED]) {
+    for (const text of [upload.sendAttemptedDesc, errors.STAGED_UPLOAD_USED, errors.STAGED_UPLOAD_EXPIRED]) {
       assert.match(text, /confira a impressora e a fila\..*escolha o arquivo de novo/i);
     }
   });

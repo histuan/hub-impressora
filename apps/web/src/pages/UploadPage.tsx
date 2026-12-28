@@ -118,6 +118,7 @@ export function UploadPage({
       // The browser may bring this page back. Its file had a preview, so it must not be sent whole.
       stagedUploadIdRef.current = id;
       setPreviewProblem(previewProblemWhenGone);
+      setStartError(null);
     };
     window.addEventListener("pagehide", handlePageHide);
     return () => {

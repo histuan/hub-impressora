@@ -534,12 +534,13 @@ export function createStrings(
     notePlaceholder: uiCopy.uploadNotePlaceholder,
     duplicateInQueueWarn: (pos: number, modelLabel?: string | null) =>
       modelLabel
-        ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}). Você ainda pode adicionar outra cópia.`
-        : `Este arquivo já está na fila (posição #${pos}). Você ainda pode adicionar outra cópia.`,
+        ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}).`
+        : `Este arquivo já está na fila (posição #${pos}).`,
     duplicateSkippedInQueueWarn: (modelLabel?: string | null) =>
       modelLabel
-        ? `Este arquivo já está na fila de ${modelLabel}, mas está pulado no momento. Você ainda pode adicionar outra cópia.`
-        : "Este arquivo já está na fila, mas está pulado no momento. Você ainda pode adicionar outra cópia.",
+        ? `Este arquivo já está na fila de ${modelLabel}, mas está pulado no momento.`
+        : "Este arquivo já está na fila, mas está pulado no momento.",
+    duplicateCanAddAnother: "Você ainda pode adicionar outra cópia.",
     overrideQueueLabel:
       "Ignorar a fila ativa e imprimir agora mesmo (apenas administrador)",
     verdictQueuedAheadTitle: (name: string, count: number) =>
@@ -553,10 +554,14 @@ export function createStrings(
         ? `${filename} (${copies} cópias) adicionado à fila`
         : `${filename} adicionado à fila`,
     stagedActiveHint: "Arquivo pronto em prévia temporária (sem reenvio de rede ao confirmar).",
-    sendAttemptedHint:
-      "Já houve uma tentativa de enviar este arquivo. Confira a impressora e a fila. Para enviar outra cópia, escolha o arquivo de novo.",
-    previewExpiredHint:
-      "A prévia temporária não está mais disponível. Escolha o arquivo de novo para continuar.",
+    sendAttemptedTitle: "Já houve uma tentativa de enviar este arquivo",
+    sendAttemptedDesc:
+      "Confira a impressora e a fila. Para enviar outra cópia, escolha o arquivo de novo.",
+    sendUnconfirmedTitle: "Resultado do envio anterior não confirmado",
+    sendUnconfirmedDesc:
+      "Se nada começou nem entrou na fila, você pode tentar de novo com a mesma prévia.",
+    previewExpiredTitle: "A prévia temporária não está mais disponível",
+    previewExpiredDesc: "Escolha o arquivo de novo para continuar.",
     stagedUnavailableQuotaHint:
       "Este arquivo excede a cota de prévia temporária do servidor. Você pode continuar normalmente, mas o arquivo será enviado novamente ao confirmar.",
     stagedUnavailableCapacityHint:

@@ -13,6 +13,8 @@ export interface ValidationChecksListProps {
   busy: boolean;
   bedLocked: boolean;
   bedExpired: boolean;
+  /** Whether to say what to do about the printer. Off when that would not let the file be sent. */
+  showPrinterSteps: boolean;
 }
 
 export function ValidationChecksList({
@@ -24,7 +26,9 @@ export function ValidationChecksList({
   busy,
   bedLocked,
   bedExpired,
+  showPrinterSteps,
 }: ValidationChecksListProps) {
+  const printerReady = !offlineOrErr && !profile.maintenanceMode && !busy && !bedLocked;
   const {
     integrityErrs,
     tempErrs,
@@ -284,24 +288,26 @@ export function ValidationChecksList({
                     ? STRINGS.upload.checkBedWarn
                     : STRINGS.upload.checkBedOk}
           </b>
-          <small>
-            {offlineOrErr
-              ? STRINGS.upload.verdictOfflineDesc
-              : profile.maintenanceMode
-                ? STRINGS.upload.verdictMaintenanceDesc
-                : busy
-                  ? STRINGS.upload.verdictBusyDesc
-                  : bedExpired
-                    ? STRINGS.upload.verdictBedExpiredDesc
-                    : bedLocked
-                      ? STRINGS.upload.checkBedPendingSub
-                      : profile.bedConfirmedBy && profile.bedConfirmedAt
-                        ? STRINGS.printerCard.bedReleasedBy(
-                            profile.bedConfirmedBy,
-                            formatRelativeDateTime(profile.bedConfirmedAt),
-                          )
-                        : STRINGS.upload.checkBedReadyFallback}
-          </small>
+          {(printerReady || showPrinterSteps) && (
+            <small>
+              {offlineOrErr
+                ? STRINGS.upload.verdictOfflineDesc
+                : profile.maintenanceMode
+                  ? STRINGS.upload.verdictMaintenanceDesc
+                  : busy
+                    ? STRINGS.upload.verdictBusyDesc
+                    : bedExpired
+                      ? STRINGS.upload.verdictBedExpiredDesc
+                      : bedLocked
+                        ? STRINGS.upload.checkBedPendingSub
+                        : profile.bedConfirmedBy && profile.bedConfirmedAt
+                          ? STRINGS.printerCard.bedReleasedBy(
+                              profile.bedConfirmedBy,
+                              formatRelativeDateTime(profile.bedConfirmedAt),
+                            )
+                          : STRINGS.upload.checkBedReadyFallback}
+            </small>
+          )}
         </div>
       </li>
     </ul>

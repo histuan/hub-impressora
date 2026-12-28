@@ -118,13 +118,15 @@ export function ValidationReportCard({
   onEnqueue,
 }: ValidationReportCardProps) {
   // It holds until the person picks a file, whatever else the card has to show.
+  const [problemTitle, problemDesc] =
+    previewProblem === "expired"
+      ? [STRINGS.upload.previewExpiredTitle, STRINGS.upload.previewExpiredDesc]
+      : [STRINGS.upload.sendAttemptedTitle, STRINGS.upload.sendAttemptedDesc];
   const problemHint = previewProblem !== null && (
     <div className="up-staged-hint warn" role="status">
       <Icon name="alert" size="sm" />
       <span>
-        {previewProblem === "expired"
-          ? STRINGS.upload.previewExpiredHint
-          : STRINGS.upload.sendAttemptedHint}
+        {problemTitle}. {problemDesc}
       </span>
     </div>
   );
@@ -204,7 +206,10 @@ export function ValidationReportCard({
     );
   }
 
-  const askingAgainIsUseless = previewProblem === "used" || previewProblem === "expired";
+  /** Nothing in this card can send the file any more, so it only says how to go on. */
+  const mustPickAgain = previewProblem === "used" || previewProblem === "expired";
+  /** The same preview can still be tried, but the file is not simply ready to send. */
+  const mayTryAgain = previewProblem === "unconfirmed";
   const { validation } = activeMatch;
   const { metadata, errors } = validation;
   const { profile, status } = targetPrinter;
@@ -309,6 +314,20 @@ export function ValidationReportCard({
     ? targetScope
     : "printer";
 
+  const tryAgainText = (
+    <div className="vt">
+      <h3>
+        <Icon name="alert" />
+        {STRINGS.upload.sendUnconfirmedTitle}
+      </h3>
+      <p>
+        {STRINGS.upload.sendUnconfirmedDesc}
+        {validation.requiresConfirmation &&
+          ` ${STRINGS.upload.verdictWarningsDesc}`}
+      </p>
+    </div>
+  );
+
   return (
     <>
       <div className="rep-h">
@@ -384,6 +403,7 @@ export function ValidationReportCard({
           busy={busy}
           bedLocked={bedLocked}
           bedExpired={effectiveBedExpired}
+          showPrinterSteps={!mustPickAgain}
         />
       </div>
 
@@ -407,12 +427,14 @@ export function ValidationReportCard({
                   : STRINGS.upload.duplicateSkippedInQueueWarn(
                       liveDup.modelLabel,
                     )}
+                {previewProblem === null &&
+                  ` ${STRINGS.upload.duplicateCanAddAnother}`}
               </span>
             </div>
           );
         })()}
 
-        {problemHint}
+        {!mustPickAgain && problemHint}
 
         {validation.ok && previewProblem === null && analysis.stagedUploadId !== null && (
           <div className="up-staged-hint">
@@ -441,7 +463,7 @@ export function ValidationReportCard({
                 type="button"
                 className="up-mode-btn"
                 aria-pressed={submitMode === "print"}
-                disabled={starting}
+                disabled={starting || mustPickAgain}
                 onClick={() => onSubmitModeChange("print")}
               >
                 <Icon name="play" size="sm" />
@@ -451,7 +473,7 @@ export function ValidationReportCard({
                 type="button"
                 className="up-mode-btn"
                 aria-pressed={submitMode === "queue"}
-                disabled={starting || !activeMatch.canEnqueue}
+                disabled={starting || mustPickAgain || !activeMatch.canEnqueue}
                 onClick={() => onSubmitModeChange("queue")}
               >
                 <Icon name="list" size="sm" />
@@ -474,7 +496,7 @@ export function ValidationReportCard({
                           name="queue-scope"
                           value="model"
                           checked={effectiveScope === "model"}
-                          disabled={starting}
+                          disabled={starting || mustPickAgain}
                           onChange={() => onTargetScopeChange("model")}
                         />
                         <span>
@@ -489,7 +511,7 @@ export function ValidationReportCard({
                           name="queue-scope"
                           value="printer"
                           checked={effectiveScope === "printer"}
-                          disabled={starting}
+                          disabled={starting || mustPickAgain}
                           onChange={() => onTargetScopeChange("printer")}
                         />
                         <span>
@@ -519,7 +541,7 @@ export function ValidationReportCard({
                       max={10}
                       step={1}
                       value={copies}
-                      disabled={starting}
+                      disabled={starting || mustPickAgain}
                       onChange={(e) => {
                         const parsed = Number.parseInt(e.target.value, 10);
                         if (Number.isFinite(parsed)) {
@@ -538,7 +560,7 @@ export function ValidationReportCard({
                       maxLength={140}
                       value={note}
                       placeholder={STRINGS.upload.notePlaceholder}
-                      disabled={starting}
+                      disabled={starting || mustPickAgain}
                       onChange={(e) => onNoteChange(e.target.value)}
                     />
                   </div>
@@ -550,6 +572,7 @@ export function ValidationReportCard({
         )}
 
         {validation.ok &&
+          !mustPickAgain &&
           validation.requiresConfirmation &&
           (submitMode === "queue" || canStartWithCurrentFlags) && (
             <label className="chk">
@@ -565,6 +588,7 @@ export function ValidationReportCard({
           )}
 
         {submitMode === "print" &&
+          !mustPickAgain &&
           duplicateConflict &&
           canStartWithCurrentFlags && (
             <label className="chk">
@@ -581,6 +605,7 @@ export function ValidationReportCard({
 
         {submitMode === "print" &&
           validation.ok &&
+          !mustPickAgain &&
           hasQueueAhead &&
           isAdmin && (
             <label className="chk">
@@ -602,7 +627,17 @@ export function ValidationReportCard({
           </div>
         )}
 
-        {!validation.ok ? (
+        {mustPickAgain ? (
+          <div className="verdict warn" role="alert">
+            <div className="vt">
+              <h3>
+                <Icon name="alert" />
+                {problemTitle}
+              </h3>
+              <p>{problemDesc}</p>
+            </div>
+          </div>
+        ) : !validation.ok ? (
           <div className="verdict err">
             <div className="vt">
               <h3>
@@ -630,29 +665,32 @@ export function ValidationReportCard({
             )}
           </div>
         ) : submitMode === "queue" ? (
-          <div className="verdict ok">
-            <div className="vt">
-              <h3>
-                <Icon name="list" />
-                {effectiveScope === "model"
-                  ? STRINGS.upload.scopeAnyModel(
-                      analysis.detectedModelLabel ?? profile.model,
-                    )
-                  : `${STRINGS.upload.scopeSpecificPrinter}: ${profile.name}`}
-              </h3>
-              <p>
-                {validation.requiresConfirmation
-                  ? STRINGS.upload.verdictWarningsDesc
-                  : STRINGS.upload.copiesHint}
-              </p>
-            </div>
+          <div className={`verdict ${mayTryAgain ? "warn" : "ok"}`}>
+            {mayTryAgain ? (
+              tryAgainText
+            ) : (
+              <div className="vt">
+                <h3>
+                  <Icon name="list" />
+                  {effectiveScope === "model"
+                    ? STRINGS.upload.scopeAnyModel(
+                        analysis.detectedModelLabel ?? profile.model,
+                      )
+                    : `${STRINGS.upload.scopeSpecificPrinter}: ${profile.name}`}
+                </h3>
+                <p>
+                  {validation.requiresConfirmation
+                    ? STRINGS.upload.verdictWarningsDesc
+                    : STRINGS.upload.copiesHint}
+                </p>
+              </div>
+            )}
             <div className="va">
               <button
                 type="button"
                 className="btn pri sm"
                 disabled={
                   starting ||
-                  askingAgainIsUseless ||
                   !activeMatch.canEnqueue ||
                   (validation.requiresConfirmation && !confirmWarnings)
                 }
@@ -808,27 +846,30 @@ export function ValidationReportCard({
             </div>
           </div>
         ) : (
-          <div className="verdict ok">
-            <div className="vt">
-              <h3>
-                <Icon name="check" />
-                {validation.requiresConfirmation
-                  ? STRINGS.upload.verdictWarningsTitle(profile.name)
-                  : STRINGS.upload.verdictReadyTitle(profile.name)}
-              </h3>
-              <p>
-                {validation.requiresConfirmation
-                  ? STRINGS.upload.verdictWarningsDesc
-                  : STRINGS.upload.verdictReadyDesc}
-              </p>
-            </div>
+          <div className={`verdict ${mayTryAgain ? "warn" : "ok"}`}>
+            {mayTryAgain ? (
+              tryAgainText
+            ) : (
+              <div className="vt">
+                <h3>
+                  <Icon name="check" />
+                  {validation.requiresConfirmation
+                    ? STRINGS.upload.verdictWarningsTitle(profile.name)
+                    : STRINGS.upload.verdictReadyTitle(profile.name)}
+                </h3>
+                <p>
+                  {validation.requiresConfirmation
+                    ? STRINGS.upload.verdictWarningsDesc
+                    : STRINGS.upload.verdictReadyDesc}
+                </p>
+              </div>
+            )}
             <div className="va">
               <button
                 type="button"
                 className="btn pri sm"
                 disabled={
                   starting ||
-                  askingAgainIsUseless ||
                   (validation.requiresConfirmation && !confirmWarnings) ||
                   (duplicateConflict && !allowDuplicate)
                 }

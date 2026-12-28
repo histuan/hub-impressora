@@ -38,9 +38,13 @@ function isUnconfirmedOutcome(err: unknown): boolean {
   return mayHaveBeenSent(err) && !refusedByPrinter;
 }
 
-/** What to tell the person. A message about this very failure says more than `unconfirmedText`. */
-export function sendErrorMessage(err: unknown, unconfirmedText: string): string {
+/**
+ * What to tell the person. A message about this very failure says more than `unconfirmedText`.
+ * Null when only the preview was refused, because the report already says how to go on.
+ */
+export function sendErrorMessage(err: unknown, unconfirmedText: string): string | null {
   if (!(err instanceof HubApiError)) return unconfirmedText;
+  if (err.code === "STAGED_UPLOAD_USED" || err.code === "STAGED_UPLOAD_EXPIRED") return null;
   const generic = err.userMessage === STRINGS.errors[err.code];
   return generic && isUnconfirmedOutcome(err) ? unconfirmedText : err.userMessage;
 }
