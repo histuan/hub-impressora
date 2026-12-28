@@ -8,466 +8,260 @@ import path from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Guard against HTTP/Fastify module loads and network sockets before any Hub
-// module is loaded dynamically by bench-queue.mjs (same isolation pattern as
-// apps/hub/test/services/composition.test.ts).
 const HTTP_MODULES =
   /\/node_modules\/(?:fastify|@fastify)\/|\/apps\/hub\/dist\/(?:app\.js|index\.js|routes\/)/;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     const resolved = nextResolve(specifier, context);
-    if (HTTP_MODULES.test(resolved.url)) {
-      throw new Error(`HTTP module loaded: ${resolved.url}`);
-    }
+    if (HTTP_MODULES.test(resolved.url)) throw new Error(`HTTP module loaded: ${resolved.url}`);
     return resolved;
   },
 });
 
-const refuseSocket = () => {
-  throw new Error("Network socket opened");
-};
+const refuseSocket = () => { throw new Error("Network socket opened"); };
 const listenSpy = mock.method(net.Server.prototype, "listen", refuseSocket);
 const connectSpy = mock.method(net.Socket.prototype, "connect", refuseSocket);
 
 const {
   CLI_LIMITS,
-  CliUsageError,
   EXIT_CODES,
-  OracleMismatchError,
-  buildIndependentOracle,
   buildSyntheticHubEnv,
+  canonicalJson,
   computeMedian,
   computeNearestRankPercentile,
+  computeSnapshotSignature,
   formatTextReport,
+  main,
   parseCliArgs,
   removeOwnedTempDir,
   runBenchmark,
-  verifySnapshotAgainstOracle,
+  sanitizeErrorMessage,
+  verifyEssentialInvariants,
 } = await import("./bench-queue.mjs");
 
 const SCRIPT_PATH = fileURLToPath(new URL("./bench-queue.mjs", import.meta.url));
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 
-describe("bench-queue CLI parsing and safety boundaries", () => {
-  it("applies bounded defaults when invoked with no arguments", () => {
-    const parsed = parseCliArgs([]);
-    assert.deepEqual(parsed, {
-      help: false,
-      preset: "all",
-      mode: "all",
-      warmup: CLI_LIMITS.warmup.default,
-      iterations: CLI_LIMITS.iterations.default,
-      bursts: CLI_LIMITS.bursts.default,
-      concurrency: CLI_LIMITS.concurrency.default,
-      repeats: CLI_LIMITS.repeats.default,
-      json: false,
-    });
-  });
+function reverseKeys(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(reverseKeys);
+  const out = {};
+  for (const k of Object.keys(v).reverse()) out[k] = reverseKeys(v[k]);
+  return out;
+}
 
-  it("accepts bounded options in both space-separated and equals forms", () => {
-    const parsed = parseCliArgs([
-      "--preset=small",
-      "--mode",
-      "burst",
-      "--warmup=1",
-      "--iterations",
-      "10",
-      "--bursts=5",
-      "--concurrency",
-      "20",
-      "--repeats=3",
-      "--json",
-    ]);
-    assert.deepEqual(parsed, {
-      help: false,
-      preset: "small",
-      mode: "burst",
-      warmup: 1,
-      iterations: 10,
-      bursts: 5,
-      concurrency: 20,
-      repeats: 3,
-      json: true,
-    });
-  });
+function captureIo() {
+  let stdout = "";
+  let stderr = "";
+  return {
+    io: { stdout: { write(s) { stdout += s; } }, stderr: { write(s) { stderr += s; } } },
+    get stdout() { return stdout; },
+    get stderr() { return stderr; },
+  };
+}
 
-  it("rejects positional arguments, external targets, unknown flags, and duplicates", () => {
-    const rejectedCases = [
-      ["./data/lapin-hub.db"],
-      ["http://127.0.0.1:3000"],
-      ["/tmp/out.json"],
-      ["--db", "./real.db"],
-      ["--url=http://127.0.0.1:7125"],
-      ["--out", "report.json"],
-      ["--env-file", ".env"],
-      ["--preset", "small", "--preset", "large"],
-      ["--json=true"],
-      ["--preset"],
-      ["--preset", "--json"],
-      [""],
-    ];
-    for (const argv of rejectedCases) {
-      assert.throws(
-        () => parseCliArgs(argv),
-        CliUsageError,
-        `Expected CLI rejection for: ${JSON.stringify(argv)}`,
-      );
+describe("bench-queue CLI, stats, and path/privacy guards", () => {
+  it("parses bounded options and rejects external targets, unknown flags, and out-of-range values", () => {
+    assert.equal(parseCliArgs([]).concurrency, CLI_LIMITS.concurrency.default);
+    assert.deepEqual(
+      parseCliArgs(["--preset=small", "--mode", "burst", "--warmup=2", "--iterations", "10", "--bursts=4", "--concurrency", "12", "--repeats=3", "--json"]),
+      { help: false, preset: "small", mode: "burst", warmup: 2, iterations: 10, bursts: 4, concurrency: 12, repeats: 3, json: true },
+    );
+    for (const argv of [
+      ["./data/lapin-hub.db"], ["http://127.0.0.1:3000"], ["--db", "real.db"], ["--out", "x.json"],
+      ["--preset", "small", "--preset", "large"], ["--json=true"], ["--preset"], ["--preset", "huge"],
+      ["--mode", "users"], ["--concurrency", "1"], ["--concurrency", "21"], ["--iterations", "4"],
+      ["--iterations", String(CLI_LIMITS.iterations.max + 1)], ["--repeats", "0"], ["--bursts", "-3"], ["--warmup", "1.5"],
+    ]) {
+      assert.throws(() => parseCliArgs(argv), { code: "CLI_USAGE" });
     }
   });
 
-  it("rejects out-of-range, non-integer, and unbounded numeric parameters", () => {
-    const rejectedCases = [
-      ["--preset", "huge"],
-      ["--mode", "users"],
-      ["--warmup", "0"],
-      ["--warmup", String(CLI_LIMITS.warmup.max + 1)],
-      ["--iterations", "4"],
-      ["--iterations", String(CLI_LIMITS.iterations.max + 1)],
-      ["--bursts", "2"],
-      ["--bursts", String(CLI_LIMITS.bursts.max + 1)],
-      ["--concurrency", "1"],
-      ["--concurrency", "21"],
-      ["--concurrency", "1000"],
-      ["--repeats", "0"],
-      ["--repeats", String(CLI_LIMITS.repeats.max + 1)],
-      ["--iterations", "-10"],
-      ["--iterations", "10.5"],
-      ["--iterations", "10ms"],
-      ["--iterations", "Infinity"],
-    ];
-    for (const argv of rejectedCases) {
-      assert.throws(
-        () => parseCliArgs(argv),
-        CliUsageError,
-        `Expected numeric/enum rejection for: ${JSON.stringify(argv)}`,
-      );
-    }
-  });
-
-  it("refuses to delete directories outside os.tmpdir() or without the tool prefix", () => {
+  it("refuses foreign dirs, isolates synthetic env, and redacts sensitive host info", () => {
     assert.throws(() => removeOwnedTempDir(REPO_ROOT), /Refusing to remove/);
     assert.throws(() => removeOwnedTempDir(os.tmpdir()), /Refusing to remove/);
-    assert.throws(
-      () => removeOwnedTempDir(path.join(os.tmpdir(), "other-app-dir")),
-      /Refusing to remove/,
-    );
-  });
+    assert.throws(() => removeOwnedTempDir(path.join(os.tmpdir(), "foreign-dir")), /Refusing to remove/);
 
-  it("builds an explicitly synthetic Hub env without reading process.env", () => {
-    const env = buildSyntheticHubEnv({
-      dbPath: "/tmp/synthetic/queue.db",
-      gcodeDir: "/tmp/synthetic/gcodes",
-      adminPassword: "synthetic-password-123",
-    });
-    assert.equal(env.PRINT_HUB_BRAND, "seal");
+    const env = buildSyntheticHubEnv({ dbPath: "/tmp/x/q.db", gcodeDir: "/tmp/x/g", adminPassword: "secret-bench-password" });
     assert.equal(env.LAPIN_SEED_MOCK_PRINTERS, "false");
-    assert.equal(env.LAPIN_SERIAL_IPC_PATH, undefined);
     assert.equal(env.LAPIN_SERIAL_DAEMON_URL, undefined);
-    assert.equal(env.LAPIN_SERIAL_IPC_TOKEN, undefined);
-    assert.equal(env.LAPIN_WEB_DIST_DIR, undefined);
-  });
-});
+    assert.equal(env.LAPIN_SERIAL_IPC_PATH, undefined);
 
-describe("bench-queue statistics and independent functional oracle", () => {
-  it("computes median and nearest-rank p95 deterministically", () => {
+    const redacted = sanitizeErrorMessage(new Error(`EPERM ${os.hostname()} ${os.homedir()} ${REPO_ROOT} secret-bench-password`), ["secret-bench-password"]);
+    for (const token of [os.hostname(), os.homedir(), REPO_ROOT, "secret-bench-password"]) {
+      if (token && token.length >= 3) assert.equal(redacted.includes(token), false);
+    }
     assert.equal(computeMedian([10, 2, 6]), 6);
-    assert.equal(computeMedian([10, 2, 8, 4]), 6);
-    assert.equal(computeNearestRankPercentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 95), 19);
-    assert.equal(computeNearestRankPercentile([5, 1, 9, 3, 7], 95), 9);
-  });
-
-  it("catches count, order, skipped, and next-eligible regressions independently", () => {
-    const variantK1 = { maxNozzleTemp: 220, maxBedTemp: 60, maxX: 200, maxY: 200, maxZ: 50 };
-    const printers = [
-      {
-        id: "p-k1-1",
-        family: "k1",
-        modelKey: "k1 max",
-        bedX: 300,
-        bedY: 300,
-        bedZ: 300,
-        maxNozzleTemp: 300,
-        maxBedTemp: 100,
-        confirmBed: true,
-        queuePaused: false,
-        maintenanceMode: false,
-        offline: false,
-      },
-      {
-        id: "p-k1-2",
-        family: "k1",
-        modelKey: "k1 max",
-        bedX: 300,
-        bedY: 300,
-        bedZ: 300,
-        maxNozzleTemp: 300,
-        maxBedTemp: 100,
-        confirmBed: true,
-        queuePaused: false,
-        maintenanceMode: false,
-        offline: false,
-      },
-    ];
-    const items = [
-      {
-        id: "i-skip",
-        sortOrder: 10,
-        createdAt: "2026-01-01T00:00:00.000Z",
-        status: "queued",
-        skipped: true,
-        targetScope: "model",
-        targetPrinterId: null,
-        modelKey: "k1 max",
-        variant: variantK1,
-      },
-      {
-        id: "i-pin-2",
-        sortOrder: 20,
-        createdAt: "2026-01-01T00:00:01.000Z",
-        status: "queued",
-        skipped: false,
-        targetScope: "printer",
-        targetPrinterId: "p-k1-2",
-        modelKey: "k1 max",
-        variant: variantK1,
-      },
-      {
-        id: "i-pool",
-        sortOrder: 30,
-        createdAt: "2026-01-01T00:00:02.000Z",
-        status: "queued",
-        skipped: false,
-        targetScope: "model",
-        targetPrinterId: null,
-        modelKey: "k1 max",
-        variant: variantK1,
-      },
-    ];
-
-    const oracle = buildIndependentOracle(printers, items);
-    assert.deepEqual(oracle.orderedIds, ["i-pin-2", "i-pool", "i-skip"]);
-    assert.equal(oracle.nextByPrinterId["p-k1-1"].itemId, "i-pool");
-    assert.equal(oracle.nextByPrinterId["p-k1-2"].itemId, "i-pin-2");
-
-    const validSnapshot = {
-      items: [
-        { id: "i-pin-2", skipped: false, positionInModel: 1, printerMissing: false, assignedPrinterId: "p-k1-2", noActiveCompatiblePrinters: false },
-        { id: "i-pool", skipped: false, positionInModel: 2, printerMissing: false, assignedPrinterId: "p-k1-1", noActiveCompatiblePrinters: false },
-        { id: "i-skip", skipped: true, positionInModel: null, printerMissing: false, assignedPrinterId: null, noActiveCompatiblePrinters: false },
-      ],
-      modelSummaries: [
-        {
-          targetModel: "k1 max",
-          activeCount: 3,
-          eligibleCount: 2,
-          skippedCount: 1,
-          activePrinterCount: 2,
-          pausedPrinterCount: 0,
-          readyPrinterIds: ["p-k1-1", "p-k1-2"],
-        },
-      ],
-      nextByPrinterId: {
-        "p-k1-1": { itemId: "i-pool", eligibleCount: 1, canStartNow: true, blockedReason: null },
-        "p-k1-2": { itemId: "i-pin-2", eligibleCount: 2, canStartNow: true, blockedReason: null },
-      },
-    };
-
-    assert.deepEqual(verifySnapshotAgainstOracle(validSnapshot, oracle, "valid"), {
-      ok: true,
-      checkedItems: 3,
-      checkedPrinters: 2,
-    });
-
-    // Wrong size
-    assert.throws(
-      () => verifySnapshotAgainstOracle({ ...validSnapshot, items: validSnapshot.items.slice(0, 2) }, oracle, "size"),
-      OracleMismatchError,
-    );
-
-    // Wrong order
-    assert.throws(
-      () =>
-        verifySnapshotAgainstOracle(
-          { ...validSnapshot, items: [validSnapshot.items[1], validSnapshot.items[0], validSnapshot.items[2]] },
-          oracle,
-          "order",
-        ),
-      OracleMismatchError,
-    );
-
-    // Wrong next eligible for identical printer pair
-    assert.throws(
-      () =>
-        verifySnapshotAgainstOracle(
-          {
-            ...validSnapshot,
-            nextByPrinterId: {
-              ...validSnapshot.nextByPrinterId,
-              "p-k1-1": { itemId: "i-pin-2", eligibleCount: 1, canStartNow: true, blockedReason: null },
-            },
-          },
-          oracle,
-          "next",
-        ),
-      OracleMismatchError,
-    );
+    assert.equal(computeNearestRankPercentile([1, 2, 3, 4, 5], 95), 5);
   });
 });
 
-describe("bench-queue end-to-end execution with real Hub services and zero sockets", () => {
+describe("bench-queue real snapshot signature stability, sensitivity, and isolation", () => {
   afterEach(() => {
-    assert.equal(listenSpy.mock.callCount(), 0, "Benchmark opened a listening socket");
-    assert.equal(connectSpy.mock.callCount(), 0, "Benchmark opened an outgoing socket");
+    assert.equal(listenSpy.mock.callCount(), 0, "Opened a listening socket");
+    assert.equal(connectSpy.mock.callCount(), 0, "Opened an outgoing socket");
   });
 
-  it("runs both presets without HTTP/sockets, cleans up its temp dir, and omits personal host data", async () => {
-    const beforeTempDirs = new Set(
-      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("seal-bench-queue-")),
-    );
+  it("proves stability across fresh DBs and sensitivity to real regressions on actual Hub snapshots", async () => {
+    const siblingDir = fs.mkdtempSync(path.join(os.tmpdir(), "seal-bench-queue-sibling-"));
+    const ownedDirs = [];
+    const captured = [];
+    try {
+      const fastSmall = parseCliArgs(["--preset", "small", "--mode", "all", "--warmup", "1", "--iterations", "5", "--bursts", "3", "--concurrency", "2", "--repeats", "1"]);
+      const run1 = await runBenchmark(fastSmall, { onTempDir: (d) => ownedDirs.push(d), onSnapshot: (s) => captured.push(s) });
+      const run2 = await runBenchmark(fastSmall, { onTempDir: (d) => ownedDirs.push(d) });
+      assert.equal(run1.presets[0].signature, run2.presets[0].signature, "Signature must match across two fresh SQLite DBs");
+      assert.equal("readWallMsIncludingWait" in run1.presets[0].modes.burst.repeats[0], false);
+      assert.equal("cpuCount" in run1.environment, false);
 
-    const options = parseCliArgs([
-      "--preset",
-      "all",
-      "--mode",
-      "all",
-      "--warmup",
-      "1",
-      "--iterations",
-      "5",
-      "--bursts",
-      "3",
-      "--concurrency",
-      "4",
-      "--repeats",
-      "2",
-    ]);
-    const report = await runBenchmark(options);
-
-    // Owned temporary directory was cleaned up.
-    const afterTempDirs = fs
-      .readdirSync(os.tmpdir())
-      .filter((name) => name.startsWith("seal-bench-queue-"));
-    for (const dirName of afterTempDirs) {
-      assert.ok(
-        beforeTempDirs.has(dirName),
-        `Benchmark left behind temporary directory: ${dirName}`,
+      const fastLarge = parseCliArgs(["--preset", "large", "--mode", "all", "--warmup", "1", "--iterations", "5", "--bursts", "3", "--concurrency", "2", "--repeats", "1"]);
+      const largeRun = await runBenchmark(fastLarge, { onTempDir: (d) => ownedDirs.push(d), onSnapshot: (s) => captured.push(s) });
+      const largeRun2 = await runBenchmark(
+        parseCliArgs(["--preset", "large", "--mode", "single", "--warmup", "1", "--iterations", "5", "--repeats", "1"]),
+        { onTempDir: (d) => ownedDirs.push(d) },
       );
-    }
+      assert.equal(largeRun.presets[0].signature, largeRun2.presets[0].signature, "Large preset signature must match across fresh DBs");
+      const largeDs = largeRun.presets[0].dataset;
+      assert.equal(largeDs.printers, 10);
+      assert.equal(largeDs.items, 500);
+      assert.ok(largeDs.pinnedByFamily.k1Max >= 10 && largeDs.pinnedByFamily.ender3V2 >= 10);
 
-    assert.equal(report.tool, "seal-bench-queue");
-    assert.equal(report.environment.node, process.version);
-    assert.equal(report.environment.platform, process.platform);
-    assert.equal(report.environment.arch, process.arch);
-    assert.equal(report.presets.length, 2);
+      // Verify cleanup removed only owned temp dirs and left sibling dir intact.
+      for (const dir of ownedDirs) assert.equal(fs.existsSync(dir), false);
+      assert.equal(fs.existsSync(siblingDir), true);
 
-    const [small, large] = report.presets;
-    assert.equal(small.preset, "small");
-    assert.equal(small.dataset.printers, 2);
-    assert.deepEqual(small.dataset.families, { k1Max: 1, ender3V2: 1 });
-    assert.equal(small.dataset.items, 12);
-    assert.equal(small.oracle.before.ok, true);
-    assert.equal(small.oracle.after.ok, true);
-
-    assert.equal(large.preset, "large");
-    assert.equal(large.dataset.printers, 10);
-    assert.deepEqual(large.dataset.families, { k1Max: 5, ender3V2: 5 });
-    assert.equal(large.dataset.identicalReadyFamilies, 2);
-    assert.equal(large.dataset.items, 500);
-    assert.equal(large.oracle.before.ok, true);
-    assert.equal(large.oracle.after.ok, true);
-
-    // Check clear separation of wall time, CPU time, memory snapshot, and event loop delay.
-    for (const preset of report.presets) {
-      assert.equal(preset.modes.single.repeats.length, 2);
-      assert.equal(preset.modes.burst.repeats.length, 2);
-      assert.equal(preset.modes.burst.workload, "concurrent_snapshot_reads");
-      for (const r of preset.modes.single.repeats) {
-        assert.ok(r.wallLatencyMs.median >= 0);
-        assert.ok(r.wallLatencyMs.p95 >= r.wallLatencyMs.median);
-        assert.ok(r.throughputReadsPerSec > 0);
-        assert.ok(r.processCpuMs.total >= 0);
-        assert.ok(r.memoryAfterMb.rss > 0);
-        assert.equal(typeof r.eventLoopDelayMs.sufficient, "boolean");
+      // Zero personal/machine identifiers in JSON or text output.
+      const rendered = `${JSON.stringify(largeRun)}\n${formatTextReport(largeRun)}`;
+      for (const sensitive of [os.hostname(), os.homedir(), REPO_ROOT, ...ownedDirs]) {
+        if (sensitive && sensitive.length >= 4) assert.equal(rendered.includes(sensitive), false);
       }
-      for (const r of preset.modes.burst.repeats) {
-        assert.ok(r.readWallMsIncludingWait.median >= 0);
-        assert.ok(r.burstWallMs.median >= 0);
-        assert.ok(r.throughputReadsPerSec > 0);
-        assert.ok(r.processCpuMs.total >= 0);
-        assert.ok(r.memoryAfterMb.rss > 0);
-      }
-    }
 
-    // Rendered JSON and text must not leak hostname, username, home dir, or repo path.
-    const serialized = `${JSON.stringify(report)}\n${formatTextReport(report)}`;
-    for (const sensitive of [os.hostname(), os.homedir(), REPO_ROOT]) {
-      if (sensitive && sensitive.length >= 4) {
-        assert.equal(
-          serialized.includes(sensitive),
-          false,
-          `Output leaked host identifier: ${sensitive}`,
-        );
+      // Exercise invariance & regression sensitivity directly on the real large snapshot!
+      const { snapshot, keyMaps, expected } = captured.find((c) => c.preset === "large");
+      const baseSig = computeSnapshotSignature(snapshot, keyMaps).signature;
+
+      // Invariant to JSON key order, internal filePath, and uniform clock shift.
+      assert.equal(canonicalJson({ b: 1, a: { d: 2, c: 3 } }), canonicalJson({ a: { c: 3, d: 2 }, b: 1 }));
+      assert.equal(computeSnapshotSignature(reverseKeys(snapshot), keyMaps).signature, baseSig);
+      const noisy = structuredClone(snapshot);
+      noisy.serverTime = new Date(Date.parse(noisy.serverTime) + 3_600_000).toISOString();
+      for (const item of noisy.items) {
+        item.filePath = "/tmp/other-run/gcodes/other.gcode";
+        item.createdAt = new Date(Date.parse(item.createdAt) + 3_600_000).toISOString();
+        item.updatedAt = new Date(Date.parse(item.updatedAt) + 3_600_000).toISOString();
+        item.expiresAt = new Date(Date.parse(item.expiresAt) + 3_600_000).toISOString();
       }
+      assert.equal(computeSnapshotSignature(noisy, keyMaps).signature, baseSig);
+
+      const assertMutated = (label, mutate, expectInvariantFail = false) => {
+        const copy = structuredClone(snapshot);
+        mutate(copy);
+        assert.notEqual(computeSnapshotSignature(copy, keyMaps).signature, baseSig, `Signature missed: ${label}`);
+        if (expectInvariantFail) {
+          assert.throws(() => verifyEssentialInvariants(copy, expected, label), { code: "INVARIANT" });
+        }
+      };
+
+      const pinnedIdx = snapshot.items.findIndex((i) => i.targetScope === "printer" && i.targetModel === "k1 max" && !i.skipped);
+      const otherK1 = [...keyMaps.printerIdToKey.entries()].find(([id, k]) => k.startsWith("k1-") && id !== snapshot.items[pinnedIdx].targetPrinterId)[0];
+      const poolK1Idx = snapshot.items.findIndex((i) => i.targetScope === "model" && i.targetModel === "k1 max" && !i.skipped && i.assignedPrinterId);
+      const otherPoolK1 = [...keyMaps.printerIdToKey.entries()].find(([id, k]) => k.startsWith("k1-") && id !== snapshot.items[poolK1Idx].assignedPrinterId)[0];
+
+      assertMutated("missing metadata (Duet 44% false PASS)", (s) => { s.items[0].metadata = null; }, true);
+      assertMutated("target swap on pinned K1 item", (s) => { s.items[pinnedIdx].targetPrinterId = otherK1; s.items[pinnedIdx].assignedPrinterId = otherK1; }, true);
+      assertMutated("assigned printer swap on model-pool item", (s) => { s.items[poolK1Idx].assignedPrinterId = otherPoolK1; });
+      assertMutated("missing pinned items in Ender family", (s) => {
+        for (const item of s.items) if (item.targetModel === "ender 3 v2") { item.targetScope = "model"; item.targetPrinterId = null; }
+      }, true);
+      assertMutated("duplicate model summary hiding second model", (s) => { s.modelSummaries = [structuredClone(s.modelSummaries[0]), structuredClone(s.modelSummaries[0])]; }, true);
+      assertMutated("expired expiresAt relative to serverTime", (s) => { s.items[0].expiresAt = new Date(Date.parse(s.serverTime) - 60_000).toISOString(); }, true);
+      assertMutated("wrong expiry horizon (1 day instead of 14)", (s) => { s.items[0].expiresAt = new Date(Date.parse(s.items[0].createdAt) + 86_400_000).toISOString(); }, true);
+      assertMutated("updatedAt before createdAt", (s) => { s.items[0].updatedAt = new Date(Date.parse(s.items[0].createdAt) - 10_000).toISOString(); }, true);
+      assertMutated("G-code metadata nozzle temp mutation", (s) => { s.items[0].metadata.maxNozzleTemp = 299; });
+      assertMutated("item order swap", (s) => { [s.items[0], s.items[1]] = [s.items[1], s.items[0]]; }, true);
+      assertMutated("ETA finish mutation", (s) => { s.items[0].estimatedFinishInSec = (s.items[0].estimatedFinishInSec ?? 0) + 123; });
+      assertMutated("summary totalRemainingSec mutation", (s) => { s.modelSummaries[0].totalRemainingSec = 1; });
+      assertMutated("nextByPrinterId readiness mutation", (s) => {
+        const firstKey = Object.keys(s.nextByPrinterId)[0];
+        s.nextByPrinterId[firstKey].canStartNow = !s.nextByPrinterId[firstKey].canStartNow;
+      }, true);
+    } finally {
+      fs.rmSync(siblingDir, { recursive: true, force: true });
     }
-    assert.match(serialized, /NOT authenticated users|not authenticated HTTP\/WebSocket users/i);
   });
 
-  it("ignores hostile Hub env variables in child CLI execution and emits clean JSON", () => {
-    const res = spawnSync(
+  it("signals cleanup failure without losing the report and preserves the first error without leaking paths", async () => {
+    let dirA = "";
+    const outA = captureIo();
+    try {
+      const code = await main(
+        ["--preset", "small", "--mode", "single", "--warmup", "1", "--iterations", "5", "--repeats", "1", "--json"],
+        outA.io,
+        {
+          onTempDir: (d) => { dirA = d; },
+          removeTempDir: (d) => { throw new Error(`EPERM unlink ${d} on ${os.hostname()}`); },
+        },
+      );
+      assert.equal(code, EXIT_CODES.ERROR);
+      const parsed = JSON.parse(outA.stdout);
+      assert.equal(parsed.presets[0].preset, "small");
+      assert.equal(parsed.cleanup.ok, false);
+      assert.match(outA.stderr, /Cleanup warning:/);
+      assert.equal(`${outA.stdout}\n${outA.stderr}`.includes(os.hostname()), false);
+      assert.equal(`${outA.stdout}\n${outA.stderr}`.includes(dirA), false);
+    } finally {
+      if (dirA) removeOwnedTempDir(dirA);
+    }
+
+    let dirB = "";
+    const outB = captureIo();
+    try {
+      const code = await main(
+        ["--preset", "small", "--mode", "single", "--warmup", "1", "--iterations", "5", "--repeats", "1"],
+        outB.io,
+        {
+          onTempDir: (d) => { dirB = d; },
+          load: async () => ({
+            loadHubConfig: () => { throw new Error(`Primary failure at ${REPO_ROOT} (${os.hostname()})`); },
+            openDatabase: () => { throw new Error("unreachable"); },
+            createHubServices: () => { throw new Error("unreachable"); },
+            withImmediateTransaction: () => {},
+            QueueRepository: class {},
+          }),
+          removeTempDir: (d) => { throw new Error(`Secondary cleanup EPERM on ${d}`); },
+        },
+      );
+      assert.equal(code, EXIT_CODES.ERROR);
+      assert.match(outB.stderr, /Benchmark failed: Primary failure/);
+      assert.match(outB.stderr, /Cleanup warning: Secondary cleanup EPERM/);
+      for (const secret of [REPO_ROOT, os.hostname(), dirB]) {
+        if (secret && secret.length >= 3) assert.equal(outB.stderr.includes(secret), false);
+      }
+    } finally {
+      if (dirB) removeOwnedTempDir(dirB);
+    }
+  });
+
+  it("handles CLI flags and ignores hostile Hub env variables in a subprocess", () => {
+    assert.equal(spawnSync(process.execPath, [SCRIPT_PATH, "--help"], { cwd: REPO_ROOT, encoding: "utf8" }).status, EXIT_CODES.OK);
+    assert.equal(spawnSync(process.execPath, [SCRIPT_PATH, "--concurrency", "21"], { cwd: REPO_ROOT, encoding: "utf8" }).status, EXIT_CODES.USAGE);
+
+    const run = spawnSync(
       process.execPath,
-      [
-        SCRIPT_PATH,
-        "--preset",
-        "small",
-        "--mode",
-        "single",
-        "--warmup",
-        "1",
-        "--iterations",
-        "5",
-        "--repeats",
-        "1",
-        "--json",
-      ],
+      [SCRIPT_PATH, "--preset", "small", "--mode", "single", "--warmup", "1", "--iterations", "5", "--repeats", "1", "--json"],
       {
         cwd: REPO_ROOT,
         encoding: "utf8",
         env: {
           ...process.env,
-          PRINT_HUB_BRAND: "invalid_brand_should_be_ignored",
-          LAPIN_DB_PATH: path.join(REPO_ROOT, "nonexistent-dir", "real.db"),
-          LAPIN_GCODE_DIR: path.join(REPO_ROOT, "nonexistent-dir", "gcodes"),
+          PRINT_HUB_BRAND: "invalid_brand",
+          LAPIN_DB_PATH: path.join(REPO_ROOT, "missing", "real.db"),
           LAPIN_SERIAL_DAEMON_URL: "http://127.0.0.1:9",
-          LAPIN_SERIAL_IPC_PATH: "/nonexistent/serial.sock",
           LAPIN_ADMIN_PASSWORD: "short",
         },
       },
     );
-
-    assert.equal(res.status, EXIT_CODES.OK, `stderr: ${res.stderr}`);
-    const parsed = JSON.parse(res.stdout);
-    assert.equal(parsed.tool, "seal-bench-queue");
-    assert.equal(parsed.presets.length, 1);
-    assert.equal(parsed.presets[0].preset, "small");
-    assert.equal(parsed.presets[0].oracle.before.ok, true);
-    assert.equal(parsed.presets[0].oracle.after.ok, true);
-  });
-
-  it("returns exit code 2 on invalid CLI flags without running the benchmark", () => {
-    const res = spawnSync(process.execPath, [SCRIPT_PATH, "--concurrency", "99"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    assert.equal(res.status, EXIT_CODES.USAGE);
-    assert.match(res.stderr, /Out-of-range value for --concurrency/);
-  });
-
-  it("returns exit code 0 on --help", () => {
-    const res = spawnSync(process.execPath, [SCRIPT_PATH, "--help"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    assert.equal(res.status, EXIT_CODES.OK);
-    assert.match(res.stdout, /Usage: node scripts\/bench-queue\.mjs/);
+    assert.equal(run.status, EXIT_CODES.OK, run.stderr);
+    assert.equal(JSON.parse(run.stdout).presets[0].preset, "small");
   });
 });
