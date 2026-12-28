@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AppError, type StagedUnavailableReason } from "@lapin/shared";
+import { reportCleanupFailure } from "./cleanup-failure.js";
 import type { GcodeStore } from "./gcode-store.js";
 
 export interface StagedUploadEntry {
@@ -212,7 +213,7 @@ export class StagedUploadStore {
       if (entry.inUseCount === 0) {
         this.entries.delete(id);
         entry.removed = true;
-        void this.cleanupShaIfOrphan(entry.sha256, entry.filePath);
+        void this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
       }
       throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId: id });
     }
@@ -247,7 +248,8 @@ export class StagedUploadStore {
       if ((entry.removed || entry.expiresAtMs <= Date.now()) && entry.inUseCount === 0) {
         this.entries.delete(entry.id);
         entry.removed = true;
-        await this.cleanupShaIfOrphan(entry.sha256, entry.filePath);
+        // The caller awaits this in `finally`, where a rejection would replace its own outcome.
+        await this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
       }
     };
 
@@ -275,7 +277,8 @@ export class StagedUploadStore {
     entry.removed = true;
     if (entry.inUseCount === 0) {
       this.entries.delete(id);
-      await this.cleanupShaIfOrphan(entry.sha256, entry.filePath);
+      // The preview is already gone, so its owner gets the same answer either way.
+      await this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
     }
     return true;
   }

@@ -41,6 +41,7 @@ import {
 import type { SessionsRepository } from "../db/sessions.repo.js";
 import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
+import { reportCleanupFailure } from "../storage/cleanup-failure.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
 import type { StagedUploadStore } from "../storage/staged-upload.store.js";
 import type { PrinterService } from "./printer.service.js";
@@ -365,6 +366,7 @@ export class PrintService {
     }
   }
 
+  /** Rejects when the cleanup fails, so start-up and the disk space check can decide what to do. */
   async pruneStoredGcodeFiles(keepRecentCount = 25): Promise<number> {
     this.expireStaleQueueItems();
     if (this.stagedUploadStore) {
@@ -382,6 +384,11 @@ export class PrintService {
       keepRecentCount,
       (sha) => this.jobsRepo.countBySha256(sha) > 0,
     );
+  }
+
+  /** For actions that are already saved: a failed cleanup is reported and goes no further. */
+  pruneStoredGcodeFilesInBackground(): void {
+    void this.pruneStoredGcodeFiles().catch(reportCleanupFailure);
   }
 
   async validateUpload(
@@ -835,7 +842,7 @@ export class PrintService {
             printerId,
           });
         }
-        void this.pruneStoredGcodeFiles();
+        this.pruneStoredGcodeFilesInBackground();
         throw adapterErr;
       }
 
@@ -1071,7 +1078,7 @@ export class PrintService {
           ),
         });
       }
-      void this.pruneStoredGcodeFiles();
+      this.pruneStoredGcodeFilesInBackground();
     } finally {
       this.cancelingPrinters.delete(printerId);
       if (!this.pauseResumeLocks.has(printerId)) {
@@ -1197,7 +1204,7 @@ export class PrintService {
         ),
       });
     }
-    void this.pruneStoredGcodeFiles();
+    this.pruneStoredGcodeFilesInBackground();
   }
 
   handleAdapterJobCanceled(printerId: string, jobId: string): void {
@@ -1242,7 +1249,7 @@ export class PrintService {
         ),
       });
     }
-    void this.pruneStoredGcodeFiles();
+    this.pruneStoredGcodeFilesInBackground();
   }
 
   handleAdapterJobFailed(
@@ -1292,7 +1299,7 @@ export class PrintService {
         ),
       });
     }
-    void this.pruneStoredGcodeFiles();
+    this.pruneStoredGcodeFilesInBackground();
   }
 
   private assertStartGuardsOrThrow(
