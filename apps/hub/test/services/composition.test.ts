@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, it, mock, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { AppError, EnqueueFromJobInput, SessionUser } from "@lapin/shared";
 import type { HubServices } from "../../dist/composition.js";
 import type { SessionRevocationScope } from "../../dist/services/auth.service.js";
@@ -42,6 +43,7 @@ const { openDatabase } = await import("../../dist/db/database.js");
 const { JobsRepository } = await import("../../dist/db/jobs.repo.js");
 const { QueueRepository } = await import("../../dist/db/queue.repo.js");
 const { GcodeStore } = await import("../../dist/storage/gcode-store.js");
+const { StagedUploadStore } = await import("../../dist/storage/staged-upload.store.js");
 
 const K1 = "mock-k1-max";
 const CREDENTIALS = { username: "admin", password: "admin-password-123" };
@@ -620,5 +622,128 @@ describe("Hub services without an HTTP server", () => {
         assert.equal(existsSync(job.filePath), false);
       });
     }
+  });
+
+  describe("when the cleanup of stored files fails", () => {
+    type Session = { hub: HubServices; user: SessionUser };
+    const FAILURE = new Error("database is locked: /data/gcodes/part.gcode");
+    const REPORT =
+      "[gcode-cleanup] Optional cleanup failed; leftover files wait for the next one";
+
+    const failCleanup = (t: TestContext) => ({
+      cleanup: t.mock.method(StagedUploadStore.prototype, "sweepExpired", async () => {
+        throw FAILURE;
+      }),
+      reports: t.mock.method(console, "error", () => {}),
+    });
+
+    const item = async ({ hub, user }: Session) => (await enqueue(hub, user, "part.gcode")).id;
+    const print = async ({ hub, user }: Session) => {
+      await confirmBed(hub, user);
+      const started = await hub.printService.startUploadedPrint(user, K1, "part.gcode", upload(), {
+        confirmWarnings: false,
+        allowDuplicate: false,
+      });
+      return started.job.id;
+    };
+    const refusal = async (_session: Session, t: TestContext) => {
+      t.mock.method(MockPrinterAdapter.prototype, "startPrint", async () => {
+        throw new Error("printer refused");
+      });
+      return "";
+    };
+
+    // The seven places that start a cleanup after saving their own result.
+    const actions: Array<{
+      name: string;
+      saves: string;
+      given: (session: Session, t: TestContext) => Promise<string>;
+      act: (session: Session, id: string) => unknown;
+    }> = [
+      {
+        name: "deleting a queue item",
+        saves: "canceled",
+        given: item,
+        act: ({ hub, user }, id) => hub.queueService.deleteItem(user, id),
+      },
+      {
+        name: "deleting several queue items",
+        saves: "removed",
+        given: item,
+        act: ({ hub, user }, id) => hub.queueService.bulkDelete(user, [id]),
+      },
+      {
+        name: "canceling a print",
+        saves: "canceled",
+        given: print,
+        act: ({ hub, user }) => hub.printService.cancelPrint(user, K1),
+      },
+      {
+        name: "a completed print",
+        saves: "completed",
+        given: print,
+        act: ({ hub }, id) => hub.printService.handleAdapterJobCompleted(K1, id),
+      },
+      {
+        name: "a print canceled at the printer",
+        saves: "canceled",
+        given: print,
+        act: ({ hub }, id) => hub.printService.handleAdapterJobCanceled(K1, id),
+      },
+      {
+        name: "a failed print",
+        saves: "failed",
+        given: print,
+        act: ({ hub }, id) => hub.printService.handleAdapterJobFailed(K1, id, "nozzle clog"),
+      },
+      {
+        name: "a start the printer refused",
+        saves: "failed",
+        given: refusal,
+        act: (session) => assert.rejects(print(session), { message: "printer refused" }),
+      },
+    ];
+
+    for (const { name, saves, given, act } of actions) {
+      it(`keeps the result of ${name} and reports the failure once`, async (t) => {
+        const { db, start } = await openStorage();
+        const hub = await start();
+        const session = { hub, user: (await login(hub)).user };
+        const id = await given(session, t);
+        const { cleanup, reports } = failCleanup(t);
+
+        await act(session, id);
+        await setImmediate();
+        const saved = db
+          .prepare("SELECT status FROM print_queue UNION ALL SELECT state FROM jobs")
+          .all();
+        assert.deepEqual(saved.map(({ status }) => status), [saves]);
+        assert.equal(cleanup.mock.callCount(), 1);
+        assert.deepEqual(reports.mock.calls.map((call) => call.arguments), [[REPORT]]);
+      });
+    }
+
+    it("still rejects for start-up and for a caller that awaits it", async (t) => {
+      const { start } = await openStorage();
+      const hub = await start();
+      const { reports } = failCleanup(t);
+
+      await assert.rejects(hub.printService.pruneStoredGcodeFiles(0), (err) => err === FAILURE);
+      await hub.dispose();
+      await assert.rejects(start(), (err) => err === FAILURE);
+      assert.equal(reports.mock.callCount(), 0);
+    });
+
+    it("still rejects for the sweep of expired previews", async (t) => {
+      const { start } = await openStorage();
+      const hub = await start();
+      await stage(hub, (await login(hub)).user);
+      t.mock.method(JobsRepository.prototype, "countBySha256", () => {
+        throw FAILURE;
+      });
+
+      const dayLater = Date.now() + 24 * 60 * 60 * 1_000;
+      await assert.rejects(hub.stagedUploadStore.sweepExpired(dayLater), (err) => err === FAILURE);
+    });
   });
 });

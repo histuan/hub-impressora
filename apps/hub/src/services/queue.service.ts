@@ -664,7 +664,7 @@ export class QueueService {
       itemId: resolved.id,
     });
     // R3: Never directly unlink `.gcode`; delegate to prune which checks jobs + print_queue + staging.
-    void this.printService.pruneStoredGcodeFiles();
+    this.printService.pruneStoredGcodeFilesInBackground();
     return toPublicQueueItem(resolved);
   }
 
@@ -724,7 +724,7 @@ export class QueueService {
 
     if (removedIds.length > 0) {
       this.eventBus.emit({ type: "queue.updated", action: "removed" });
-      void this.printService.pruneStoredGcodeFiles();
+      this.printService.pruneStoredGcodeFilesInBackground();
     }
     return removedIds;
   }
