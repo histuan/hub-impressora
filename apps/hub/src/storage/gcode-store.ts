@@ -19,6 +19,7 @@ import {
   type GcodeAnalysis,
 } from "@lapin/gcode";
 import { AppError } from "@lapin/shared";
+import { reportCleanupFailure } from "./cleanup-failure.js";
 
 export const DEFAULT_UPLOAD_CHUNK_IDLE_TIMEOUT_MS = 30_000;
 
@@ -462,35 +463,51 @@ export class GcodeStore {
     return true;
   }
 
+  /**
+   * Refuses the upload while the last valid reading is too low: only a new reading can prove
+   * that a cleanup, this one or another upload's, made room. A volume that cannot be measured
+   * to begin with (e.g. virtual/network test volumes) is accepted without a cleanup.
+   */
   private async assertSufficientLocalDiskSpace(
     activeUploads = 1,
     onBeforeDiskFull?: () => Promise<number>,
   ): Promise<void> {
-    try {
-      const effectiveUploads = Math.max(1, Math.trunc(activeUploads));
-      const minRequired =
-        effectiveUploads * this.maxUploadBytes + MIN_LOCAL_HEADROOM_BYTES;
-      let fsStats = await statfs(this.storageDir);
-      let freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
-      if (Number.isFinite(freeBytes) && freeBytes < minRequired && onBeforeDiskFull) {
-        const freedCount = await onBeforeDiskFull();
-        if (freedCount > 0) {
-          fsStats = await statfs(this.storageDir);
-          freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+    const effectiveUploads = Math.max(1, Math.trunc(activeUploads));
+    const minRequired =
+      effectiveUploads * this.maxUploadBytes + MIN_LOCAL_HEADROOM_BYTES;
+    let freeBytes = await this.readFreeBytes();
+    if (freeBytes === null || freeBytes >= minRequired) {
+      return;
+    }
+    if (onBeforeDiskFull) {
+      try {
+        await onBeforeDiskFull();
+      } catch (err) {
+        // An AppError is already an answer for the caller, and it refuses the upload too.
+        if (err instanceof AppError) {
+          throw err;
         }
+        reportCleanupFailure();
       }
-      if (Number.isFinite(freeBytes) && freeBytes < minRequired) {
-        throw new AppError("PRINTER_STORAGE_LOW", 409, {
-          target: "hub",
-          freeBytes,
-          requiredBytes: minRequired,
-        });
-      }
-    } catch (err) {
-      if (err instanceof AppError) {
-        throw err;
-      }
-      // Ignore unsupported filesystem statfs errors (e.g. virtual/network test volumes)
+      freeBytes = (await this.readFreeBytes()) ?? freeBytes;
+    }
+    if (freeBytes < minRequired) {
+      throw new AppError("PRINTER_STORAGE_LOW", 409, {
+        target: "hub",
+        freeBytes,
+        requiredBytes: minRequired,
+      });
+    }
+  }
+
+  /** Free bytes on the storage volume, or null when there is no valid reading. */
+  private async readFreeBytes(): Promise<number | null> {
+    try {
+      const { bavail, bsize } = await statfs(this.storageDir);
+      const freeBytes = Number(bavail) * Number(bsize);
+      return Number.isFinite(freeBytes) ? freeBytes : null;
+    } catch {
+      return null;
     }
   }
 
