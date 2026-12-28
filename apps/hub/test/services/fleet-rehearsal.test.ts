@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -41,6 +41,18 @@ const ENDER = "Creality Ender-3 V2";
 /** By id, the order in which the checks below read the printers back. */
 const FLEET = { "ender-a": ENDER, "ender-b": ENDER, "k1-a": K1, "k1-b": K1 };
 
+/** Every fixture names its piece on the first line, so the first bytes are enough. */
+function pieceIn(filePath: string): string {
+  const start = Buffer.alloc(64);
+  const file = openSync(filePath, "r");
+  try {
+    readSync(file, start);
+  } finally {
+    closeSync(file);
+  }
+  return /^; piece (\S+)\n/.exec(start.toString("latin1"))![1]!;
+}
+
 class Machine implements PrinterAdapter {
   phase: "idle" | "printing" | "paused" = "idle";
   online = true;
@@ -60,7 +72,7 @@ class Machine implements PrinterAdapter {
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
     const accept = () => {
       if (this.phase !== "idle") throw new AppError("PRINTER_BUSY", 409);
-      this.piece = /^; piece (.+)$/m.exec(readFileSync(request.filePath, "utf8"))![1]!;
+      this.piece = pieceIn(request.filePath);
       this.acceptedStarts.push(`${this.printerId} ${this.piece}`);
       this.previousJobId = this.jobId;
       this.jobId = request.jobId;
@@ -133,10 +145,6 @@ class Machine implements PrinterAdapter {
   }
 }
 
-/** After an unanswered start, its job must be neither under way nor completed. */
-type ExpectedJob = JobState | "unanswered";
-const RULED_OUT: unknown[] = ["queued", "starting", "printing", "paused", "completed"];
-
 /** The model of a queue item, with one job per attempt to print it. */
 interface Piece {
   name: string;
@@ -146,7 +154,7 @@ interface Piece {
   /** Set when the owner asked for one printer instead of any of that model. */
   onlyOn: string | null;
   status: QueueItemStatus;
-  jobs: Array<{ on: string; state: ExpectedJob }>;
+  jobs: Array<{ on: string; state: JobState }>;
 }
 
 /** The model of a printer, next to the machine it is compared with. */
@@ -219,31 +227,46 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     },
   );
 
+  /** Closes what each step opened, last first. A failure keeps none of the rest open. */
+  const open: Array<() => unknown> = [];
+  const closeDownTo = async (kept: number) => {
+    const failures: unknown[] = [];
+    while (open.length > kept) {
+      try {
+        await open.pop()!();
+      } catch (failure) {
+        failures.push(failure);
+      }
+    }
+    if (failures.length > 0) throw failures[0];
+  };
+  t.after(() => closeDownTo(0));
+
   const dir = await mkdtemp(path.join(os.tmpdir(), "lapin-fleet-"));
+  open.push(() => rm(dir, { recursive: true, force: true }));
   const config = loadHubConfig({
     LAPIN_DB_PATH: path.join(dir, "hub.db"),
     LAPIN_GCODE_DIR: path.join(dir, "gcodes"),
     LAPIN_SEED_MOCK_PRINTERS: "false",
   });
   const cleanups = t.mock.method(PrintService.prototype, "pruneStoredGcodeFiles");
-  let db = openDatabase(config.dbPath);
+  let db!: DatabaseSync;
+  /** Reads only what the Hub has committed, which is all that the next Hub will find. */
+  let saved!: DatabaseSync;
   let hub!: HubServices;
   const openHub = async () => {
-    hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
+    const own = openDatabase(config.dbPath);
+    open.push(async () => {
+      // Background cleanups still read the database that is about to close.
+      await Promise.allSettled(cleanups.mock.calls.map(({ result }) => result));
+      own.close();
+    });
+    const reader = new DatabaseSync(config.dbPath, { readOnly: true });
+    open.push(() => reader.close());
+    const services = await createHubServices(config, own, { onSessionsRevoked: () => {} });
+    open.push(() => services.dispose());
+    [db, saved, hub] = [own, reader, services];
   };
-  const closeHub = async () => {
-    // Background cleanups still read the database that is about to close.
-    await Promise.allSettled(cleanups.mock.calls.map(({ result }) => result));
-    await hub.dispose();
-    db.close();
-  };
-  // Reads only what the Hub has committed, which is all that the next Hub will find.
-  const saved = new DatabaseSync(config.dbPath, { readOnly: true });
-  t.after(async () => {
-    if (db.isOpen) await closeHub();
-    saved.close();
-    await rm(dir, { recursive: true, force: true });
-  });
   await openHub();
 
   const signUp = (username: string, role: UserRole) =>
@@ -272,7 +295,6 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
   // The model: every piece in queue order, the printers above and the starts due so far.
   const line: Piece[] = [];
   const dueStarts: string[] = [];
-  const unanswered = new Set<unknown>();
 
   const queued = () => line.filter(({ status }) => status === "queued");
   const nextFor = (printer: Printer) =>
@@ -281,30 +303,27 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     );
   const twinOf = ({ id, model }: Printer) =>
     fleet.find((other) => other.model === model && other.id !== id)!;
-  const setJob = (piece: Piece, state: ExpectedJob) => {
+  const setJob = (piece: Piece, state: JobState) => {
     piece.jobs.at(-1)!.state = state;
   };
   const isPaused = ({ holds }: Printer) => holds?.jobs.at(-1)?.state === "paused";
 
   async function verify() {
-    const { items, nextByPrinterId } = await hub.queueService.getQueueSnapshot("member");
     const rows = (sql: string) =>
       saved.prepare(sql).all().map((row) => Object.values(row).join(" "));
-    const jobs = saved
-      .prepare("SELECT id, filename, printer_id, state FROM jobs ORDER BY filename, rowid")
-      .all()
-      .map(({ id, filename, printer_id, state }) => {
-        const open = unanswered.has(id) && !RULED_OUT.includes(state);
-        return `${filename} ${printer_id} ${open ? "unanswered" : state}`;
-      });
+    // Before the Hub is asked for anything, since its own reads retry an overdue bed change.
+    const savedRows = {
+      items: rows("SELECT filename, status FROM print_queue ORDER BY filename"),
+      jobs: rows("SELECT filename, printer_id, state FROM jobs ORDER BY filename, rowid"),
+      beds: rows("SELECT id, bed_state FROM printers ORDER BY id"),
+    };
+    const { items, nextByPrinterId } = await hub.queueService.getQueueSnapshot("member");
     const byName = [...line].sort((a, b) => (a.name < b.name ? -1 : 1));
     assert.deepEqual(
       {
+        ...savedRows,
         queue: items.map(({ filename, status }) => `${filename} ${status}`),
         next: fleet.map(({ id }) => `${id} ${nextByPrinterId[id]?.filename}`),
-        items: rows("SELECT filename, status FROM print_queue ORDER BY filename"),
-        jobs,
-        beds: rows("SELECT id, bed_state FROM printers ORDER BY id"),
         machines: fleet.map(({ id, machine }) => `${id} ${machine.phase} ${machine.piece}`),
         starts: acceptedStarts,
       },
@@ -314,8 +333,8 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
           .map(({ name, status }) => `${name} ${status}`),
         next: fleet.map((printer) => `${printer.id} ${nextFor(printer)?.name}`),
         items: byName.map(({ name, status }) => `${name} ${status}`),
-        jobs: byName.flatMap((piece) =>
-          piece.jobs.map(({ on, state }) => `${piece.name} ${on} ${state}`),
+        jobs: byName.flatMap(({ name, jobs }) =>
+          jobs.map(({ on, state }) => `${name} ${on} ${state}`),
         ),
         beds: fleet.map(({ id, bed }) => `${id} ${bed}`),
         machines: fleet.map((printer) => {
@@ -395,8 +414,8 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     return { piece, starting };
   }
 
-  function machineTook(printer: Printer, piece: Piece, state: ExpectedJob) {
-    if (state === "unanswered") unanswered.add(printer.machine.jobId);
+  /** `state` is the recorded job, not a certainty about the machine, which is compared apart. */
+  function machineTook(printer: Printer, piece: Piece, state: JobState) {
     dueStarts.push(`${printer.id} ${piece.name}`);
     printer.holds = piece;
     piece.status = "dispatched";
@@ -439,9 +458,9 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
   }
 
   async function reopenHub(whileClosed?: () => void) {
-    await closeHub();
+    // Everything but the folder.
+    await closeDownTo(1);
     whileClosed?.();
-    db = openDatabase(config.dbPath);
     await openHub();
     for (const printer of fleet) {
       if (printer.bed === "clear_confirmed") printer.bed = "unknown";
@@ -511,8 +530,9 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
       };
       const { piece, starting } = await beginStart(printer);
       await assert.rejects(starting, /connection reset/);
-      machineTook(printer, piece, "unanswered");
+      machineTook(printer, piece, "failed");
       printer.bed = "unknown";
+      await verify();
       await assert.rejects(confirmBed(printer), { code: "PRINTER_BUSY" });
       await verify();
       await askToCancel(printer);
@@ -573,9 +593,9 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     }),
     card("connection lost during a print", 1, busy, async ({ id, machine }) => {
       machine.setOnline(false);
+      await verify();
       const { status } = await hub.printerService.getPrinterWithStatus(id);
       assert.equal(status.state, "offline");
-      await verify();
       machine.setOnline(true);
     }),
     card("Hub reopened with a print paused", 2, busyNotAll, async (printer) => {
@@ -591,7 +611,7 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
       // It prints the whole piece, and the Hub closes before any answer can reach it.
       accept();
       await reopenHub(() => printer.machine.end("completed"));
-      machineTook(printer, piece, "unanswered");
+      machineTook(printer, piece, "failed");
       leaveBed(printer, "unknown");
     }),
   ];
