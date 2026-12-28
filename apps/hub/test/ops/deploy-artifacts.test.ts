@@ -134,6 +134,56 @@ function runGit(cwd: string, args: string[]): string {
   return res.stdout.trim();
 }
 
+function quoteBashSingle(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+// Deterministic fake-service helper: short-circuits ONLY exact `sleep 1`
+// (`wait_for_hub_health` retry backoff) while logging every call's arguments
+// so tests still prove exact backoff duration ("1") and exact retry counts.
+// Any other duration or argument list is delegated to the real `sleep` binary.
+function installFastHealthSleep(binDir: string, sleepLogFile: string): void {
+  fs.writeFileSync(sleepLogFile, "", "utf8");
+  const quotedLogFile = quoteBashSingle(sleepLogFile.replace(/\\/g, "/"));
+  writeExecutableScript(
+    path.join(binDir, "sleep"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "\${*:-}" >> ${quotedLogFile}
+if [[ "$#" -eq 1 && "$1" == "1" ]]; then
+  exit 0
+fi
+self_dir="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd -P)"
+real_sleep=""
+if candidates="$(type -aP sleep 2>/dev/null)"; then
+  while IFS= read -r candidate; do
+    candidate="\${candidate%$'\\r'}"
+    [[ -z "$candidate" ]] && continue
+    cand_dir="$(cd "$(dirname "$candidate")" && pwd -P)"
+    if [[ "$cand_dir" != "$self_dir" ]]; then
+      real_sleep="$candidate"
+      break
+    fi
+  done <<< "$candidates"
+fi
+if [[ -z "$real_sleep" ]]; then
+  echo "real sleep binary not found in PATH" >&2
+  exit 127
+fi
+if [[ "$#" -eq 0 ]]; then
+  exec "$real_sleep"
+fi
+exec "$real_sleep" "$@"
+`,
+  );
+}
+
+function readSleepArgs(sleepLogFile: string): string[] {
+  const raw = fs.readFileSync(sleepLogFile, "utf8").replace(/\r\n/g, "\n");
+  if (raw.length === 0) return [];
+  return (raw.endsWith("\n") ? raw.slice(0, -1) : raw).split("\n");
+}
+
 function createFakeDeployBinDir(
   rootDir: string,
   opts: {
@@ -141,10 +191,14 @@ function createFakeDeployBinDir(
     systemctlStateFile: string;
     hubActiveFile?: string;
     npmLogFile: string;
+    fastHealthSleepLogFile?: string;
   },
 ): string {
   const binDir = path.join(rootDir, "fake-bin");
   fs.mkdirSync(binDir, { recursive: true });
+  if (opts.fastHealthSleepLogFile) {
+    installFastHealthSleep(binDir, opts.fastHealthSleepLogFile);
+  }
 
   writeExecutableScript(
     path.join(binDir, "sudo"),
@@ -1749,6 +1803,7 @@ exit 1
     const systemctlLogFile = path.join(tmpDir, "systemctl.log");
     const systemctlStateFile = path.join(tmpDir, "systemctl.state");
     const npmLogFile = path.join(tmpDir, "npm.log");
+    const sleepLogFile = path.join(tmpDir, "sleep.log");
     fs.writeFileSync(systemctlLogFile, "", "utf8");
     fs.writeFileSync(npmLogFile, "", "utf8");
     fs.writeFileSync(
@@ -1761,12 +1816,15 @@ exit 1
       systemctlLogFile,
       systemctlStateFile,
       npmLogFile,
+      fastHealthSleepLogFile: sleepLogFile,
     });
 
     let hubHealthStatus = 200;
+    let healthHits = 0;
     const workDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        healthHits += 1;
         const brandEnvPath = path.join(workDir, "apps", "web", "dist", ".print-hub-brand.env");
         const brandMatch = fs.existsSync(brandEnvPath)
           ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
@@ -1813,8 +1871,10 @@ exit 1
     const runDeploy = (
       extraArgs: string[],
       extraEnv: Record<string, string> = {},
-    ) =>
-      runBashWithBinDir(
+    ) => {
+      healthHits = 0;
+      fs.writeFileSync(sleepLogFile, "", "utf8");
+      return runBashWithBinDir(
         bashExe,
         fakeBinDir,
         [
@@ -1832,10 +1892,13 @@ exit 1
           ...extraEnv,
         },
       );
+    };
 
     // 1. Deploy v1 cleanly -> verified healthy (.deploy-current-good = v1)
     let res = await runDeploy([]);
     assert.equal(res.status, 0, `Initial v1 deploy failed: ${res.stderr}`);
+    assert.equal(healthHits, 1);
+    assert.deepEqual(readSleepArgs(sleepLogFile), []);
     assert.equal(
       fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
       commitV1,
@@ -1855,6 +1918,8 @@ exit 1
 
     res = await runDeploy([], { FAKE_NPM_FAIL_BUILD: "1" });
     assert.notEqual(res.status, 0, "v2 deploy must fail on build error");
+    assert.equal(healthHits, 0);
+    assert.deepEqual(readSleepArgs(sleepLogFile), []);
     assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV2);
     assert.equal(
       fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
@@ -1875,6 +1940,17 @@ exit 1
     hubHealthStatus = 500;
     res = await runDeploy([]);
     assert.notEqual(res.status, 0, "v3 deploy must fail when /api/health returns 500");
+    assert.equal(
+      healthHits,
+      20,
+      "v3 failed deploy and failed web recovery must each run all 10 health attempts",
+    );
+    assert.deepEqual(
+      readSleepArgs(sleepLogFile),
+      Array(18).fill("1"),
+      "v3 failed deploy + failed web recovery must request 18 one-second health backoff sleeps",
+    );
+    assert.match(res.stderr, /after 10 attempts/);
     assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV3);
     assert.equal(
       fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
@@ -1891,6 +1967,8 @@ exit 1
     hubHealthStatus = 200;
     res = await runDeploy(["--rollback"]);
     assert.equal(res.status, 0, `Rollback to v1 failed: ${res.stderr}`);
+    assert.equal(healthHits, 1);
+    assert.deepEqual(readSleepArgs(sleepLogFile), []);
     assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV1);
     assert.equal(
       fs.readFileSync(webDistIndex, "utf8"),
@@ -1917,6 +1995,8 @@ exit 1
     hubHealthStatus = 200;
     res = await runDeploy([], { FAKE_NPM_FAIL_BUILD: "1" });
     assert.notEqual(res.status, 0, "v4 deploy must fail on build error");
+    assert.equal(healthHits, 0);
+    assert.deepEqual(readSleepArgs(sleepLogFile), []);
     assert.equal(
       fs.existsSync(path.join(workDir, ".deploy-current-good")),
       false,
@@ -1940,6 +2020,7 @@ exit 1
     const systemctlLogFile = path.join(tmpDir, "systemctl.log");
     const systemctlStateFile = path.join(tmpDir, "systemctl.state");
     const npmLogFile = path.join(tmpDir, "npm.log");
+    const sleepLogFile = path.join(tmpDir, "sleep.log");
     fs.writeFileSync(systemctlLogFile, "", "utf8");
     fs.writeFileSync(npmLogFile, "", "utf8");
     fs.writeFileSync(
@@ -1952,12 +2033,15 @@ exit 1
       systemctlLogFile,
       systemctlStateFile,
       npmLogFile,
+      fastHealthSleepLogFile: sleepLogFile,
     });
 
     let hubHealthStatus = 500;
+    let healthHits = 0;
     const workDir = path.join(tmpDir, "repo");
     const healthServer = http.createServer((req, res) => {
       if (req.url === "/api/health") {
+        healthHits += 1;
         const brandEnvPath = path.join(workDir, "apps", "web", "dist", ".print-hub-brand.env");
         const brandMatch = fs.existsSync(brandEnvPath)
           ? fs.readFileSync(brandEnvPath, "utf8").match(/^PRINT_HUB_BRAND=(.+)$/m)
@@ -1998,8 +2082,10 @@ exit 1
     const envFile = path.join(workDir, ".env");
     fs.writeFileSync(envFile, `LAPIN_HUB_PORT=${healthAddr.port}\n`, "utf8");
 
-    const runDeploy = (extraArgs: string[], extraEnv: Record<string, string> = {}) =>
-      runBashWithBinDir(
+    const runDeploy = (extraArgs: string[], extraEnv: Record<string, string> = {}) => {
+      healthHits = 0;
+      fs.writeFileSync(sleepLogFile, "", "utf8");
+      return runBashWithBinDir(
         bashExe,
         fakeBinDir,
         [
@@ -2017,6 +2103,7 @@ exit 1
           LAPIN_HUB_PORT: String(healthAddr.port),
         },
       );
+    };
 
     // 1. First deploy ever (no .deploy-last-good / no .deploy-current-good) with unhealthy /api/health
     assert.equal(fs.existsSync(path.join(workDir, ".deploy-last-good")), false);
@@ -2028,6 +2115,17 @@ exit 1
       0,
       "First deploy MUST fail when initial health check fails",
     );
+    assert.equal(
+      healthHits,
+      10,
+      "First failed deploy must run all 10 health attempts",
+    );
+    assert.deepEqual(
+      readSleepArgs(sleepLogFile),
+      Array(9).fill("1"),
+      "First failed deploy must request 9 one-second health backoff sleeps",
+    );
+    assert.match(firstRes.stderr, /after 10 attempts/);
     assert.equal(
       fs.existsSync(path.join(workDir, ".deploy-current-good")),
       false,
@@ -2053,6 +2151,8 @@ exit 1
       0,
       "--rollback without .deploy-last-good must fail cleanly",
     );
+    assert.equal(healthHits, 0);
+    assert.deepEqual(readSleepArgs(sleepLogFile), []);
     assert.match(rollbackRes.stderr, /Rollback file not found/i);
     assert.equal(runGit(workDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
     assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), commitV1);
@@ -2077,6 +2177,8 @@ exit 1
       runGit(pusher, ["push", "origin", "main"]);
       const failedBuild = await runDeploy([], { FAKE_NPM_FAIL_BUILD: "1" });
       assert.notEqual(failedBuild.status, 0);
+      assert.equal(healthHits, 0);
+      assert.deepEqual(readSleepArgs(sleepLogFile), []);
       assert.equal(runGit(workDir, ["rev-parse", "HEAD"]), runGit(pusher, ["rev-parse", "HEAD"]));
       assert.equal(fs.existsSync(path.join(workDir, ".deploy-current-good")), false);
       assert.equal(fs.existsSync(path.join(workDir, ".deploy-last-good")), false);
@@ -2092,6 +2194,8 @@ exit 1
       0,
       `Recovery deploy failed: ${recoveryRes.stderr}`,
     );
+    assert.equal(healthHits, 1);
+    assert.deepEqual(readSleepArgs(sleepLogFile), []);
     assert.equal(
       fs.readFileSync(path.join(workDir, ".deploy-current-good"), "utf8").trim(),
       runGit(pusher, ["rev-parse", "HEAD"]),
@@ -3145,6 +3249,7 @@ exit 0
       targetHits: number;
       decoyHits: number;
       port: number;
+      sleepArgs: string[];
     }
 
     const runTargetCase = async (opts: {
@@ -3198,6 +3303,8 @@ exit 0
 
       const binDir = path.join(caseDir, "fake-bin");
       fs.mkdirSync(binDir, { recursive: true });
+      const sleepLogFile = path.join(caseDir, "sleep.log");
+      installFastHealthSleep(binDir, sleepLogFile);
       writeExecutableScript(path.join(binDir, "sudo"), "#!/usr/bin/env bash\nexec \"$@\"\n");
       writeExecutableScript(
         path.join(binDir, "npm"),
@@ -3261,7 +3368,7 @@ ${opts.ssScript({ port, decoyPort })}
         [scriptPath, "--skip-git", "--skip-npm-ci", "--repo-dir", repoDir, "--env-file", envFile],
         env,
       );
-      return { ...res, targetHits, decoyHits, port };
+      return { ...res, targetHits, decoyHits, port, sleepArgs: readSleepArgs(sleepLogFile) };
     };
 
     const pidSwapCounterFile = path.join(
@@ -3408,41 +3515,58 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
     ]);
 
     assert.equal(dualStackLoopback.status, 0, `Dual-stack loopback failed: ${dualStackLoopback.stderr}`);
-    assert.ok(dualStackLoopback.targetHits >= 1);
+    assert.equal(dualStackLoopback.targetHits, 1);
+    assert.equal(dualStackLoopback.decoyHits, 0);
+    assert.deepEqual(dualStackLoopback.sleepArgs, []);
     assert.match(dualStackLoopback.stdout, new RegExp(`http://127\\.0\\.0\\.1:${dualStackLoopback.port}/api/health`));
 
     assert.equal(dualStackWildcard.status, 0, `Dual-stack wildcard failed: ${dualStackWildcard.stderr}`);
-    assert.ok(dualStackWildcard.targetHits >= 1);
+    assert.equal(dualStackWildcard.targetHits, 1);
+    assert.equal(dualStackWildcard.decoyHits, 0);
+    assert.deepEqual(dualStackWildcard.sleepArgs, []);
     assert.match(dualStackWildcard.stdout, new RegExp(`http://127\\.0\\.0\\.1:${dualStackWildcard.port}/api/health`));
 
     assert.notEqual(multiPortSamePid.status, 0, "Same PID listening on multiple ports must fail");
     assert.equal(multiPortSamePid.targetHits, 0);
+    assert.deepEqual(multiPortSamePid.sleepArgs, Array(9).fill("1"));
+    assert.match(multiPortSamePid.stderr, /after 10 attempts/);
     assert.match(multiPortSamePid.stderr, /multiple ports|ambiguous/i);
 
     assert.notEqual(mainPidZero.status, 0, "MainPID=0 must fail");
     assert.equal(mainPidZero.targetHits, 0);
+    assert.deepEqual(mainPidZero.sleepArgs, Array(9).fill("1"));
+    assert.match(mainPidZero.stderr, /after 10 attempts/);
     assert.match(mainPidZero.stderr, /MainPID=0/);
 
     assert.notEqual(ssNoProcessAll.status, 0, "ss output without process metadata must fail");
     assert.equal(ssNoProcessAll.targetHits, 0);
+    assert.deepEqual(ssNoProcessAll.sleepArgs, Array(9).fill("1"));
+    assert.match(ssNoProcessAll.stderr, /after 10 attempts/);
     assert.match(ssNoProcessAll.stderr, /no process info|process metadata|users:/i);
     assert.match(ssNoProcessAll.stderr, /permission|user/i);
 
     assert.notEqual(ssNoProcessPartial.status, 0, "ss output missing process metadata on Hub socket must fail");
     assert.equal(ssNoProcessPartial.targetHits, 0);
+    assert.deepEqual(ssNoProcessPartial.sleepArgs, Array(9).fill("1"));
+    assert.match(ssNoProcessPartial.stderr, /after 10 attempts/);
     assert.match(ssNoProcessPartial.stderr, /lacked process metadata|process/i);
     assert.match(ssNoProcessPartial.stderr, /user|permission/i);
 
     assert.notEqual(spoofOnly.status, 0, "Process name containing pid=<MainPID>, must never match real PID");
     assert.equal(spoofOnly.targetHits, 0, "Must never probe decoy with spoofed process name");
     assert.equal(spoofOnly.decoyHits, 0);
+    assert.deepEqual(spoofOnly.sleepArgs, Array(9).fill("1"));
+    assert.match(spoofOnly.stderr, /after 10 attempts/);
 
     assert.equal(spoofWithReal.status, 0, `Spoof + real process failed: ${spoofWithReal.stderr}`);
     assert.equal(spoofWithReal.decoyHits, 0, "Decoy with spoofed process name must never be probed");
-    assert.ok(spoofWithReal.targetHits >= 1);
+    assert.equal(spoofWithReal.targetHits, 1);
+    assert.deepEqual(spoofWithReal.sleepArgs, []);
 
     assert.notEqual(pidSwapPersistent.status, 0, "Continuous PID swap during probe must fail");
-    assert.ok(pidSwapPersistent.targetHits >= 1);
+    assert.equal(pidSwapPersistent.targetHits, 10, "Continuous PID swap must retry across all 10 attempts");
+    assert.deepEqual(pidSwapPersistent.sleepArgs, Array(9).fill("1"));
+    assert.match(pidSwapPersistent.stderr, /after 10 attempts/);
     assert.match(pidSwapPersistent.stderr, /changed during health verification|MainPID/i);
 
     assert.equal(pidSwapTransient.status, 0, `Transient PID swap failed: ${pidSwapTransient.stderr}`);
@@ -3451,6 +3575,7 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
       2,
       "Attempt 1 with mid-probe PID change must be discarded and retried once on attempt 2",
     );
+    assert.deepEqual(pidSwapTransient.sleepArgs, ["1"]);
   });
 
   it("retries transient restored-JS errors, rejects missing/unavailable CSS and persistent asset failures, and recovers via EXIT trap when systemctl restart fails", async () => {
@@ -3466,11 +3591,13 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
       const caseDir = fs.mkdtempSync(path.join(os.tmpdir(), `lapin-restore-${opts.name}-`));
       cleanups.push(() => fs.promises.rm(caseDir, { recursive: true, force: true, maxRetries: 5 }));
 
+      let healthHits = 0;
       let jsHits = 0;
       let cssHits = 0;
       let faviconHits = 0;
       const server = http.createServer((req, res) => {
         if (req.url === "/api/health") {
+          healthHits += 1;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ status: "ok", brand: "seal" }));
           return;
@@ -3528,6 +3655,7 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
       const systemctlLogFile = path.join(caseDir, "systemctl.log");
       const systemctlStateFile = path.join(caseDir, "systemctl.state");
       const npmLogFile = path.join(caseDir, "npm.log");
+      const sleepLogFile = path.join(caseDir, "sleep.log");
       fs.writeFileSync(systemctlLogFile, "", "utf8");
       fs.writeFileSync(npmLogFile, "", "utf8");
       fs.writeFileSync(systemctlStateFile, "LoadState=loaded\nActiveState=inactive\nMainPID=0\n", "utf8");
@@ -3535,6 +3663,7 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
         systemctlLogFile,
         systemctlStateFile,
         npmLogFile,
+        fastHealthSleepLogFile: sleepLogFile,
       });
 
       const env: NodeJS.ProcessEnv = { ...process.env, LAPIN_HUB_PORT: String(addr.port) };
@@ -3545,7 +3674,15 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
         [scriptPath, "--skip-git", "--skip-npm-ci", "--repo-dir", repoDir, "--env-file", envFile],
         env,
       );
-      return { res, jsHits, cssHits, faviconHits, systemctlLog: fs.readFileSync(systemctlLogFile, "utf8") };
+      return {
+        res,
+        healthHits,
+        jsHits,
+        cssHits,
+        faviconHits,
+        sleepArgs: readSleepArgs(sleepLogFile),
+        systemctlLog: fs.readFileSync(systemctlLogFile, "utf8"),
+      };
     };
 
     // Run transient JS failure, persistent CSS 503, and persistent JS 500 in parallel
@@ -3569,6 +3706,12 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
 
     // 1. Transient JS error followed by success -> recovery confirmed, rejected deploy exit code preserved
     assert.notEqual(transientJs.res.status, 0, "Rejected deploy must preserve non-zero exit status even when recovery succeeds");
+    assert.equal(transientJs.healthHits, 5, "Expected 2 brand-mismatch probes + 3 restore probes");
+    assert.deepEqual(
+      transientJs.sleepArgs,
+      Array(3).fill("1"),
+      "Expected 1 brand-mismatch sleep + 2 transient JS retry sleeps of 1s",
+    );
     assert.equal(transientJs.jsHits, 3, "check_restored_web must retry transient JS failures within the existing 10-attempt budget");
     assert.equal(transientJs.cssHits, 1);
     assert.equal(transientJs.faviconHits, 1);
@@ -3578,15 +3721,33 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
 
     // 2. Unavailable CSS (503) -> recovery must NOT be confirmed, capped at 10 attempts
     assert.notEqual(unavailableCss.res.status, 0);
+    assert.equal(unavailableCss.healthHits, 12, "Expected 2 brand-mismatch probes + 10 restore probes");
+    assert.deepEqual(
+      unavailableCss.sleepArgs,
+      Array(10).fill("1"),
+      "Expected 1 brand-mismatch sleep + 9 restore retry sleeps of 1s",
+    );
     assert.doesNotMatch(unavailableCss.res.stdout, /Previous web bundle is serving again/);
+    assert.match(unavailableCss.res.stderr, /after 10 attempts/);
     assert.match(unavailableCss.res.stderr, /\/assets\/index-old\.css HTTP 503/);
+    assert.equal(unavailableCss.jsHits, 10);
     assert.equal(unavailableCss.cssHits, 10, "Persistent CSS failure must reuse the 10-attempt limit without nested loops");
+    assert.equal(unavailableCss.faviconHits, 0);
 
     // 3. Persistent JS error (500) -> recovery must NOT be confirmed, capped at 10 attempts
     assert.notEqual(persistentJs.res.status, 0);
+    assert.equal(persistentJs.healthHits, 12, "Expected 2 brand-mismatch probes + 10 restore probes");
+    assert.deepEqual(
+      persistentJs.sleepArgs,
+      Array(10).fill("1"),
+      "Expected 1 brand-mismatch sleep + 9 restore retry sleeps of 1s",
+    );
     assert.doesNotMatch(persistentJs.res.stdout, /Previous web bundle is serving again/);
+    assert.match(persistentJs.res.stderr, /after 10 attempts/);
     assert.match(persistentJs.res.stderr, /\/assets\/index-old\.js HTTP 500/);
     assert.equal(persistentJs.jsHits, 10, "Persistent JS failure must reuse the 10-attempt limit without nested loops");
+    assert.equal(persistentJs.cssHits, 0);
+    assert.equal(persistentJs.faviconHits, 0);
 
     // 4. Missing CSS file on disk (HTTP 404) with real Hub -> recovery must NOT be confirmed
     const realCssMissing = await setupRealHubDeploy();
@@ -3927,5 +4088,44 @@ echo "LISTEN 0 511 127.0.0.1:${port} 0.0.0.0:* users:((\\"node\\",pid=\${pid},fd
       /lapin-serial-daemon\.service/,
       "Pre-profile --rollback must never interrupt lapin-serial-daemon.service",
     );
+  });
+
+  it("keeps the deterministic fast-sleep test shim scoped strictly to exact 'sleep 1' backoff calls", async () => {
+    const bashExe = findBashExecutable();
+    assert.ok(bashExe, "bash executable must be available");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-fast-sleep-shim-"));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const binDir = path.join(tmpDir, "fake-bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const sleepLogFile = path.join(tmpDir, "sleep.log");
+    installFastHealthSleep(binDir, sleepLogFile);
+
+    const exactOne = await runBashWithBinDir(bashExe, binDir, ["-c", "sleep 1"], process.env);
+    assert.equal(exactOne.status, 0, exactOne.stderr);
+
+    const startOther = Date.now();
+    const otherDuration = await runBashWithBinDir(bashExe, binDir, ["-c", "sleep 0.15"], process.env);
+    const elapsedOtherMs = Date.now() - startOther;
+    assert.equal(otherDuration.status, 0, otherDuration.stderr);
+    assert.ok(
+      elapsedOtherMs >= 80,
+      `Expected non-'1' duration to execute real sleep (>=80ms), got ${elapsedOtherMs}ms`,
+    );
+
+    const extraArg = await runBashWithBinDir(
+      bashExe,
+      binDir,
+      ["-c", "sleep 1 --not-a-valid-option"],
+      process.env,
+    );
+    assert.notEqual(extraArg.status, 0, "Extra argument must reach real sleep and fail");
+
+    assert.deepEqual(readSleepArgs(sleepLogFile), [
+      "1",
+      "0.15",
+      "1 --not-a-valid-option",
+    ]);
   });
 });
