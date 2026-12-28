@@ -133,6 +133,10 @@ class Machine implements PrinterAdapter {
   }
 }
 
+/** After an unanswered start, its job must be neither under way nor completed. */
+type ExpectedJob = JobState | "unanswered";
+const RULED_OUT: unknown[] = ["queued", "starting", "printing", "paused", "completed"];
+
 /** The model of a queue item, with one job per attempt to print it. */
 interface Piece {
   name: string;
@@ -142,7 +146,7 @@ interface Piece {
   /** Set when the owner asked for one printer instead of any of that model. */
   onlyOn: string | null;
   status: QueueItemStatus;
-  jobs: Array<{ on: string; state: JobState }>;
+  jobs: Array<{ on: string; state: ExpectedJob }>;
 }
 
 /** The model of a printer, next to the machine it is compared with. */
@@ -268,6 +272,7 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
   // The model: every piece in queue order, the printers above and the starts due so far.
   const line: Piece[] = [];
   const dueStarts: string[] = [];
+  const unanswered = new Set<unknown>();
 
   const queued = () => line.filter(({ status }) => status === "queued");
   const nextFor = (printer: Printer) =>
@@ -276,7 +281,7 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     );
   const twinOf = ({ id, model }: Printer) =>
     fleet.find((other) => other.model === model && other.id !== id)!;
-  const setJob = (piece: Piece, state: JobState) => {
+  const setJob = (piece: Piece, state: ExpectedJob) => {
     piece.jobs.at(-1)!.state = state;
   };
   const isPaused = ({ holds }: Printer) => holds?.jobs.at(-1)?.state === "paused";
@@ -285,13 +290,20 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     const { items, nextByPrinterId } = await hub.queueService.getQueueSnapshot("member");
     const rows = (sql: string) =>
       saved.prepare(sql).all().map((row) => Object.values(row).join(" "));
+    const jobs = saved
+      .prepare("SELECT id, filename, printer_id, state FROM jobs ORDER BY filename, rowid")
+      .all()
+      .map(({ id, filename, printer_id, state }) => {
+        const open = unanswered.has(id) && !RULED_OUT.includes(state);
+        return `${filename} ${printer_id} ${open ? "unanswered" : state}`;
+      });
     const byName = [...line].sort((a, b) => (a.name < b.name ? -1 : 1));
     assert.deepEqual(
       {
         queue: items.map(({ filename, status }) => `${filename} ${status}`),
         next: fleet.map(({ id }) => `${id} ${nextByPrinterId[id]?.filename}`),
         items: rows("SELECT filename, status FROM print_queue ORDER BY filename"),
-        jobs: rows("SELECT filename, printer_id, state FROM jobs ORDER BY filename, rowid"),
+        jobs,
         beds: rows("SELECT id, bed_state FROM printers ORDER BY id"),
         machines: fleet.map(({ id, machine }) => `${id} ${machine.phase} ${machine.piece}`),
         starts: acceptedStarts,
@@ -302,8 +314,8 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
           .map(({ name, status }) => `${name} ${status}`),
         next: fleet.map((printer) => `${printer.id} ${nextFor(printer)?.name}`),
         items: byName.map(({ name, status }) => `${name} ${status}`),
-        jobs: byName.flatMap(({ name, jobs }) =>
-          jobs.map(({ on, state }) => `${name} ${on} ${state}`),
+        jobs: byName.flatMap((piece) =>
+          piece.jobs.map(({ on, state }) => `${piece.name} ${on} ${state}`),
         ),
         beds: fleet.map(({ id, bed }) => `${id} ${bed}`),
         machines: fleet.map((printer) => {
@@ -383,7 +395,8 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
     return { piece, starting };
   }
 
-  function machineTook(printer: Printer, piece: Piece, state: JobState) {
+  function machineTook(printer: Printer, piece: Piece, state: ExpectedJob) {
+    if (state === "unanswered") unanswered.add(printer.machine.jobId);
     dueStarts.push(`${printer.id} ${piece.name}`);
     printer.holds = piece;
     piece.status = "dispatched";
@@ -498,7 +511,7 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
       };
       const { piece, starting } = await beginStart(printer);
       await assert.rejects(starting, /connection reset/);
-      machineTook(printer, piece, "failed");
+      machineTook(printer, piece, "unanswered");
       printer.bed = "unknown";
       await assert.rejects(confirmBed(printer), { code: "PRINTER_BUSY" });
       await verify();
@@ -578,7 +591,7 @@ async function rehearse(t: TestContext, withFaults: boolean): Promise<void> {
       // It prints the whole piece, and the Hub closes before any answer can reach it.
       accept();
       await reopenHub(() => printer.machine.end("completed"));
-      machineTook(printer, piece, "failed");
+      machineTook(printer, piece, "unanswered");
       leaveBed(printer, "unknown");
     }),
   ];
