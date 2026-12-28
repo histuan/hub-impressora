@@ -78,8 +78,9 @@ describe("DELETE /api/queue/:id when the cleanup after it fails", () => {
   });
 });
 
-describe("using a preview when its cleanup fails", () => {
+describe("a preview whose cleanup fails", () => {
   const TTL_SECONDS = 30;
+  const RELEASED = { activeEntries: 0, uniqueBytes: 0, reserved: false };
 
   async function openPreview(t: TestContext) {
     const { env, gcodeDir } = await createStorage(t);
@@ -101,6 +102,7 @@ describe("using a preview when its cleanup fails", () => {
     const [name] = await readdir(gcodeDir);
     assert.ok(stagedUploadId && name);
     const file = path.join(gcodeDir, name);
+    const sha256 = path.basename(name, ".gcode");
 
     // While a preview is being used, only its cleanup makes this query.
     const cleanup = t.mock.method(JobsRepository.prototype, "countBySha256", () => {
@@ -114,8 +116,25 @@ describe("using a preview when its cleanup fails", () => {
       queue: { url: "/api/queue", payload: { stagedUploadId, targetScope: "model" } },
     };
     return {
-      gcodeDir,
+      hub,
+      user,
       file,
+      stagedUploadId,
+      cleanup,
+      /** Read as of time 0, when no preview has expired yet, so one left behind would show. */
+      held: () => ({
+        ...hub.stagedUploads.getStats(0),
+        reserved: hub.stagedUploads.hasActiveSha256(sha256, 0),
+      }),
+      storedFiles: () => readdir(gcodeDir),
+      discard: async (sessionToken = token) => {
+        const res = await hub.app.inject({
+          method: "DELETE",
+          url: `/api/gcode/staged/${stagedUploadId}`,
+          headers: { cookie: `${SESSION_COOKIE_NAME}=${sessionToken}` },
+        });
+        return res.statusCode;
+      },
       send: async (action: keyof typeof requests) => {
         const res = await hub.app.inject({
           method: "POST",
@@ -171,24 +190,27 @@ describe("using a preview when its cleanup fails", () => {
     {
       preview: "expired",
       error: "409 STAGED_UPLOAD_EXPIRED",
+      leavesFile: true,
       spoil: async (t: TestContext) =>
         t.mock.timers.enable({ apis: ["Date"], now: Date.now() + TTL_SECONDS * 1_000 }),
     },
     {
       preview: "lost its file",
       error: "409 STAGED_UPLOAD_EXPIRED",
+      leavesFile: false,
       spoil: (_t: TestContext, file: string) => rm(file),
     },
     {
       preview: "changed on disk",
       error: "409 GCODE_CHECKSUM_MISMATCH",
+      leavesFile: true,
       spoil: (_t: TestContext, file: string) => appendFile(file, "\nG28"),
     },
   ];
-  for (const { preview, error, spoil } of refusals) {
+  for (const { preview, error, leavesFile, spoil } of refusals) {
     for (const action of ["print", "queue"] as const) {
       it(`keeps the refusal to ${action} a preview that ${preview}`, async (t) => {
-        const { gcodeDir, file, send, effects, nextCleanup } = await openPreview(t);
+        const { file, held, storedFiles, send, effects, nextCleanup } = await openPreview(t);
         await spoil(t, file);
         assert.equal((await send(action)).answer, error);
         assert.deepEqual(effects(), {
@@ -197,10 +219,63 @@ describe("using a preview when its cleanup fails", () => {
           sentToPrinter: [],
           reports: [[REPORT]],
         });
+        assert.deepEqual(held(), RELEASED);
 
+        // Without its file, a preview leaves nothing on disk to check.
+        if (!leavesFile) return;
+        assert.deepEqual(await storedFiles(), [path.basename(file)]);
         await nextCleanup();
-        assert.deepEqual(await readdir(gcodeDir), [], "Nothing may still hold the file");
+        assert.deepEqual(await storedFiles(), []);
       });
     }
   }
+
+  it("answers 204 when its owner discards it, and keeps a file the queue still needs", async (t) => {
+    const { hub, user, file, held, storedFiles, discard, send, effects, nextCleanup } =
+      await openPreview(t);
+    const [item] = await hub.services.queue.enqueueUploaded(
+      user,
+      "queued.gcode",
+      Readable.from([Buffer.from(K1_GCODE)]),
+      { targetScope: "model", copies: 1, confirmWarnings: false },
+    );
+
+    const discarded = await discard();
+    assert.deepEqual(held(), RELEASED);
+    const reused = await send("print");
+    assert.deepEqual(
+      [discarded, await discard(), reused.answer],
+      [204, 204, "409 STAGED_UPLOAD_EXPIRED"],
+    );
+    assert.deepEqual(effects(), {
+      jobs: [],
+      queue: [{ id: item!.id, status: "queued" }],
+      sentToPrinter: [],
+      reports: [[REPORT]],
+    });
+
+    await nextCleanup();
+    assert.deepEqual(await storedFiles(), [path.basename(file)]);
+    hub.services.queue.deleteItem(user, item!.id);
+    await nextCleanup();
+    assert.deepEqual(await storedFiles(), []);
+  });
+
+  it("answers 403 to another user and waits for a request that is using it", async (t) => {
+    const { hub, user, stagedUploadId, cleanup, held, discard, effects } = await openPreview(t);
+    const before = held();
+    const other = { username: "john.doe", password: "john-password-123" };
+    await hub.services.auth.createUser(user, { ...other, displayName: "John Doe", role: "member" });
+    assert.equal(await discard((await hub.services.auth.login(other)).token), 403);
+    assert.deepEqual(held(), before);
+
+    const { release } = hub.stagedUploads.acquireForConsume(stagedUploadId, user.id);
+    assert.equal(await discard(), 204);
+    assert.deepEqual(held(), before);
+    assert.equal(cleanup.mock.callCount(), 0);
+
+    await release({ consume: false });
+    assert.deepEqual(held(), RELEASED);
+    assert.deepEqual(effects().reports, [[REPORT]]);
+  });
 });

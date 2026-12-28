@@ -277,7 +277,8 @@ export class StagedUploadStore {
     entry.removed = true;
     if (entry.inUseCount === 0) {
       this.entries.delete(id);
-      await this.cleanupShaIfOrphan(entry.sha256, entry.filePath);
+      // The preview is already gone, so its owner gets the same answer either way.
+      await this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
     }
     return true;
   }
