@@ -553,11 +553,10 @@ export function createStrings(
         ? `${filename} (${copies} cópias) adicionado à fila`
         : `${filename} adicionado à fila`,
     stagedActiveHint: "Arquivo pronto em prévia temporária (sem reenvio de rede ao confirmar).",
-    previewProblemHint: {
-      attempted:
-        "Já houve uma tentativa de enviar este arquivo. Confira a impressora e a fila. Para enviar outra cópia, escolha o arquivo de novo.",
-      expired: "A prévia temporária não está mais disponível. Escolha o arquivo de novo para continuar.",
-    },
+    sendAttemptedHint:
+      "Já houve uma tentativa de enviar este arquivo. Confira a impressora e a fila. Para enviar outra cópia, escolha o arquivo de novo.",
+    previewExpiredHint:
+      "A prévia temporária não está mais disponível. Escolha o arquivo de novo para continuar.",
     stagedUnavailableQuotaHint:
       "Este arquivo excede a cota de prévia temporária do servidor. Você pode continuar normalmente, mas o arquivo será enviado novamente ao confirmar.",
     stagedUnavailableCapacityHint:
@@ -1109,7 +1108,7 @@ export function formatErrorCodeMessage(
     return "Espaço livre insuficiente no armazenamento local do servidor (Raspberry Pi).";
   }
   if (code === "PRINTER_START_CONFLICT" && params?.["stagedUploadId"] !== undefined) {
-    return "Um envio deste arquivo ainda está em andamento. Confira a impressora antes de enviar de novo.";
+    return "Um envio deste arquivo ainda está em andamento. Confira a impressora e a fila antes de enviar de novo.";
   }
   if (code === "FORBIDDEN" && params?.["reason"] === "SESSION_RECHECK_REQUIRED") {
     return "A sessão mudou em outra aba. Recarregue a página para conferir a conta antes de continuar.";

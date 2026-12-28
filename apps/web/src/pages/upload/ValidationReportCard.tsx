@@ -117,6 +117,18 @@ export function ValidationReportCard({
   onStartPrint,
   onEnqueue,
 }: ValidationReportCardProps) {
+  // It holds until the person picks a file, whatever else the card has to show.
+  const problemHint = previewProblem !== null && (
+    <div className="up-staged-hint warn" role="status">
+      <Icon name="alert" size="sm" />
+      <span>
+        {previewProblem === "expired"
+          ? STRINGS.upload.previewExpiredHint
+          : STRINGS.upload.sendAttemptedHint}
+      </span>
+    </div>
+  );
+
   if (!pickedFile) {
     return (
       <div className="rep-empty">
@@ -153,6 +165,7 @@ export function ValidationReportCard({
             <Icon name="refresh" size="sm" />
             {STRINGS.dashboard.retryBtn}
           </button>
+          {problemHint}
         </div>
       );
     }
@@ -163,11 +176,14 @@ export function ValidationReportCard({
         </div>
         <h2>{STRINGS.upload.noPrintersTitle}</h2>
         <p>{STRINGS.upload.noPrintersDesc}</p>
+        {problemHint}
       </div>
     );
   }
 
   if (validationRequestError || !analysis || !activeMatch || !targetPrinter) {
+    // Another analysis would not make the file sendable, so there is nothing to retry here.
+    if (problemHint) return <div className="rep-empty">{problemHint}</div>;
     return (
       <div className="rep-empty">
         <div className="alert-box err" role="alert">
@@ -188,6 +204,7 @@ export function ValidationReportCard({
     );
   }
 
+  const askingAgainIsUseless = previewProblem === "used" || previewProblem === "expired";
   const { validation } = activeMatch;
   const { metadata, errors } = validation;
   const { profile, status } = targetPrinter;
@@ -395,12 +412,7 @@ export function ValidationReportCard({
           );
         })()}
 
-        {validation.ok && previewProblem !== null && (
-          <div className="up-staged-hint warn" role="status">
-            <Icon name="alert" size="sm" />
-            <span>{STRINGS.upload.previewProblemHint[previewProblem]}</span>
-          </div>
-        )}
+        {problemHint}
 
         {validation.ok && previewProblem === null && analysis.stagedUploadId !== null && (
           <div className="up-staged-hint">
@@ -640,6 +652,7 @@ export function ValidationReportCard({
                 className="btn pri sm"
                 disabled={
                   starting ||
+                  askingAgainIsUseless ||
                   !activeMatch.canEnqueue ||
                   (validation.requiresConfirmation && !confirmWarnings)
                 }
@@ -815,6 +828,7 @@ export function ValidationReportCard({
                 className="btn pri sm"
                 disabled={
                   starting ||
+                  askingAgainIsUseless ||
                   (validation.requiresConfirmation && !confirmWarnings) ||
                   (duplicateConflict && !allowDuplicate)
                 }

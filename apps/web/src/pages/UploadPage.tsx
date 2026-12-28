@@ -15,9 +15,12 @@ import { useRouter } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { GcodeDropzone } from "./upload/GcodeDropzone.js";
 import {
-  mayHaveBeenSent,
+  analysisToShow,
+  leavesDoubt,
   PickedFileSender,
   previewProblemAfter,
+  previewProblemWhenGone,
+  refusesTheFile,
   sendErrorMessage,
   type PreviewProblem,
 } from "./upload/picked-file-sender.js";
@@ -109,7 +112,12 @@ export function UploadPage({
   useEffect(() => {
     mountedRef.current = true;
     const handlePageHide = () => {
+      const id = stagedUploadIdRef.current;
       releaseActiveStaging();
+      if (!id) return;
+      // The browser may bring this page back. Its file had a preview, so it must not be sent whole.
+      stagedUploadIdRef.current = id;
+      setPreviewProblem(previewProblemWhenGone);
     };
     window.addEventListener("pagehide", handlePageHide);
     return () => {
@@ -162,6 +170,16 @@ export function UploadPage({
         .join(";"),
     [printers],
   );
+  const latestAnalysisKey =
+    printers.length === 0 ? "" : `${validationRevision};${printersLimitsFingerprint}`;
+  const analysisKeyRef = useRef(latestAnalysisKey);
+  const analysisKey = analysisToShow(
+    latestAnalysisKey,
+    analysisKeyRef.current,
+    starting,
+    previewProblem,
+  );
+  analysisKeyRef.current = analysisKey;
 
   // Bind analysis strictly to the active picked file so changing files never flashes stale data
   const activeAnalysisEntry =
@@ -216,7 +234,7 @@ export function UploadPage({
 
   // Single-upload multi-printer analysis + ephemeral staging whenever file or printer limits change
   useEffect(() => {
-    if (!pickedFile || printers.length === 0) {
+    if (!pickedFile || analysisKey === "") {
       setAnalysisEntry(null);
       setValidationRequestError(null);
       setValidating(false);
@@ -232,13 +250,7 @@ export function UploadPage({
     setValidating(true);
     setValidationRequestError(null);
     setConfirmWarnings(false);
-    setDuplicateConflict(false);
-    setAllowDuplicate(false);
     setOverrideQueue(false);
-    setBedExpired(false);
-    setStartError(null);
-    // A new analysis replaces an expired preview, but not what an earlier attempt may have done.
-    setPreviewProblem((problem) => (problem === "expired" ? null : problem));
 
     hubApi
       .analyzeGcodeMultiWithCursor(validatingFile, {
@@ -320,7 +332,7 @@ export function UploadPage({
       });
 
     return () => controller.abort();
-  }, [pickedFile, printersLimitsFingerprint, validationRevision, printers.length]);
+  }, [pickedFile, analysisKey]);
 
   const handleSelectPrinter = (printerId: string) => {
     userPinnedPrinterRef.current = true;
@@ -341,6 +353,10 @@ export function UploadPage({
     }
     senderRef.current.reset();
     setPreviewProblem(null);
+    setStartError(null);
+    setDuplicateConflict(false);
+    setAllowDuplicate(false);
+    setBedExpired(false);
     setCopies(1);
     setNote("");
     setPickedFile(file);
@@ -371,11 +387,19 @@ export function UploadPage({
     [analysis, activeMatch, targetPrinter, printers],
   );
 
+  /** The file was refused, so the analysis on screen is out of date. A new one shows why. */
+  const analyzeAgain = () => {
+    // With a preview problem nothing is analyzed until the next pick, so the refusal stays.
+    if (previewProblem === null) setStartError(null);
+    setValidationRevision((r) => r + 1);
+  };
+
   const handleStartPrint = async () => {
     if (!pickedFile || !targetPrinter || startingRef.current) return;
     startingRef.current = true;
     const controller = new AbortController();
     startAbortRef.current = controller;
+    const stagedUploadId = stagedUploadIdRef.current;
     setStarting(true);
     setStartError(null);
 
@@ -386,11 +410,11 @@ export function UploadPage({
         overrideQueue: Boolean(isAdmin && overrideQueue),
       };
       const result = await senderRef.current.send({
-        stagedUploadId: stagedUploadIdRef.current,
-        sendStaged: (stagedUploadId) =>
+        stagedUploadId,
+        sendStaged: (id) =>
           hubApi.startStagedPrint(
             targetPrinter.profile.id,
-            { stagedUploadId, ...options },
+            { stagedUploadId: id, ...options },
             controller.signal,
           ),
         sendFile: () =>
@@ -419,7 +443,9 @@ export function UploadPage({
       ) {
         return;
       }
-      setPreviewProblem((problem) => previewProblemAfter(err, problem));
+      setPreviewProblem((problem) =>
+        previewProblemAfter(err, problem, stagedUploadId !== null),
+      );
       setStartError(sendErrorMessage(err, STRINGS.upload.startUnconfirmed));
       if (err instanceof HubApiError) {
         if (err.code === "GCODE_DUPLICATE_RECENT") {
@@ -432,18 +458,11 @@ export function UploadPage({
           bedExpiredAtRef.current = targetPrinter.profile.bedConfirmedAt;
           setBedExpired(true);
         }
-        if (
-          (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN") &&
-          !mayHaveBeenSent(err)
-        ) {
-          setValidationRevision((r) => r + 1);
-        }
-        if (err.statusCode === 0 || err.statusCode >= 500) {
-          // Ambiguous failure: refresh real printer state so the user can verify whether
-          // the first request took effect before taking any manual action.
-          void refreshAll().catch(() => undefined);
-        }
-      } else {
+      }
+      if (refusesTheFile(err)) analyzeAgain();
+      if (leavesDoubt(err) || (err instanceof HubApiError && err.statusCode >= 500)) {
+        // Ambiguous failure: refresh real printer state so the user can verify whether
+        // the first request took effect before taking any manual action.
         void refreshAll().catch(() => undefined);
       }
     } finally {
@@ -462,6 +481,7 @@ export function UploadPage({
     startingRef.current = true;
     const controller = new AbortController();
     startAbortRef.current = controller;
+    const stagedUploadId = stagedUploadIdRef.current;
     setStarting(true);
     setStartError(null);
 
@@ -478,11 +498,11 @@ export function UploadPage({
         confirmWarnings,
       };
       const createdItems = await senderRef.current.send({
-        stagedUploadId: stagedUploadIdRef.current,
-        sendStaged: (stagedUploadId) =>
+        stagedUploadId,
+        sendStaged: (id) =>
           hubApi.enqueueStaged(
             {
-              stagedUploadId,
+              stagedUploadId: id,
               ...options,
               ...(effectivePrinterId ? { targetPrinterId: effectivePrinterId } : {}),
               ...(trimmedNote ? { note: trimmedNote } : {}),
@@ -519,16 +539,14 @@ export function UploadPage({
       ) {
         return;
       }
-      setPreviewProblem((problem) => previewProblemAfter(err, problem));
+      setPreviewProblem((problem) =>
+        previewProblemAfter(err, problem, stagedUploadId !== null),
+      );
       setStartError(sendErrorMessage(err, STRINGS.upload.enqueueUnconfirmed));
-      if (
-        err instanceof HubApiError &&
-        (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN")
-      ) {
-        setValidationRevision((r) => r + 1);
-      }
-      if (mayHaveBeenSent(err)) {
-        void refreshQueue().catch(() => undefined);
+      if (refusesTheFile(err)) analyzeAgain();
+      if (leavesDoubt(err)) {
+        // The person has to check the queue and the printers, so show both as they are now.
+        void refreshAll().catch(() => undefined);
       }
     } finally {
       if (startAbortRef.current === controller) {

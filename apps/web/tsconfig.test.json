@@ -2,6 +2,8 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "composite": false,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
     "rootDir": ".",
     "outDir": "dist-test",
     "noEmit": false
@@ -20,6 +22,7 @@
     "src/pages/admin/printer-form-model.ts",
     "src/pages/upload/picked-file-sender.ts",
     "src/pages/upload/upload-view-model.ts",
+    "src/pages/upload/ValidationReportCard.tsx",
     "src/strings/**/*.ts",
     "test/**/*.ts"
   ]

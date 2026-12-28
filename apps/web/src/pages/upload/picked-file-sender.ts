@@ -8,6 +8,29 @@ export function mayHaveBeenSent(err: unknown): boolean {
   return typeof sent === "boolean" ? sent : err.statusCode === 0 || err.statusCode >= 500;
 }
 
+/**
+ * After this answer the picked file may already be printing or queued. A preview used or in use
+ * was sent before, even if this page never saw that answer. A printer busy starting something
+ * else answers PRINTER_START_CONFLICT too, but names no preview: nothing was sent.
+ */
+export function leavesDoubt(err: unknown): boolean {
+  if (mayHaveBeenSent(err)) return true;
+  if (!(err instanceof HubApiError)) return false;
+  return (
+    err.code === "STAGED_UPLOAD_USED" ||
+    (err.code === "PRINTER_START_CONFLICT" && err.details?.["stagedUploadId"] !== undefined)
+  );
+}
+
+/** Nothing was sent, because the printer cannot take this file as it is now. */
+export function refusesTheFile(err: unknown): boolean {
+  return (
+    err instanceof HubApiError &&
+    (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN") &&
+    !leavesDoubt(err)
+  );
+}
+
 /** It may have been sent and nothing proves that the print did not start. */
 function isUnconfirmedOutcome(err: unknown): boolean {
   const refusedByPrinter =
@@ -22,18 +45,49 @@ export function sendErrorMessage(err: unknown, unconfirmedText: string): string 
   return generic && isUnconfirmedOutcome(err) ? unconfirmedText : err.userMessage;
 }
 
-/** Why the picked file needs to be picked again: an attempt may have worked, or its preview is gone. */
-export type PreviewProblem = "attempted" | "expired";
+/**
+ * What stands in the way of the picked file until the person picks it again.
+ * - `unconfirmed`: an attempt may have worked, and the Hub can still say about the same preview.
+ * - `used`: an attempt may have worked, and asking again can only repeat the refusal.
+ * - `expired`: the preview is gone and this page sent nothing with it.
+ */
+export type PreviewProblem = "unconfirmed" | "used" | "expired";
+
+/** The preview was released or expired. */
+export function previewProblemWhenGone(current: PreviewProblem | null): PreviewProblem {
+  return current === null || current === "expired" ? "expired" : "used";
+}
 
 export function previewProblemAfter(
   err: unknown,
   current: PreviewProblem | null,
+  hadPreview: boolean,
 ): PreviewProblem | null {
-  const code = err instanceof HubApiError ? err.code : null;
-  if (current === "attempted" || code === "STAGED_UPLOAD_USED" || mayHaveBeenSent(err)) {
-    return "attempted";
+  const answer = err instanceof HubApiError ? err : null;
+  if (answer?.code === "STAGED_UPLOAD_EXPIRED") return previewProblemWhenGone(current);
+  if (!leavesDoubt(err)) {
+    return current === "unconfirmed" && refusesTheFile(err) ? "used" : current;
   }
-  return code === "STAGED_UPLOAD_EXPIRED" ? "expired" : current;
+  const hubMayStillAccept =
+    hadPreview &&
+    (current === null || current === "unconfirmed") &&
+    answer?.code !== "STAGED_UPLOAD_USED" &&
+    answer?.details?.["sentToPrinter"] !== true;
+  return hubMayStillAccept ? "unconfirmed" : "used";
+}
+
+/**
+ * The analysis the page shows for the picked file, given the one it would ask for now. A new
+ * analysis sends the whole file, so it waits while a send is on its way, and it is not worth
+ * asking for once the person has to pick the file again.
+ */
+export function analysisToShow(
+  latest: string,
+  shown: string,
+  sending: boolean,
+  problem: PreviewProblem | null,
+): string {
+  return sending || problem !== null ? shown : latest;
 }
 
 /**
@@ -66,7 +120,7 @@ export class PickedFileSender {
     try {
       return await (stagedUploadId ? input.sendStaged(stagedUploadId) : input.sendFile());
     } catch (err) {
-      if (!mayHaveBeenSent(err)) {
+      if (!leavesDoubt(err)) {
         this.attempt = previous;
       }
       throw err;

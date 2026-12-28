@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { HubApiError } from "../src/api/types.js";
 import {
+  analysisToShow,
+  leavesDoubt,
   mayHaveBeenSent,
   PickedFileSender,
   previewProblemAfter,
+  previewProblemWhenGone,
+  refusesTheFile,
   sendErrorMessage,
+  type PreviewProblem,
 } from "../src/pages/upload/picked-file-sender.js";
 import { STRINGS } from "../src/strings/pt-br.js";
 
@@ -17,13 +22,22 @@ const UNCLEAR = {
   "refusal after sending": new HubApiError("BED_NOT_CONFIRMED", 409, { sentToPrinter: true }),
   "unknown failure": new Error("boom"),
 };
+/** An answer about an earlier send of the same preview, which this page may never have seen. */
+const SENT_BEFORE = {
+  "preview used": new HubApiError("STAGED_UPLOAD_USED", 409, { stagedUploadId: "p1" }),
+  "preview in use": new HubApiError("PRINTER_START_CONFLICT", 409, { stagedUploadId: "p1" }),
+};
 /** An answer that proves that nothing was sent. */
 const REFUSED = {
   "bed not confirmed": new HubApiError("BED_NOT_CONFIRMED", 409, { sentToPrinter: false }),
   "printer offline": new HubApiError("PRINTER_OFFLINE", 503, { sentToPrinter: false }),
   "invalid request": new HubApiError("VALIDATION_ERROR", 400),
+  "file no longer fits": new HubApiError("QUEUE_PRINTER_INCOMPATIBLE", 422),
   "expired preview": new HubApiError("STAGED_UPLOAD_EXPIRED", 409),
-  "preview in use": new HubApiError("PRINTER_START_CONFLICT", 409),
+  "printer starting another file": new HubApiError("PRINTER_START_CONFLICT", 409, {
+    printerId: "a",
+    sentToPrinter: false,
+  }),
 };
 
 /** A page with one sender. Each send says what the Hub answers and returns what left the page. */
@@ -50,14 +64,14 @@ describe("sending the picked file", () => {
     assert.deepEqual(await openPage().send(null, "ok"), { sent: ["file"], outcome: "ok" });
   });
 
-  for (const [name, err] of Object.entries({ ...UNCLEAR, ...REFUSED })) {
+  for (const [name, err] of Object.entries({ ...UNCLEAR, ...SENT_BEFORE, ...REFUSED })) {
     it(`sends one request per click: ${name}`, async () => {
       const { sent } = await openPage().send("p1", err);
       assert.deepEqual(sent, ["p1"]);
     });
   }
 
-  for (const [name, err] of Object.entries(UNCLEAR)) {
+  for (const [name, err] of Object.entries({ ...UNCLEAR, ...SENT_BEFORE })) {
     it(`needs the file picked again for anything but the same preview: ${name}`, async () => {
       const { send, pickFile } = openPage();
       await send("p1", err);
@@ -100,7 +114,9 @@ describe("what the page says after sending", () => {
 
   it("asks to check first only when the outcome is unknown", () => {
     for (const [name, err] of Object.entries(UNCLEAR)) assert.equal(say(err), "check first", name);
-    for (const [name, err] of Object.entries(REFUSED)) assert.equal(say(err), err.userMessage, name);
+    for (const [name, err] of Object.entries({ ...SENT_BEFORE, ...REFUSED })) {
+      assert.equal(say(err), err.userMessage, name);
+    }
   });
 
   it("keeps a message that already explains what happened at the printer", () => {
@@ -118,16 +134,64 @@ describe("what the page says after sending", () => {
     assert.equal(mayHaveBeenSent(refusedByPrinter), true);
   });
 
-  it("stops calling the preview ready once it cannot be sent", () => {
-    for (const err of Object.values(UNCLEAR)) {
-      assert.equal(previewProblemAfter(err, null), "attempted");
+  it("holds the file until it is picked again, except after a refusal that sent nothing", () => {
+    for (const [name, err] of Object.entries({ ...UNCLEAR, ...SENT_BEFORE })) {
+      assert.notEqual(previewProblemAfter(err, null, true), null, name);
+      assert.equal(leavesDoubt(err), true, name);
     }
-    const used = new HubApiError("STAGED_UPLOAD_USED", 409);
-    assert.equal(previewProblemAfter(used, null), "attempted");
-    assert.equal(previewProblemAfter(REFUSED["expired preview"], null), "expired");
-    assert.equal(previewProblemAfter(REFUSED["expired preview"], "attempted"), "attempted");
-    assert.equal(previewProblemAfter(REFUSED["bed not confirmed"], null), null);
-    assert.equal(previewProblemAfter(REFUSED["bed not confirmed"], "expired"), "expired");
+    for (const [name, err] of Object.entries(REFUSED)) {
+      const expired = name === "expired preview";
+      assert.equal(previewProblemAfter(err, null, true), expired ? "expired" : null, name);
+      assert.equal(leavesDoubt(err), false, name);
+      // Nor does it settle an earlier doubt.
+      assert.notEqual(previewProblemAfter(err, "unconfirmed", true), null, name);
+      assert.equal(previewProblemAfter(err, "used", true), "used", name);
+    }
+  });
+
+  it("lets the person ask again only while the Hub may still accept the preview", () => {
+    const after = (err: unknown, current: PreviewProblem | null = null, hadPreview = true) =>
+      previewProblemAfter(err, current, hadPreview);
+    assert.equal(after(UNCLEAR["no answer"]), "unconfirmed");
+    assert.equal(after(UNCLEAR["internal error"], "unconfirmed"), "unconfirmed");
+    assert.equal(after(SENT_BEFORE["preview in use"]), "unconfirmed");
+    assert.equal(after(REFUSED["bed not confirmed"], "unconfirmed"), "unconfirmed");
+
+    assert.equal(after(REFUSED["file no longer fits"], "unconfirmed"), "used");
+    assert.equal(after(REFUSED["expired preview"], "unconfirmed"), "used");
+    assert.equal(after(SENT_BEFORE["preview used"]), "used");
+    assert.equal(after(UNCLEAR["refusal after sending"]), "used");
+    assert.equal(after(UNCLEAR["no answer"], null, false), "used");
+    // The page left and came back while the send was on its way, so its preview is gone.
+    assert.equal(after(UNCLEAR["no answer"], "expired"), "used");
+  });
+
+  it("does not take a released preview for one that may still work", () => {
+    assert.equal(previewProblemWhenGone(null), "expired");
+    assert.equal(previewProblemWhenGone("expired"), "expired");
+    assert.equal(previewProblemWhenGone("unconfirmed"), "used");
+    assert.equal(previewProblemWhenGone("used"), "used");
+  });
+
+  it("analyzes the file again only while that can still help", () => {
+    assert.equal(analysisToShow("new", "old", false, null), "new");
+    assert.equal(analysisToShow("new", "old", true, null), "old");
+    for (const problem of ["unconfirmed", "used", "expired"] as const) {
+      assert.equal(analysisToShow("new", "old", false, problem), "old", problem);
+    }
+  });
+
+  it("asks for a new analysis when the file was refused, not when it may have been sent", () => {
+    assert.equal(refusesTheFile(REFUSED["file no longer fits"]), true);
+    assert.equal(refusesTheFile(new HubApiError("GCODE_MODEL_UNKNOWN", 409)), true);
+    assert.equal(refusesTheFile(REFUSED["bed not confirmed"]), false);
+    assert.equal(
+      refusesTheFile(new HubApiError("QUEUE_PRINTER_INCOMPATIBLE", 422, { sentToPrinter: true })),
+      false,
+    );
+    for (const err of Object.values({ ...UNCLEAR, ...SENT_BEFORE })) {
+      assert.equal(refusesTheFile(err), false);
+    }
   });
 
   it("tells the person to check before sending again", () => {
@@ -135,8 +199,8 @@ describe("what the page says after sending", () => {
     assert.match(upload.startUnconfirmed, /Confira a impressora antes de enviar de novo/);
     assert.match(upload.enqueueUnconfirmed, /Confira a fila antes de enviar de novo/);
     const inUse = new HubApiError("PRINTER_START_CONFLICT", 409, { stagedUploadId: "p1" });
-    assert.match(inUse.userMessage, /ainda está em andamento\. Confira a impressora/);
-    for (const text of [upload.previewProblemHint.attempted, errors.STAGED_UPLOAD_USED, errors.STAGED_UPLOAD_EXPIRED]) {
+    assert.match(inUse.userMessage, /ainda está em andamento\. Confira a impressora e a fila/);
+    for (const text of [upload.sendAttemptedHint, errors.STAGED_UPLOAD_USED, errors.STAGED_UPLOAD_EXPIRED]) {
       assert.match(text, /confira a impressora e a fila\..*escolha o arquivo de novo/i);
     }
   });
