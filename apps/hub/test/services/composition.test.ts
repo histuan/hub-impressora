@@ -384,6 +384,43 @@ describe("Hub services without an HTTP server", () => {
     });
   }
 
+  it("does not sweep a used preview again while its cleanup runs", { timeout: 10_000 }, async (t) => {
+    const { gcodeDir, start } = await openStorage();
+    const hub = await start();
+    const { user } = await login(hub);
+    const { release } = hub.stagedUploadStore.acquireForConsume(await stage(hub, user), user.id);
+
+    let open!: () => void;
+    const barrier = new Promise<void>((resolve) => (open = resolve));
+    const { cleanupUnreferencedSha } = GcodeStore.prototype;
+    const cleanup = t.mock.method(
+      GcodeStore.prototype,
+      "cleanupUnreferencedSha",
+      async function (
+        this: InstanceType<typeof GcodeStore>,
+        ...args: Parameters<typeof cleanupUnreferencedSha>
+      ) {
+        // Only the first one waits, so a second cleanup is counted instead of hanging.
+        if (cleanup.mock.callCount() === 0) await barrier;
+        return cleanupUnreferencedSha.apply(this, args);
+      },
+    );
+    const released = release({ consume: true });
+    // Also opens the barrier after a failed assertion or the time limit.
+    t.after(() => {
+      open();
+      return released;
+    });
+
+    assert.equal(cleanup.mock.callCount(), 1);
+    const swept = await hub.stagedUploadStore.sweepExpired();
+    assert.deepEqual({ swept, cleanups: cleanup.mock.callCount() }, { swept: 0, cleanups: 1 });
+
+    open();
+    await released;
+    assert.deepEqual(await readdir(gcodeDir), []);
+  });
+
   // The types reject these omissions. Forced here, they must still never cost a file in use.
   for (const missing of ["queueRepo", "stagedUploadStore"]) {
     async function startWithout() {

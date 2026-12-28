@@ -48,28 +48,39 @@ describe("DELETE /api/queue/:id when the cleanup after it fails", () => {
     const input = JSON.stringify({ env, credentials: CREDENTIALS, gcode: K1_GCODE });
     // Some versions of Node 24 warn about node:sqlite on the stream checked below.
     const args = ["--disable-warning=ExperimentalWarning", script, input];
-    const child = spawnSync(process.execPath, args, {
+    const { error, signal, status, stdout, stderr } = spawnSync(process.execPath, args, {
       encoding: "utf8",
       timeout: 30_000,
       killSignal: "SIGKILL",
     });
-
-    const db = new DatabaseSync(env.LAPIN_DB_PATH, { readOnly: true });
-    const stored = db.prepare("SELECT filename, status FROM print_queue ORDER BY filename").all();
-    db.close();
+    // A failure here prints no error text: it can carry the arguments above, paths and names.
     assert.deepEqual(
       {
-        exit: child.signal ?? child.status,
-        answers: child.stdout.trim().split("\n"),
-        stored: stored.map(({ filename, status }) => `${filename} ${status}`),
+        error: (error as NodeJS.ErrnoException | undefined)?.code,
+        signal,
+        status,
+        answers: stdout?.trim().split("\n"),
+        onlyTheReportOnStderr: stderr?.trim() === REPORT,
       },
       {
-        exit: 0,
+        error: undefined,
+        signal: null,
+        status: 0,
         answers: ["DELETE 200", "GET 200 with 0 items"],
-        stored: ["deleted.gcode canceled", "stale.gcode expired"],
+        onlyTheReportOnStderr: true,
       },
     );
-    assert.equal(child.stderr.trim(), REPORT);
+
+    const db = new DatabaseSync(env.LAPIN_DB_PATH, { readOnly: true });
+    try {
+      const items = db.prepare("SELECT filename, status FROM print_queue ORDER BY filename").all();
+      assert.deepEqual(
+        items.map((item) => `${item.filename} ${item.status}`),
+        ["deleted.gcode canceled", "stale.gcode expired"],
+      );
+    } finally {
+      db.close();
+    }
 
     // The next start-up is the next cleanup.
     assert.equal((await readdir(gcodeDir)).length, 1);
