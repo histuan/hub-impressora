@@ -29,6 +29,7 @@ import {
   shouldBlockDirectPrintForQueue,
   shouldRejectDuplicate,
 } from "../core/queue-policy.js";
+import { isRefusedBeforeSending, markSentToPrinter } from "../core/sent-to-printer.js";
 import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
 import { toPublicJob, type JobsRepository } from "../db/jobs.repo.js";
@@ -547,6 +548,7 @@ export class PrintService {
       actor.id,
     );
     let consumeStaged = false;
+    let used = false;
     try {
       let analysis: GcodeAnalysis;
       try {
@@ -564,6 +566,8 @@ export class PrintService {
         throw new AppError("GCODE_CHECKSUM_MISMATCH", 409, { stagedUploadId });
       }
 
+      // Used from here on, before anything is saved or sent. Only a refusal before sending undoes it.
+      used = true;
       const result = await this.dispatchPreparedGcode({
         actor,
         printerId,
@@ -575,10 +579,14 @@ export class PrintService {
         overrideQueue: options.overrideQueue,
         sessionTokenHash: options.sessionTokenHash,
       });
-      consumeStaged = true;
       return { job: result.job, validation: result.validation };
+    } catch (err) {
+      if (isRefusedBeforeSending(err)) {
+        used = false;
+      }
+      throw err;
     } finally {
-      await acquired.release({ consume: consumeStaged });
+      await acquired.release({ consume: consumeStaged, used });
     }
   }
 
@@ -600,10 +608,11 @@ export class PrintService {
     const sha = analysis.sha256;
 
     if (this.printerLocks.has(printerId)) {
-      throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
+      throw new AppError("PRINTER_START_CONFLICT", 409, { printerId, sentToPrinter: false });
     }
 
     this.printerLocks.add(printerId);
+    let sentToPrinter = false;
     try {
       this.printerService.flushPendingOfflineBedRevocation(printerId);
       const latestBeforeAdapter = this.printerService.requirePrinter(printerId);
@@ -738,6 +747,7 @@ export class PrintService {
         return { job, previousBed, validation, claimedQueueItem };
       });
 
+      sentToPrinter = true;
       try {
         await adapter.startPrint({
           jobId: reserved.job.id,
@@ -747,6 +757,7 @@ export class PrintService {
           sizeBytes: analysis.sizeBytes,
         });
       } catch (adapterErr) {
+        sentToPrinter = !isRefusedBeforeSending(adapterErr);
         const failedAt = new Date().toISOString();
         const errorCode =
           adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
@@ -907,6 +918,9 @@ export class PrintService {
           ? { queueItem: toPublicQueueItem(dispatchedQueueItem) }
           : {}),
       };
+    } catch (err) {
+      // Queue starts keep their errors as they are: the queue has its own rule for them.
+      throw queueItemId ? err : markSentToPrinter(err, sentToPrinter);
     } finally {
       this.printerLocks.delete(printerId);
     }

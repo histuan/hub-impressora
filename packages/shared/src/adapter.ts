@@ -21,6 +21,10 @@ export interface StorageSpaceInfo {
 export interface PrinterAdapter {
   readonly printerId: string;
   getStatus(): Promise<PrinterStatus>;
+  /**
+   * A refusal raised before anything is sent carries `details.sentToPrinter: false`.
+   * Any other failure counts as sent, so the caller must not offer the same preview again.
+   */
   startPrint(request: AdapterStartPrintRequest): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;

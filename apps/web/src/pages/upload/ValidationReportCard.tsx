@@ -25,6 +25,7 @@ import {
   resolveLiveQueueDuplicate,
 } from "../../core/queue-view-model.js";
 import { formatErrorCodeMessage, STRINGS } from "../../strings/pt-br.js";
+import type { PreviewProblem } from "./picked-file-sender.js";
 import {
   classifyValidationIssues,
   resolveLivePrinterAvailability,
@@ -68,6 +69,7 @@ export interface ValidationReportCardProps {
   bedExpired: boolean;
   starting: boolean;
   startError: string | null;
+  previewProblem: PreviewProblem | null;
   onSelectPrinter: (printerId: string) => void;
   onOpenBedModal: () => void;
   onStartPrint: () => void;
@@ -109,6 +111,7 @@ export function ValidationReportCard({
   bedExpired,
   starting,
   startError,
+  previewProblem,
   onSelectPrinter,
   onOpenBedModal,
   onStartPrint,
@@ -392,14 +395,21 @@ export function ValidationReportCard({
           );
         })()}
 
-        {validation.ok && analysis.stagedUploadId !== null && (
+        {validation.ok && previewProblem !== null && (
+          <div className="up-staged-hint warn" role="status">
+            <Icon name="alert" size="sm" />
+            <span>{STRINGS.upload.previewProblemHint[previewProblem]}</span>
+          </div>
+        )}
+
+        {validation.ok && previewProblem === null && analysis.stagedUploadId !== null && (
           <div className="up-staged-hint">
             <Icon name="check" size="sm" />
             <span>{STRINGS.upload.stagedActiveHint}</span>
           </div>
         )}
 
-        {validation.ok && analysis.stagedUploadId === null && (
+        {validation.ok && previewProblem === null && analysis.stagedUploadId === null && (
           <div className="up-staged-hint warn" role="status">
             <Icon name="alert" size="sm" />
             <span>

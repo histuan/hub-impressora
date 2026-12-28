@@ -665,6 +665,62 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     );
   });
 
+  it("says that nothing was sent only for a refusal raised before the upload", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+    const gcode = createTempGcodeFile(8 * 1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+    const adapter = new MoonrakerAdapter(
+      "k1-max",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {},
+    );
+    disposables.push(() => adapter.dispose());
+    await adapter.getStatus();
+    await waitFor(() => server.getState().wsConnectionCount >= 1);
+
+    const print = (state: string) =>
+      server.broadcastStatusUpdate({ print_stats: { state, filename: "local.gcode" } });
+    const start = async () => {
+      const before = server.getState().uploads.length;
+      const err = await adapter
+        .startPrint({
+          jobId: "job-1",
+          filename: "cube.gcode",
+          filePath: gcode.filePath,
+          sha256: gcode.sha256,
+        })
+        .then(() => assert.fail("must refuse"), (error: AppError) => error);
+      return {
+        code: err.code,
+        sentToPrinter: err.details?.["sentToPrinter"],
+        uploads: server.getState().uploads.length - before,
+      };
+    };
+
+    server.setDiskUsage(250 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+    assert.deepEqual(await start(), { code: "PRINTER_STORAGE_LOW", sentToPrinter: false, uploads: 0 });
+    server.setDirectoryHandler(() => ({ result: { disk_usage: { free: -10 } } }));
+    assert.deepEqual(await start(), { code: "ADAPTER_ERROR", sentToPrinter: false, uploads: 0 });
+    server.setDirectoryHandler(null);
+    server.setDiskUsage(4 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+
+    server.setUploadBehavior("force-422");
+    assert.deepEqual(await start(), { code: "GCODE_CHECKSUM_MISMATCH", sentToPrinter: undefined, uploads: 1 });
+    server.setUploadBehavior("print-not-started");
+    assert.deepEqual(await start(), { code: "ADAPTER_ERROR", sentToPrinter: undefined, uploads: 1 });
+
+    // Another print seen during the upload keeps its code, but the file was already on its way.
+    server.setUploadBehavior("ok");
+    server.setUploadHook(async () => {
+      print("printing");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    assert.deepEqual(await start(), { code: "BED_NOT_CONFIRMED", sentToPrinter: undefined, uploads: 1 });
+    server.setUploadHook(null);
+    assert.deepEqual(await start(), { code: "PRINTER_BUSY", sentToPrinter: false, uploads: 0 });
+  });
+
   it("handles pause, resume, and cancel cleanly without duplicate failure callback on WS cancelled event", async () => {
     const server = await startMockMoonrakerServer({ requiredApiKey: "ctrl-key" });
     disposables.push(() => server.close());

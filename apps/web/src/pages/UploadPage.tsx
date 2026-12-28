@@ -14,6 +14,13 @@ import { shouldPreferQueueSnapshotOverAnalysis } from "../core/queue-view-model.
 import { useRouter } from "../lib/router.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { GcodeDropzone } from "./upload/GcodeDropzone.js";
+import {
+  mayHaveBeenSent,
+  PickedFileSender,
+  previewProblemAfter,
+  sendErrorMessage,
+  type PreviewProblem,
+} from "./upload/picked-file-sender.js";
 import { TargetPrinterPicker } from "./upload/TargetPrinterPicker.js";
 import {
   findAlternativePrinter,
@@ -78,6 +85,7 @@ export function UploadPage({
   const [bedExpired, setBedExpired] = useState(false);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const [previewProblem, setPreviewProblem] = useState<PreviewProblem | null>(null);
   const [bedModalOpen, setBedModalOpen] = useState(false);
 
   const appliedPreselectRef = useRef<string | undefined>(undefined);
@@ -85,6 +93,7 @@ export function UploadPage({
   const selectedPrinterIdRef = useRef<string>(preselectPrinterId ?? "");
   selectedPrinterIdRef.current = selectedPrinterId;
   const stagedUploadIdRef = useRef<string | null>(null);
+  const senderRef = useRef(new PickedFileSender());
   const startingRef = useRef(false);
   const startAbortRef = useRef<AbortController | null>(null);
   const bedExpiredAtRef = useRef<string | null>(null);
@@ -228,6 +237,8 @@ export function UploadPage({
     setOverrideQueue(false);
     setBedExpired(false);
     setStartError(null);
+    // A new analysis replaces an expired preview, but not what an earlier attempt may have done.
+    setPreviewProblem((problem) => (problem === "expired" ? null : problem));
 
     hubApi
       .analyzeGcodeMultiWithCursor(validatingFile, {
@@ -328,6 +339,8 @@ export function UploadPage({
       showToast(STRINGS.upload.invalidExtension, "err");
       return;
     }
+    senderRef.current.reset();
+    setPreviewProblem(null);
     setCopies(1);
     setNote("");
     setPickedFile(file);
@@ -367,52 +380,26 @@ export function UploadPage({
     setStartError(null);
 
     try {
-      let result;
-      const activeStagedId = stagedUploadIdRef.current;
-
-      if (activeStagedId) {
-        try {
-          result = await hubApi.startStagedPrint(
+      const options = {
+        confirmWarnings,
+        allowDuplicate,
+        overrideQueue: Boolean(isAdmin && overrideQueue),
+      };
+      const result = await senderRef.current.send({
+        stagedUploadId: stagedUploadIdRef.current,
+        sendStaged: (stagedUploadId) =>
+          hubApi.startStagedPrint(
             targetPrinter.profile.id,
-            {
-              stagedUploadId: activeStagedId,
-              confirmWarnings,
-              allowDuplicate,
-              overrideQueue: Boolean(isAdmin && overrideQueue),
-            },
+            { stagedUploadId, ...options },
             controller.signal,
-          );
-          stagedUploadIdRef.current = null;
-        } catch (stagedErr) {
-          // Safety guardrail: ONLY fall back to multipart on deterministic pre-start
-          // 409 STAGED_UPLOAD_EXPIRED. NEVER auto-retry on network/5xx/adapter/conflict errors.
-          if (
-            stagedErr instanceof HubApiError &&
-            stagedErr.code === "STAGED_UPLOAD_EXPIRED"
-          ) {
-            stagedUploadIdRef.current = null;
-            result = await hubApi.startPrint(
-              targetPrinter.profile.id,
-              pickedFile,
-              {
-                confirmWarnings,
-                allowDuplicate,
-                overrideQueue: Boolean(isAdmin && overrideQueue),
-                signal: controller.signal,
-              },
-            );
-          } else {
-            throw stagedErr;
-          }
-        }
-      } else {
-        result = await hubApi.startPrint(targetPrinter.profile.id, pickedFile, {
-          confirmWarnings,
-          allowDuplicate,
-          overrideQueue: Boolean(isAdmin && overrideQueue),
-          signal: controller.signal,
-        });
-      }
+          ),
+        sendFile: () =>
+          hubApi.startPrint(targetPrinter.profile.id, pickedFile, {
+            ...options,
+            signal: controller.signal,
+          }),
+      });
+      stagedUploadIdRef.current = null;
 
       if (!mountedRef.current || controller.signal.aborted) return;
       upsertJob(result.job);
@@ -432,6 +419,8 @@ export function UploadPage({
       ) {
         return;
       }
+      setPreviewProblem((problem) => previewProblemAfter(err, problem));
+      setStartError(sendErrorMessage(err, STRINGS.upload.startUnconfirmed));
       if (err instanceof HubApiError) {
         if (err.code === "GCODE_DUPLICATE_RECENT") {
           setDuplicateConflict(true);
@@ -443,7 +432,10 @@ export function UploadPage({
           bedExpiredAtRef.current = targetPrinter.profile.bedConfirmedAt;
           setBedExpired(true);
         }
-        if (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN") {
+        if (
+          (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN") &&
+          !mayHaveBeenSent(err)
+        ) {
           setValidationRevision((r) => r + 1);
         }
         if (err.statusCode === 0 || err.statusCode >= 500) {
@@ -451,10 +443,8 @@ export function UploadPage({
           // the first request took effect before taking any manual action.
           void refreshAll().catch(() => undefined);
         }
-        setStartError(err.userMessage);
       } else {
         void refreshAll().catch(() => undefined);
-        setStartError(STRINGS.errors.NETWORK_ERROR);
       }
     } finally {
       if (startAbortRef.current === controller) {
@@ -482,51 +472,32 @@ export function UploadPage({
     const trimmedNote = note.trim() || null;
 
     try {
-      let createdItems;
-      const activeStagedId = stagedUploadIdRef.current;
-
-      if (activeStagedId) {
-        try {
-          createdItems = await hubApi.enqueueStaged(
+      const options = {
+        targetScope: effectiveScope,
+        copies,
+        confirmWarnings,
+      };
+      const createdItems = await senderRef.current.send({
+        stagedUploadId: stagedUploadIdRef.current,
+        sendStaged: (stagedUploadId) =>
+          hubApi.enqueueStaged(
             {
-              stagedUploadId: activeStagedId,
-              targetScope: effectiveScope,
+              stagedUploadId,
+              ...options,
               ...(effectivePrinterId ? { targetPrinterId: effectivePrinterId } : {}),
-              copies,
               ...(trimmedNote ? { note: trimmedNote } : {}),
-              confirmWarnings,
             },
             controller.signal,
-          );
-          stagedUploadIdRef.current = null;
-        } catch (stagedErr) {
-          if (
-            stagedErr instanceof HubApiError &&
-            stagedErr.code === "STAGED_UPLOAD_EXPIRED"
-          ) {
-            stagedUploadIdRef.current = null;
-            createdItems = await hubApi.enqueueMultipart(pickedFile, {
-              targetScope: effectiveScope,
-              targetPrinterId: effectivePrinterId,
-              copies,
-              note: trimmedNote,
-              confirmWarnings,
-              signal: controller.signal,
-            });
-          } else {
-            throw stagedErr;
-          }
-        }
-      } else {
-        createdItems = await hubApi.enqueueMultipart(pickedFile, {
-          targetScope: effectiveScope,
-          targetPrinterId: effectivePrinterId,
-          copies,
-          note: trimmedNote,
-          confirmWarnings,
-          signal: controller.signal,
-        });
-      }
+          ),
+        sendFile: () =>
+          hubApi.enqueueMultipart(pickedFile, {
+            ...options,
+            targetPrinterId: effectivePrinterId,
+            note: trimmedNote,
+            signal: controller.signal,
+          }),
+      });
+      stagedUploadIdRef.current = null;
 
       if (!mountedRef.current || controller.signal.aborted) return;
       const targetModelKey = createdItems[0]?.targetModel ?? null;
@@ -548,13 +519,16 @@ export function UploadPage({
       ) {
         return;
       }
-      if (err instanceof HubApiError) {
-        if (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN") {
-          setValidationRevision((r) => r + 1);
-        }
-        setStartError(err.userMessage);
-      } else {
-        setStartError(STRINGS.errors.NETWORK_ERROR);
+      setPreviewProblem((problem) => previewProblemAfter(err, problem));
+      setStartError(sendErrorMessage(err, STRINGS.upload.enqueueUnconfirmed));
+      if (
+        err instanceof HubApiError &&
+        (err.statusCode === 422 || err.code === "GCODE_MODEL_UNKNOWN")
+      ) {
+        setValidationRevision((r) => r + 1);
+      }
+      if (mayHaveBeenSent(err)) {
+        void refreshQueue().catch(() => undefined);
       }
     } finally {
       if (startAbortRef.current === controller) {
@@ -658,6 +632,7 @@ export function UploadPage({
             bedExpired={bedExpired}
             starting={starting}
             startError={startError}
+            previewProblem={previewProblem}
             onSelectPrinter={handleSelectPrinter}
             onOpenBedModal={() => setBedModalOpen(true)}
             onStartPrint={() => void handleStartPrint()}

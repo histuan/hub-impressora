@@ -67,10 +67,10 @@ export class MockPrinterAdapter implements PrinterAdapter {
 
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
     if (this.state === "offline") {
-      throw new AppError("PRINTER_OFFLINE", 503);
+      throw new AppError("PRINTER_OFFLINE", 503, { sentToPrinter: false });
     }
     if (this.state !== "idle") {
-      throw new AppError("PRINTER_BUSY", 409, { state: this.state });
+      throw new AppError("PRINTER_BUSY", 409, { state: this.state, sentToPrinter: false });
     }
 
     this.currentJobId = request.jobId;

@@ -553,6 +553,11 @@ export function createStrings(
         ? `${filename} (${copies} cópias) adicionado à fila`
         : `${filename} adicionado à fila`,
     stagedActiveHint: "Arquivo pronto em prévia temporária (sem reenvio de rede ao confirmar).",
+    previewProblemHint: {
+      attempted:
+        "Já houve uma tentativa de enviar este arquivo. Confira a impressora e a fila. Para enviar outra cópia, escolha o arquivo de novo.",
+      expired: "A prévia temporária não está mais disponível. Escolha o arquivo de novo para continuar.",
+    },
     stagedUnavailableQuotaHint:
       "Este arquivo excede a cota de prévia temporária do servidor. Você pode continuar normalmente, mas o arquivo será enviado novamente ao confirmar.",
     stagedUnavailableCapacityHint:
@@ -575,6 +580,10 @@ export function createStrings(
     etaPaused: "Fila pausada",
     switchTargetBtn: (name: string) => `Trocar para ${name}`,
     startedToast: (filename: string, printer: string) => `${filename} iniciado em ${printer}`,
+    startUnconfirmed:
+      "Não foi possível confirmar se a impressão começou. Confira a impressora antes de enviar de novo.",
+    enqueueUnconfirmed:
+      "Não foi possível confirmar se o arquivo entrou na fila. Confira a fila antes de enviar de novo.",
     matchTags: {
       ready: "Pronta",
       compatible: "Compatível",
@@ -1045,7 +1054,9 @@ export function createStrings(
     QUEUE_STORAGE_LIMIT_EXCEEDED:
       "A fila atingiu o limite configurado de armazenamento temporário no servidor.",
     STAGED_UPLOAD_EXPIRED:
-      "A prévia temporária do arquivo expirou no servidor. Reenvie o arquivo para continuar.",
+      "A prévia deste arquivo não está mais no servidor. Se você já mandou imprimir ou enfileirar, confira a impressora e a fila. Para continuar, escolha o arquivo de novo.",
+    STAGED_UPLOAD_USED:
+      "Este arquivo já foi enviado e pode ter iniciado ou entrado na fila. Confira a impressora e a fila. Para imprimir outra cópia, escolha o arquivo de novo.",
     ADAPTER_ERROR: "Erro de comunicação com a impressora.",
     VALIDATION_ERROR: "Verifique os campos preenchidos: há dados inválidos.",
     INTERNAL_ERROR: "Erro interno no servidor do Hub. Tente novamente.",
@@ -1096,6 +1107,9 @@ export function formatErrorCodeMessage(
     params["target"] === "hub"
   ) {
     return "Espaço livre insuficiente no armazenamento local do servidor (Raspberry Pi).";
+  }
+  if (code === "PRINTER_START_CONFLICT" && params?.["stagedUploadId"] !== undefined) {
+    return "Um envio deste arquivo ainda está em andamento. Confira a impressora antes de enviar de novo.";
   }
   if (code === "FORBIDDEN" && params?.["reason"] === "SESSION_RECHECK_REQUIRED") {
     return "A sessão mudou em outra aba. Recarregue a página para conferir a conta antes de continuar.";

@@ -18,6 +18,7 @@
     "src/api/ws.ts",
     "src/core/**/*.ts",
     "src/pages/admin/printer-form-model.ts",
+    "src/pages/upload/picked-file-sender.ts",
     "src/pages/upload/upload-view-model.ts",
     "src/strings/**/*.ts",
     "test/**/*.ts"
