@@ -33,6 +33,7 @@ import {
   VALID_GCODE_EXT,
   type AnalyzedLimits,
 } from "./upload/upload-view-model.js";
+import { useUploadTarget } from "./upload/use-upload-target.js";
 import {
   ValidationReportCard,
   type UploadSubmitMode,
@@ -65,9 +66,6 @@ export function UploadPage({
   const { navigate } = useRouter();
   const isAdmin = isAdminRole(user?.role);
 
-  const [selectedPrinterId, setSelectedPrinterId] = useState<string>(
-    preselectPrinterId ?? "",
-  );
   const [pickedFile, setPickedFile] = useState<File | null>(null);
   const [validating, setValidating] = useState(false);
   const [analysisEntry, setAnalysisEntry] = useState<{
@@ -86,23 +84,13 @@ export function UploadPage({
   const [targetScope, setTargetScope] = useState<QueueTargetScope>("model");
   const [copies, setCopies] = useState<number>(1);
   const [note, setNote] = useState<string>("");
-  const [overrideQueue, setOverrideQueue] = useState(false);
-  const [confirmWarnings, setConfirmWarnings] = useState(false);
-  const [duplicateConflict, setDuplicateConflict] = useState(false);
-  const [allowDuplicate, setAllowDuplicate] = useState(false);
-  const [bedExpired, setBedExpired] = useState(false);
   const [starting, setStarting] = useState(false);
   const [startFailure, setStartFailure] = useState<{
     message: string | null;
     printerId: string;
   } | null>(null);
   const [previewProblem, setPreviewProblem] = useState<PreviewProblem | null>(null);
-  const [bedModalOpen, setBedModalOpen] = useState(false);
 
-  const appliedPreselectRef = useRef<string | undefined>(undefined);
-  const userPinnedPrinterRef = useRef<boolean>(Boolean(preselectPrinterId));
-  const selectedPrinterIdRef = useRef<string>(preselectPrinterId ?? "");
-  selectedPrinterIdRef.current = selectedPrinterId;
   const stagedUploadIdRef = useRef<string | null>(null);
   const senderRef = useRef(new PickedFileSender());
   const startingRef = useRef(false);
@@ -111,6 +99,22 @@ export function UploadPage({
   const mountedRef = useRef(true);
   const previewProblemRef = useRef(previewProblem);
   previewProblemRef.current = previewProblem;
+
+  const {
+    target,
+    selectPrinter,
+    followRecommendation,
+    updateTarget,
+    resetTarget,
+  } = useUploadTarget({
+    printers,
+    preselectPrinterId,
+    // Once the file must be picked again, the refusal stays with the printer that it is about.
+    onPrinterChange: () => {
+      if (!mustPickAgain(previewProblemRef.current)) setStartFailure(null);
+    },
+  });
+  const { printerId: selectedPrinterId, bedExpired } = target;
 
   const releaseActiveStaging = () => {
     const id = stagedUploadIdRef.current;
@@ -140,29 +144,6 @@ export function UploadPage({
       releaseActiveStaging();
     };
   }, []);
-
-  // Apply URL preselection once per distinct preselectPrinterId once printers are loaded
-  useEffect(() => {
-    if (
-      preselectPrinterId &&
-      appliedPreselectRef.current !== preselectPrinterId &&
-      printers.some((p) => p.profile.id === preselectPrinterId)
-    ) {
-      appliedPreselectRef.current = preselectPrinterId;
-      userPinnedPrinterRef.current = true;
-      setSelectedPrinterId(preselectPrinterId);
-    }
-  }, [printers, preselectPrinterId]);
-
-  // Fallback to first printer if current selection is empty or was deleted
-  useEffect(() => {
-    if (
-      printers.length > 0 &&
-      !printers.some((p) => p.profile.id === selectedPrinterId)
-    ) {
-      setSelectedPrinterId(printers[0]!.profile.id);
-    }
-  }, [printers, selectedPrinterId]);
 
   const targetIndex = printers.findIndex(
     (p) => p.profile.id === selectedPrinterId,
@@ -239,7 +220,7 @@ export function UploadPage({
       targetPrinter.profile.bedConfirmedAt !== null &&
       targetPrinter.profile.bedConfirmedAt !== bedExpiredAtRef.current
     ) {
-      setBedExpired(false);
+      updateTarget({ bedExpired: false });
       setStartFailure(null);
     }
   }, [
@@ -268,8 +249,7 @@ export function UploadPage({
     setAnalysisEntry(null);
     setValidating(true);
     setValidationRequestError(null);
-    setConfirmWarnings(false);
-    setOverrideQueue(false);
+    updateTarget({ confirmWarnings: false, overrideQueue: false });
 
     hubApi
       .analyzeGcodeMultiWithCursor(validatingFile, {
@@ -295,16 +275,11 @@ export function UploadPage({
           receivedAtMs: Date.now(),
         });
 
-        let chosenPrinterId = selectedPrinterIdRef.current;
-        if (!userPinnedPrinterRef.current && res.recommendedPrinterId) {
-          chosenPrinterId = res.recommendedPrinterId;
-          setSelectedPrinterId(res.recommendedPrinterId);
-        }
-
+        const chosen = followRecommendation(res.recommendedPrinterId);
         const chosenMatch =
-          res.matches.find((m) => m.printerId === chosenPrinterId) ?? null;
+          res.matches.find((m) => m.printerId === chosen.printerId) ?? null;
 
-        if (userPinnedPrinterRef.current && chosenMatch) {
+        if (chosen.pinned && chosenMatch) {
           if (
             chosenMatch.compatible &&
             (chosenMatch.availability === "ready_now" ||
@@ -354,18 +329,6 @@ export function UploadPage({
     return () => controller.abort();
   }, [pickedFile, analysisKey]);
 
-  const handleSelectPrinter = (printerId: string) => {
-    userPinnedPrinterRef.current = true;
-    setSelectedPrinterId(printerId);
-    setConfirmWarnings(false);
-    setDuplicateConflict(false);
-    setAllowDuplicate(false);
-    setOverrideQueue(false);
-    setBedExpired(false);
-    // Once the file must be picked again, the refusal stays with the printer that it is about.
-    if (!mustPickAgain(previewProblem)) setStartFailure(null);
-  };
-
   const handleFilePicked = (file: File | undefined) => {
     if (!file || startingRef.current) return;
     if (!VALID_GCODE_EXT.test(file.name)) {
@@ -375,9 +338,7 @@ export function UploadPage({
     senderRef.current.reset();
     setPreviewProblem(null);
     setStartFailure(null);
-    setDuplicateConflict(false);
-    setAllowDuplicate(false);
-    setBedExpired(false);
+    resetTarget();
     setCopies(1);
     setNote("");
     setPickedFile(file);
@@ -390,15 +351,11 @@ export function UploadPage({
     setAnalysisEntry(null);
     setValidationRequestError(null);
     setStartFailure(null);
-    setDuplicateConflict(false);
-    setAllowDuplicate(false);
-    setOverrideQueue(false);
-    setConfirmWarnings(false);
-    setBedExpired(false);
+    resetTarget();
   };
 
   /** Warnings read for a printer say nothing about it after it changes. */
-  const warningsConfirmed = confirmWarnings && !reportOutdated;
+  const warningsConfirmed = target.confirmWarnings && !reportOutdated;
 
   const alternativePrinter = useMemo(
     () =>
@@ -439,8 +396,8 @@ export function UploadPage({
     try {
       const options = {
         confirmWarnings: warningsConfirmed,
-        allowDuplicate,
-        overrideQueue: Boolean(isAdmin && overrideQueue),
+        allowDuplicate: target.allowDuplicate,
+        overrideQueue: Boolean(isAdmin && target.overrideQueue),
       };
       const result = await senderRef.current.send({
         stagedUploadId,
@@ -485,14 +442,14 @@ export function UploadPage({
       });
       if (err instanceof HubApiError) {
         if (err.code === "GCODE_DUPLICATE_RECENT") {
-          setDuplicateConflict(true);
+          updateTarget({ duplicateConflict: true });
         }
         if (
           err.code === "BED_CONFIRMATION_EXPIRED" ||
           err.code === "BED_NOT_CONFIRMED"
         ) {
           bedExpiredAtRef.current = targetPrinter.profile.bedConfirmedAt;
-          setBedExpired(true);
+          updateTarget({ bedExpired: true });
         }
       }
       if (refusesTheFile(err)) dropRefusedResult(targetPrinter.profile.id);
@@ -562,7 +519,7 @@ export function UploadPage({
       setAnalysisEntry(null);
       setCopies(1);
       setNote("");
-      setConfirmWarnings(false);
+      updateTarget({ confirmWarnings: false });
       setStartFailure(null);
       void refreshQueue().catch(() => undefined);
       showToast(STRINGS.upload.enqueuedToast(filename, createdItems.length));
@@ -647,7 +604,7 @@ export function UploadPage({
             queueSnapshot={effectiveQueueSnapshot}
             nowMs={bedClockMs}
             disabled={starting}
-            onSelect={handleSelectPrinter}
+            onSelect={selectPrinter}
           />
         </div>
 
@@ -681,21 +638,21 @@ export function UploadPage({
             onCopiesChange={setCopies}
             note={note}
             onNoteChange={setNote}
-            overrideQueue={overrideQueue}
-            onOverrideQueueChange={setOverrideQueue}
-            confirmWarnings={confirmWarnings}
-            onConfirmWarningsChange={setConfirmWarnings}
-            duplicateConflict={duplicateConflict}
-            allowDuplicate={allowDuplicate}
-            onAllowDuplicateChange={setAllowDuplicate}
+            overrideQueue={target.overrideQueue}
+            onOverrideQueueChange={(overrideQueue) => updateTarget({ overrideQueue })}
+            confirmWarnings={target.confirmWarnings}
+            onConfirmWarningsChange={(confirmWarnings) => updateTarget({ confirmWarnings })}
+            duplicateConflict={target.duplicateConflict}
+            allowDuplicate={target.allowDuplicate}
+            onAllowDuplicateChange={(allowDuplicate) => updateTarget({ allowDuplicate })}
             bedExpired={bedExpired}
             starting={starting}
             startError={
               startFailure?.printerId === selectedPrinterId ? startFailure.message : null
             }
             previewProblem={previewProblem}
-            onSelectPrinter={handleSelectPrinter}
-            onOpenBedModal={() => setBedModalOpen(true)}
+            onSelectPrinter={selectPrinter}
+            onOpenBedModal={() => updateTarget({ bedModalOpen: true })}
             onStartPrint={() => void handleStartPrint()}
             onEnqueue={() => void handleEnqueue()}
           />
@@ -703,13 +660,13 @@ export function UploadPage({
       </div>
 
       <BedConfirmModal
-        printer={bedModalOpen && targetPrinter ? targetPrinter : null}
+        printer={target.bedModalOpen && targetPrinter ? targetPrinter : null}
         bayIndex={targetBay}
         lastJob={latestTargetJob}
         allowStartNextFromQueue={false}
-        onClose={() => setBedModalOpen(false)}
+        onClose={() => updateTarget({ bedModalOpen: false })}
         onConfirmed={() => {
-          setBedExpired(false);
+          updateTarget({ bedExpired: false });
           setStartFailure(null);
         }}
       />
