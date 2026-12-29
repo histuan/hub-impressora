@@ -16,6 +16,7 @@ import {
   rankPrintersForGcodeAnalysis,
   shouldBlockDirectPrintForQueue,
   sortActiveQueueItems,
+  type QueuePrinterSnapshot,
 } from "../../dist/core/queue-policy.js";
 import { openDatabase } from "../../dist/db/database.js";
 import { PrintersRepository } from "../../dist/db/printers.repo.js";
@@ -545,6 +546,203 @@ describe("Q1 queue-policy pure rules & bed expiry", () => {
     const pausedFirst = pausedTimeline.items[0] as unknown as Record<string, unknown>;
     assert.equal(pausedFirst["startWaitingForResume"], true);
     assert.equal(pausedFirst["startIsLowerBound"], true);
+  });
+});
+
+describe("queue forecast across a fleet", () => {
+  const forecast = (items: QueueItem[], printers: QueuePrinterSnapshot[]) =>
+    estimateQueueTimeline(items, printers, BASE_NOW_MS, 24);
+  const printerWith = (
+    id: string,
+    profile: Partial<PrinterProfile> = {},
+    status: Partial<PrinterStatus> = {},
+    hasActiveJob = false,
+  ): QueuePrinterSnapshot => ({
+    profile: makePrinter({ id, ...profile }),
+    status: makeStatus(id, status),
+    hasActiveJob,
+  });
+  const pinnedTo = (targetPrinterId: string) => ({
+    targetScope: "printer" as const,
+    targetPrinterId,
+  });
+  const lasting = (estimatedTimeSec: number) => makeMetadata({ estimatedTimeSec });
+  const plan = ({ items }: ReturnType<typeof forecast>) =>
+    items.map((item) => [
+      item.id,
+      item.assignedPrinterId,
+      item.estimatedStartInSec,
+      item.estimatedFinishInSec,
+      item.etaIsLowerBound,
+    ]);
+
+  it("plans work only on printers that can take it and says why the others cannot start", () => {
+    // The ready printer comes last, so any other one let in would win the tie at zero seconds.
+    const result = forecast(
+      [
+        makeQueueItem({ id: "any", sortOrder: 1 }),
+        makeQueueItem({ id: "pinned", sortOrder: 2, ...pinnedTo("paused") }),
+        makeQueueItem({ id: "orphan", sortOrder: 3, ...pinnedTo("deleted") }),
+        makeQueueItem({ id: "skipped", sortOrder: 4, ...pinnedTo("paused"), skipped: true }),
+      ],
+      [
+        printerWith("offline", {}, { state: "offline" }),
+        printerWith("error", {}, { state: "error" }),
+        printerWith("paused", { queuePaused: true }),
+        printerWith("maintenance", { maintenanceMode: true }),
+        printerWith("printing", {}, { state: "printing", estimatedTotalSec: 600 }),
+        printerWith("ready"),
+      ],
+    );
+
+    assert.deepEqual(plan(result), [
+      ["any", "ready", 0, 1800, false],
+      ["pinned", null, null, null, false],
+      ["orphan", null, null, null, false],
+      ["skipped", null, null, null, false],
+    ]);
+    assert.deepEqual(
+      result.items.map((item) => [item.noActiveCompatiblePrinters, item.printerMissing]),
+      [
+        [false, false],
+        [true, false],
+        [true, true],
+        [true, false],
+      ],
+    );
+    assert.deepEqual(
+      Object.values(result.nextByPrinterId).map((next) => [next?.printerId, next?.blockedReason]),
+      [
+        ["offline", "offline"],
+        ["error", "error"],
+        ["paused", "queue_paused"],
+        ["maintenance", "maintenance"],
+        ["printing", "busy"],
+        ["ready", null],
+      ],
+    );
+    const [summary] = result.modelSummaries;
+    assert.equal(summary?.activePrinterCount, 2);
+    assert.equal(summary?.pausedPrinterCount, 1);
+    assert.deepEqual(summary?.readyPrinterIds, ["ready"]);
+    assert.equal(summary?.etaIsLowerBound, true);
+  });
+
+  it("gives each item to the printer that is free first and ends with the last one to finish", () => {
+    const result = forecast(
+      [
+        makeQueueItem({ id: "long", sortOrder: 1, metadata: lasting(3000) }),
+        makeQueueItem({ id: "pinned", sortOrder: 2, ...pinnedTo("b"), metadata: lasting(900) }),
+        makeQueueItem({ id: "third", sortOrder: 3, metadata: lasting(900) }),
+        // Same place as the third, so the older one goes first.
+        makeQueueItem({
+          id: "fourth",
+          sortOrder: 3,
+          createdAt: "2026-12-13T12:00:01.000Z",
+          metadata: lasting(300),
+        }),
+      ],
+      [
+        printerWith("a"),
+        printerWith("b"),
+        printerWith("c", {}, { state: "heating", estimatedTotalSec: 1000, printDurationSec: 400 }),
+      ],
+    );
+
+    assert.deepEqual(plan(result), [
+      ["long", "a", 0, 3000, false],
+      ["pinned", "b", 0, 900, false],
+      ["third", "c", 600, 1500, false],
+      ["fourth", "b", 900, 1200, false],
+    ]);
+    assert.equal(result.modelSummaries[0]?.totalRemainingSec, 3000);
+    assert.equal(result.modelSummaries[0]?.etaIsLowerBound, false);
+  });
+
+  it("marks a time as a minimum only behind something of unknown duration", () => {
+    const result = forecast(
+      [
+        makeQueueItem({ id: "before", sortOrder: 1, ...pinnedTo("a"), metadata: lasting(600) }),
+        makeQueueItem({ id: "unknown", sortOrder: 2, ...pinnedTo("a"), metadata: lasting(0) }),
+        makeQueueItem({ id: "after", sortOrder: 3, ...pinnedTo("a"), metadata: lasting(300) }),
+        makeQueueItem({ id: "starting", sortOrder: 4, ...pinnedTo("b"), metadata: lasting(300) }),
+        makeQueueItem({ id: "printing", sortOrder: 5, ...pinnedTo("c"), metadata: lasting(300) }),
+      ],
+      [
+        printerWith("a"),
+        // The Hub already started a job here, but the printer still answers idle.
+        printerWith("b", {}, {}, true),
+        printerWith("c", {}, { state: "printing" }),
+      ],
+    );
+
+    assert.deepEqual(plan(result), [
+      ["before", "a", 0, 600, false],
+      ["unknown", "a", 600, null, true],
+      ["after", "a", 600, 900, true],
+      ["starting", "b", 0, 300, true],
+      ["printing", "c", 0, 300, true],
+    ]);
+  });
+
+  it("counts each model apart and keeps skipped items out of the plan", () => {
+    const ender = {
+      targetModel: "ender 3 v2",
+      targetModelLabel: "Creality Ender-3 V2",
+      metadata: makeMetadata({ printerModel: "Creality Ender-3 V2" }),
+    };
+    const result = forecast(
+      [
+        makeQueueItem({ id: "k1-skipped", sortOrder: 1, skipped: true }),
+        makeQueueItem({ id: "k1-first", sortOrder: 2 }),
+        makeQueueItem({ id: "ender-first", sortOrder: 3, ...ender }),
+        makeQueueItem({ id: "k1-second", sortOrder: 4 }),
+      ],
+      [
+        printerWith("k1"),
+        // Ready, but every file in the queue needs a hotter nozzle.
+        printerWith("k1-limited", { maxNozzleTemp: 200 }),
+        printerWith("ender", { model: "Creality Ender-3 V2" }),
+      ],
+    );
+
+    assert.deepEqual(
+      result.items.map((item) => [item.id, item.positionInModel, item.noActiveCompatiblePrinters]),
+      [
+        ["k1-first", 1, false],
+        ["ender-first", 1, false],
+        ["k1-second", 2, false],
+        ["k1-skipped", null, false],
+      ],
+    );
+    assert.deepEqual(
+      result.modelSummaries.map((model) => [
+        model.targetModel,
+        model.activeCount,
+        model.eligibleCount,
+        model.skippedCount,
+        model.totalRemainingSec,
+        model.readyPrinterIds,
+      ]),
+      [
+        ["k1 max", 3, 2, 1, 3600, ["k1"]],
+        ["ender 3 v2", 1, 1, 0, 1800, ["ender"]],
+      ],
+    );
+    assert.equal(result.nextByPrinterId["k1"]?.eligibleCount, 2);
+    assert.equal(result.nextByPrinterId["k1-limited"], null);
+  });
+
+  it("accepts a file at the exact temperature limit and refuses one degree above", () => {
+    const printer = makePrinter({ maxNozzleTemp: 300, maxBedTemp: 100 });
+    for (const [maxNozzleTemp, maxBedTemp, fits] of [
+      [300, 100, true],
+      [301, 100, false],
+      [300, 101, false],
+    ] as const) {
+      const item = makeQueueItem({ metadata: makeMetadata({ maxNozzleTemp, maxBedTemp }) });
+      assert.equal(doesQueueItemMatchPrinter(item, printer), fits, `${maxNozzleTemp}/${maxBedTemp}`);
+    }
   });
 });
 
