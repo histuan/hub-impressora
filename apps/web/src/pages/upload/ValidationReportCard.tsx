@@ -25,10 +25,11 @@ import {
   resolveLiveQueueDuplicate,
 } from "../../core/queue-view-model.js";
 import { formatErrorCodeMessage, STRINGS } from "../../strings/pt-br.js";
-import type { PreviewProblem } from "./picked-file-sender.js";
+import { mustPickAgain, type PreviewProblem } from "./picked-file-sender.js";
 import {
   classifyValidationIssues,
   resolveLivePrinterAvailability,
+  withoutOutdatedResult,
 } from "./upload-view-model.js";
 import { ValidationChecksList } from "./ValidationChecksList.js";
 
@@ -45,6 +46,8 @@ export interface ValidationReportCardProps {
   onRetryValidation: () => void;
   analysis: GcodeMultiAnalyzeResponse | null;
   activeMatch: GcodePrinterMatch | null;
+  /** The target printer changed after the analysis, which then says nothing about their fit. */
+  reportOutdated: boolean;
   queueSnapshot: QueueSnapshotResponse | null;
   queueLoaded: boolean;
   nowMs: number;
@@ -86,7 +89,8 @@ export function ValidationReportCard({
   validationRequestError,
   onRetryValidation,
   analysis,
-  activeMatch,
+  activeMatch: analyzedMatch,
+  reportOutdated,
   queueSnapshot,
   queueLoaded,
   nowMs,
@@ -183,7 +187,7 @@ export function ValidationReportCard({
     );
   }
 
-  if (validationRequestError || !analysis || !activeMatch || !targetPrinter) {
+  if (validationRequestError || !analysis || !analyzedMatch || !targetPrinter) {
     // Another analysis would not make the file sendable, so there is nothing to retry here.
     if (problemHint) return <div className="rep-empty">{problemHint}</div>;
     return (
@@ -207,11 +211,14 @@ export function ValidationReportCard({
   }
 
   /** Nothing in this card can send the file any more, so it only says how to go on. */
-  const mustPickAgain = previewProblem === "used" || previewProblem === "expired";
+  const nothingCanBeSent = mustPickAgain(previewProblem);
   /** The same preview can still be tried, but the file is not simply ready to send. */
   const mayTryAgain = previewProblem === "unconfirmed";
+  const activeMatch = withoutOutdatedResult(analyzedMatch, reportOutdated);
   const { validation } = activeMatch;
   const { metadata, errors } = validation;
+  const blocked = !validation.ok && !reportOutdated;
+  const hasWarningsToConfirm = validation.requiresConfirmation && !reportOutdated;
   const { profile, status } = targetPrinter;
   const issues = classifyValidationIssues(validation);
   const partBounds = selectPartBounds(metadata);
@@ -246,16 +253,21 @@ export function ValidationReportCard({
   const queuePaused = live.availability === "queue_paused";
 
   const canStartWithCurrentFlags =
-    validation.ok &&
+    !blocked &&
     !effectiveBedExpired &&
     canStartNewPrint(profile, status, nowMs) &&
     !queuePaused &&
     (!hasQueueAhead || (isAdmin && overrideQueue));
 
-  const statusBadge = !validation.ok ? (
+  const statusBadge = blocked ? (
     <span className="badge b-err">
       <Icon name="x" size="sm" />
       {STRINGS.upload.badgeBlocked}
+    </span>
+  ) : reportOutdated ? (
+    <span className="badge b-warn">
+      <Icon name="alert" size="sm" />
+      {STRINGS.upload.badgeOutdated}
     </span>
   ) : queuePaused ? (
     <span className="badge b-warn">
@@ -314,16 +326,23 @@ export function ValidationReportCard({
     ? targetScope
     : "printer";
 
-  const tryAgainText = (
+  /** The file can be sent, but nothing here may call it ready. */
+  const notReadyText = (mayTryAgain || reportOutdated) && (
     <div className="vt">
       <h3>
         <Icon name="alert" />
-        {STRINGS.upload.sendUnconfirmedTitle}
+        {mayTryAgain
+          ? STRINGS.upload.sendUnconfirmedTitle
+          : STRINGS.upload.checkOutdated(profile.name)}
       </h3>
       <p>
-        {STRINGS.upload.sendUnconfirmedDesc}
-        {validation.requiresConfirmation &&
-          ` ${STRINGS.upload.verdictWarningsDesc}`}
+        {[
+          mayTryAgain && STRINGS.upload.sendUnconfirmedDesc,
+          reportOutdated && STRINGS.upload.verdictHubChecksDesc,
+          hasWarningsToConfirm && STRINGS.upload.verdictWarningsDesc,
+        ]
+          .filter(Boolean)
+          .join(" ")}
       </p>
     </div>
   );
@@ -388,7 +407,7 @@ export function ValidationReportCard({
       <div className="rep-b">
         <BedFootprintSvg
           bounds={bedPlan.bounds}
-          mode={bedPlan.mode}
+          mode={reportOutdated ? "not_checked" : bedPlan.mode}
           bedX={profile.bedX}
           bedY={profile.bedY}
           bedZ={profile.bedZ}
@@ -398,12 +417,13 @@ export function ValidationReportCard({
           profile={profile}
           metadata={metadata}
           issues={issues}
+          outdated={reportOutdated}
           dimsText={dimsText}
           offlineOrErr={offlineOrErr}
           busy={busy}
           bedLocked={bedLocked}
           bedExpired={effectiveBedExpired}
-          showPrinterSteps={!mustPickAgain}
+          showPrinterSteps={!nothingCanBeSent}
         />
       </div>
 
@@ -414,7 +434,7 @@ export function ValidationReportCard({
             queueSnapshot,
             queueLoaded,
           );
-          if (!validation.ok || !liveDup) return null;
+          if (blocked || !liveDup) return null;
           return (
             <div className="alert-box warn" role="status">
               <Icon name="alert" size="sm" />
@@ -434,16 +454,16 @@ export function ValidationReportCard({
           );
         })()}
 
-        {!mustPickAgain && problemHint}
+        {!nothingCanBeSent && problemHint}
 
-        {validation.ok && previewProblem === null && analysis.stagedUploadId !== null && (
+        {!blocked && previewProblem === null && analysis.stagedUploadId !== null && (
           <div className="up-staged-hint">
             <Icon name="check" size="sm" />
             <span>{STRINGS.upload.stagedActiveHint}</span>
           </div>
         )}
 
-        {validation.ok && previewProblem === null && analysis.stagedUploadId === null && (
+        {!blocked && previewProblem === null && analysis.stagedUploadId === null && (
           <div className="up-staged-hint warn" role="status">
             <Icon name="alert" size="sm" />
             <span>
@@ -452,7 +472,7 @@ export function ValidationReportCard({
           </div>
         )}
 
-        {validation.ok && (
+        {!blocked && (
           <div className="up-queue-panel">
             <div
               className="up-mode-switch"
@@ -463,7 +483,7 @@ export function ValidationReportCard({
                 type="button"
                 className="up-mode-btn"
                 aria-pressed={submitMode === "print"}
-                disabled={starting || mustPickAgain}
+                disabled={starting || nothingCanBeSent}
                 onClick={() => onSubmitModeChange("print")}
               >
                 <Icon name="play" size="sm" />
@@ -473,7 +493,7 @@ export function ValidationReportCard({
                 type="button"
                 className="up-mode-btn"
                 aria-pressed={submitMode === "queue"}
-                disabled={starting || mustPickAgain || !activeMatch.canEnqueue}
+                disabled={starting || nothingCanBeSent || !activeMatch.canEnqueue}
                 onClick={() => onSubmitModeChange("queue")}
               >
                 <Icon name="list" size="sm" />
@@ -496,7 +516,7 @@ export function ValidationReportCard({
                           name="queue-scope"
                           value="model"
                           checked={effectiveScope === "model"}
-                          disabled={starting || mustPickAgain}
+                          disabled={starting || nothingCanBeSent}
                           onChange={() => onTargetScopeChange("model")}
                         />
                         <span>
@@ -511,7 +531,7 @@ export function ValidationReportCard({
                           name="queue-scope"
                           value="printer"
                           checked={effectiveScope === "printer"}
-                          disabled={starting || mustPickAgain}
+                          disabled={starting || nothingCanBeSent}
                           onChange={() => onTargetScopeChange("printer")}
                         />
                         <span>
@@ -541,7 +561,7 @@ export function ValidationReportCard({
                       max={10}
                       step={1}
                       value={copies}
-                      disabled={starting || mustPickAgain}
+                      disabled={starting || nothingCanBeSent}
                       onChange={(e) => {
                         const parsed = Number.parseInt(e.target.value, 10);
                         if (Number.isFinite(parsed)) {
@@ -560,7 +580,7 @@ export function ValidationReportCard({
                       maxLength={140}
                       value={note}
                       placeholder={STRINGS.upload.notePlaceholder}
-                      disabled={starting || mustPickAgain}
+                      disabled={starting || nothingCanBeSent}
                       onChange={(e) => onNoteChange(e.target.value)}
                     />
                   </div>
@@ -571,9 +591,9 @@ export function ValidationReportCard({
           </div>
         )}
 
-        {validation.ok &&
-          !mustPickAgain &&
-          validation.requiresConfirmation &&
+        {!blocked &&
+          !nothingCanBeSent &&
+          hasWarningsToConfirm &&
           (submitMode === "queue" || canStartWithCurrentFlags) && (
             <label className="chk">
               <input
@@ -588,7 +608,7 @@ export function ValidationReportCard({
           )}
 
         {submitMode === "print" &&
-          !mustPickAgain &&
+          !nothingCanBeSent &&
           duplicateConflict &&
           canStartWithCurrentFlags && (
             <label className="chk">
@@ -604,8 +624,8 @@ export function ValidationReportCard({
           )}
 
         {submitMode === "print" &&
-          validation.ok &&
-          !mustPickAgain &&
+          !blocked &&
+          !nothingCanBeSent &&
           hasQueueAhead &&
           isAdmin && (
             <label className="chk">
@@ -627,7 +647,7 @@ export function ValidationReportCard({
           </div>
         )}
 
-        {mustPickAgain ? (
+        {nothingCanBeSent ? (
           <div className="verdict warn" role="alert">
             <div className="vt">
               <h3>
@@ -637,7 +657,7 @@ export function ValidationReportCard({
               <p>{problemDesc}</p>
             </div>
           </div>
-        ) : !validation.ok ? (
+        ) : blocked ? (
           <div className="verdict err">
             <div className="vt">
               <h3>
@@ -665,10 +685,8 @@ export function ValidationReportCard({
             )}
           </div>
         ) : submitMode === "queue" ? (
-          <div className={`verdict ${mayTryAgain ? "warn" : "ok"}`}>
-            {mayTryAgain ? (
-              tryAgainText
-            ) : (
+          <div className={`verdict ${notReadyText ? "warn" : "ok"}`}>
+            {notReadyText || (
               <div className="vt">
                 <h3>
                   <Icon name="list" />
@@ -692,7 +710,7 @@ export function ValidationReportCard({
                 disabled={
                   starting ||
                   !activeMatch.canEnqueue ||
-                  (validation.requiresConfirmation && !confirmWarnings)
+                  (hasWarningsToConfirm && !confirmWarnings)
                 }
                 onClick={onEnqueue}
               >
@@ -801,7 +819,11 @@ export function ValidationReportCard({
                   live.queueAhead,
                 )}
               </h3>
-              <p>{STRINGS.upload.verdictQueuedAheadDesc}</p>
+              <p>
+                {reportOutdated
+                  ? STRINGS.upload.verdictHubChecksDesc
+                  : STRINGS.upload.verdictQueuedAheadDesc}
+              </p>
             </div>
             {activeMatch.canEnqueue && (
               <div className="va">
@@ -823,12 +845,16 @@ export function ValidationReportCard({
                 <Icon name="lock" />
                 {effectiveBedExpired
                   ? STRINGS.upload.verdictBedExpiredTitle
-                  : STRINGS.upload.verdictBedTitle}
+                  : reportOutdated
+                    ? STRINGS.upload.verdictBedNotCheckedTitle
+                    : STRINGS.upload.verdictBedTitle}
               </h3>
               <p>
                 {effectiveBedExpired
                   ? STRINGS.upload.verdictBedExpiredDesc
-                  : STRINGS.upload.verdictBedDesc}
+                  : reportOutdated
+                    ? STRINGS.upload.verdictBedNotCheckedDesc
+                    : STRINGS.upload.verdictBedDesc}
               </p>
             </div>
             <div className="va">
@@ -846,10 +872,8 @@ export function ValidationReportCard({
             </div>
           </div>
         ) : (
-          <div className={`verdict ${mayTryAgain ? "warn" : "ok"}`}>
-            {mayTryAgain ? (
-              tryAgainText
-            ) : (
+          <div className={`verdict ${notReadyText ? "warn" : "ok"}`}>
+            {notReadyText || (
               <div className="vt">
                 <h3>
                   <Icon name="check" />
@@ -870,7 +894,7 @@ export function ValidationReportCard({
                 className="btn pri sm"
                 disabled={
                   starting ||
-                  (validation.requiresConfirmation && !confirmWarnings) ||
+                  (hasWarningsToConfirm && !confirmWarnings) ||
                   (duplicateConflict && !allowDuplicate)
                 }
                 onClick={onStartPrint}

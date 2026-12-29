@@ -57,6 +57,11 @@ export function sendErrorMessage(err: unknown, unconfirmedText: string): string 
  */
 export type PreviewProblem = "unconfirmed" | "used" | "expired";
 
+/** The Hub can only repeat the refusal, so the person has to pick the file again. */
+export function mustPickAgain(problem: PreviewProblem | null): boolean {
+  return problem === "used" || problem === "expired";
+}
+
 /** The preview was released or expired. */
 export function previewProblemWhenGone(current: PreviewProblem | null): PreviewProblem {
   return current === null || current === "expired" ? "expired" : "used";

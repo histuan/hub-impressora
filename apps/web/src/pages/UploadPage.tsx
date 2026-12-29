@@ -17,6 +17,7 @@ import { GcodeDropzone } from "./upload/GcodeDropzone.js";
 import {
   analysisToShow,
   leavesDoubt,
+  mustPickAgain,
   PickedFileSender,
   previewProblemAfter,
   previewProblemWhenGone,
@@ -27,7 +28,10 @@ import {
 import { TargetPrinterPicker } from "./upload/TargetPrinterPicker.js";
 import {
   findAlternativePrinter,
+  findOutdatedPrinters,
+  printerLimitsKey,
   VALID_GCODE_EXT,
+  type AnalyzedLimits,
 } from "./upload/upload-view-model.js";
 import {
   ValidationReportCard,
@@ -69,6 +73,7 @@ export function UploadPage({
   const [analysisEntry, setAnalysisEntry] = useState<{
     file: File;
     data: GcodeMultiAnalyzeResponse;
+    limits: AnalyzedLimits;
     cursor: EventCursor | null;
     receivedAtMs: number;
   } | null>(null);
@@ -87,7 +92,10 @@ export function UploadPage({
   const [allowDuplicate, setAllowDuplicate] = useState(false);
   const [bedExpired, setBedExpired] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [startError, setStartError] = useState<string | null>(null);
+  const [startFailure, setStartFailure] = useState<{
+    message: string | null;
+    printerId: string;
+  } | null>(null);
   const [previewProblem, setPreviewProblem] = useState<PreviewProblem | null>(null);
   const [bedModalOpen, setBedModalOpen] = useState(false);
 
@@ -101,6 +109,8 @@ export function UploadPage({
   const startAbortRef = useRef<AbortController | null>(null);
   const bedExpiredAtRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const previewProblemRef = useRef(previewProblem);
+  previewProblemRef.current = previewProblem;
 
   const releaseActiveStaging = () => {
     const id = stagedUploadIdRef.current;
@@ -117,8 +127,9 @@ export function UploadPage({
       if (!id) return;
       // The browser may bring this page back. Its file had a preview, so it must not be sent whole.
       stagedUploadIdRef.current = id;
+      // What failed before may ask for something that no longer helps.
+      if (!mustPickAgain(previewProblemRef.current)) setStartFailure(null);
       setPreviewProblem(previewProblemWhenGone);
-      setStartError(null);
     };
     window.addEventListener("pagehide", handlePageHide);
     return () => {
@@ -163,12 +174,7 @@ export function UploadPage({
   // Re-analyze only if physical/model profile of any registered printer changes
   const printersLimitsFingerprint = useMemo(
     () =>
-      printers
-        .map(
-          (p) =>
-            `${p.profile.id}|${p.profile.model}|${p.profile.bedX}|${p.profile.bedY}|${p.profile.bedZ}|${p.profile.maxNozzleTemp}|${p.profile.maxBedTemp}`,
-        )
-        .join(";"),
+      printers.map(({ profile }) => `${profile.id}|${printerLimitsKey(profile)}`).join(";"),
     [printers],
   );
   const latestAnalysisKey =
@@ -189,6 +195,15 @@ export function UploadPage({
       : null;
   const analysis: GcodeMultiAnalyzeResponse | null =
     activeAnalysisEntry?.data ?? null;
+  const analyzedLimits = activeAnalysisEntry?.limits ?? null;
+  const outdatedPrinterIds = useMemo(
+    () =>
+      analyzedLimits
+        ? findOutdatedPrinters(analyzedLimits, printers)
+        : new Set<string>(),
+    [analyzedLimits, printers],
+  );
+  const reportOutdated = outdatedPrinterIds.has(selectedPrinterId);
 
   const preferLiveQueueSnapshot = shouldPreferQueueSnapshotOverAnalysis({
     queueLoaded,
@@ -225,7 +240,7 @@ export function UploadPage({
       targetPrinter.profile.bedConfirmedAt !== bedExpiredAtRef.current
     ) {
       setBedExpired(false);
-      setStartError(null);
+      setStartFailure(null);
     }
   }, [
     bedExpired,
@@ -244,6 +259,9 @@ export function UploadPage({
 
     const controller = new AbortController();
     const validatingFile = pickedFile;
+    const limits = Object.fromEntries(
+      printers.map(({ profile }) => [profile.id, printerLimitsKey(profile)]),
+    );
     const prevStagedId = stagedUploadIdRef.current;
     stagedUploadIdRef.current = null;
 
@@ -272,6 +290,7 @@ export function UploadPage({
         setAnalysisEntry({
           file: validatingFile,
           data: res,
+          limits,
           cursor,
           receivedAtMs: Date.now(),
         });
@@ -343,7 +362,8 @@ export function UploadPage({
     setAllowDuplicate(false);
     setOverrideQueue(false);
     setBedExpired(false);
-    setStartError(null);
+    // Once the file must be picked again, the refusal stays with the printer that it is about.
+    if (!mustPickAgain(previewProblem)) setStartFailure(null);
   };
 
   const handleFilePicked = (file: File | undefined) => {
@@ -354,7 +374,7 @@ export function UploadPage({
     }
     senderRef.current.reset();
     setPreviewProblem(null);
-    setStartError(null);
+    setStartFailure(null);
     setDuplicateConflict(false);
     setAllowDuplicate(false);
     setBedExpired(false);
@@ -369,13 +389,16 @@ export function UploadPage({
     setPickedFile(null);
     setAnalysisEntry(null);
     setValidationRequestError(null);
-    setStartError(null);
+    setStartFailure(null);
     setDuplicateConflict(false);
     setAllowDuplicate(false);
     setOverrideQueue(false);
     setConfirmWarnings(false);
     setBedExpired(false);
   };
+
+  /** Warnings read for a printer say nothing about it after it changes. */
+  const warningsConfirmed = confirmWarnings && !reportOutdated;
 
   const alternativePrinter = useMemo(
     () =>
@@ -384,15 +407,24 @@ export function UploadPage({
         activeMatch?.validation ?? null,
         targetPrinter,
         printers,
+        outdatedPrinterIds,
       ),
-    [analysis, activeMatch, targetPrinter, printers],
+    [analysis, activeMatch, targetPrinter, printers, outdatedPrinterIds],
   );
 
-  /** The file was refused, so the analysis on screen is out of date. A new one shows why. */
-  const analyzeAgain = () => {
-    // With a preview problem nothing is analyzed until the next pick, so the refusal stays.
-    if (previewProblem === null) setStartError(null);
+  /** The Hub refused what the analysis allowed on this printer, so that result no longer counts. */
+  const dropRefusedResult = (printerId: string) => {
+    setAnalysisEntry(
+      (entry) => entry && { ...entry, limits: { ...entry.limits, [printerId]: "" } },
+    );
     setValidationRevision((r) => r + 1);
+    if (previewProblem === null) {
+      // The new analysis shows why.
+      setStartFailure(null);
+    } else {
+      // Nothing is analyzed until the next pick, so the refusal stays.
+      void refreshAll().catch(() => undefined);
+    }
   };
 
   const handleStartPrint = async () => {
@@ -402,11 +434,11 @@ export function UploadPage({
     startAbortRef.current = controller;
     const stagedUploadId = stagedUploadIdRef.current;
     setStarting(true);
-    setStartError(null);
+    setStartFailure(null);
 
     try {
       const options = {
-        confirmWarnings,
+        confirmWarnings: warningsConfirmed,
         allowDuplicate,
         overrideQueue: Boolean(isAdmin && overrideQueue),
       };
@@ -447,7 +479,10 @@ export function UploadPage({
       setPreviewProblem((problem) =>
         previewProblemAfter(err, problem, stagedUploadId !== null),
       );
-      setStartError(sendErrorMessage(err, STRINGS.upload.startUnconfirmed));
+      setStartFailure({
+        message: sendErrorMessage(err, STRINGS.upload.startUnconfirmed),
+        printerId: targetPrinter.profile.id,
+      });
       if (err instanceof HubApiError) {
         if (err.code === "GCODE_DUPLICATE_RECENT") {
           setDuplicateConflict(true);
@@ -460,7 +495,7 @@ export function UploadPage({
           setBedExpired(true);
         }
       }
-      if (refusesTheFile(err)) analyzeAgain();
+      if (refusesTheFile(err)) dropRefusedResult(targetPrinter.profile.id);
       if (leavesDoubt(err) || (err instanceof HubApiError && err.statusCode >= 500)) {
         // Ambiguous failure: refresh real printer state so the user can verify whether
         // the first request took effect before taking any manual action.
@@ -484,7 +519,7 @@ export function UploadPage({
     startAbortRef.current = controller;
     const stagedUploadId = stagedUploadIdRef.current;
     setStarting(true);
-    setStartError(null);
+    setStartFailure(null);
 
     const effectiveScope: QueueTargetScope =
       analysis.detectedModel !== null ? targetScope : "printer";
@@ -496,7 +531,7 @@ export function UploadPage({
       const options = {
         targetScope: effectiveScope,
         copies,
-        confirmWarnings,
+        confirmWarnings: warningsConfirmed,
       };
       const createdItems = await senderRef.current.send({
         stagedUploadId,
@@ -528,7 +563,7 @@ export function UploadPage({
       setCopies(1);
       setNote("");
       setConfirmWarnings(false);
-      setStartError(null);
+      setStartFailure(null);
       void refreshQueue().catch(() => undefined);
       showToast(STRINGS.upload.enqueuedToast(filename, createdItems.length));
       openQueueDrawer(targetModelKey);
@@ -543,8 +578,11 @@ export function UploadPage({
       setPreviewProblem((problem) =>
         previewProblemAfter(err, problem, stagedUploadId !== null),
       );
-      setStartError(sendErrorMessage(err, STRINGS.upload.enqueueUnconfirmed));
-      if (refusesTheFile(err)) analyzeAgain();
+      setStartFailure({
+        message: sendErrorMessage(err, STRINGS.upload.enqueueUnconfirmed),
+        printerId: targetPrinter.profile.id,
+      });
+      if (refusesTheFile(err)) dropRefusedResult(targetPrinter.profile.id);
       if (leavesDoubt(err)) {
         // The person has to check the queue and the printers, so show both as they are now.
         void refreshAll().catch(() => undefined);
@@ -605,6 +643,7 @@ export function UploadPage({
             printers={printers}
             selectedPrinterId={selectedPrinterId}
             analysis={analysis}
+            outdatedPrinterIds={outdatedPrinterIds}
             queueSnapshot={effectiveQueueSnapshot}
             nowMs={bedClockMs}
             disabled={starting}
@@ -624,6 +663,7 @@ export function UploadPage({
             onRetryValidation={() => setValidationRevision((r) => r + 1)}
             analysis={analysis}
             activeMatch={activeMatch}
+            reportOutdated={reportOutdated}
             queueSnapshot={effectiveQueueSnapshot}
             queueLoaded={effectiveQueueLoaded}
             nowMs={bedClockMs}
@@ -633,7 +673,7 @@ export function UploadPage({
             submitMode={submitMode}
             onSubmitModeChange={(mode) => {
               setSubmitMode(mode);
-              setStartError(null);
+              setStartFailure(null);
             }}
             targetScope={targetScope}
             onTargetScopeChange={setTargetScope}
@@ -650,7 +690,9 @@ export function UploadPage({
             onAllowDuplicateChange={setAllowDuplicate}
             bedExpired={bedExpired}
             starting={starting}
-            startError={startError}
+            startError={
+              startFailure?.printerId === selectedPrinterId ? startFailure.message : null
+            }
             previewProblem={previewProblem}
             onSelectPrinter={handleSelectPrinter}
             onOpenBedModal={() => setBedModalOpen(true)}
@@ -668,7 +710,7 @@ export function UploadPage({
         onClose={() => setBedModalOpen(false)}
         onConfirmed={() => {
           setBedExpired(false);
-          setStartError(null);
+          setStartFailure(null);
         }}
       />
     </div>

@@ -4,6 +4,7 @@ import {
   type GcodePrinterAvailability,
   type GcodePrinterMatch,
   type GcodeValidationResult,
+  type PrinterProfile,
   type QueueSnapshotResponse,
   type ValidationIssue,
 } from "@lapin/shared";
@@ -68,6 +69,34 @@ export function classifyValidationIssues(
     extraIssues,
     integrityBlocked: integrityErrs.length > 0,
   };
+}
+
+/** The part of a printer that the analysis of a file depends on. */
+export function printerLimitsKey({ model, bedX, bedY, bedZ, maxNozzleTemp, maxBedTemp }: PrinterProfile): string {
+  return [model, bedX, bedY, bedZ, maxNozzleTemp, maxBedTemp].join("|");
+}
+
+/** The limits of each printer when the file was analyzed, by printer id. */
+export type AnalyzedLimits = Readonly<Record<string, string>>;
+
+/** The printers whose result in the analysis says nothing about them as they are now. */
+export function findOutdatedPrinters(
+  analyzedLimits: AnalyzedLimits,
+  printers: readonly PrinterWithStatus[],
+): ReadonlySet<string> {
+  return new Set(
+    printers
+      .filter(({ profile }) => analyzedLimits[profile.id] !== printerLimitsKey(profile))
+      .map(({ profile }) => profile.id),
+  );
+}
+
+/**
+ * What an analysis still says about a printer that changed after it: the queue, but not whether
+ * the file fits. Only the Hub can tell that now, so the printer is not left out either.
+ */
+export function withoutOutdatedResult(match: GcodePrinterMatch, outdated: boolean): GcodePrinterMatch {
+  return outdated ? { ...match, compatible: true, canEnqueue: true } : match;
 }
 
 /**
@@ -173,8 +202,10 @@ export function findAlternativePrinter(
   analysis: GcodeMultiAnalyzeResponse | null,
   activeValidation: GcodeValidationResult | null,
   targetPrinter: PrinterWithStatus | undefined,
-  printers: readonly PrinterWithStatus[],
+  allPrinters: readonly PrinterWithStatus[],
+  outdatedPrinterIds: ReadonlySet<string> = new Set(),
 ): PrinterWithStatus | null {
+  const printers = allPrinters.filter((p) => !outdatedPrinterIds.has(p.profile.id));
   if (!analysis || !activeValidation || activeValidation.ok || !targetPrinter) {
     return null;
   }
@@ -227,6 +258,7 @@ export function getTargetPrinterHint(
   nowMs: number,
   match?: GcodePrinterMatch,
   queueSnapshot: QueueSnapshotResponse | null = null,
+  outdated = false,
 ): TargetPrinterHint {
   const { profile, status } = item;
   const { availability, queueAhead } = resolveLivePrinterAvailability(
@@ -316,6 +348,14 @@ export function getTargetPrinterHint(
       ),
       cls: "st-warn",
       tag: { cls: "warn", label: STRINGS.upload.matchTags.unlock },
+    };
+  }
+
+  if (outdated) {
+    return {
+      text: STRINGS.upload.targetNotChecked,
+      cls: "st-warn",
+      tag: { cls: "warn", label: STRINGS.upload.matchTags.notChecked },
     };
   }
 

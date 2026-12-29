@@ -102,6 +102,7 @@ const READY: ValidationReportCardProps = {
   onRetryValidation: ignore,
   analysis,
   activeMatch: match,
+  reportOutdated: false,
   queueSnapshot: null,
   queueLoaded: false,
   nowMs: NOW,
@@ -361,6 +362,129 @@ describe("the report card once the file must be picked again", () => {
       }
     });
   }
+});
+
+describe("the report card when the printer changed after the analysis", () => {
+  // The file asks for 220 °C and was analyzed when the printer still allowed 300 °C.
+  const changed = { ...withProfile({ maxNozzleTemp: 200 }), reportOutdated: true };
+  const oldResults: Record<string, Partial<ValidationReportCardProps>> = {
+    "approved": {},
+    "with warnings already confirmed": { ...needsConfirmation, confirmWarnings: true },
+    "with warnings": needsConfirmation,
+    "blocked": {
+      activeMatch: {
+        ...match,
+        compatible: false,
+        canEnqueue: false,
+        validation: {
+          ...match.validation,
+          ok: false,
+          errors: [{ code: "GCODE_BOUNDS_EXCEEDED", severity: "error", params: { axis: "X", value: 60, limit: 50 } }],
+        },
+      },
+    },
+  };
+  const refused = STRINGS.errors.GCODE_TEMP_EXCEEDED;
+  const OLD_CLAIMS = [
+    upload.badgeApproved,
+    upload.badgeWarnings,
+    upload.badgeBlocked,
+    upload.checkTempOk,
+    upload.checkTempWithinLimits("A"),
+    "°C</b>",
+    'class="temp-meter',
+    upload.checkBoundsOk,
+    upload.checkBoundsErr,
+    "300 × 300 × 300 mm",
+    upload.bedClearance(260, 260),
+    ">40 × 40<",
+    upload.checkModelOk,
+    upload.checkModelCompatible("Creality K1 Max"),
+    upload.verdictBlockedTitle("A"),
+    upload.verdictBedTitle,
+    upload.verdictBedDesc,
+    upload.confirmWarningsLabel,
+    upload.verdictWarningsDesc,
+  ];
+  const assertOldResultGone = (card: ReturnType<typeof show>) => {
+    for (const claim of OLD_CLAIMS) assert.equal(card.times(claim), 0, claim);
+    assert.doesNotMatch(card.text, /pronto/i);
+    assert.equal(card.times(upload.badgeOutdated), 1);
+    assert.equal(card.times(upload.checkOutdatedSub), 1);
+    // What the file itself says still holds.
+    assert.equal(card.times(upload.checkIntegrityOk), 1);
+    assert.match(card.text, /220° \/ 60 °C/);
+  };
+
+  it("shows the result while the printer is the one that was analyzed", () => {
+    for (const previewProblem of [null, "unconfirmed", "used", "expired"] as const) {
+      const card = show({ previewProblem });
+      for (const claim of [
+        upload.badgeApproved,
+        upload.checkTempWithinLimits("A"),
+        upload.checkBoundsOk,
+        upload.bedClearance(260, 260),
+        upload.checkModelCompatible("Creality K1 Max"),
+      ]) {
+        assert.equal(card.times(claim), 1, claim);
+      }
+      assert.equal(card.times(upload.badgeOutdated), 0);
+      assert.equal(card.times(upload.checkOutdatedSub), 0);
+    }
+  });
+
+  for (const [name, result] of Object.entries(oldResults)) {
+    it(`drops the old result and still lets the Hub answer about the same preview: ${name}`, () => {
+      for (const submitMode of ["print", "queue"] as const) {
+        const card = show({ ...changed, ...result, submitMode, previewProblem: "unconfirmed" });
+        assertOldResultGone(card);
+        assert.deepEqual(card.verdict, {
+          tone: "warn",
+          text: `${upload.sendUnconfirmedTitle}${upload.sendUnconfirmedDesc} ${upload.verdictHubChecksDesc}${SEND[submitMode]}`,
+        });
+        assert.deepEqual(card.buttons, [...MODES, SEND[submitMode]]);
+        assert.equal(card.checkboxes, 0);
+      }
+    });
+
+    it(`drops the old result and keeps the refusal once the file must be picked again: ${name}`, () => {
+      for (const submitMode of ["print", "queue"] as const) {
+        for (const previewProblem of ["used", "expired"] as const) {
+          const card = show({ ...changed, ...result, submitMode, previewProblem, startError: refused });
+          assertOldResultGone(card);
+          assert.equal(card.times(refused), 1);
+          assert.deepEqual(card.verdict, { tone: "warn", text: HINTS[previewProblem].join("") });
+          assert.deepEqual(card.buttons, []);
+          assert.equal(card.fields, 0);
+        }
+      }
+    });
+  }
+
+  for (const [name, { state, tone, button }] of Object.entries(PRINTER_STATES)) {
+    it(`says what the printer needs without the old result: ${name}`, () => {
+      const targetPrinter = state.targetPrinter ?? printer;
+      const card = show({
+        ...state,
+        targetPrinter: { ...targetPrinter, profile: { ...targetPrinter.profile, maxNozzleTemp: 200 } },
+        reportOutdated: true,
+        previewProblem: "unconfirmed",
+      });
+      assertOldResultGone(card);
+      assert.equal(card.verdict.tone, tone);
+      assert.deepEqual(card.buttons, [...MODES, button]);
+    });
+  }
+
+  it("does not call the file ready while it is being sent", () => {
+    for (const submitMode of ["print", "queue"] as const) {
+      const card = show({ ...changed, submitMode, starting: true });
+      for (const claim of OLD_CLAIMS) assert.equal(card.times(claim), 0, claim);
+      assert.equal(card.verdict.tone, "warn");
+      assert.equal(card.verdict.text.startsWith(upload.checkOutdated("A") + upload.verdictHubChecksDesc), true);
+      assert.deepEqual(card.buttons, []);
+    }
+  });
 });
 
 describe("the checks in the report card", () => {

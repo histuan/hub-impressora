@@ -444,6 +444,7 @@ export function createStrings(
     bedOccupancy: "Ocupação na mesa",
     bedTravelOverflow: "Percurso da cabeça na mesa",
     bedBoundsUnavailable: "Coordenadas X/Y não encontradas no arquivo",
+    bedNotChecked: "Posição da peça não conferida com os limites atuais",
     bedClearance: (mx: number, my: number) => `Folga: ${mx} mm em X · ${my} mm em Y`,
     bedOverflow: (ox: number, oy: number) => {
       const parts: string[] = [];
@@ -462,6 +463,7 @@ export function createStrings(
     badgeBedLocked: "Mesa bloqueada",
     badgeBusy: "Ocupada",
     badgeApproved: "Aprovado",
+    badgeOutdated: "Desatualizado",
     checkIntegrityOk: "Integridade do arquivo",
     checkIntegrityOkSub: "G-code válido em texto com comandos de movimento detectados.",
     checkIntegrityNoEnd: "G-code válido, mas sem comando explícito de desligamento final.",
@@ -472,6 +474,9 @@ export function createStrings(
     checkModelOk: "Compatível com a impressora",
     checkModelWarn: "Modelo da impressora não identificado no arquivo",
     checkModelErr: "Fatiado para outra impressora",
+    checkOutdated: (name: string) => `Conferência desatualizada para ${name}`,
+    checkOutdatedSub:
+      "Os limites desta impressora mudaram depois da conferência. Temperatura, área da mesa e modelo não foram conferidos com os limites atuais.",
     checkBedOk: "Mesa livre confirmada",
     checkBedWarn: "Mesa aguardando confirmação",
     checkBedBusy: "Impressora em operação agora",
@@ -493,6 +498,7 @@ export function createStrings(
       count === 1 ? "1 item na fila" : `${count} itens na fila`,
     targetBedConfirm: (bedLabel: string) => `${bedLabel} · requer confirmação`,
     targetBedReady: "Mesa livre · pronta para iniciar",
+    targetNotChecked: "Arquivo não conferido com os limites atuais",
     targetBedLimits: (x: number, y: number, z: number, maxNozzle: number) =>
       `Mesa ${x} × ${y} × ${z} mm · máx. ${maxNozzle} °C`,
     bedPlanCaption: (name: string, x: number, y: number) => `Mesa ${name} · ${x} × ${y} mm`,
@@ -505,6 +511,8 @@ export function createStrings(
     verdictBedTitle: "Arquivo aprovado, mas a mesa não está confirmada livre",
     verdictBedDesc:
       "Os limites físicos e térmicos passaram. Confirme que a mesa está vazia para liberar a partida.",
+    verdictBedNotCheckedTitle: "A mesa não está confirmada livre",
+    verdictBedNotCheckedDesc: "Confirme que a mesa está vazia para tentar de novo.",
     verdictBusyTitle: (name: string) => `${name} está ocupada no momento`,
     verdictBusyDesc:
       "Aguarde o trabalho atual concluir ou selecione outra impressora disponível.",
@@ -512,6 +520,7 @@ export function createStrings(
     verdictMaintenanceDesc: "Peça a um administrador para desativar o modo manutenção antes de imprimir.",
     verdictOfflineTitle: (name: string) => `${name} está offline ou com erro`,
     verdictOfflineDesc: "Verifique a conexão física/rede da impressora antes de enviar o arquivo.",
+    verdictHubChecksDesc: "O Hub confere o arquivo com os limites atuais antes de aceitar.",
     verdictReadyTitle: (name: string) => `Pronto para ${name}`,
     verdictReadyDesc: "Mesa confirmada livre e arquivo validado. Pronto para iniciar a impressão.",
     verdictWarningsTitle: (name: string) => `Pronto com avisos para ${name}`,
@@ -599,6 +608,7 @@ export function createStrings(
       unavailable: "Indisponível",
       incompatible: "Incompatível",
       warning: "Com avisos",
+      notChecked: "Não conferida",
     },
   },
   queue: {

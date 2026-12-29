@@ -9,12 +9,15 @@ import { STRINGS } from "../../strings/pt-br.js";
 import {
   getTargetPrinterHint,
   resolveLivePrinterAvailability,
+  withoutOutdatedResult,
 } from "./upload-view-model.js";
 
 export interface TargetPrinterPickerProps {
   printers: PrinterWithStatus[];
   selectedPrinterId: string;
   analysis: GcodeMultiAnalyzeResponse | null;
+  /** Printers that changed after the analysis, so its result does not count for them. */
+  outdatedPrinterIds: ReadonlySet<string>;
   queueSnapshot: QueueSnapshotResponse | null;
   nowMs: number;
   disabled: boolean;
@@ -31,6 +34,7 @@ export function TargetPrinterPicker({
   printers,
   selectedPrinterId,
   analysis,
+  outdatedPrinterIds,
   queueSnapshot,
   nowMs,
   disabled,
@@ -44,10 +48,14 @@ export function TargetPrinterPicker({
 
     if (analysis) {
       const seen = new Set<string>();
-      for (const match of analysis.matches) {
-        const item = byId.get(match.printerId);
+      for (const analyzed of analysis.matches) {
+        const item = byId.get(analyzed.printerId);
         if (!item) continue;
-        seen.add(match.printerId);
+        seen.add(analyzed.printerId);
+        const match = withoutOutdatedResult(
+          analyzed,
+          outdatedPrinterIds.has(analyzed.printerId),
+        );
         const live = resolveLivePrinterAvailability(
           item,
           match,
@@ -87,7 +95,7 @@ export function TargetPrinterPicker({
       collapsedOptions: collapsed,
       flatOrder: [...primary, ...collapsed],
     };
-  }, [printers, analysis, queueSnapshot, nowMs]);
+  }, [printers, analysis, outdatedPrinterIds, queueSnapshot, nowMs]);
 
   const selectedInCollapsed = collapsedOptions.some(
     (o) => o.item.profile.id === selectedPrinterId,
@@ -118,7 +126,13 @@ export function TargetPrinterPicker({
   const renderOption = (opt: OrderedPrinterOption) => {
     const { item, match } = opt;
     const selected = item.profile.id === selectedPrinterId;
-    const hint = getTargetPrinterHint(item, nowMs, match, queueSnapshot);
+    const hint = getTargetPrinterHint(
+      item,
+      nowMs,
+      match,
+      queueSnapshot,
+      outdatedPrinterIds.has(item.profile.id),
+    );
 
     return (
       <button
