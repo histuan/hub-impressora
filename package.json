@@ -20,7 +20,7 @@
     "typecheck": "tsc -b --emitDeclarationOnly",
     "test": "npm run build && npm run test --workspaces --if-present",
     "check:architecture": "node --test scripts/check-architecture.test.mjs && node scripts/check-architecture.mjs",
-    "check": "npm run check:architecture && npm run typecheck && npm test && npm audit --audit-level=moderate",
+    "check": "npm run check:architecture && npm run typecheck && npm test && node --test scripts/bench-queue.test.mjs && npm audit --audit-level=moderate",
     "clean": "tsc -b --clean"
   },
   "devDependencies": {
