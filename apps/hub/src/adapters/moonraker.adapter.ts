@@ -10,6 +10,7 @@ import {
   type PrinterStatus,
   type StorageSpaceInfo,
 } from "@lapin/shared";
+import { markSentToPrinter } from "../core/sent-to-printer.js";
 import {
   createPinnedLookup,
   validateUpstreamUrlWithDnsPinning,
@@ -499,7 +500,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.state === "paused" ||
       this.state === "heating"
     ) {
-      throw new AppError("PRINTER_BUSY", 409, { state: this.state });
+      throw new AppError("PRINTER_BUSY", 409, { state: this.state, sentToPrinter: false });
     }
     const externalVersionBefore = this.externalEventVersion;
 
@@ -513,7 +514,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     try {
       storage = await this.checkStorage();
     } catch (err) {
-      throw markPreStartConfirmedNotStarted(err);
+      throw markSentToPrinter(markPreStartConfirmedNotStarted(err), false);
     }
     this.assertNotDisposed();
     const stateAfterStorageCheck = this.snapshotStatus().state;
@@ -526,6 +527,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     ) {
       throw new AppError("BED_NOT_CONFIRMED", 409, {
         reason: "External print activity detected before upload",
+        sentToPrinter: false,
       });
     }
     const minRequiredBytes =
@@ -534,6 +536,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       throw new AppError("PRINTER_STORAGE_LOW", 409, {
         freeBytes: storage.freeBytes,
         requiredBytes: minRequiredBytes,
+        sentToPrinter: false,
       });
     }
 

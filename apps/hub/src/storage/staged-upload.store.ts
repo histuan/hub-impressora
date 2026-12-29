@@ -34,8 +34,12 @@ export interface StagedUploadStageResult {
 
 export interface StagedUploadAcquireResult {
   entry: StagedUploadEntry;
-  release: (options: { consume: boolean }) => Promise<void>;
+  /** `consume` discards the preview; `used` also records that it may have been printed or queued. */
+  release: (options: { consume: boolean; used?: boolean }) => Promise<void>;
 }
+
+/** Previews that are gone but still get a precise answer. Beyond it, the oldest are forgotten. */
+const MAX_REMEMBERED_PREVIEWS = 1000;
 
 /**
  * In-memory registry of short-lived staged `.gcode` uploads produced by
@@ -52,10 +56,18 @@ export interface StagedUploadAcquireResult {
  * - Both per-user slot limits (`maxPerUser`, supporting multiple open tabs)
  *   and global limits (`maxGlobalEntries` + `maxTotalBytes` across unique
  *   staged SHA-256 files) are enforced fail-closed.
+ *
+ * Single use: a preview leaves `entries` for good when it is used, so its id can never be
+ * accepted again. The owners remembered afterwards only decide which refusal a late request
+ * gets, and forgetting one cannot make a preview usable.
  */
 export class StagedUploadStore {
   private readonly entries = new Map<string, InternalStagedEntry>();
   private readonly inUseShaCounts = new Map<string, number>();
+  /** Owner of each preview that may have been printed or queued, oldest first. */
+  private readonly usedOwners = new Map<string, string>();
+  /** Owner of each preview that expired or was discarded without use, oldest first. */
+  private readonly unusedOwners = new Map<string, string>();
 
   constructor(
     private readonly gcodeStore: GcodeStore,
@@ -100,8 +112,7 @@ export class StagedUploadStore {
       if (prior && prior.userId === input.userId && !prior.removed) {
         prior.removed = true;
         if (prior.inUseCount === 0) {
-          this.entries.delete(prior.id);
-          evicted.push({ sha256: prior.sha256, filePath: prior.filePath });
+          this.deleteEntry(prior, evicted);
         }
       }
     }
@@ -200,28 +211,27 @@ export class StagedUploadStore {
     userId: string,
     nowMs = Date.now(),
   ): StagedUploadAcquireResult {
+    this.assertNotFromAnotherUser(id, userId);
+    if (this.usedOwners.has(id)) {
+      throw new AppError("STAGED_UPLOAD_USED", 409, { stagedUploadId: id });
+    }
     const entry = this.entries.get(id);
-    if (!entry || entry.removed) {
-      throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId: id });
-    }
-    if (entry.userId !== userId) {
-      throw new AppError("FORBIDDEN", 403, {
-        reason: "Staged upload belongs to another user",
-      });
-    }
-    if (entry.expiresAtMs <= nowMs) {
-      if (entry.inUseCount === 0) {
-        this.entries.delete(id);
-        entry.removed = true;
-        void this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
-      }
-      throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId: id });
-    }
-    if (entry.consuming) {
+    // Checked before removal and expiry: a preview being sent right now did not merely expire.
+    if (entry?.consuming) {
       throw new AppError("PRINTER_START_CONFLICT", 409, {
         stagedUploadId: id,
         reason: "Staged upload is already being submitted",
       });
+    }
+    if (!entry || entry.removed) {
+      throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId: id });
+    }
+    if (entry.expiresAtMs <= nowMs) {
+      if (entry.inUseCount === 0) {
+        this.forgetEntry(entry);
+        void this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
+      }
+      throw new AppError("STAGED_UPLOAD_EXPIRED", 409, { stagedUploadId: id });
     }
 
     entry.consuming = true;
@@ -231,7 +241,7 @@ export class StagedUploadStore {
       (this.inUseShaCounts.get(entry.sha256) ?? 0) + 1,
     );
     let released = false;
-    const release = async (options: { consume: boolean }): Promise<void> => {
+    const release = async (options: { consume: boolean; used?: boolean }): Promise<void> => {
       if (released) return;
       released = true;
       entry.consuming = false;
@@ -242,12 +252,11 @@ export class StagedUploadStore {
       } else {
         this.inUseShaCounts.set(entry.sha256, nextShaUses);
       }
-      if (options.consume && !entry.removed) {
+      if (options.consume || options.used) {
         entry.removed = true;
       }
       if ((entry.removed || entry.expiresAtMs <= Date.now()) && entry.inUseCount === 0) {
-        this.entries.delete(entry.id);
-        entry.removed = true;
+        this.forgetEntry(entry, options.used);
         // The caller awaits this in `finally`, where a rejection would replace its own outcome.
         await this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
       }
@@ -265,18 +274,14 @@ export class StagedUploadStore {
    * until `inUseCount` reaches 0 so concurrent `/print` or `/queue` readers stay protected.
    */
   async releaseByUser(id: string, userId: string): Promise<boolean> {
+    this.assertNotFromAnotherUser(id, userId);
     const entry = this.entries.get(id);
     if (!entry || entry.removed) {
       return false;
     }
-    if (entry.userId !== userId) {
-      throw new AppError("FORBIDDEN", 403, {
-        reason: "Staged upload belongs to another user",
-      });
-    }
     entry.removed = true;
     if (entry.inUseCount === 0) {
-      this.entries.delete(id);
+      this.forgetEntry(entry);
       // The preview is already gone, so its owner gets the same answer either way.
       await this.cleanupShaIfOrphan(entry.sha256, entry.filePath).catch(reportCleanupFailure);
     }
@@ -328,6 +333,25 @@ export class StagedUploadStore {
     return { activeEntries, uniqueBytes };
   }
 
+  /** The same bare refusal in every state, so it says nothing about someone else's preview. */
+  private assertNotFromAnotherUser(id: string, userId: string): void {
+    const owner =
+      this.entries.get(id)?.userId ?? this.usedOwners.get(id) ?? this.unusedOwners.get(id);
+    if (owner !== undefined && owner !== userId) {
+      throw new AppError("FORBIDDEN", 403);
+    }
+  }
+
+  private forgetEntry(entry: InternalStagedEntry, used = false): void {
+    entry.removed = true;
+    this.entries.delete(entry.id);
+    const owners = used ? this.usedOwners : this.unusedOwners;
+    owners.set(entry.id, entry.userId);
+    if (owners.size > MAX_REMEMBERED_PREVIEWS) {
+      owners.delete(owners.keys().next().value!);
+    }
+  }
+
   private collectExpiredEntries(
     nowMs: number,
   ): Array<{ sha256: string; filePath: string }> {
@@ -344,8 +368,7 @@ export class StagedUploadStore {
     entry: InternalStagedEntry,
     evicted: Array<{ sha256: string; filePath: string }>,
   ): void {
-    entry.removed = true;
-    this.entries.delete(entry.id);
+    this.forgetEntry(entry);
     evicted.push({ sha256: entry.sha256, filePath: entry.filePath });
   }
 

@@ -248,7 +248,7 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
     assert.equal(printRes.statusCode, 201, printRes.body);
     assert.equal(printRes.json().job.filename, "suporte.gcode");
 
-    // 4. Reusing consumed stagedUploadId fails deterministically with 409 STAGED_UPLOAD_EXPIRED
+    // 4. Reusing consumed stagedUploadId fails deterministically with 409 STAGED_UPLOAD_USED
     const reuseRes = await hub.app.inject({
       method: "POST",
       url: "/api/printers/mock-k1-max/print",
@@ -256,7 +256,7 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       payload: { stagedUploadId: analyzed.stagedUploadId },
     });
     assert.equal(reuseRes.statusCode, 409);
-    assert.equal(reuseRes.json().error.code, "STAGED_UPLOAD_EXPIRED");
+    assert.equal(reuseRes.json().error.code, "STAGED_UPLOAD_USED");
   });
 
   it("supports single-upload staged enqueue with copies, QOL-2 duplicate warning, R3 prune protection, and multi-copy dispatch within dedup window", async () => {

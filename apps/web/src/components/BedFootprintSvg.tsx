@@ -9,8 +9,18 @@ export interface BedFootprintSvgProps {
   bedY: number;
   bedZ: number;
   printerShortName: string;
-  mode?: "part" | "machine_overflow";
+  /** `not_checked` draws the bed alone: nothing is known about the part on it. */
+  mode?: "part" | "machine_overflow" | "not_checked";
 }
+
+const NO_BOUNDS: GcodeBounds = {
+  minX: null,
+  maxX: null,
+  minY: null,
+  maxY: null,
+  minZ: null,
+  maxZ: null,
+};
 
 export function BedFootprintSvg({
   bounds,
@@ -21,7 +31,12 @@ export function BedFootprintSvg({
   mode = "part",
 }: BedFootprintSvgProps) {
   const uid = useId().replace(/:/g, "");
-  const fp = computeBedFootprint(bounds, bedX, bedY, bedZ);
+  const fp = computeBedFootprint(
+    mode === "not_checked" ? NO_BOUNDS : bounds,
+    bedX,
+    bedY,
+    bedZ,
+  );
 
   const W = 248;
   const H = 216;
@@ -227,7 +242,9 @@ export function BedFootprintSvg({
 
       <div className="cap">
         {STRINGS.upload.bedPlanCaption(printerShortName, bedX, bedY)}
-        {!fp.hasXY ? (
+        {mode === "not_checked" ? (
+          <small>{STRINGS.upload.bedNotChecked}</small>
+        ) : !fp.hasXY ? (
           <small>{STRINGS.upload.bedBoundsUnavailable}</small>
         ) : fitsXY ? (
           <small>{STRINGS.upload.bedClearance(fp.marginX, fp.marginY)}</small>

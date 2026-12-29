@@ -175,7 +175,7 @@ describe("a preview whose cleanup fails", () => {
     const { send, effects } = await openPreview(t);
     const { answer, id } = await send("print");
     const again = await send("print");
-    assert.deepEqual([answer, again.answer], ["201", "409 STAGED_UPLOAD_EXPIRED"]);
+    assert.deepEqual([answer, again.answer], ["201", "409 STAGED_UPLOAD_USED"]);
     assert.deepEqual(effects(), {
       jobs: [{ id, state: "printing" }],
       queue: [],
@@ -188,7 +188,7 @@ describe("a preview whose cleanup fails", () => {
     const { send, effects } = await openPreview(t);
     const { answer, id } = await send("queue");
     const again = await send("queue");
-    assert.deepEqual([answer, again.answer], ["201", "409 STAGED_UPLOAD_EXPIRED"]);
+    assert.deepEqual([answer, again.answer], ["201", "409 STAGED_UPLOAD_USED"]);
     assert.deepEqual(effects(), {
       jobs: [],
       queue: [{ id, status: "queued" }],

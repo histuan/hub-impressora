@@ -372,6 +372,7 @@ export class QueueService {
       actor.id,
     );
     let consumeStaged = false;
+    let used = false;
     try {
       let analysis: GcodeAnalysis;
       try {
@@ -393,7 +394,9 @@ export class QueueService {
         });
       }
 
-      const items = await this.persistValidatedQueueBatch({
+      // Used from here on: a failure while saving may still have saved the items.
+      used = true;
+      return await this.persistValidatedQueueBatch({
         actor,
         filename: acquired.entry.filename,
         filePath: acquired.entry.filePath,
@@ -407,10 +410,14 @@ export class QueueService {
         auditAction: "queue.enqueued",
         sessionTokenHash,
       });
-      consumeStaged = true;
-      return items;
+    } catch (err) {
+      // An AppError is a refusal: it rolls back before anything is saved.
+      if (err instanceof AppError) {
+        used = false;
+      }
+      throw err;
     } finally {
-      await acquired.release({ consume: consumeStaged });
+      await acquired.release({ consume: consumeStaged, used });
     }
   }
 

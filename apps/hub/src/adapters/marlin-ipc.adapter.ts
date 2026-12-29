@@ -10,6 +10,7 @@ import {
   type PrinterProfile,
   type PrinterStatus,
 } from "@lapin/shared";
+import { markSentToPrinter } from "../core/sent-to-printer.js";
 import type { MockAdapterCallbacks } from "./mock.adapter.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
@@ -337,7 +338,7 @@ export class MarlinIpcAdapter implements PrinterAdapter {
     try {
       await this.ensureRegisteredOnDaemon();
     } catch (err) {
-      throw markPreStartConfirmedNotStarted(err);
+      throw markSentToPrinter(markPreStartConfirmedNotStarted(err), false);
     }
     this.assertNotDisposed();
     this.ensureSseConnected();

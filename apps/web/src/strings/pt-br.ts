@@ -444,6 +444,7 @@ export function createStrings(
     bedOccupancy: "Ocupação na mesa",
     bedTravelOverflow: "Percurso da cabeça na mesa",
     bedBoundsUnavailable: "Coordenadas X/Y não encontradas no arquivo",
+    bedNotChecked: "Posição da peça não conferida com os limites atuais",
     bedClearance: (mx: number, my: number) => `Folga: ${mx} mm em X · ${my} mm em Y`,
     bedOverflow: (ox: number, oy: number) => {
       const parts: string[] = [];
@@ -462,6 +463,7 @@ export function createStrings(
     badgeBedLocked: "Mesa bloqueada",
     badgeBusy: "Ocupada",
     badgeApproved: "Aprovado",
+    badgeOutdated: "Desatualizado",
     checkIntegrityOk: "Integridade do arquivo",
     checkIntegrityOkSub: "G-code válido em texto com comandos de movimento detectados.",
     checkIntegrityNoEnd: "G-code válido, mas sem comando explícito de desligamento final.",
@@ -472,6 +474,9 @@ export function createStrings(
     checkModelOk: "Compatível com a impressora",
     checkModelWarn: "Modelo da impressora não identificado no arquivo",
     checkModelErr: "Fatiado para outra impressora",
+    checkOutdated: (name: string) => `Conferência desatualizada para ${name}`,
+    checkOutdatedSub:
+      "Os limites desta impressora mudaram depois da conferência. Temperatura, área da mesa e modelo não foram conferidos com os limites atuais.",
     checkBedOk: "Mesa livre confirmada",
     checkBedWarn: "Mesa aguardando confirmação",
     checkBedBusy: "Impressora em operação agora",
@@ -493,6 +498,7 @@ export function createStrings(
       count === 1 ? "1 item na fila" : `${count} itens na fila`,
     targetBedConfirm: (bedLabel: string) => `${bedLabel} · requer confirmação`,
     targetBedReady: "Mesa livre · pronta para iniciar",
+    targetNotChecked: "Arquivo não conferido com os limites atuais",
     targetBedLimits: (x: number, y: number, z: number, maxNozzle: number) =>
       `Mesa ${x} × ${y} × ${z} mm · máx. ${maxNozzle} °C`,
     bedPlanCaption: (name: string, x: number, y: number) => `Mesa ${name} · ${x} × ${y} mm`,
@@ -505,6 +511,8 @@ export function createStrings(
     verdictBedTitle: "Arquivo aprovado, mas a mesa não está confirmada livre",
     verdictBedDesc:
       "Os limites físicos e térmicos passaram. Confirme que a mesa está vazia para liberar a partida.",
+    verdictBedNotCheckedTitle: "A mesa não está confirmada livre",
+    verdictBedNotCheckedDesc: "Confirme que a mesa está vazia para tentar de novo.",
     verdictBusyTitle: (name: string) => `${name} está ocupada no momento`,
     verdictBusyDesc:
       "Aguarde o trabalho atual concluir ou selecione outra impressora disponível.",
@@ -512,6 +520,7 @@ export function createStrings(
     verdictMaintenanceDesc: "Peça a um administrador para desativar o modo manutenção antes de imprimir.",
     verdictOfflineTitle: (name: string) => `${name} está offline ou com erro`,
     verdictOfflineDesc: "Verifique a conexão física/rede da impressora antes de enviar o arquivo.",
+    verdictHubChecksDesc: "O Hub confere o arquivo com os limites atuais antes de aceitar.",
     verdictReadyTitle: (name: string) => `Pronto para ${name}`,
     verdictReadyDesc: "Mesa confirmada livre e arquivo validado. Pronto para iniciar a impressão.",
     verdictWarningsTitle: (name: string) => `Pronto com avisos para ${name}`,
@@ -534,12 +543,13 @@ export function createStrings(
     notePlaceholder: uiCopy.uploadNotePlaceholder,
     duplicateInQueueWarn: (pos: number, modelLabel?: string | null) =>
       modelLabel
-        ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}). Você ainda pode adicionar outra cópia.`
-        : `Este arquivo já está na fila (posição #${pos}). Você ainda pode adicionar outra cópia.`,
+        ? `Este arquivo já está na fila de ${modelLabel} (posição #${pos}).`
+        : `Este arquivo já está na fila (posição #${pos}).`,
     duplicateSkippedInQueueWarn: (modelLabel?: string | null) =>
       modelLabel
-        ? `Este arquivo já está na fila de ${modelLabel}, mas está pulado no momento. Você ainda pode adicionar outra cópia.`
-        : "Este arquivo já está na fila, mas está pulado no momento. Você ainda pode adicionar outra cópia.",
+        ? `Este arquivo já está na fila de ${modelLabel}, mas está pulado no momento.`
+        : "Este arquivo já está na fila, mas está pulado no momento.",
+    duplicateCanAddAnother: "Você ainda pode adicionar outra cópia.",
     overrideQueueLabel:
       "Ignorar a fila ativa e imprimir agora mesmo (apenas administrador)",
     verdictQueuedAheadTitle: (name: string, count: number) =>
@@ -553,6 +563,14 @@ export function createStrings(
         ? `${filename} (${copies} cópias) adicionado à fila`
         : `${filename} adicionado à fila`,
     stagedActiveHint: "Arquivo pronto em prévia temporária (sem reenvio de rede ao confirmar).",
+    sendAttemptedTitle: "Já houve uma tentativa de enviar este arquivo",
+    sendAttemptedDesc:
+      "Confira a impressora e a fila. Para enviar outra cópia, escolha o arquivo de novo.",
+    sendUnconfirmedTitle: "Resultado do envio anterior não confirmado",
+    sendUnconfirmedDesc:
+      "Se nada começou nem entrou na fila, você pode tentar de novo com a mesma prévia.",
+    previewExpiredTitle: "A prévia temporária não está mais disponível",
+    previewExpiredDesc: "Escolha o arquivo de novo para continuar.",
     stagedUnavailableQuotaHint:
       "Este arquivo excede a cota de prévia temporária do servidor. Você pode continuar normalmente, mas o arquivo será enviado novamente ao confirmar.",
     stagedUnavailableCapacityHint:
@@ -575,6 +593,10 @@ export function createStrings(
     etaPaused: "Fila pausada",
     switchTargetBtn: (name: string) => `Trocar para ${name}`,
     startedToast: (filename: string, printer: string) => `${filename} iniciado em ${printer}`,
+    startUnconfirmed:
+      "Não foi possível confirmar se a impressão começou. Confira a impressora antes de enviar de novo.",
+    enqueueUnconfirmed:
+      "Não foi possível confirmar se o arquivo entrou na fila. Confira a fila antes de enviar de novo.",
     matchTags: {
       ready: "Pronta",
       compatible: "Compatível",
@@ -586,6 +608,7 @@ export function createStrings(
       unavailable: "Indisponível",
       incompatible: "Incompatível",
       warning: "Com avisos",
+      notChecked: "Não conferida",
     },
   },
   queue: {
@@ -1045,7 +1068,9 @@ export function createStrings(
     QUEUE_STORAGE_LIMIT_EXCEEDED:
       "A fila atingiu o limite configurado de armazenamento temporário no servidor.",
     STAGED_UPLOAD_EXPIRED:
-      "A prévia temporária do arquivo expirou no servidor. Reenvie o arquivo para continuar.",
+      "A prévia deste arquivo não está mais no servidor. Se você já mandou imprimir ou enfileirar, confira a impressora e a fila. Para continuar, escolha o arquivo de novo.",
+    STAGED_UPLOAD_USED:
+      "Este arquivo já foi enviado e pode ter iniciado ou entrado na fila. Confira a impressora e a fila. Para imprimir outra cópia, escolha o arquivo de novo.",
     ADAPTER_ERROR: "Erro de comunicação com a impressora.",
     VALIDATION_ERROR: "Verifique os campos preenchidos: há dados inválidos.",
     INTERNAL_ERROR: "Erro interno no servidor do Hub. Tente novamente.",
@@ -1096,6 +1121,9 @@ export function formatErrorCodeMessage(
     params["target"] === "hub"
   ) {
     return "Espaço livre insuficiente no armazenamento local do servidor (Raspberry Pi).";
+  }
+  if (code === "PRINTER_START_CONFLICT" && params?.["stagedUploadId"] !== undefined) {
+    return "Um envio deste arquivo ainda está em andamento. Confira a impressora e a fila antes de enviar de novo.";
   }
   if (code === "FORBIDDEN" && params?.["reason"] === "SESSION_RECHECK_REQUIRED") {
     return "A sessão mudou em outra aba. Recarregue a página para conferir a conta antes de continuar.";

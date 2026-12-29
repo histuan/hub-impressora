@@ -8,33 +8,25 @@ export interface ValidationChecksListProps {
   profile: PrinterProfile;
   metadata: GcodeMetadata;
   issues: ClassifiedValidationIssues;
+  /** The printer changed after the analysis, so what it says about their fit does not count. */
+  outdated: boolean;
   dimsText: string;
   offlineOrErr: boolean;
   busy: boolean;
   bedLocked: boolean;
   bedExpired: boolean;
+  /** Whether to say what to do about the printer. Off when that would not let the file be sent. */
+  showPrinterSteps: boolean;
 }
 
-export function ValidationChecksList({
+/** Whether the file fits the printer: temperatures, bed and model. */
+function FitChecks({
   profile,
   metadata,
   issues,
   dimsText,
-  offlineOrErr,
-  busy,
-  bedLocked,
-  bedExpired,
-}: ValidationChecksListProps) {
-  const {
-    integrityErrs,
-    tempErrs,
-    boundsErrs,
-    mismatchErr,
-    modelWarn,
-    extraIssues,
-    integrityBlocked,
-  } = issues;
-
+}: Pick<ValidationChecksListProps, "profile" | "metadata" | "issues" | "dimsText">) {
+  const { tempErrs, boundsErrs, mismatchErr, modelWarn, integrityBlocked } = issues;
   const nozzleVal = metadata.maxNozzleTemp ?? 0;
   const bedVal = metadata.maxBedTemp ?? 0;
   const nozzleOk = nozzleVal <= profile.maxNozzleTemp;
@@ -42,29 +34,7 @@ export function ValidationChecksList({
   const modelMissing = !integrityBlocked && metadata.printerModel === null;
 
   return (
-    <ul className="checks">
-      <li>
-        <span className={`ck ${integrityErrs.length > 0 ? "err" : "ok"}`}>
-          <Icon name={integrityErrs.length > 0 ? "x" : "check"} />
-        </span>
-        <div className="check-body">
-          <b>{STRINGS.upload.checkIntegrityOk}</b>
-          {integrityErrs.length > 0 ? (
-            integrityErrs.map((err, idx) => (
-              <small key={`${err.code}-${idx}`} title={err.code}>
-                {formatErrorCodeMessage(err.code, err.params)}
-              </small>
-            ))
-          ) : (
-            <small>
-              {metadata.hasEndCommand
-                ? STRINGS.upload.checkIntegrityOkSub
-                : STRINGS.upload.checkIntegrityNoEnd}
-            </small>
-          )}
-        </div>
-      </li>
-
+    <>
       <li>
         <span
           className={`ck ${tempErrs.length > 0 ? "err" : integrityBlocked ? "info" : "ok"}`}
@@ -232,6 +202,62 @@ export function ValidationChecksList({
           </small>
         </div>
       </li>
+    </>
+  );
+}
+
+export function ValidationChecksList({
+  profile,
+  metadata,
+  issues,
+  outdated,
+  dimsText,
+  offlineOrErr,
+  busy,
+  bedLocked,
+  bedExpired,
+  showPrinterSteps,
+}: ValidationChecksListProps) {
+  const printerReady = !offlineOrErr && !profile.maintenanceMode && !busy && !bedLocked;
+  const { integrityErrs, extraIssues } = issues;
+
+  return (
+    <ul className="checks">
+      <li>
+        <span className={`ck ${integrityErrs.length > 0 ? "err" : "ok"}`}>
+          <Icon name={integrityErrs.length > 0 ? "x" : "check"} />
+        </span>
+        <div className="check-body">
+          <b>{STRINGS.upload.checkIntegrityOk}</b>
+          {integrityErrs.length > 0 ? (
+            integrityErrs.map((err, idx) => (
+              <small key={`${err.code}-${idx}`} title={err.code}>
+                {formatErrorCodeMessage(err.code, err.params)}
+              </small>
+            ))
+          ) : (
+            <small>
+              {metadata.hasEndCommand
+                ? STRINGS.upload.checkIntegrityOkSub
+                : STRINGS.upload.checkIntegrityNoEnd}
+            </small>
+          )}
+        </div>
+      </li>
+
+      {outdated ? (
+        <li>
+          <span className="ck warn">
+            <Icon name="alert" />
+          </span>
+          <div className="check-body">
+            <b>{STRINGS.upload.checkOutdated(profile.name)}</b>
+            <small>{STRINGS.upload.checkOutdatedSub}</small>
+          </div>
+        </li>
+      ) : (
+        <FitChecks profile={profile} metadata={metadata} issues={issues} dimsText={dimsText} />
+      )}
 
       {extraIssues.map((issue, i) => (
         <li key={`${issue.code}-${i}`}>
@@ -284,24 +310,26 @@ export function ValidationChecksList({
                     ? STRINGS.upload.checkBedWarn
                     : STRINGS.upload.checkBedOk}
           </b>
-          <small>
-            {offlineOrErr
-              ? STRINGS.upload.verdictOfflineDesc
-              : profile.maintenanceMode
-                ? STRINGS.upload.verdictMaintenanceDesc
-                : busy
-                  ? STRINGS.upload.verdictBusyDesc
-                  : bedExpired
-                    ? STRINGS.upload.verdictBedExpiredDesc
-                    : bedLocked
-                      ? STRINGS.upload.checkBedPendingSub
-                      : profile.bedConfirmedBy && profile.bedConfirmedAt
-                        ? STRINGS.printerCard.bedReleasedBy(
-                            profile.bedConfirmedBy,
-                            formatRelativeDateTime(profile.bedConfirmedAt),
-                          )
-                        : STRINGS.upload.checkBedReadyFallback}
-          </small>
+          {(printerReady || showPrinterSteps) && (
+            <small>
+              {offlineOrErr
+                ? STRINGS.upload.verdictOfflineDesc
+                : profile.maintenanceMode
+                  ? STRINGS.upload.verdictMaintenanceDesc
+                  : busy
+                    ? STRINGS.upload.verdictBusyDesc
+                    : bedExpired
+                      ? STRINGS.upload.verdictBedExpiredDesc
+                      : bedLocked
+                        ? STRINGS.upload.checkBedPendingSub
+                        : profile.bedConfirmedBy && profile.bedConfirmedAt
+                          ? STRINGS.printerCard.bedReleasedBy(
+                              profile.bedConfirmedBy,
+                              formatRelativeDateTime(profile.bedConfirmedAt),
+                            )
+                          : STRINGS.upload.checkBedReadyFallback}
+            </small>
+          )}
         </div>
       </li>
     </ul>
