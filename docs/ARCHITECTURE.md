@@ -22,6 +22,7 @@ flowchart LR
 
 1. **`lapin-hub` (`apps/hub` + built `apps/web`):**
    - Serves the React SPA and REST/WebSocket API via Fastify.
+   - Sends JS and CSS from the Brotli or gzip copies the web build writes, following `Accept-Encoding`. HTML, images, fonts and the API stay uncompressed.
    - Owns SQLite (`node:sqlite`, `WAL` mode, `foreign_keys = ON`).
    - Enforces authentication (`scrypt` + `HttpOnly` session cookies + roles `master_admin`, `admin`, `member`).
    - Enforces physical safety locks (bed-state machine, streaming G-code validation, print start mutex).
