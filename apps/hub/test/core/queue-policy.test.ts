@@ -744,6 +744,196 @@ describe("queue forecast across a fleet", () => {
       assert.equal(doesQueueItemMatchPrinter(item, printer), fits, `${maxNozzleTemp}/${maxBedTemp}`);
     }
   });
+
+  describe("printers ranked for an uploaded file", () => {
+    const rank = (
+      printers: QueuePrinterSnapshot[],
+      queue: QueueItem[] = [],
+      metadata: Partial<GcodeMetadata> = {},
+    ) => {
+      const file: GcodeAnalysis = {
+        sha256: "b".repeat(64),
+        sizeBytes: 2048,
+        isBinary: false,
+        dangerousCommands: [],
+        metadata: makeMetadata(metadata),
+      };
+      return rankPrintersForGcodeAnalysis(file, printers, queue, BASE_NOW_MS, 24);
+    };
+    const unconfirmed = { bedState: "unknown", bedConfirmedBy: null, bedConfirmedAt: null } as const;
+
+    it("suggests the first printer that fits, which may still need its bed confirmed", () => {
+      const fleet = [
+        printerWith("low-limit", { maxNozzleTemp: 200 }),
+        printerWith("offline", { name: "C" }, { state: "offline" }),
+        printerWith("maintenance", { name: "B", maintenanceMode: true }),
+        printerWith("error", { name: "A" }, { state: "error" }),
+        printerWith("paused", { queuePaused: true }),
+        printerWith("printing", {}, { state: "printing", estimatedTotalSec: 600 }),
+        printerWith("expired", { bedConfirmedAt: "2026-12-12T10:00:00.000Z" }),
+        printerWith("unconfirmed", unconfirmed),
+        printerWith("ready"),
+      ];
+
+      // Takes the first printer away each time, to see what is suggested without it.
+      const suggested = [];
+      let left = fleet;
+      while (left.length > 0) {
+        const { matches, recommendedMode, recommendedPrinterId } = rank(left);
+        const first = matches[0]!;
+        assert.equal(recommendedPrinterId, first.compatible ? first.printerId : null);
+        suggested.push([
+          first.printerId,
+          first.availability,
+          first.estimatedStartInSec,
+          first.canPrintNow,
+          first.canEnqueue,
+          recommendedMode,
+        ]);
+        left = left.filter(({ profile }) => profile.id !== first.printerId);
+      }
+
+      assert.deepEqual(suggested, [
+        ["ready", "ready_now", 0, true, true, "print_now"],
+        ["unconfirmed", "needs_bed_confirm", 0, false, true, "print_now"],
+        ["expired", "bed_expired", 0, false, true, "print_now"],
+        ["printing", "busy", 600, false, true, "enqueue_model"],
+        ["paused", "queue_paused", null, false, true, "enqueue_model"],
+        ["error", "error", null, false, true, "enqueue_model"],
+        ["maintenance", "maintenance", null, false, true, "enqueue_model"],
+        ["offline", "offline", null, false, true, "enqueue_model"],
+        ["low-limit", "incompatible", null, false, false, "none"],
+      ]);
+
+      // A piece already on its way to a printer does not hold the free ones.
+      const whole = rank(fleet, [makeQueueItem({ status: "dispatching" })]);
+      assert.deepEqual(
+        whole.matches.map((match) => match.printerId),
+        suggested.map(([printerId]) => printerId),
+      );
+      assert.equal(whole.recommendedMode, "print_now");
+    });
+
+    it("orders the printers that have to wait by when each one is free, then by name", () => {
+      const result = rank(
+        [
+          printerWith("1", { name: "Bench A" }),
+          printerWith("2", { name: "Bench B" }, { state: "printing", estimatedTotalSec: 600 }),
+          printerWith("3", { name: "Bench D" }),
+          printerWith("4", { name: "Bench C" }, { state: "printing", estimatedTotalSec: 900 }),
+        ],
+        [
+          makeQueueItem({ id: "other-model", sortOrder: 1, targetModel: "ender 3 v2" }),
+          makeQueueItem({ id: "first", sortOrder: 2, metadata: lasting(3000) }),
+          makeQueueItem({ id: "pinned", sortOrder: 3, ...pinnedTo("2"), metadata: lasting(900) }),
+          makeQueueItem({ id: "third", sortOrder: 4, metadata: lasting(900) }),
+          makeQueueItem({ id: "skipped", sortOrder: 5, ...pinnedTo("3"), skipped: true }),
+        ],
+      );
+
+      assert.deepEqual(
+        result.matches.map((match) => [
+          match.printerName,
+          match.availability,
+          match.estimatedStartInSec,
+          match.etaIsLowerBound,
+          match.queueLengthAhead,
+        ]),
+        [
+          ["Bench C", "busy", 900, false, 2],
+          ["Bench D", "queued_ahead", 900, false, 2],
+          ["Bench B", "busy", 1500, false, 3],
+          ["Bench A", "queued_ahead", 3000, false, 2],
+        ],
+      );
+      assert.deepEqual([result.recommendedMode, result.recommendedPrinterId], ["enqueue_model", "4"]);
+    });
+
+    it("gives the wait as a minimum behind something of unknown duration", () => {
+      const { matches } = rank(
+        [
+          printerWith("free"),
+          printerWith("no-estimate", {}, { state: "printing" }),
+          printerWith("paused", {}, { state: "paused", estimatedTotalSec: 500 }),
+          printerWith("printing", {}, { state: "printing", estimatedTotalSec: 600 }),
+        ],
+        [
+          makeQueueItem({ id: "unknown", sortOrder: 1, ...pinnedTo("free"), metadata: lasting(0) }),
+          makeQueueItem({ id: "after", sortOrder: 2, ...pinnedTo("free") }),
+        ],
+      );
+
+      // By printer, because this is not about the order.
+      assert.deepEqual(
+        Object.fromEntries(matches.map((match) => [match.printerId, match.etaIsLowerBound])),
+        { free: true, "no-estimate": true, paused: true, printing: false },
+      );
+    });
+
+    it("shows the reason that comes first when a printer has several", () => {
+      // Each printer is named after the reason it must show. None has a confirmed bed, and a
+      // piece in the queue is waiting for all of them.
+      const paused = { ...unconfirmed, queuePaused: true };
+      const { matches } = rank(
+        [
+          printerWith("incompatible", { ...paused, maxNozzleTemp: 200, maintenanceMode: true }, { state: "offline" }),
+          printerWith("maintenance", { ...paused, maintenanceMode: true }, { state: "offline" }),
+          printerWith("offline", paused, { state: "offline" }),
+          printerWith("error", paused, { state: "error" }),
+          printerWith("queue_paused", paused, { state: "printing" }),
+          // The Hub already started a job here, but the printer still answers idle.
+          printerWith("busy", unconfirmed, {}, true),
+          printerWith("queued_ahead", unconfirmed),
+        ],
+        [makeQueueItem()],
+      );
+
+      assert.equal(matches.length, 7);
+      for (const match of matches) {
+        assert.equal(match.availability, match.printerId);
+      }
+    });
+
+    it("suggests the queue of the model, or of one printer when the file names no model", () => {
+      const printers = [
+        printerWith("k1"),
+        printerWith("ender", { model: "Creality Ender-3 V2" }, { state: "printing", estimatedTotalSec: 600 }),
+      ];
+      const suggestionFor = (printerModel: string | null) => {
+        // The piece in the queue is for the K1, so it does not delay the Ender.
+        const result = rank(printers, [makeQueueItem()], { printerModel });
+        return [
+          result.detectedModel,
+          result.detectedModelLabel,
+          result.matches.map((match) => [match.printerId, match.compatible]),
+          result.recommendedMode,
+          result.recommendedPrinterId,
+        ];
+      };
+
+      assert.deepEqual(suggestionFor("Creality K1 Max 0.4 nozzle"), [
+        "k1 max",
+        "Creality K1 Max 0.4 nozzle",
+        [["k1", true], ["ender", false]],
+        "enqueue_model",
+        "k1",
+      ]);
+      assert.deepEqual(suggestionFor(null), [
+        null,
+        null,
+        [["ender", true], ["k1", true]],
+        "enqueue_printer",
+        "ender",
+      ]);
+      assert.deepEqual(suggestionFor("Prusa MK4"), [
+        "mk4",
+        "Prusa MK4",
+        [["k1", false], ["ender", false]],
+        "none",
+        null,
+      ]);
+    });
+  });
 });
 
 describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
