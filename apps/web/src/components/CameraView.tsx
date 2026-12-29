@@ -181,7 +181,13 @@ function CameraFrame({
   return (
     <div
       ref={frameRef}
-      className={clickable ? "cam cam-clickable" : "cam"}
+      className={[
+        "cam",
+        clickable && "cam-clickable",
+        failed && !compact && "cam-failed",
+      ]
+        .filter(Boolean)
+        .join(" ")}
       onClick={clickable && !compact ? onExpand : undefined}
     >
       {failed && (
@@ -278,7 +284,7 @@ function CameraFrame({
           aria-label={STRINGS.camera.expandAria(printer.profile.name)}
         />
       )}
-      {!compact && (showRefreshButton || clickable) && (
+      {!compact && !failed && (showRefreshButton || clickable) && (
         <div className="cam-tools">
           {showRefreshButton && (
             <button

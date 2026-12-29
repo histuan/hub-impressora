@@ -176,9 +176,16 @@ dialog.dlg > form {
 }
 .dlg-b .cam {
   margin: 0;
-  flex-shrink: 0;
   aspect-ratio: 16 / 9;
   background: var(--cam-bg);
+}
+dialog.dlg.bed-dlg .dlg-b .cam {
+  flex-shrink: 0;
+}
+@media (max-height: 460px) {
+  dialog.dlg.cam-dlg .dlg-b .cam.cam-failed {
+    aspect-ratio: auto;
+  }
 }
 .dlg-b .cam .cam-img {
   object-fit: contain;

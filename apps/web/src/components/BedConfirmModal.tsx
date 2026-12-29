@@ -208,6 +208,7 @@ export function BedConfirmModal({
         if (!submittingRef.current) onClose();
       }}
       labelledBy="bed-dlg-title"
+      className="bed-dlg"
       closedBy={submitting ? "none" : "closerequest"}
     >
       {printer && (

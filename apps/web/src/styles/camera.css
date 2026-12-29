@@ -44,6 +44,7 @@
 .cam-empty-ic {
   width: 42px;
   height: 42px;
+  flex: none;
   border-radius: var(--r-md);
   background: var(--cam-overlay-bg);
   border: 1px solid var(--cam-overlay-border);
@@ -84,6 +85,10 @@
     scale: 1.015;
   }
 }
+.cam.cam-failed {
+  overflow: visible;
+  display: flex;
+}
 .cam-fallback {
   width: 100%;
   height: 100%;
@@ -96,6 +101,11 @@
   font-size: 0.8125rem;
   padding: 18px;
   text-align: center;
+}
+.cam.cam-failed .cam-fallback {
+  height: auto;
+  min-height: 100%;
+  padding: 44px 18px 16px;
 }
 .cam-tag {
   position: absolute;
@@ -190,6 +200,16 @@
   .cam-fallback .cam-btn {
     min-block-size: 44px;
     padding: 8px 14px;
+  }
+}
+
+@media (max-width: 720px), (max-height: 460px) {
+  .cam.cam-failed .cam-fallback {
+    padding: 44px 14px 14px;
+    gap: 8px;
+  }
+  .cam.cam-failed .cam-empty-ic {
+    display: none;
   }
 }
 

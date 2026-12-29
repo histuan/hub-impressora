@@ -1,6 +1,6 @@
-// Verifies real-Chrome geometry of BedConfirmModal and CameraModal with a
-// loopback synthetic camera (no real printer, external network, or private image).
-// Fails if playwright-core, Google Chrome, or the simulated camera is unavailable.
+// Real-Chrome geometry regression tests for BedConfirmModal and CameraModal
+// with a loopback synthetic camera (no real printer, external network, or
+// private image). Fails loudly if playwright-core, Chrome, or camera is missing.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -8,309 +8,193 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { deflateSync } from "node:zlib";
 import { chromium } from "playwright-core";
 import { getBrandProfile } from "../packages/shared/dist/index.js";
 import { createHubApp, loadHubConfig } from "../apps/hub/dist/index.js";
 
 const PHONE = { isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
-const VIEWPORTS = [
+const TALL_VIEWPORTS = [
   { name: "320x568-font110", width: 320, height: 568, fontScale: "110", ...PHONE },
   { name: "320x568-font100", width: 320, height: 568, fontScale: "100", ...PHONE },
   { name: "390x844", width: 390, height: 844, ...PHONE },
   { name: "1024x768", width: 1024, height: 768 },
   { name: "1440x900", width: 1440, height: 900 },
 ];
+const LANDSCAPE_PHONE = { name: "844x390", width: 844, height: 390, ...PHONE };
 
 const IMG_W = 320;
 const IMG_H = 180;
 const PRINTER_NAME = "Bancada 02 (Ender-3 V2)";
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function pngChunk(type, data) {
-  const typeBuf = Buffer.from(type, "ascii");
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const full = Buffer.concat([typeBuf, data]);
-  let crc = 0xffffffff;
-  for (let i = 0; i < full.length; i += 1) {
-    crc = CRC_TABLE[(crc ^ full[i]) & 0xff] ^ (crc >>> 8);
-  }
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
-  return Buffer.concat([lenBuf, full, crcBuf]);
-}
-
-function makeSyntheticBedPng(width, height) {
-  const raw = Buffer.alloc((width * 3 + 1) * height);
-  for (let y = 0; y < height; y += 1) {
-    const row = y * (width * 3 + 1);
-    raw[row] = 0;
-    for (let x = 0; x < width; x += 1) {
-      const border = x < 8 || x >= width - 8 || y < 8 || y >= height - 8;
-      const grid = x % 32 < 2 || y % 32 < 2;
-      raw[row + 1 + x * 3] = border ? 245 : grid ? 190 : 55;
-      raw[row + 2 + x * 3] = border ? 165 : grid ? 220 : 145;
-      raw[row + 3 + x * 3] = border ? 35 : grid ? 245 : 195;
-    }
-  }
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", deflateSync(raw)),
-    pngChunk("IEND", Buffer.alloc(0)),
-  ]);
-}
-
-// Runs inside Chrome to inspect dialog, camera viewport, image, and control geometry.
-function measureDialogGeometry() {
+// Runs inside Chrome; measures real boxes, visible object-fit scene fraction, and overlaps.
+function measureDialog() {
   const dlg = document.querySelector("dialog[open]");
-  if (!dlg) throw new Error("No open dialog");
-  const dlgB = dlg.querySelector(".dlg-b");
-  if (!dlgB) throw new Error("No .dlg-b inside open dialog");
-  const cam = dlgB.querySelector(".cam");
-  if (!cam) throw new Error("No .cam inside .dlg-b");
+  const dlgB = dlg?.querySelector(".dlg-b");
+  const cam = dlgB?.querySelector(".cam");
+  if (!dlg || !dlgB || !cam) throw new Error("Open dialog is missing .dlg-b or .cam");
 
-  const intersect = (a, b) => {
-    const left = Math.max(a.left, b.left);
-    const top = Math.max(a.top, b.top);
-    const right = Math.min(a.right, b.right);
-    const bottom = Math.min(a.bottom, b.bottom);
-    return {
-      left,
-      top,
-      right,
-      bottom,
-      width: Math.max(0, right - left),
-      height: Math.max(0, bottom - top),
-    };
+  const round = (n) => Number(n.toFixed(2));
+  const inter = (a, b) => {
+    const left = Math.max(a.left, b.left), top = Math.max(a.top, b.top);
+    const right = Math.min(a.right, b.right), bottom = Math.min(a.bottom, b.bottom);
+    return { left, top, right, bottom, w: Math.max(0, right - left), h: Math.max(0, bottom - top) };
   };
-
-  const vpRect = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
-  const dlgRect = dlg.getBoundingClientRect();
-  const dlgBRect = dlgB.getBoundingClientRect();
-  const dlgBVis = intersect(dlgBRect, vpRect);
+  const vp = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  const dlgBVis = inter(dlgB.getBoundingClientRect(), vp);
   const camRect = cam.getBoundingClientRect();
-  const camStyle = getComputedStyle(cam);
-  const camInner = {
-    left: camRect.left + parseFloat(camStyle.borderLeftWidth),
-    top: camRect.top + parseFloat(camStyle.borderTopWidth),
-    right: camRect.right - parseFloat(camStyle.borderRightWidth),
-    bottom: camRect.bottom - parseFloat(camStyle.borderBottomWidth),
-  };
-  const camInnerVis = intersect(camInner, dlgBVis);
+  const cs = getComputedStyle(cam);
+  const camInnerVis = inter(
+    {
+      left: camRect.left + parseFloat(cs.borderLeftWidth),
+      top: camRect.top + parseFloat(cs.borderTopWidth),
+      right: camRect.right - parseFloat(cs.borderRightWidth),
+      bottom: camRect.bottom - parseFloat(cs.borderBottomWidth),
+    },
+    dlgBVis,
+  );
 
-  const measureControl = (el, clipBox) => {
+  const boxOf = (el, clip) => {
     if (!el) return null;
     const r = el.getBoundingClientRect();
-    const vis = intersect(r, clipBox);
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const hitCenter = document.elementFromPoint(cx, cy);
-    const label = el.closest("label");
+    const v = inter(r, clip);
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     return {
       text: (el.getAttribute("aria-label") || el.textContent || "").trim().replace(/\s+/g, " "),
       disabled: "disabled" in el ? Boolean(el.disabled) : false,
-      checked: "checked" in el ? Boolean(el.checked) : false,
-      rectW: Number(r.width.toFixed(2)),
-      rectH: Number(r.height.toFixed(2)),
-      visibleW: Number(vis.width.toFixed(2)),
-      visibleH: Number(vis.height.toFixed(2)),
-      clippedH: Number(Math.max(0, r.height - vis.height).toFixed(2)),
-      centerHitSelf: Boolean(
-        hitCenter && (el.contains(hitCenter) || hitCenter.contains(el) || label?.contains(hitCenter)),
-      ),
-      centerHitDesc: hitCenter
-        ? `${hitCenter.tagName.toLowerCase()}.${[...hitCenter.classList].join(".")}`
-        : "null",
+      w: round(r.width), h: round(r.height), visW: round(v.w), visH: round(v.h),
+      clippedW: round(Math.max(0, r.width - v.w)), clippedH: round(Math.max(0, r.height - v.h)),
+      hitSelf: Boolean(hit && (el.contains(hit) || hit.contains(el) || el.closest("label")?.contains(hit))),
+      hitDesc: hit ? `${hit.tagName.toLowerCase()}.${[...hit.classList].join(".")}` : "null",
     };
   };
 
   const img = cam.querySelector("img.cam-img");
-  const imgInfo =
-    img && !img.hidden
-      ? (() => {
-          const r = img.getBoundingClientRect();
-          const vis = intersect(r, camInnerVis);
-          return {
-            complete: img.complete,
-            naturalW: img.naturalWidth,
-            naturalH: img.naturalHeight,
-            rectW: Number(r.width.toFixed(2)),
-            rectH: Number(r.height.toFixed(2)),
-            visibleW: Number(vis.width.toFixed(2)),
-            visibleH: Number(vis.height.toFixed(2)),
-            visibleAreaPx: Math.round(vis.width * vis.height),
-          };
-        })()
-      : null;
+  let imgInfo = null;
+  if (img && !img.hidden) {
+    const r = img.getBoundingClientRect();
+    const scale = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+    const drawnW = img.naturalWidth * scale, drawnH = img.naturalHeight * scale;
+    const vis = inter(
+      { left: r.left + (r.width - drawnW) / 2, top: r.top + (r.height - drawnH) / 2, right: r.left + (r.width + drawnW) / 2, bottom: r.top + (r.height + drawnH) / 2 },
+      camInnerVis,
+    );
+    imgInfo = {
+      naturalW: img.naturalWidth, naturalH: img.naturalHeight,
+      visW: round(vis.w), visH: round(vis.h),
+      visibleFraction: drawnW * drawnH > 0 ? Number(((vis.w * vis.h) / (drawnW * drawnH)).toFixed(3)) : 0,
+    };
+  }
 
-  const tag = cam.querySelector(".cam-tag");
-  const tagInfo = tag
-    ? (() => {
-        const r = tag.getBoundingClientRect();
-        const vis = intersect(r, camInnerVis);
-        return {
-          text: tag.textContent.trim().replace(/\s+/g, " "),
-          rectH: Number(r.height.toFixed(2)),
-          visibleH: Number(vis.height.toFixed(2)),
-          clippedH: Number(Math.max(0, r.height - vis.height).toFixed(2)),
-        };
-      })()
-    : null;
+  const overlays = [...cam.querySelectorAll(".cam-tag, .cam-tools button")].map((el) => ({
+    el, desc: `${el.tagName.toLowerCase()}.${[...el.classList].join(".")}`, rect: inter(el.getBoundingClientRect(), camInnerVis),
+  }));
+  const overlaps = [];
+  for (const item of cam.querySelectorAll(".cam-fallback .cam-empty-ic, .cam-fallback strong, .cam-fallback span, .cam-fallback button")) {
+    const vis = inter(item.getBoundingClientRect(), camInnerVis);
+    if (vis.w <= 0 || vis.h <= 0) continue;
+    for (const ov of overlays) {
+      if (ov.el.contains(item) || item.contains(ov.el)) continue;
+      const hit = inter(vis, ov.rect);
+      if (hit.w > 1 && hit.h > 1) overlaps.push(`${item.tagName.toLowerCase()} overlaps ${ov.desc} (${round(hit.w)}x${round(hit.h)}px)`);
+    }
+  }
 
   const sub = dlg.querySelector(".dlg-sub");
-  const subLines = sub ? (() => {
-    const range = document.createRange();
-    range.selectNodeContents(sub);
-    return range.getClientRects().length;
-  })() : 0;
+  const subLines = sub ? (() => { const r = document.createRange(); r.selectNodeContents(sub); return r.getClientRects().length; })() : 0;
 
-  const expected16x9H = Number(((camRect.width * 9) / 16).toFixed(2));
   return {
     title: document.title,
     overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     dlgOverflowX: dlg.scrollWidth - dlg.clientWidth,
     dlgBOverflowX: dlgB.scrollWidth - dlgB.clientWidth,
-    dlgRectH: Number(dlgRect.height.toFixed(2)),
     subLines,
-    dlgB: {
-      clientH: dlgB.clientHeight,
-      scrollH: dlgB.scrollHeight,
-      scrollTop: Math.round(dlgB.scrollTop),
-      canScrollY: dlgB.scrollHeight > dlgB.clientHeight + 1,
-    },
-    cam: {
-      rectW: Number(camRect.width.toFixed(2)),
-      rectH: Number(camRect.height.toFixed(2)),
-      expected16x9H,
-      visibleW: Number(intersect(camRect, dlgBVis).width.toFixed(2)),
-      visibleH: Number(intersect(camRect, dlgBVis).height.toFixed(2)),
-      flexShrink: camStyle.flexShrink,
-    },
+    dlgB: { clientH: dlgB.clientHeight, scrollH: dlgB.scrollHeight, scrollTop: Math.round(dlgB.scrollTop), canScrollY: dlgB.scrollHeight > dlgB.clientHeight + 1 },
+    cam: { w: round(camRect.width), h: round(camRect.height), expected16x9H: round((camRect.width * 9) / 16), visH: round(inter(camRect, dlgBVis).h) },
     img: imgInfo,
-    tag: tagInfo,
-    refreshBtn: measureControl(cam.querySelector(".cam-tools button"), camInnerVis),
-    retryBtn: measureControl(cam.querySelector(".cam-fallback button"), camInnerVis),
-    modalRefreshBtn: measureControl(dlgB.querySelector(".cam-modal-meta button"), dlgBVis),
-    checkbox: measureControl(dlgB.querySelector('input[type="checkbox"]'), dlgBVis),
-    closeBtn: measureControl(dlg.querySelector("button.x"), vpRect),
-    footerBtns: [...dlg.querySelectorAll(".dlg-f button")].map((b) => measureControl(b, vpRect)),
+    tag: boxOf(cam.querySelector(".cam-tag"), camInnerVis),
+    refreshBtn: boxOf(cam.querySelector(".cam-tools button"), camInnerVis),
+    retryBtn: boxOf(cam.querySelector(".cam-fallback button"), camInnerVis),
+    modalRefreshBtn: boxOf(dlgB.querySelector(".cam-modal-meta button"), dlgBVis),
+    fallbackTitle: boxOf(cam.querySelector(".cam-fallback strong"), camInnerVis),
+    fallbackHint: boxOf(cam.querySelector(".cam-fallback .cam-empty-copy span"), camInnerVis),
+    checkbox: boxOf(dlgB.querySelector('input[type="checkbox"]'), dlgBVis),
+    closeBtn: boxOf(dlg.querySelector("button.x"), vp),
+    footerBtns: [...dlg.querySelectorAll(".dlg-f button")].map((b) => boxOf(b, vp)),
+    overlaps,
   };
 }
 
-async function waitForDialogSettled(page) {
-  await page.locator("dialog[open]").waitFor();
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    const dlg = document.querySelector("dialog[open]");
-    if (dlg) {
-      await Promise.allSettled(dlg.getAnimations().map((a) => a.finished));
-    }
-  });
+async function generateTestPng(browser) {
+  const page = await browser.newPage();
+  try {
+    const b64 = await page.evaluate(({ w, h }) => {
+      const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#3791c3";
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "#bedcf5";
+      ctx.lineWidth = 2;
+      for (let x = 0; x <= w; x += 32) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+      for (let y = 0; y <= h; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+      ctx.strokeStyle = "#f5a523";
+      ctx.lineWidth = 16;
+      ctx.strokeRect(8, 8, w - 16, h - 16);
+      return c.toDataURL("image/png").split(",")[1];
+    }, { w: IMG_W, h: IMG_H });
+    return Buffer.from(b64, "base64");
+  } finally {
+    await page.close();
+  }
 }
 
-async function waitForLoadedCameraImage(page, dialogSelector = "dialog[open]") {
-  await page.waitForFunction(
-    ({ sel, w, h }) => {
-      const img = document.querySelector(`${sel} .cam img.cam-img`);
-      return Boolean(img && !img.hidden && img.complete && img.naturalWidth === w && img.naturalHeight === h);
-    },
-    { sel: dialogSelector, w: IMG_W, h: IMG_H },
-  );
+function assertBoxVisible(ctrl, label, { minH = 0, minW = 0, hit = true } = {}) {
+  assert.ok(ctrl, `${label}: element missing`);
+  assert.ok(ctrl.h >= minH && ctrl.w >= minW, `${label}: size ${ctrl.w}x${ctrl.h}px below ${minW}x${minH}px`);
+  assert.ok(ctrl.clippedH <= 1 && ctrl.clippedW <= 1, `${label}: clipped (${ctrl.visW}x${ctrl.visH} of ${ctrl.w}x${ctrl.h})`);
+  if (hit) assert.equal(ctrl.hitSelf, true, `${label}: center blocked by ${ctrl.hitDesc}`);
 }
 
 describe("Modal camera geometry in real Chrome", () => {
   const gcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bed-cam-layout-"));
   const password = crypto.randomBytes(18).toString("base64url");
-  const testPng = makeSyntheticBedPng(IMG_W, IMG_H);
 
-  let cameraServer;
-  let cameraMode = "ok";
-  let cameraRequests = 0;
-  let hub;
-  let baseURL;
-  let browser;
-  let sessionCookie;
-  let printerId;
-  let expectedProductName;
+  let cameraServer, cameraMode = "ok", cameraRequests = 0;
+  let hub, baseURL, browser, sessionCookie, printerId, expectedProductName;
 
   before(async () => {
-    cameraServer = http.createServer((req, res) => {
+    browser = await chromium.launch({ channel: "chrome" });
+    const testPng = await generateTestPng(browser);
+    cameraServer = http.createServer((_req, res) => {
       cameraRequests += 1;
-      if (cameraMode === "error") {
-        res.writeHead(503, { "content-type": "text/plain" });
-        res.end("simulated camera error");
-        return;
-      }
-      res.writeHead(200, {
-        "content-type": "image/png",
-        "cache-control": "no-store",
-      });
-      res.end(testPng);
+      if (cameraMode === "error") { res.writeHead(503).end(); return; }
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" }).end(testPng);
     });
-    await new Promise((resolve, reject) => {
-      cameraServer.once("error", reject);
-      cameraServer.listen(0, "127.0.0.1", resolve);
-    });
-    const addr = cameraServer.address();
-    assert.ok(addr && typeof addr === "object", "Loopback camera server did not bind");
+    await new Promise((resolve, reject) => cameraServer.once("error", reject).listen(0, "127.0.0.1", resolve));
 
-    hub = await createHubApp(
-      loadHubConfig({
-        PRINT_HUB_BRAND: process.env.PRINT_HUB_BRAND,
-        LAPIN_DB_PATH: ":memory:",
-        LAPIN_GCODE_DIR: gcodeDir,
-        LAPIN_SEED_MOCK_PRINTERS: "false",
-        LAPIN_ADMIN_USERNAME: "admin",
-        LAPIN_ADMIN_PASSWORD: password,
-      }),
-    );
+    hub = await createHubApp(loadHubConfig({
+      PRINT_HUB_BRAND: process.env.PRINT_HUB_BRAND,
+      LAPIN_DB_PATH: ":memory:",
+      LAPIN_GCODE_DIR: gcodeDir,
+      LAPIN_SEED_MOCK_PRINTERS: "false",
+      LAPIN_ADMIN_USERNAME: "admin",
+      LAPIN_ADMIN_PASSWORD: password,
+    }));
     expectedProductName = getBrandProfile(hub.config.brand).productName;
     const admin = hub.services.auth.listUsers()[0];
-    assert.ok(admin, "Admin user was not bootstrapped");
-
-    const created = await hub.services.printers.createPrinter(admin, {
-      name: PRINTER_NAME,
-      model: "Creality Ender-3 V2",
-      bedX: 220,
-      bedY: 220,
-      bedZ: 250,
-      maxNozzleTemp: 250,
-      maxBedTemp: 100,
+    printerId = (await hub.services.printers.createPrinter(admin, {
+      name: PRINTER_NAME, model: "Creality Ender-3 V2",
+      bedX: 220, bedY: 220, bedZ: 250, maxNozzleTemp: 250, maxBedTemp: 100,
       connectionConfig: { type: "mock", preset: "ender-3-v2", speedMultiplier: 1 },
-      cameraUrl: `http://127.0.0.1:${addr.port}/snapshot.png`,
+      cameraUrl: `http://127.0.0.1:${cameraServer.address().port}/snapshot.png`,
       maintenanceMode: false,
-    });
-    printerId = created.id;
-
+    })).id;
     baseURL = await hub.app.listen({ host: "127.0.0.1", port: 0 });
-    browser = await chromium.launch({ channel: "chrome" });
 
-    // Authenticate once and reuse the real session cookie across viewports.
     const authCtx = await browser.newContext({ baseURL });
     try {
-      const loginRes = await authCtx.request.post("/api/auth/login", {
-        data: { username: "admin", password },
-        headers: { origin: baseURL },
-      });
-      assert.equal(loginRes.status(), 200, "Admin login failed");
-      const { cookies } = await authCtx.storageState();
-      sessionCookie = cookies.find((c) => c.name === "lapin_session");
+      const res = await authCtx.request.post("/api/auth/login", { data: { username: "admin", password }, headers: { origin: baseURL } });
+      assert.equal(res.status(), 200, "Admin login failed");
+      sessionCookie = (await authCtx.storageState()).cookies.find((c) => c.name === "lapin_session");
       assert.ok(sessionCookie, "Session cookie was not issued");
     } finally {
       await authCtx.close();
@@ -318,416 +202,266 @@ describe("Modal camera geometry in real Chrome", () => {
   });
 
   after(async () => {
-    let cleanupError;
-    for (const step of [
+    let err;
+    for (const release of [
       () => browser?.close(),
       () => hub?.close(),
-      () =>
-        new Promise((resolve) => {
-          if (!cameraServer) return resolve();
-          cameraServer.closeAllConnections?.();
-          cameraServer.close(() => resolve());
-        }),
+      () => new Promise((r) => (cameraServer ? (cameraServer.closeAllConnections?.(), cameraServer.close(() => r())) : r())),
       () => fs.rmSync(gcodeDir, { recursive: true, force: true }),
     ]) {
-      try {
-        await step();
-      } catch (err) {
-        cleanupError ??= err;
-      }
+      try { await release(); } catch (e) { err ??= e; }
     }
-    if (cleanupError) throw cleanupError;
+    if (err) throw err;
   });
 
-  async function openAuthedPage(viewport, { allowCameraErrors = false, installClock = false } = {}) {
-    const { fontScale, width, height, ...rest } = viewport;
+  async function withDialog(vp, triggerName, fn, { allowCameraErrors = false, installClock = false } = {}) {
+    const { fontScale, width, height, ...rest } = vp;
     const context = await browser.newContext({
-      baseURL,
-      viewport: { width, height },
-      locale: "pt-BR",
-      timezoneId: "America/Fortaleza",
-      reducedMotion: "reduce",
+      baseURL, viewport: { width, height }, locale: "pt-BR", timezoneId: "America/Fortaleza", reducedMotion: "reduce",
       storageState: {
         cookies: [sessionCookie],
-        origins: fontScale
-          ? [{ origin: baseURL, localStorage: [{ name: "lapin_font_scale", value: fontScale }] }]
-          : [],
+        origins: fontScale ? [{ origin: baseURL, localStorage: [{ name: "lapin_font_scale", value: fontScale }] }] : [],
       },
       ...rest,
     });
     await context.addInitScript(() => {
-      document.addEventListener("securitypolicyviolation", (e) => {
-        console.error(`[csp] ${e.effectiveDirective} blocked ${e.blockedURI}`);
-      });
+      document.addEventListener("securitypolicyviolation", (e) => console.error(`[csp] ${e.effectiveDirective} blocked ${e.blockedURI}`));
     });
-
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
-    if (installClock) {
-      await page.clock.install();
-    }
-
+    if (installClock) await page.clock.install();
     const errors = [];
-    page.on("pageerror", (err) => errors.push(`uncaught: ${err.message}`));
+    page.on("pageerror", (e) => errors.push(`uncaught: ${e.message}`));
     page.on("console", (msg) => {
       if (msg.type() !== "error") return;
       const url = msg.location().url ?? "";
-      if (url.includes("/api/auth/me")) return;
-      if (allowCameraErrors && url.includes("/camera/snapshot")) return;
+      if (url.includes("/api/auth/me") || (allowCameraErrors && url.includes("/camera/snapshot"))) return;
       errors.push(msg.text());
     });
-
-    await page.goto("/", { waitUntil: "networkidle" });
-    await page.locator("article.printer-card").first().waitFor();
-    return { context, page, errors };
+    try {
+      await page.goto("/", { waitUntil: "networkidle" });
+      await page.getByRole("button", { name: triggerName }).click();
+      await page.locator("dialog[open]").waitFor();
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await Promise.allSettled(document.querySelector("dialog[open]")?.getAnimations().map((a) => a.finished) ?? []);
+      });
+      await fn(page, errors);
+    } finally {
+      await context.close();
+    }
   }
 
-  function assertNoOverflowOrErrors(m, errors, label) {
-    assert.ok(
-      m.title.includes(expectedProductName),
-      `${label}: unexpected brand title "${m.title}" (expected "${expectedProductName}")`,
+  const waitImage = (page, { sel = "dialog[open]", notSrc = null } = {}) =>
+    page.waitForFunction(
+      ({ s, prev, w, h }) => {
+        const img = document.querySelector(`${s} .cam img.cam-img`);
+        return Boolean(img && !img.hidden && img.complete && img.naturalWidth === w && img.naturalHeight === h && (!prev || img.getAttribute("src") !== prev));
+      },
+      { s: sel, prev: notSrc, w: IMG_W, h: IMG_H },
     );
+
+  const scrollBody = (page, bottom) =>
+    page.evaluate((b) => { const el = document.querySelector("dialog[open] .dlg-b"); el.scrollTop = b ? el.scrollHeight : 0; }, bottom);
+
+  function assertClean(m, errors, label) {
+    assert.ok(m.title.includes(expectedProductName), `${label}: unexpected title "${m.title}"`);
     assert.deepEqual(errors, [], `${label}: console/CSP errors`);
-    assert.ok(m.overflowX <= 0, `${label}: horizontal page overflow ${m.overflowX}px`);
-    assert.ok(m.dlgOverflowX <= 1, `${label}: horizontal dialog overflow ${m.dlgOverflowX}px`);
-    assert.ok(m.dlgBOverflowX <= 1, `${label}: horizontal .dlg-b overflow ${m.dlgBOverflowX}px`);
+    assert.ok(m.overflowX <= 0 && m.dlgOverflowX <= 1 && m.dlgBOverflowX <= 1, `${label}: horizontal overflow (${m.overflowX}/${m.dlgOverflowX}/${m.dlgBOverflowX})`);
+    assert.deepEqual(m.overlaps, [], `${label}: overlap inside .cam`);
   }
 
-  it("keeps 16:9 image and reachable Atualizar control in BedConfirmModal across all viewports", async () => {
+  function assertLoaded16x9(m, label) {
+    assert.ok(Math.abs(m.cam.h - m.cam.expected16x9H) <= 2, `${label}: .cam ${m.cam.h}px != 16:9 (${m.cam.expected16x9H}px)`);
+    assert.ok(m.cam.visH >= m.cam.expected16x9H - 2, `${label}: .cam clipped (${m.cam.visH}/${m.cam.expected16x9H}px)`);
+    assert.ok(m.img && m.img.naturalW === IMG_W && m.img.naturalH === IMG_H, `${label}: image not decoded`);
+    assert.ok(m.img.visibleFraction >= 0.99 && m.img.visH >= m.cam.expected16x9H - 4, `${label}: image clipped (${m.img.visH}px, frac=${m.img.visibleFraction})`);
+    assertBoxVisible(m.tag, `${label} .cam-tag`, { hit: false });
+  }
+
+  function assertErrorFallback(m, errors, label) {
+    assertClean(m, errors, label);
+    assert.equal(m.tag?.text, "Sem sinal");
+    assertBoxVisible(m.tag, `${label} Sem sinal`, { hit: false });
+    assert.equal(m.refreshBtn, null, `${label}: redundant corner refresh button shown on error`);
+    assertBoxVisible(m.fallbackTitle, `${label} error title`, { minH: 18, hit: false });
+    assertBoxVisible(m.fallbackHint, `${label} error hint`, { minH: 16, hit: false });
+    assertBoxVisible(m.retryBtn, `${label} Tentar novamente`, { minH: 44, minW: 44 });
+  }
+
+  it("keeps 16:9 photo, Atualizar button, and scrollable checkbox usable in BedConfirmModal across viewports", async () => {
     cameraMode = "ok";
-    for (const vp of VIEWPORTS) {
-      const { context, page, errors } = await openAuthedPage(vp);
-      try {
-        const beforeReqs = cameraRequests;
-        await page.getByRole("button", { name: "Confirmar mesa livre" }).click();
-        await waitForDialogSettled(page);
-        await waitForLoadedCameraImage(page);
+    for (const vp of TALL_VIEWPORTS) {
+      const reqsBefore = cameraRequests;
+      await withDialog(vp, "Confirmar mesa livre", async (page, errors) => {
+        await waitImage(page);
+        const m = await page.evaluate(measureDialog);
+        assertClean(m, errors, `BedConfirmModal ${vp.name}`);
+        assert.ok(cameraRequests > reqsBefore, `${vp.name}: loopback camera not requested`);
+        if (vp.name === "320x568-font110") assert.ok(m.subLines >= 2, `Expected 2-line subtitle, got ${m.subLines}`);
 
-        const m = await page.evaluate(measureDialogGeometry);
-        assertNoOverflowOrErrors(m, errors, `BedConfirmModal loaded ${vp.name}`);
-        assert.ok(cameraRequests > beforeReqs, `${vp.name}: simulated camera was not requested`);
-        if (vp.name === "320x568-font110") {
-          assert.ok(m.subLines >= 2, `320x568-font110 subtitle should wrap to 2 lines (got ${m.subLines})`);
-        }
+        assertLoaded16x9(m, `BedConfirmModal ${vp.name}`);
+        const tap = vp.width <= 720 ? 44 : 30;
+        assertBoxVisible(m.refreshBtn, `${vp.name} Atualizar`, { minH: tap, minW: tap });
+        assert.equal(m.footerBtns.length, 2);
+        assertBoxVisible(m.footerBtns[0], `${vp.name} Fechar`);
+        assertBoxVisible(m.footerBtns[1], `${vp.name} Continuar`, { hit: false });
+        assert.equal(m.footerBtns[1].disabled, true);
+        assert.equal(m.checkbox?.disabled, false);
 
-        // Camera frame keeps its 16:9 height and is not crushed inside .dlg-b.
-        assert.ok(
-          Math.abs(m.cam.rectH - m.cam.expected16x9H) <= 2,
-          `${vp.name}: .cam height ${m.cam.rectH}px diverged from 16:9 (${m.cam.expected16x9H}px)`,
-        );
-        assert.ok(
-          m.cam.visibleH >= m.cam.expected16x9H - 2,
-          `${vp.name}: .cam visible height ${m.cam.visibleH}px is clipped (expected ~${m.cam.expected16x9H}px)`,
-        );
-
-        // Loaded image actually decoded and has full usable visible height.
-        assert.ok(m.img, `${vp.name}: missing loaded img.cam-img`);
-        assert.equal(m.img.naturalW, IMG_W, `${vp.name}: unexpected naturalWidth`);
-        assert.equal(m.img.naturalH, IMG_H, `${vp.name}: unexpected naturalHeight`);
-        assert.ok(
-          m.img.visibleH >= m.cam.expected16x9H - 4,
-          `${vp.name}: visible image height ${m.img.visibleH}px too small (expected >= ${m.cam.expected16x9H - 4}px)`,
-        );
-        assert.ok(
-          m.img.visibleW >= m.cam.rectW - 4,
-          `${vp.name}: visible image width ${m.img.visibleW}px clipped`,
-        );
-
-        // Status tag and Atualizar button remain unclipped and hit-testable.
-        assert.ok(m.tag && m.tag.clippedH <= 1, `${vp.name}: .cam-tag clipped by ${m.tag?.clippedH}px`);
-        assert.ok(m.refreshBtn, `${vp.name}: missing Atualizar button`);
-        const minTap = vp.width <= 720 ? 44 : 30;
-        assert.ok(
-          m.refreshBtn.rectW >= minTap && m.refreshBtn.rectH >= minTap,
-          `${vp.name}: Atualizar size ${m.refreshBtn.rectW}x${m.refreshBtn.rectH} below ${minTap}px`,
-        );
-        assert.ok(
-          m.refreshBtn.visibleH >= m.refreshBtn.rectH - 1 && m.refreshBtn.visibleW >= m.refreshBtn.rectW - 1,
-          `${vp.name}: Atualizar clipped (${m.refreshBtn.visibleW}x${m.refreshBtn.visibleH} of ${m.refreshBtn.rectW}x${m.refreshBtn.rectH})`,
-        );
-        assert.equal(
-          m.refreshBtn.centerHitSelf,
-          true,
-          `${vp.name}: Atualizar center blocked by ${m.refreshBtn.centerHitDesc}`,
-        );
-
-        // Footer actions stay visible and unobstructed.
-        assert.equal(m.footerBtns.length, 2, `${vp.name}: expected 2 footer buttons`);
-        for (const btn of m.footerBtns) {
-          assert.ok(btn.visibleH >= btn.rectH - 1, `${vp.name}: footer "${btn.text}" clipped`);
-        }
-        assert.equal(m.footerBtns[0].centerHitSelf, true, `${vp.name}: Fechar button obstructed`);
-        assert.equal(m.footerBtns[1].disabled, true, `${vp.name}: Continuar should start disabled`);
-        assert.equal(m.checkbox?.disabled, false, `${vp.name}: checkbox should be enabled after load`);
-
-        // When .dlg-b scrolls, scrolling to the bottom makes the checkbox fully reachable.
         if (m.dlgB.canScrollY) {
-          await page.evaluate(() => {
-            const body = document.querySelector("dialog[open] .dlg-b");
-            body.scrollTop = body.scrollHeight;
-          });
-          const scrolled = await page.evaluate(measureDialogGeometry);
-          assert.ok(scrolled.dlgB.scrollTop > 0, `${vp.name}: .dlg-b failed to scroll`);
-          assert.ok(
-            scrolled.checkbox && scrolled.checkbox.visibleH >= scrolled.checkbox.rectH - 1,
-            `${vp.name}: checkbox not visible after scrolling`,
-          );
-          assert.equal(scrolled.checkbox.centerHitSelf, true, `${vp.name}: checkbox obstructed after scroll`);
-          assert.equal(scrolled.footerBtns[0].centerHitSelf, true, `${vp.name}: footer obstructed after scroll`);
+          await scrollBody(page, true);
+          const scrolled = await page.evaluate(measureDialog);
+          assert.ok(scrolled.dlgB.scrollTop > 0, `${vp.name}: .dlg-b did not scroll`);
+          assertBoxVisible(scrolled.checkbox, `${vp.name} checkbox after scroll`);
+          assertBoxVisible(scrolled.footerBtns[0], `${vp.name} Fechar after scroll`);
         } else {
-          assert.equal(m.checkbox?.centerHitSelf, true, `${vp.name}: checkbox obstructed`);
+          assertBoxVisible(m.checkbox, `${vp.name} checkbox`);
         }
 
-        // Clicking Atualizar on the narrowest viewport actually fetches a fresh snapshot.
         if (vp.name === "320x568-font110") {
-          await page.evaluate(() => {
-            document.querySelector("dialog[open] .dlg-b").scrollTop = 0;
-          });
-          const beforeRefresh = cameraRequests;
+          await scrollBody(page, false);
           const prevSrc = await page.locator("dialog[open] img.cam-img").getAttribute("src");
+          const beforeRefresh = cameraRequests;
           await page.locator("dialog[open] .cam-tools button").click();
-          await page.waitForFunction(
-            ({ oldSrc, w, h }) => {
-              const img = document.querySelector("dialog[open] .cam img.cam-img");
-              return Boolean(
-                img &&
-                  !img.hidden &&
-                  img.getAttribute("src") !== oldSrc &&
-                  img.complete &&
-                  img.naturalWidth === w &&
-                  img.naturalHeight === h,
-              );
-            },
-            { oldSrc: prevSrc, w: IMG_W, h: IMG_H },
-          );
-          assert.ok(cameraRequests > beforeRefresh, "Clicking Atualizar did not fetch a new snapshot");
+          await waitImage(page, { notSrc: prevSrc });
+          assert.ok(cameraRequests > beforeRefresh, "Clicking Atualizar did not fetch a fresh snapshot");
         }
-      } finally {
-        await context.close();
-      }
+      });
     }
   });
 
-  it("reaches Atualizar, checkbox (via auto-scroll), and footer via keyboard Tab on 320x568 A+", async () => {
+  it("reaches Atualizar, auto-scrolled checkbox, and footer via Tab on 320x568 A+", async () => {
     cameraMode = "ok";
-    const { context, page, errors } = await openAuthedPage(VIEWPORTS[0]);
-    try {
-      await page.getByRole("button", { name: "Confirmar mesa livre" }).click();
-      await waitForDialogSettled(page);
-      await waitForLoadedCameraImage(page);
+    await withDialog(TALL_VIEWPORTS[0], "Confirmar mesa livre", async (page, errors) => {
+      await waitImage(page);
+      await scrollBody(page, false);
+      await page.locator("dialog[open] button.x").focus();
 
-      await page.evaluate(() => {
-        document.querySelector("dialog[open] .dlg-b").scrollTop = 0;
-        document.querySelector("dialog[open] button.x")?.focus();
-      });
-
-      const visited = [];
+      const steps = [];
       for (let i = 0; i < 8; i += 1) {
         await page.keyboard.press("Tab");
-        visited.push(
-          await page.evaluate(() => {
-            const el = document.activeElement;
-            const dlgB = document.querySelector("dialog[open] .dlg-b");
-            const r = el.getBoundingClientRect();
-            let top = 0;
-            let bottom = window.innerHeight;
-            for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
-              const ov = getComputedStyle(n).overflowY;
-              if (ov !== "visible") {
-                const nr = n.getBoundingClientRect();
-                top = Math.max(top, nr.top);
-                bottom = Math.min(bottom, nr.bottom);
-              }
+        steps.push(await page.evaluate(() => {
+          const el = document.activeElement, dlgB = document.querySelector("dialog[open] .dlg-b");
+          const r = el.getBoundingClientRect();
+          let top = 0, bottom = window.innerHeight;
+          for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+            if (getComputedStyle(n).overflowY !== "visible") {
+              const nr = n.getBoundingClientRect();
+              top = Math.max(top, nr.top);
+              bottom = Math.min(bottom, nr.bottom);
             }
-            const visH = Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, top));
-            return {
-              isRefresh: Boolean(el.closest(".cam-tools")),
-              isCheckbox: el.tagName === "INPUT" && el.type === "checkbox",
-              isFooterClose: Boolean(el.closest(".dlg-f")) && el.textContent.trim() === "Fechar",
-              rectH: Number(r.height.toFixed(1)),
-              visH: Number(visH.toFixed(1)),
-              scrollTop: Math.round(dlgB.scrollTop),
-            };
-          }),
-        );
+          }
+          return {
+            refresh: Boolean(el.closest(".cam-tools")),
+            checkbox: el.tagName === "INPUT" && el.type === "checkbox",
+            close: Boolean(el.closest(".dlg-f")) && el.textContent.trim() === "Fechar",
+            clipped: Math.max(0, r.height - Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, top))),
+            scrollTop: Math.round(dlgB.scrollTop),
+          };
+        }));
       }
-
-      const refreshStep = visited.find((s) => s.isRefresh);
-      const checkboxStep = visited.find((s) => s.isCheckbox);
-      const footerStep = visited.find((s) => s.isFooterClose);
-      assert.ok(refreshStep, "Tab walk never reached Atualizar button");
-      assert.ok(refreshStep.visH >= refreshStep.rectH - 1, `Atualizar clipped on focus (${refreshStep.visH}/${refreshStep.rectH})`);
-      assert.ok(checkboxStep, "Tab walk never reached checkbox");
-      assert.ok(checkboxStep.scrollTop > 0, "Tab focus on checkbox did not scroll .dlg-b");
-      assert.ok(checkboxStep.visH >= checkboxStep.rectH - 1, `Checkbox clipped on focus (${checkboxStep.visH}/${checkboxStep.rectH})`);
-      assert.ok(footerStep, "Tab walk never reached footer Fechar button");
-      assert.ok(footerStep.visH >= footerStep.rectH - 1, `Footer Fechar clipped on focus (${footerStep.visH}/${footerStep.rectH})`);
-      assert.deepEqual(errors, [], "Tab walk produced console/CSP errors");
-    } finally {
-      await context.close();
-    }
+      const ref = steps.find((s) => s.refresh), chk = steps.find((s) => s.checkbox), close = steps.find((s) => s.close);
+      assert.ok(ref && ref.clipped <= 1, `Atualizar focus clipped (${ref?.clipped}px)`);
+      assert.ok(chk && chk.scrollTop > 0 && chk.clipped <= 1, `Checkbox focus failed (scroll=${chk?.scrollTop}, clip=${chk?.clipped})`);
+      assert.ok(close && close.clipped <= 1, `Footer Fechar focus clipped (${close?.clipped}px)`);
+      assert.deepEqual(errors, []);
+    });
   });
 
-  it("keeps 16:9 error fallback and retry controls reachable on 320x568 A+ and recovers", async () => {
-    cameraMode = "error";
-    const { context, page, errors } = await openAuthedPage(VIEWPORTS[0], { allowCameraErrors: true });
-    try {
-      await page.getByRole("button", { name: "Confirmar mesa livre" }).click();
-      await waitForDialogSettled(page);
-      await page.locator("dialog[open] .cam-fallback").waitFor();
-      await page.locator("dialog[open] .alert-box.warn").waitFor();
+  it("shows non-overlapping error state with full 44px Tentar novamente on mobile and recovers", async () => {
+    for (const vp of TALL_VIEWPORTS.slice(0, 2)) {
+      cameraMode = "error";
+      await withDialog(vp, "Confirmar mesa livre", async (page, errors) => {
+        await page.locator("dialog[open] .cam-fallback").waitFor();
+        await page.locator("dialog[open] .alert-box.warn").waitFor();
+        const m = await page.evaluate(measureDialog);
+        assertErrorFallback(m, errors, `BedConfirmModal error ${vp.name}`);
+        assert.ok(m.cam.h >= m.cam.expected16x9H - 2, `${vp.name}: error .cam collapsed (${m.cam.h}px)`);
+        assert.equal(m.checkbox?.disabled, true);
 
-      const m = await page.evaluate(measureDialogGeometry);
-      assertNoOverflowOrErrors(m, errors, "BedConfirmModal error 320x568-font110");
-      assert.ok(
-        Math.abs(m.cam.rectH - m.cam.expected16x9H) <= 2,
-        `Error state .cam collapsed to ${m.cam.rectH}px (expected ${m.cam.expected16x9H}px)`,
-      );
-      assert.ok(m.cam.visibleH >= m.cam.expected16x9H - 2, `Error state .cam clipped (${m.cam.visibleH}px)`);
-      assert.equal(m.tag?.text, "Sem sinal");
-      assert.ok(m.tag.clippedH <= 1, "Sem sinal tag clipped");
-      assert.ok(m.refreshBtn && m.refreshBtn.visibleH >= 43 && m.refreshBtn.centerHitSelf, "Atualizar button unusable in error state");
-      assert.ok(
-        m.retryBtn && m.retryBtn.rectH >= 44 && m.retryBtn.visibleH >= 24 && m.retryBtn.centerHitSelf,
-        `Tentar novamente button unusable in error state: ${JSON.stringify(m.retryBtn)} (cam=${JSON.stringify(m.cam)})`,
-      );
-      assert.equal(m.checkbox?.disabled, true, "Checkbox must remain disabled on camera error");
+        await scrollBody(page, true);
+        const scrolled = await page.evaluate(measureDialog);
+        assertBoxVisible(scrolled.checkbox, `${vp.name} disabled checkbox after scroll`);
+        assertBoxVisible(scrolled.footerBtns[0], `${vp.name} Fechar after scroll`);
 
-      // Scroll to bottom to verify disabled checkbox and footer remain reachable.
-      await page.evaluate(() => {
-        const body = document.querySelector("dialog[open] .dlg-b");
-        body.scrollTop = body.scrollHeight;
-      });
-      const scrolled = await page.evaluate(measureDialogGeometry);
-      assert.ok(scrolled.checkbox && scrolled.checkbox.visibleH >= scrolled.checkbox.rectH - 1);
-      assert.equal(scrolled.footerBtns[0].centerHitSelf, true);
-
-      // Recover camera and retry from the fallback button.
-      cameraMode = "ok";
-      await page.evaluate(() => {
-        document.querySelector("dialog[open] .dlg-b").scrollTop = 0;
-      });
-      await page.locator("dialog[open] .cam-fallback button").click();
-      await waitForLoadedCameraImage(page);
-      const recovered = await page.evaluate(measureDialogGeometry);
-      assert.equal(recovered.checkbox?.disabled, false, "Checkbox did not re-enable after recovery");
-      assert.ok(recovered.img && recovered.img.visibleH >= recovered.cam.expected16x9H - 4);
-    } finally {
-      cameraMode = "ok";
-      await context.close();
+        cameraMode = "ok";
+        await scrollBody(page, false);
+        await page.locator("dialog[open] .cam-fallback button").click();
+        await waitImage(page);
+        const recovered = await page.evaluate(measureDialog);
+        assertLoaded16x9(recovered, `${vp.name} recovered`);
+        assert.equal(recovered.checkbox?.disabled, false);
+      }, { allowCameraErrors: true });
     }
-  });
-
-  it("preserves 16:9 geometry and Atualizar reachability when photo becomes stale on 320x568 A+", async () => {
     cameraMode = "ok";
-    const { context, page, errors } = await openAuthedPage(VIEWPORTS[0], { installClock: true });
-    try {
-      await page.getByRole("button", { name: "Confirmar mesa livre" }).click();
-      await waitForDialogSettled(page);
-      // Allow the camera schedule check interval to fire under virtual clock.
-      await page.clock.runFor(500);
-      await waitForLoadedCameraImage(page);
+  });
 
-      // Advance past FRAME_STALE_MS (30s) without waiting in wall-clock time.
+  it("keeps 16:9 photo and 44px Atualizar when photo turns stale on 320x568 A+ and refreshes cleanly", async () => {
+    cameraMode = "ok";
+    await withDialog(TALL_VIEWPORTS[0], "Confirmar mesa livre", async (page, errors) => {
+      await page.clock.runFor(500);
+      await waitImage(page);
       await page.clock.runFor(31_000);
       await page.locator("dialog[open] .cam-tag", { hasText: "Foto antiga" }).waitFor();
 
-      const m = await page.evaluate(measureDialogGeometry);
-      assertNoOverflowOrErrors(m, errors, "BedConfirmModal stale 320x568-font110");
-      assert.ok(
-        Math.abs(m.cam.rectH - m.cam.expected16x9H) <= 2,
-        `Stale state .cam collapsed to ${m.cam.rectH}px`,
-      );
-      assert.ok(m.img && m.img.visibleH >= m.cam.expected16x9H - 4, `Stale image clipped (${m.img?.visibleH}px)`);
+      const m = await page.evaluate(measureDialog);
+      assertClean(m, errors, "BedConfirmModal stale");
+      assertLoaded16x9(m, "BedConfirmModal stale");
       assert.equal(m.tag?.text, "Foto antiga");
-      assert.ok(m.tag.clippedH <= 1, "Foto antiga tag clipped");
-      assert.ok(m.refreshBtn && m.refreshBtn.visibleH >= 43 && m.refreshBtn.centerHitSelf, "Atualizar unusable in stale state");
-      assert.equal(m.checkbox?.disabled, true, "Checkbox must be disabled when photo is stale");
+      assertBoxVisible(m.refreshBtn, "Stale Atualizar", { minH: 44, minW: 44 });
+      assert.equal(m.checkbox?.disabled, true);
 
-      // Refresh clears stale state and re-enables checkbox.
-      const beforeRefresh = cameraRequests;
+      const prevSrc = await page.locator("dialog[open] img.cam-img").getAttribute("src");
       await page.locator("dialog[open] .cam-tools button").click();
       await page.clock.runFor(500);
       await page.locator("dialog[open] .cam-tag", { hasText: "Snapshot" }).waitFor();
-      await waitForLoadedCameraImage(page);
-      assert.ok(cameraRequests > beforeRefresh, "Stale refresh did not fetch a new snapshot");
-      const fresh = await page.evaluate(measureDialogGeometry);
-      assert.equal(fresh.checkbox?.disabled, false, "Checkbox did not re-enable after stale refresh");
-    } finally {
-      await context.close();
-    }
+      await waitImage(page, { notSrc: prevSrc });
+      assert.equal((await page.evaluate(measureDialog)).checkbox?.disabled, false);
+    }, { installClock: true });
   });
 
-  it("keeps 16:9 image and controls intact in CameraModal across all viewports and error state", async () => {
+  it("preserves CameraModal on tall viewports, adapts to 844x390 landscape, and keeps error states clean", async () => {
+    const trigger = `Ampliar câmera de ${PRINTER_NAME}`;
     cameraMode = "ok";
-    for (const vp of VIEWPORTS) {
-      const { context, page, errors } = await openAuthedPage(vp);
-      try {
-        await page.getByRole("button", { name: `Ampliar câmera de ${PRINTER_NAME}` }).click();
-        await waitForDialogSettled(page);
-        await waitForLoadedCameraImage(page, "dialog.cam-dlg[open]");
-
-        const m = await page.evaluate(measureDialogGeometry);
-        assertNoOverflowOrErrors(m, errors, `CameraModal loaded ${vp.name}`);
-        assert.ok(
-          Math.abs(m.cam.rectH - m.cam.expected16x9H) <= 2,
-          `CameraModal ${vp.name}: .cam height ${m.cam.rectH}px diverged from 16:9 (${m.cam.expected16x9H}px)`,
-        );
-        assert.ok(m.cam.visibleH >= m.cam.expected16x9H - 2, `CameraModal ${vp.name}: .cam clipped`);
+    for (const vp of [...TALL_VIEWPORTS, LANDSCAPE_PHONE]) {
+      await withDialog(vp, trigger, async (page, errors) => {
+        await waitImage(page, { sel: "dialog.cam-dlg[open]" });
+        const m = await page.evaluate(measureDialog);
+        assertClean(m, errors, `CameraModal ${vp.name}`);
+        assertBoxVisible(m.closeBtn, `CameraModal ${vp.name} close`);
+        assertBoxVisible(m.tag, `CameraModal ${vp.name} tag`, { hit: false });
         assert.ok(m.img && m.img.naturalW === IMG_W && m.img.naturalH === IMG_H);
-        assert.ok(m.img.visibleH >= m.cam.expected16x9H - 4, `CameraModal ${vp.name}: image clipped`);
-        assert.ok(m.tag && m.tag.clippedH <= 1, `CameraModal ${vp.name}: tag clipped`);
-        assert.equal(m.closeBtn?.centerHitSelf, true, `CameraModal ${vp.name}: close button obstructed`);
 
-        // Ensure "Atualizar quadro" is reachable (scrolling .dlg-b if needed).
-        let meta = m;
-        if (m.dlgB.canScrollY && (!m.modalRefreshBtn || !m.modalRefreshBtn.centerHitSelf)) {
-          await page.evaluate(() => {
-            const body = document.querySelector("dialog[open] .dlg-b");
-            body.scrollTop = body.scrollHeight;
-          });
-          meta = await page.evaluate(measureDialogGeometry);
+        if (vp === LANDSCAPE_PHONE) {
+          assert.equal(m.dlgB.canScrollY, false, "CameraModal 844x390 should fit without vertical scroll");
+          assert.ok(m.img.visibleFraction >= 0.99 && m.img.visH >= 160, `CameraModal 844x390 image clipped (visH=${m.img.visH}, frac=${m.img.visibleFraction})`);
+          assertBoxVisible(m.modalRefreshBtn, "CameraModal 844x390 Atualizar quadro", { minH: 44 });
+        } else {
+          assertLoaded16x9(m, `CameraModal ${vp.name}`);
+          assertBoxVisible(m.modalRefreshBtn, `CameraModal ${vp.name} Atualizar quadro`, { minH: vp.width <= 720 ? 44 : 30 });
         }
-        assert.ok(
-          meta.modalRefreshBtn &&
-            meta.modalRefreshBtn.visibleH >= meta.modalRefreshBtn.rectH - 1 &&
-            meta.modalRefreshBtn.centerHitSelf,
-          `CameraModal ${vp.name}: Atualizar quadro unusable`,
-        );
-      } finally {
-        await context.close();
-      }
+      });
     }
 
-    // Error state inside CameraModal on 320x568 A+ must also keep 16:9 frame and controls.
-    const { context, page, errors } = await openAuthedPage(VIEWPORTS[0], { allowCameraErrors: true });
-    try {
-      await page.getByRole("button", { name: `Ampliar câmera de ${PRINTER_NAME}` }).click();
-      await waitForDialogSettled(page);
-      await waitForLoadedCameraImage(page, "dialog.cam-dlg[open]");
-
-      cameraMode = "error";
-      await page.getByRole("button", { name: "Atualizar quadro" }).click();
-      await page.locator("dialog.cam-dlg[open] .cam-fallback").waitFor();
-
-      const m = await page.evaluate(measureDialogGeometry);
-      assertNoOverflowOrErrors(m, errors, "CameraModal error 320x568-font110");
-      assert.ok(Math.abs(m.cam.rectH - m.cam.expected16x9H) <= 2, `CameraModal error .cam height ${m.cam.rectH}px`);
-      assert.ok(
-        m.retryBtn && m.retryBtn.rectH >= 44 && m.retryBtn.visibleH >= 24 && m.retryBtn.centerHitSelf,
-        `CameraModal retry button unusable: ${JSON.stringify(m.retryBtn)} (cam=${JSON.stringify(m.cam)})`,
-      );
-      assert.ok(m.modalRefreshBtn && m.modalRefreshBtn.centerHitSelf, "CameraModal Atualizar quadro unusable");
-    } finally {
+    for (const vp of [TALL_VIEWPORTS[0], LANDSCAPE_PHONE]) {
       cameraMode = "ok";
-      await context.close();
+      await withDialog(vp, trigger, async (page, errors) => {
+        await waitImage(page, { sel: "dialog.cam-dlg[open]" });
+        cameraMode = "error";
+        await page.getByRole("button", { name: "Atualizar quadro" }).click();
+        await page.locator("dialog.cam-dlg[open] .cam-fallback").waitFor();
+        const m = await page.evaluate(measureDialog);
+        assertErrorFallback(m, errors, `CameraModal error ${vp.name}`);
+        assertBoxVisible(m.modalRefreshBtn, `CameraModal error ${vp.name} Atualizar quadro`, { minH: 44 });
+        if (vp === LANDSCAPE_PHONE) assert.equal(m.dlgB.canScrollY, false, "CameraModal error 844x390 should fit without scroll");
+      }, { allowCameraErrors: true });
     }
+    cameraMode = "ok";
   });
 
-  it("never confirms the bed or starts a print job during layout verification", () => {
-    const jobs = hub.services.prints.listJobs();
-    assert.equal(jobs.length, 0, "Layout test must never start a print job");
-    const printer = hub.services.printers.requirePrinter(printerId);
-    assert.equal(printer.bedState, "unknown", "Layout test must never mutate bed confirmation state");
+  it("never confirms the bed or starts a print job", () => {
+    assert.equal(hub.services.prints.listJobs().length, 0);
+    assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "unknown");
   });
 });
