@@ -29,6 +29,7 @@ Do not read `node_modules/`, `dist/`, `out/`, or `data/`.
 ## Commands (Repo Root)
 
 - `node scripts/ui-screenshots.mjs [new-directory]` captures 56 mock UI scenarios after a build. See [UI screenshots](docs/ops/ui-screenshots.md) for Chrome setup, offline tests and retrieving a specific run over Git.
+- `node scripts/bench-queue.mjs` benchmarks `QueueService.getQueueSnapshot` against a temporary SQLite WAL database and mock printers after a build. See [Queue benchmark](docs/ops/bench-queue.md).
 - `npm install` — install workspace dependencies
 - `npm run typecheck` — typecheck all workspaces (`tsc -b --emitDeclarationOnly`)
 - `npm run build` — compile all workspaces (`tsc -b` + Vite web build)
