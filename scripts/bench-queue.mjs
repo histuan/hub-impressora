@@ -148,7 +148,7 @@ export function parseCliArgs(argv) {
     const key = flag.slice(2);
     if (key === "preset" && (raw === "all" || raw === "small" || raw === "large")) options.preset = raw;
     else if (key === "mode" && (raw === "all" || raw === "single" || raw === "burst")) options.mode = raw;
-    else if (key in CLI_LIMITS) {
+    else if (Object.hasOwn(CLI_LIMITS, key)) {
       const { min, max } = CLI_LIMITS[key];
       const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
       if (!Number.isSafeInteger(n) || n < min || n > max) throw taggedError("CLI_USAGE", `Invalid ${flag}: "${raw}" (allowed ${min}..${max}).`);
@@ -169,12 +169,29 @@ export function buildSyntheticHubEnv({ dbPath, gcodeDir, adminPassword }) {
   };
 }
 
-export function sanitizeErrorMessage(err, extra = []) {
+function defaultHostInfo() {
+  let username = "";
+  try { username = os.userInfo().username; } catch { /* ignore */ }
+  return { hostname: os.hostname(), username, homedir: os.homedir(), tmpdir: os.tmpdir(), repoRoot: REPO_ROOT };
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function sanitizeErrorMessage(err, extra = [], hostInfo = defaultHostInfo()) {
   let msg = err instanceof Error ? err.message : String(err);
-  const sensitive = [...extra, os.hostname(), os.homedir(), os.tmpdir(), REPO_ROOT];
-  try { sensitive.push(os.userInfo().username); } catch { /* ignore */ }
-  for (const token of sensitive.filter((v) => typeof v === "string" && v.length >= 3).sort((a, b) => b.length - a.length)) {
+  const exactTokens = [...extra, hostInfo.homedir, hostInfo.tmpdir, hostInfo.repoRoot]
+    .filter((v) => typeof v === "string" && v.length >= 3)
+    .sort((a, b) => b.length - a.length);
+  for (const token of exactTokens) {
     msg = msg.replaceAll(token, "[redacted]").replaceAll(token.replaceAll("\\", "/"), "[redacted]");
+  }
+  const wordTokens = [hostInfo.hostname, hostInfo.username]
+    .filter((v) => typeof v === "string" && v.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  for (const token of wordTokens) {
+    msg = msg.replace(new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(token)}(?![A-Za-z0-9_-])`, "g"), "[redacted]");
   }
   return msg
     .replace(/[A-Za-z]:\\[^\s'",)]+/g, "[redacted-path]")
@@ -422,7 +439,7 @@ function buildExpectedChecks(printers, items) {
   return { orderedIds: ordered.map((i) => i.id), itemById: new Map(items.map((i) => [i.id, i])), modelCounts, printerIdsSorted: printers.map((p) => p.id).sort(), nextByPrinter };
 }
 
-async function seedPresetWorkspace(presetSpec, presetDir, runtime, secrets) {
+async function seedPresetWorkspace(presetSpec, presetDir, runtime, secrets, onDb) {
   const dbPath = path.join(presetDir, "queue.db");
   const gcodeDir = path.join(presetDir, "gcodes");
   fs.mkdirSync(gcodeDir, { recursive: true });
@@ -430,6 +447,7 @@ async function seedPresetWorkspace(presetSpec, presetDir, runtime, secrets) {
   secrets.push(adminPassword);
   const config = runtime.loadHubConfig(buildSyntheticHubEnv({ dbPath, gcodeDir, adminPassword }));
   const db = runtime.openDatabase(dbPath);
+  onDb?.(db);
 
   let hub;
   try {
@@ -536,24 +554,39 @@ async function seedPresetWorkspace(presetSpec, presetDir, runtime, secrets) {
   }
 }
 
-async function measureMode(queueService, mode, repeat, opts, expectedCount) {
+const yieldTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+export async function measureMode(
+  queueService,
+  mode,
+  repeat,
+  opts,
+  expectedCount,
+  yieldNext = yieldTurn,
+  now = () => performance.now(),
+) {
   const times = [];
+  let measuredWallMs = 0;
   const cpuBefore = process.cpuUsage();
-  const start = performance.now();
   const rounds = mode === "single" ? opts.iterations : opts.bursts;
   for (let i = 0; i < rounds; i += 1) {
-    const t0 = performance.now();
+    const t0 = now();
     if (mode === "single") {
       const snap = await queueService.getQueueSnapshot("member");
-      times.push(performance.now() - t0);
+      const elapsed = now() - t0;
+      times.push(elapsed);
+      measuredWallMs += elapsed;
       check(snap.items.length === expectedCount, `[single r${repeat}] Item count drifted.`);
     } else {
       const snaps = await Promise.all(Array.from({ length: opts.concurrency }, () => queueService.getQueueSnapshot("member")));
-      times.push(performance.now() - t0);
+      const elapsed = now() - t0;
+      times.push(elapsed);
+      measuredWallMs += elapsed;
       for (const snap of snaps) check(snap.items.length === expectedCount, `[burst r${repeat}] Item count drifted.`);
     }
+    // Yield between rounds outside the timed window so SIGINT/SIGTERM can run promptly.
+    await yieldNext();
   }
-  const totalWallMs = performance.now() - start;
   const cpu = process.cpuUsage(cpuBefore);
   const mem = process.memoryUsage();
   const reads = mode === "single" ? rounds : rounds * opts.concurrency;
@@ -562,16 +595,15 @@ async function measureMode(queueService, mode, repeat, opts, expectedCount) {
     ...(mode === "single"
       ? { wallMedMs: round(computeMedian(times)), wallP95Ms: round(computeNearestRankPercentile(times, 95)) }
       : { burstMedMs: round(computeMedian(times)), burstP95Ms: round(computeNearestRankPercentile(times, 95)) }),
-    readsPerSec: round((reads / totalWallMs) * 1000, 1),
+    readsPerSec: round((reads / Math.max(measuredWallMs, 1e-6)) * 1000, 1),
     cpuMs: { user: round(cpu.user / 1000, 1), system: round(cpu.system / 1000, 1) },
     rssMb: round(mem.rss / (1024 * 1024), 1),
     heapMb: round(mem.heapUsed / (1024 * 1024), 1),
   };
 }
 
-async function runPreset(presetSpec, presetDir, options, runtime, onDb, secrets, onSnapshot) {
-  const { db, hub, printers, items, sqliteKiB } = await seedPresetWorkspace(presetSpec, presetDir, runtime, secrets);
-  onDb?.(db);
+async function runPreset(presetSpec, presetDir, options, runtime, onDb, secrets, onSnapshot, yieldNext) {
+  const { db, hub, printers, items, sqliteKiB } = await seedPresetWorkspace(presetSpec, presetDir, runtime, secrets, onDb);
   try {
     const keyMaps = {
       printerIdToKey: new Map(printers.map((p) => [p.id, p.key])),
@@ -585,10 +617,14 @@ async function runPreset(presetSpec, presetDir, options, runtime, onDb, secrets,
     onSnapshot?.({ preset: presetSpec.id, snapshot: pre, keyMaps, expected });
     const snapshotJsonKiB = round(Buffer.byteLength(JSON.stringify(pre), "utf8") / 1024, 1);
 
-    for (let w = 0; w < options.warmup; w += 1) await hub.queueService.getQueueSnapshot("member");
+    for (let w = 0; w < options.warmup; w += 1) {
+      await hub.queueService.getQueueSnapshot("member");
+      await yieldNext();
+    }
     if (options.mode === "all" || options.mode === "burst") {
       for (let wb = 0; wb < Math.min(options.warmup, 3); wb += 1) {
         await Promise.all(Array.from({ length: options.concurrency }, () => hub.queueService.getQueueSnapshot("member")));
+        await yieldNext();
       }
     }
 
@@ -596,7 +632,7 @@ async function runPreset(presetSpec, presetDir, options, runtime, onDb, secrets,
     for (const mode of ["single", "burst"]) {
       if (options.mode !== "all" && options.mode !== mode) continue;
       const repeats = [];
-      for (let r = 1; r <= options.repeats; r += 1) repeats.push(await measureMode(hub.queueService, mode, r, options, items.length));
+      for (let r = 1; r <= options.repeats; r += 1) repeats.push(await measureMode(hub.queueService, mode, r, options, items.length, yieldNext));
       modes[mode] = {
         ...(mode === "single" ? { iterations: options.iterations } : { bursts: options.bursts, concurrency: options.concurrency }),
         repeats,
@@ -666,7 +702,15 @@ export function formatTextReport(report) {
 
 export async function runBenchmark(
   options,
-  { load = loadHubRuntime, createTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), TEMP_PREFIX)), removeTempDir = removeOwnedTempDir, onTempDir, onSnapshot } = {},
+  {
+    load = loadHubRuntime,
+    createTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), TEMP_PREFIX)),
+    removeTempDir = removeOwnedTempDir,
+    onTempDir,
+    onSnapshot,
+    yieldNext = yieldTurn,
+    hostInfo = defaultHostInfo(),
+  } = {},
 ) {
   const runtime = await load();
   const tempRoot = createTempDir();
@@ -688,7 +732,7 @@ export async function runBenchmark(
     for (const name of options.preset === "all" ? ["small", "large"] : [options.preset]) {
       const presetDir = path.join(tempRoot, name);
       fs.mkdirSync(presetDir, { recursive: true });
-      presets.push(await runPreset(PRESET_SPECS[name], presetDir, options, runtime, (db) => { activeDb = db; }, secrets, onSnapshot));
+      presets.push(await runPreset(PRESET_SPECS[name], presetDir, options, runtime, (db) => { activeDb = db; }, secrets, onSnapshot, yieldNext));
     }
     report = {
       tool: "seal-bench-queue",
@@ -708,21 +752,22 @@ export async function runBenchmark(
   }
 
   if (primaryError) {
-    const wrapped = taggedError(primaryError?.code ?? "RUNTIME", sanitizeErrorMessage(primaryError, secrets));
-    if (cleanupError) wrapped.cleanupError = sanitizeErrorMessage(cleanupError, secrets);
+    const wrapped = taggedError(primaryError?.code ?? "RUNTIME", sanitizeErrorMessage(primaryError, secrets, hostInfo));
+    if (cleanupError) wrapped.cleanupError = sanitizeErrorMessage(cleanupError, secrets, hostInfo);
     throw wrapped;
   }
-  if (cleanupError) report.cleanup = { ok: false, error: sanitizeErrorMessage(cleanupError, secrets) };
+  if (cleanupError) report.cleanup = { ok: false, error: sanitizeErrorMessage(cleanupError, secrets, hostInfo) };
   return report;
 }
 
 export async function main(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr }, hooks = undefined) {
+  const hostInfo = hooks?.hostInfo ?? defaultHostInfo();
   let options;
   try {
     options = parseCliArgs(argv);
   } catch (err) {
     if (err?.code === "CLI_USAGE") {
-      io.stderr.write(`Error: ${sanitizeErrorMessage(err)}\n\n${formatUsage()}\n`);
+      io.stderr.write(`Error: ${sanitizeErrorMessage(err, [], hostInfo)}\n\n${formatUsage()}\n`);
       return EXIT_CODES.USAGE;
     }
     throw err;
@@ -737,7 +782,7 @@ export async function main(argv = process.argv.slice(2), io = { stdout: process.
     }
     return EXIT_CODES.OK;
   } catch (err) {
-    io.stderr.write(`Benchmark failed: ${sanitizeErrorMessage(err)}\n`);
+    io.stderr.write(`Benchmark failed: ${sanitizeErrorMessage(err, [], hostInfo)}\n`);
     if (err?.cleanupError) io.stderr.write(`Cleanup warning: ${err.cleanupError}\n`);
     return EXIT_CODES.ERROR;
   }

@@ -32,6 +32,7 @@ const {
   computeSnapshotSignature,
   formatTextReport,
   main,
+  measureMode,
   parseCliArgs,
   removeOwnedTempDir,
   runBenchmark,
@@ -41,6 +42,13 @@ const {
 
 const SCRIPT_PATH = fileURLToPath(new URL("./bench-queue.mjs", import.meta.url));
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
+const SYNTH_HOST = Object.freeze({
+  hostname: "synth-host-7k9q",
+  username: "synth-user-4m2p",
+  homedir: "/home/synth-user-4m2p",
+  tmpdir: "/tmp/synth-tmp-8z1x",
+  repoRoot: "/opt/synth-repo-5c3v",
+});
 
 function reverseKeys(v) {
   if (v === null || typeof v !== "object") return v;
@@ -72,12 +80,13 @@ describe("bench-queue CLI, stats, and path/privacy guards", () => {
       ["--preset", "small", "--preset", "large"], ["--json=true"], ["--preset"], ["--preset", "huge"],
       ["--mode", "users"], ["--concurrency", "1"], ["--concurrency", "21"], ["--iterations", "4"],
       ["--iterations", String(CLI_LIMITS.iterations.max + 1)], ["--repeats", "0"], ["--bursts", "-3"], ["--warmup", "1.5"],
+      ["--toString", "1"], ["--constructor", "1"], ["--valueOf", "1"], ["--__proto__", "1"], ["--hasOwnProperty", "1"],
     ]) {
       assert.throws(() => parseCliArgs(argv), { code: "CLI_USAGE" });
     }
   });
 
-  it("refuses foreign dirs, isolates synthetic env, and redacts sensitive host info", () => {
+  it("refuses foreign dirs, isolates synthetic env, and redacts synthetic and short host identifiers", () => {
     assert.throws(() => removeOwnedTempDir(REPO_ROOT), /Refusing to remove/);
     assert.throws(() => removeOwnedTempDir(os.tmpdir()), /Refusing to remove/);
     assert.throws(() => removeOwnedTempDir(path.join(os.tmpdir(), "foreign-dir")), /Refusing to remove/);
@@ -87,12 +96,85 @@ describe("bench-queue CLI, stats, and path/privacy guards", () => {
     assert.equal(env.LAPIN_SERIAL_DAEMON_URL, undefined);
     assert.equal(env.LAPIN_SERIAL_IPC_PATH, undefined);
 
-    const redacted = sanitizeErrorMessage(new Error(`EPERM ${os.hostname()} ${os.homedir()} ${REPO_ROOT} secret-bench-password`), ["secret-bench-password"]);
-    for (const token of [os.hostname(), os.homedir(), REPO_ROOT, "secret-bench-password"]) {
-      if (token && token.length >= 3) assert.equal(redacted.includes(token), false);
+    // Unambiguous synthetic identifiers (no dependence on local OS hostname/username).
+    const redacted = sanitizeErrorMessage(
+      new Error(`EPERM on ${SYNTH_HOST.hostname} (${SYNTH_HOST.username}) at ${SYNTH_HOST.homedir}/f ${SYNTH_HOST.repoRoot} secret-bench-password`),
+      ["secret-bench-password"],
+      SYNTH_HOST,
+    );
+    assert.match(redacted, /\[redacted\]/);
+    for (const token of [SYNTH_HOST.hostname, SYNTH_HOST.username, SYNTH_HOST.homedir, SYNTH_HOST.repoRoot, "secret-bench-password"]) {
+      assert.equal(redacted.includes(token), false, `Failed to redact: ${token}`);
     }
+
+    // Short host/user names ("pi", "vm", "linux") are redacted as standalone tokens without corrupting words like "pinned".
+    const shortRedacted = sanitizeErrorMessage(
+      new Error("EPERM on pi for user=vm at /tmp/synth-tmp-8z1x/q.db: pinned item failed"),
+      [],
+      { ...SYNTH_HOST, hostname: "pi", username: "vm" },
+    );
+    assert.equal(shortRedacted.includes("on [redacted] for user=[redacted]"), true);
+    assert.equal(shortRedacted.includes("pinned item failed"), true);
+    assert.equal(shortRedacted.includes("/tmp/synth-tmp-8z1x"), false);
+
+    const linuxHostRedacted = sanitizeErrorMessage(
+      new Error("Failure on linux (host=linux) while reading queue"),
+      [],
+      { ...SYNTH_HOST, hostname: "linux", username: "pi" },
+    );
+    assert.equal(linuxHostRedacted, "Failure on [redacted] (host=[redacted]) while reading queue");
+
     assert.equal(computeMedian([10, 2, 6]), 6);
     assert.equal(computeNearestRankPercentile([1, 2, 3, 4, 5], 95), 5);
+  });
+
+  it("yields the event loop between measureMode rounds without including yield time in throughput", async () => {
+    for (const mode of ["single", "burst"]) {
+      const concurrency = mode === "single" ? 1 : 4;
+      let calls = 0;
+      let macrotaskRanAtCalls = null;
+      const fakeQueueService = {
+        async getQueueSnapshot() {
+          calls += 1;
+          if (calls === 1) {
+            setImmediate(() => { macrotaskRanAtCalls = calls; });
+          }
+          return { items: [1, 2] };
+        },
+      };
+      const result = await measureMode(
+        fakeQueueService,
+        mode,
+        1,
+        { iterations: 5, bursts: 4, concurrency },
+        2,
+      );
+      const totalCalls = mode === "single" ? 5 : 4 * concurrency;
+      assert.equal(calls, totalCalls);
+      assert.equal(macrotaskRanAtCalls, concurrency, `Expected macrotask turn right after round 1 in ${mode} mode`);
+      assert.ok(result.readsPerSec > 0);
+    }
+
+    // Deterministic virtual clock proves inter-round yield time stays outside latency and readsPerSec.
+    let fakeNowMs = 0;
+    const timedQueue = {
+      async getQueueSnapshot() {
+        fakeNowMs += 2;
+        return { items: [1] };
+      },
+    };
+    const res = await measureMode(
+      timedQueue,
+      "single",
+      1,
+      { iterations: 5, bursts: 3, concurrency: 2 },
+      1,
+      async () => { fakeNowMs += 100; },
+      () => fakeNowMs,
+    );
+    assert.equal(res.wallMedMs, 2);
+    assert.equal(res.wallP95Ms, 2);
+    assert.equal(res.readsPerSec, 500);
   });
 });
 
@@ -130,11 +212,15 @@ describe("bench-queue real snapshot signature stability, sensitivity, and isolat
       for (const dir of ownedDirs) assert.equal(fs.existsSync(dir), false);
       assert.equal(fs.existsSync(siblingDir), true);
 
-      // Zero personal/machine identifiers in JSON or text output.
+      // Output exposes only { node, platform, arch } and leaks zero paths or owned temp tokens.
+      assert.deepEqual(Object.keys(largeRun.environment).sort(), ["arch", "node", "platform"]);
       const rendered = `${JSON.stringify(largeRun)}\n${formatTextReport(largeRun)}`;
-      for (const sensitive of [os.hostname(), os.homedir(), REPO_ROOT, ...ownedDirs]) {
-        if (sensitive && sensitive.length >= 4) assert.equal(rendered.includes(sensitive), false);
+      for (const dir of ownedDirs) {
+        assert.equal(rendered.includes(dir), false);
+        assert.equal(rendered.includes(path.basename(dir)), false);
       }
+      assert.equal(/[A-Za-z]:\\/.test(rendered), false);
+      assert.equal(/\/(?:tmp|var|home|Users|root|opt)\//.test(rendered), false);
 
       // Exercise invariance & regression sensitivity directly on the real large snapshot!
       const { snapshot, keyMaps, expected } = captured.find((c) => c.preset === "large");
@@ -167,7 +253,7 @@ describe("bench-queue real snapshot signature stability, sensitivity, and isolat
       const poolK1Idx = snapshot.items.findIndex((i) => i.targetScope === "model" && i.targetModel === "k1 max" && !i.skipped && i.assignedPrinterId);
       const otherPoolK1 = [...keyMaps.printerIdToKey.entries()].find(([id, k]) => k.startsWith("k1-") && id !== snapshot.items[poolK1Idx].assignedPrinterId)[0];
 
-      assertMutated("missing metadata (Duet 44% false PASS)", (s) => { s.items[0].metadata = null; }, true);
+      assertMutated("missing G-code metadata", (s) => { s.items[0].metadata = null; }, true);
       assertMutated("target swap on pinned K1 item", (s) => { s.items[pinnedIdx].targetPrinterId = otherK1; s.items[pinnedIdx].assignedPrinterId = otherK1; }, true);
       assertMutated("assigned printer swap on model-pool item", (s) => { s.items[poolK1Idx].assignedPrinterId = otherPoolK1; });
       assertMutated("missing pinned items in Ender family", (s) => {
@@ -198,17 +284,21 @@ describe("bench-queue real snapshot signature stability, sensitivity, and isolat
         ["--preset", "small", "--mode", "single", "--warmup", "1", "--iterations", "5", "--repeats", "1", "--json"],
         outA.io,
         {
+          hostInfo: SYNTH_HOST,
           onTempDir: (d) => { dirA = d; },
-          removeTempDir: (d) => { throw new Error(`EPERM unlink ${d} on ${os.hostname()}`); },
+          removeTempDir: (d) => { throw new Error(`EPERM unlink ${d} on ${SYNTH_HOST.hostname} (${SYNTH_HOST.username})`); },
         },
       );
       assert.equal(code, EXIT_CODES.ERROR);
       const parsed = JSON.parse(outA.stdout);
       assert.equal(parsed.presets[0].preset, "small");
       assert.equal(parsed.cleanup.ok, false);
-      assert.match(outA.stderr, /Cleanup warning:/);
-      assert.equal(`${outA.stdout}\n${outA.stderr}`.includes(os.hostname()), false);
-      assert.equal(`${outA.stdout}\n${outA.stderr}`.includes(dirA), false);
+      assert.match(parsed.cleanup.error, /\[redacted\]/);
+      assert.match(outA.stderr, /Cleanup warning:.*\[redacted\]/);
+      const combinedA = `${outA.stdout}\n${outA.stderr}`;
+      for (const secret of [SYNTH_HOST.hostname, SYNTH_HOST.username, dirA, path.basename(dirA)]) {
+        assert.equal(combinedA.includes(secret), false, `Cleanup output leaked: ${secret}`);
+      }
     } finally {
       if (dirA) removeOwnedTempDir(dirA);
     }
@@ -220,26 +310,71 @@ describe("bench-queue real snapshot signature stability, sensitivity, and isolat
         ["--preset", "small", "--mode", "single", "--warmup", "1", "--iterations", "5", "--repeats", "1"],
         outB.io,
         {
+          hostInfo: SYNTH_HOST,
           onTempDir: (d) => { dirB = d; },
           load: async () => ({
-            loadHubConfig: () => { throw new Error(`Primary failure at ${REPO_ROOT} (${os.hostname()})`); },
+            loadHubConfig: () => { throw new Error(`Primary failure at ${SYNTH_HOST.repoRoot} on ${SYNTH_HOST.hostname} (${SYNTH_HOST.username})`); },
             openDatabase: () => { throw new Error("unreachable"); },
             createHubServices: () => { throw new Error("unreachable"); },
             withImmediateTransaction: () => {},
             QueueRepository: class {},
           }),
-          removeTempDir: (d) => { throw new Error(`Secondary cleanup EPERM on ${d}`); },
+          removeTempDir: (d) => { throw new Error(`Secondary cleanup EPERM on ${d} (${SYNTH_HOST.homedir})`); },
         },
       );
       assert.equal(code, EXIT_CODES.ERROR);
-      assert.match(outB.stderr, /Benchmark failed: Primary failure/);
-      assert.match(outB.stderr, /Cleanup warning: Secondary cleanup EPERM/);
-      for (const secret of [REPO_ROOT, os.hostname(), dirB]) {
-        if (secret && secret.length >= 3) assert.equal(outB.stderr.includes(secret), false);
+      assert.match(outB.stderr, /Benchmark failed: Primary failure at \[redacted\]/);
+      assert.match(outB.stderr, /Cleanup warning: Secondary cleanup EPERM on \[redacted\]/);
+      for (const secret of [SYNTH_HOST.repoRoot, SYNTH_HOST.hostname, SYNTH_HOST.username, SYNTH_HOST.homedir, dirB]) {
+        assert.equal(outB.stderr.includes(secret), false, `Error output leaked: ${secret}`);
       }
     } finally {
       if (dirB) removeOwnedTempDir(dirB);
     }
+  });
+
+  it("stops early and cleans up its owned temp dir on SIGTERM between rounds in a disposable child", () => {
+    const childCode = `
+      import fs from "node:fs";
+      import { pathToFileURL } from "node:url";
+      const mod = await import(pathToFileURL(${JSON.stringify(SCRIPT_PATH)}).href);
+      const real = await mod.loadHubRuntime();
+      let calls = 0;
+      const options = mod.parseCliArgs(["--preset", "small", "--mode", "single", "--warmup", "1", "--iterations", "20", "--repeats", "1"]);
+      await mod.runBenchmark(options, {
+        onTempDir: (d) => { fs.writeSync(1, "TEMP=" + d + "\\n"); },
+        load: async () => ({
+          ...real,
+          createHubServices: async (...args) => {
+            const hub = await real.createHubServices(...args);
+            const orig = hub.queueService.getQueueSnapshot.bind(hub.queueService);
+            hub.queueService.getQueueSnapshot = async (...a) => {
+              calls += 1;
+              // Call 1 = pre-check, Call 2 = warmup, Call 3 = measured round 1.
+              if (calls === 3) {
+                fs.writeSync(1, "TRIGGER_AT=" + calls + "\\n");
+                if (process.platform !== "win32") process.kill(process.pid, "SIGTERM");
+                else setImmediate(() => process.emit("SIGTERM", "SIGTERM"));
+              }
+              return orig(...a);
+            };
+            return hub;
+          },
+        }),
+      });
+      fs.writeSync(1, "COMPLETED_CALLS=" + calls + "\\n");
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", childCode], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    assert.equal(child.status, 143, `Expected exit 143 on SIGTERM, got ${child.status} (stderr: ${child.stderr})`);
+    assert.match(child.stdout, /^TRIGGER_AT=3$/m);
+    assert.equal(child.stdout.includes("COMPLETED_CALLS="), false, "Benchmark should not complete all rounds after SIGTERM");
+    const tempMatch = /^TEMP=(.+)$/m.exec(child.stdout);
+    assert.ok(tempMatch, `Expected TEMP marker in child output: ${child.stdout}`);
+    const childTempDir = tempMatch[1].trim();
+    assert.equal(fs.existsSync(childTempDir), false, `Child left temp dir behind after SIGTERM: ${childTempDir}`);
   });
 
   it("handles CLI flags and ignores hostile Hub env variables in a subprocess", () => {
