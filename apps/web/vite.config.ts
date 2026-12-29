@@ -6,6 +6,7 @@ import {
   isDevFixturesEnabled,
   resolveDevApiTarget,
 } from "./dev-fixtures.plugin.js";
+import { createPrecompressPlugin } from "./precompress.plugin.js";
 
 const brandProfilePlugin = createBrandProfilePlugin();
 const devFixturesEnabled = isDevFixturesEnabled();
@@ -19,6 +20,7 @@ export default defineConfig({
   plugins: [
     brandProfilePlugin,
     react(),
+    createPrecompressPlugin(),
     ...(devFixturesPlugin ? [devFixturesPlugin] : []),
   ],
   server: {

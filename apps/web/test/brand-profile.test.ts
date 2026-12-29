@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { build as viteBuild } from "vite";
 import react from "@vitejs/plugin-react";
 import {
@@ -91,6 +92,23 @@ function readBundleText(dir: string): string {
     }
   }
   return parts.join("\n");
+}
+
+/** Every JS and CSS file, and nothing else, has a .br and a .gz copy with the same content. */
+function assertCompressedCopies(dir: string): void {
+  const files = collectFilesRecursively(dir);
+  const sources = files.filter((file) => /\.(js|css)$/.test(file));
+  assert.ok(sources.some((file) => file.endsWith(".js")));
+  assert.ok(sources.some((file) => file.endsWith(".css")));
+  assert.deepEqual(
+    files.filter((file) => /\.(br|gz)$/.test(file)),
+    sources.flatMap((file) => [`${file}.br`, `${file}.gz`]).sort(),
+  );
+  for (const file of sources) {
+    const source = fs.readFileSync(file);
+    assert.deepEqual(brotliDecompressSync(fs.readFileSync(`${file}.br`)), source);
+    assert.deepEqual(gunzipSync(fs.readFileSync(`${file}.gz`)), source);
+  }
 }
 
 function runViteCliBuild(
@@ -344,6 +362,7 @@ describe("installation brand profile Vite plugin & build isolation", () => {
         );
       }
 
+      assertCompressedCopies(outDir);
       const sealBundleText1 = readBundleText(outDir);
       assert.equal(
         sealBundleText1.includes(leakedSecret),
@@ -387,6 +406,7 @@ describe("installation brand profile Vite plugin & build isolation", () => {
           `Seal residue remained in LAPIN build: ${file}`,
         );
       }
+      assertCompressedCopies(outDir);
       const lapinBundleText = readBundleText(outDir);
       assert.equal(lapinBundleText.includes("LAPIN Print Hub"), true);
       assert.equal(lapinBundleText.includes("Universidade de Fortaleza"), true);
@@ -433,6 +453,7 @@ describe("installation brand profile Vite plugin & build isolation", () => {
         assert.notEqual(sha256File(file), lapinPngSha);
         assert.equal(/lapin-logo|favicon\.png/i.test(path.basename(file)), false);
       }
+      assertCompressedCopies(outDir);
       const sealBundleText2 = readBundleText(outDir);
       for (const forbidden of SEAL_FORBIDDEN_TEXT_PATTERNS) {
         assert.equal(

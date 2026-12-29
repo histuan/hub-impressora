@@ -29,11 +29,23 @@ export async function registerStaticRoutes(
     return false;
   }
 
+  // @fastify/static reads "*" as gzip, so "gzip;q=0, *" would still get gzip.
+  // As identity, a wildcard never picks a compressed copy.
+  app.addHook("onRequest", async (request) => {
+    const accepted = request.headers["accept-encoding"];
+    if (accepted?.includes("*")) {
+      request.headers["accept-encoding"] = accepted.replaceAll("*", "identity");
+    }
+  });
+
   await app.register(fastifyStatic, {
     root: staticDir,
     prefix: "/",
     wildcard: false,
     dotfiles: "ignore",
+    // The web build writes .br and .gz beside each JS and CSS file. They have no URL of their own.
+    preCompressed: true,
+    globIgnore: ["**/*.{br,gz}"],
     setHeaders(reply, filePath) {
       if (filePath.includes(`${path.sep}assets${path.sep}`)) {
         reply.header("cache-control", "public, max-age=31536000, immutable");
