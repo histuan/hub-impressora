@@ -744,6 +744,230 @@ describe("queue forecast across a fleet", () => {
       assert.equal(doesQueueItemMatchPrinter(item, printer), fits, `${maxNozzleTemp}/${maxBedTemp}`);
     }
   });
+
+  describe("printers ranked for an uploaded file", () => {
+    const rank = (
+      printers: QueuePrinterSnapshot[],
+      queue: QueueItem[] = [],
+      metadata: Partial<GcodeMetadata> = {},
+    ) => {
+      const file: GcodeAnalysis = {
+        sha256: "b".repeat(64),
+        sizeBytes: 2048,
+        isBinary: false,
+        dangerousCommands: [],
+        metadata: makeMetadata(metadata),
+      };
+      return rankPrintersForGcodeAnalysis(file, printers, queue, BASE_NOW_MS, 24);
+    };
+    const unconfirmed = { bedState: "unknown", bedConfirmedBy: null, bedConfirmedAt: null } as const;
+
+    it("suggests the first printer that fits, which may still need its bed confirmed", () => {
+      // The names go against the expected order, so a tie between two groups would show. Only
+      // the three printers that cannot work are really tied. The one that is printing has no
+      // estimate, so its wait does not keep it behind the free ones either.
+      const fleet = [
+        printerWith("low-limit", { name: "A", maxNozzleTemp: 200 }),
+        printerWith("offline", { name: "D" }, { state: "offline" }),
+        printerWith("maintenance", { name: "C", maintenanceMode: true }),
+        printerWith("error", { name: "B" }, { state: "error" }),
+        printerWith("paused", { name: "E", queuePaused: true }),
+        printerWith("printing", { name: "F" }, { state: "printing" }),
+        printerWith("expired", { name: "G", bedConfirmedAt: "2026-12-12T10:00:00.000Z" }),
+        printerWith("unconfirmed", { name: "H", ...unconfirmed }),
+        printerWith("ready", { name: "I" }),
+      ];
+
+      // Takes the first printer away each time, to see what is suggested without it.
+      const suggested = [];
+      let left = fleet;
+      while (left.length > 0) {
+        const { matches, recommendedMode, recommendedPrinterId } = rank(left);
+        const first = matches[0]!;
+        assert.equal(recommendedPrinterId, first.compatible ? first.printerId : null);
+        suggested.push([
+          first.printerId,
+          first.availability,
+          first.etaIsLowerBound ? "unknown" : first.estimatedStartInSec,
+          first.canPrintNow,
+          first.canEnqueue,
+          recommendedMode,
+        ]);
+        left = left.filter(({ profile }) => profile.id !== first.printerId);
+      }
+
+      assert.deepEqual(suggested, [
+        ["ready", "ready_now", 0, true, true, "print_now"],
+        ["unconfirmed", "needs_bed_confirm", 0, false, true, "print_now"],
+        ["expired", "bed_expired", 0, false, true, "print_now"],
+        ["printing", "busy", "unknown", false, true, "enqueue_model"],
+        ["paused", "queue_paused", null, false, true, "enqueue_model"],
+        ["error", "error", null, false, true, "enqueue_model"],
+        ["maintenance", "maintenance", null, false, true, "enqueue_model"],
+        ["offline", "offline", null, false, true, "enqueue_model"],
+        ["low-limit", "incompatible", null, false, false, "none"],
+      ]);
+      assert.deepEqual(
+        rank(fleet).matches.map((match) => match.printerId),
+        suggested.map(([printerId]) => printerId),
+      );
+    });
+
+    it("orders the printers that have to wait by when each one is free, then by name", () => {
+      const waits = ({ matches }: ReturnType<typeof rank>) =>
+        matches.map((match) => [
+          match.printerName,
+          match.availability,
+          match.estimatedStartInSec,
+          match.etaIsLowerBound,
+          match.queueLengthAhead,
+        ]);
+      const result = rank(
+        [
+          printerWith("1", { name: "Bench A" }),
+          printerWith("2", { name: "Bench B" }, { state: "printing", estimatedTotalSec: 600 }),
+          printerWith("3", { name: "Bench D" }, { state: "printing", estimatedTotalSec: 300 }),
+          printerWith("4", { name: "Bench C" }, { state: "printing", estimatedTotalSec: 900 }),
+        ],
+        // Only sortOrder says who goes first. By then, Bench D is the one that is free first for
+        // the piece that any of them can take.
+        [
+          makeQueueItem({ id: "any", sortOrder: 4, metadata: lasting(600) }),
+          makeQueueItem({ id: "skipped", sortOrder: 5, ...pinnedTo("3"), skipped: true }),
+          makeQueueItem({ id: "for-b", sortOrder: 3, ...pinnedTo("2"), metadata: lasting(900) }),
+          makeQueueItem({ id: "other-model", sortOrder: 1, targetModel: "ender 3 v2" }),
+          makeQueueItem({ id: "for-a", sortOrder: 2, ...pinnedTo("1"), metadata: lasting(1200) }),
+        ],
+      );
+
+      assert.deepEqual(waits(result), [
+        ["Bench C", "busy", 900, false, 1],
+        ["Bench D", "busy", 900, false, 1],
+        ["Bench A", "queued_ahead", 1200, false, 2],
+        ["Bench B", "busy", 1500, false, 2],
+      ]);
+      assert.deepEqual([result.recommendedMode, result.recommendedPrinterId], ["enqueue_model", "4"]);
+
+      // A piece on its way to a printer has left the queue, but that printer still has to make it.
+      const sending = rank(
+        [printerWith("other", { name: "Other" }), printerWith("target", { name: "Target" }, {}, true)],
+        [
+          makeQueueItem({
+            id: "sending",
+            sortOrder: 1,
+            ...pinnedTo("target"),
+            status: "dispatching",
+            dispatchedPrinterId: "target",
+            metadata: lasting(900),
+          }),
+          makeQueueItem({ id: "waiting", sortOrder: 2, ...pinnedTo("other"), metadata: lasting(600) }),
+        ],
+      );
+      assert.deepEqual(waits(sending), [
+        ["Other", "queued_ahead", 600, false, 1],
+        ["Target", "busy", 900, true, 0],
+      ]);
+    });
+
+    it("gives the wait as a minimum behind something of unknown duration", () => {
+      const { matches } = rank(
+        [
+          printerWith("free"),
+          printerWith("no-estimate", {}, { state: "printing" }),
+          printerWith("paused", {}, { state: "paused", estimatedTotalSec: 500 }),
+          printerWith("printing", {}, { state: "printing", estimatedTotalSec: 600 }),
+        ],
+        [
+          makeQueueItem({ id: "unknown", sortOrder: 1, ...pinnedTo("free"), metadata: lasting(0) }),
+          makeQueueItem({ id: "after", sortOrder: 2, ...pinnedTo("free") }),
+        ],
+      );
+
+      // By printer, because this is not about the order.
+      assert.deepEqual(
+        Object.fromEntries(matches.map((match) => [match.printerId, match.etaIsLowerBound])),
+        { free: true, "no-estimate": true, paused: true, printing: false },
+      );
+    });
+
+    it("shows the reason that comes first when a printer has several", () => {
+      // None has a confirmed bed, and a piece in the queue is waiting for all of them.
+      const paused = { ...unconfirmed, queuePaused: true };
+      const maintenance = { ...paused, maintenanceMode: true };
+      const { matches } = rank(
+        [
+          printerWith("low-limit-maintenance", { ...maintenance, maxNozzleTemp: 200 }, { state: "offline" }),
+          printerWith("maintenance-offline", maintenance, { state: "offline" }),
+          printerWith("maintenance-error", maintenance, { state: "error" }),
+          printerWith("offline-paused", paused, { state: "offline" }),
+          printerWith("error-paused", paused, { state: "error" }),
+          printerWith("paused-printing", paused, { state: "printing" }),
+          // The Hub already started a job here, but the printer still answers idle.
+          printerWith("started-queued", unconfirmed, {}, true),
+          printerWith("queued-unconfirmed", unconfirmed),
+        ],
+        [makeQueueItem()],
+      );
+
+      assert.deepEqual(
+        Object.fromEntries(matches.map((match) => [match.printerId, match.availability])),
+        {
+          "low-limit-maintenance": "incompatible",
+          "maintenance-offline": "maintenance",
+          "maintenance-error": "maintenance",
+          "offline-paused": "offline",
+          "error-paused": "error",
+          "paused-printing": "queue_paused",
+          "started-queued": "busy",
+          "queued-unconfirmed": "queued_ahead",
+        },
+      );
+    });
+
+    it("suggests the queue of the model, or of one printer when the file names no model", () => {
+      const printers = [
+        printerWith("k1"),
+        printerWith(
+          "ender",
+          { name: "Ender-3 V2", model: "Creality Ender-3 V2" },
+          { state: "printing", estimatedTotalSec: 600 },
+        ),
+      ];
+      const suggestionFor = (printerModel: string | null) => {
+        // The piece in the queue is for the K1, so it does not delay the Ender.
+        const result = rank(printers, [makeQueueItem()], { printerModel });
+        return [
+          result.detectedModel,
+          result.detectedModelLabel,
+          result.matches.map((match) => [match.printerId, match.compatible]),
+          result.recommendedMode,
+          result.recommendedPrinterId,
+        ];
+      };
+
+      assert.deepEqual(suggestionFor("Creality K1 Max 0.4 nozzle"), [
+        "k1 max",
+        "Creality K1 Max 0.4 nozzle",
+        [["k1", true], ["ender", false]],
+        "enqueue_model",
+        "k1",
+      ]);
+      assert.deepEqual(suggestionFor(null), [
+        null,
+        null,
+        [["ender", true], ["k1", true]],
+        "enqueue_printer",
+        "ender",
+      ]);
+      assert.deepEqual(suggestionFor("Prusa MK4"), [
+        "mk4",
+        "Prusa MK4",
+        [["ender", false], ["k1", false]],
+        "none",
+        null,
+      ]);
+    });
+  });
 });
 
 describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
