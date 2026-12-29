@@ -260,7 +260,7 @@ export class QueueService {
     this.printService.expireStaleQueueItems();
     const nowMs = Date.now();
     const snapshots = await this.loadPrinterSnapshots(viewerRole);
-    const activeItems = this.queueRepo.listActive();
+    const activeItems = this.queueRepo.listActive().map(toPublicQueueItem);
     const timeline = estimateQueueTimeline(
       activeItems,
       snapshots,
