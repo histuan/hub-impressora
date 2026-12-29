@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { act, createElement, Fragment } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { advanceSessionEpoch } from "../src/api/client.js";
 import type { PrinterWithStatus } from "../src/api/types.js";
 import {
   CameraView,
@@ -98,8 +99,6 @@ let intervals: Set<NodeJS.Timeout>;
 /** How long the Hub takes and what it answers, by printer. */
 let hub: (printer: string) => { ms: number; answer: "load" | "error" };
 let doc: { visibilityState: string };
-/** The schedule outlives a page, so each test starts an hour later. */
-let startsAt = Date.parse("2026-12-29T12:00:00.000Z");
 
 const pending = new WeakMap<FakeNode, Photo>();
 
@@ -119,15 +118,22 @@ function askHub(image: FakeNode, url: string) {
   }, ms);
 }
 
-function printer(id: string, state = "printing"): PrinterWithStatus {
+function printer(id: string, state = "printing", hasCamera = true): PrinterWithStatus {
   return {
-    hasCamera: true,
+    hasCamera,
     profile: { id, name: id, bedState: "occupied" },
     status: { state },
   } as unknown as PrinterWithStatus;
 }
 
-type View = Partial<CameraViewProps> & { id: string; state?: string; inDialog?: boolean };
+type View = Partial<CameraViewProps> & {
+  id: string;
+  state?: string;
+  hasCamera?: boolean;
+  inDialog?: boolean;
+  /** Keeps the same view on the page when the printer in it changes. */
+  slot?: string;
+};
 
 const card = (id: string, extra: Partial<View> = {}): View => ({
   id,
@@ -144,9 +150,9 @@ const show = (...views: View[]) =>
       createElement(
         Fragment,
         null,
-        views.map(({ id, state, inDialog, ...props }) => {
-          const view = createElement(CameraView, { printer: printer(id, state), ...props });
-          return createElement(inDialog ? "dialog" : "section", { key: `${id}:${inDialog}`, id }, view);
+        views.map(({ id, state, hasCamera, inDialog, slot = id, ...props }) => {
+          const view = createElement(CameraView, { printer: printer(id, state, hasCamera), ...props });
+          return createElement(inDialog ? "dialog" : "section", { key: `${slot}:${inDialog}`, id }, view);
         }),
       ),
     ),
@@ -176,7 +182,7 @@ async function setTab(visibilityState: "visible" | "hidden") {
 
 const of = (id: string) => photos.filter((photo) => photo.printer === id);
 const box = (id: string) =>
-  [...page.all("section"), ...page.all("dialog")].find((node) => node.attributes.get("id") === id)!;
+  [...page.all("dialog"), ...page.all("section")].find((node) => node.attributes.get("id") === id)!;
 const press = (id: string, button = 0) =>
   act(async () => {
     const target = box(id).all("button")[button]!;
@@ -190,8 +196,12 @@ function busiestMinute() {
 }
 
 beforeEach(() => {
-  startsAt += 3_600_000;
-  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: startsAt });
+  // The schedule outlives a page, so each test is a new session on the same clock.
+  advanceSessionEpoch();
+  mock.timers.enable({
+    apis: ["setTimeout", "setInterval", "Date"],
+    now: Date.parse("2026-12-29T12:00:00.000Z"),
+  });
   mock.method(performance, "now", () => Date.now());
   photos = [];
   watched = new Map();
@@ -350,6 +360,30 @@ describe("CameraView: the enlarged photo and the ones someone asks for", () => {
     assert.ok(photos.slice(opened + during.length).some((photo) => photo.printer !== "p0"));
   });
 
+  it("starts every requested photo at once and lets the cards back in soon after a run of them", async () => {
+    const ids = cards(10).map(({ id }) => id);
+    await show(...cards(10));
+    await scrollTo(...ids);
+    await wait(60_000);
+    await show(...cards(10), enlarged());
+    const asked = photos.length;
+    for (let i = 0; i < 25; i += 1) {
+      await press("p0");
+      assert.equal(photos.length, asked + i + 1);
+      await wait(50);
+    }
+    await show(...cards(10));
+    const closed = Date.now();
+    for (let passed = 0; passed < 60_000; passed += 1_000) {
+      await wait(1_000);
+      assert.doesNotMatch(page.textContent, new RegExp(STRINGS.camera.stale));
+    }
+    const pause = photos.find((photo) => photo.at > closed)!.at - closed;
+    assert.ok(pause >= 3_000 && pause <= 5_000, `the cards paused for ${pause} ms`);
+    // A second page may take 48 of the 120 photos that the Hub accepts in a minute.
+    assert.ok(busiestMinute() <= 72, `${busiestMinute()} photos in a minute`);
+  });
+
   it("starts a requested photo at once, over a slow one, and reports it when it arrives", async () => {
     const reports: number[] = [];
     const states: CameraLoadState[] = [];
@@ -375,6 +409,85 @@ describe("CameraView: the enlarged photo and the ones someone asks for", () => {
     assert.equal(photos.length, 2);
     await press("p0");
     assert.equal(states.at(-1), "loading");
+  });
+});
+
+describe("CameraView: another account, another page and another printer", () => {
+  it("gives a new account its own pace right after someone else's run of requests", async () => {
+    await show({ id: "p0", showRefreshButton: true });
+    for (let i = 0; i < 30; i += 1) await press("p0");
+    await show();
+    advanceSessionEpoch();
+
+    await show(...cards(10));
+    const before = photos.length;
+    await scrollTo(...cards(10).map(({ id }) => id));
+    assert.equal(photos.length - before, 8);
+  });
+
+  it("does not start a new run of photos when the same account changes page", async () => {
+    for (let visit = 0; visit < 10; visit += 1) {
+      await show(...cards(10));
+      await scrollTo(...cards(10).map(({ id }) => id));
+      await wait(3_000);
+      await show();
+    }
+    assert.ok(busiestMinute() <= 48, `${busiestMinute()} photos in a minute`);
+  });
+
+  const single = (extra: Partial<View> = {}): View => ({
+    id: "p0",
+    slot: "single",
+    autoRefreshMs: 2500,
+    showRefreshButton: true,
+    ...extra,
+  });
+  const clock = /\d{2}:\d{2}/;
+
+  it("starts over when a camera goes away and comes back", async () => {
+    const reports: number[] = [];
+    const states: CameraLoadState[] = [];
+    const view = single({
+      state: "idle",
+      autoRefreshMs: 0,
+      onRefreshed: () => reports.push(Date.now()),
+      onLoadStateChange: (state) => states.push(state),
+    });
+    await show(view);
+    await scrollTo("p0");
+    await wait(1_000);
+    assert.match(box("p0").textContent, clock);
+    hub = () => ({ ms: 2_000, answer: "load" });
+    await press("p0");
+    await show({ ...view, hasCamera: false });
+    assert.equal(states.at(-1), "unavailable");
+
+    await show(view);
+    await scrollTo();
+    await wait(5_000);
+    assert.equal(photos.length, 2);
+    assert.equal(box("p0").all("img").length, 0);
+    assert.doesNotMatch(box("p0").textContent, clock);
+
+    await scrollTo("p0");
+    assert.equal(photos.length, 3);
+    await wait(2_000);
+    assert.match(box("p0").textContent, clock);
+    assert.deepEqual([states.at(-1), reports], ["loaded", []]);
+  });
+
+  it("shows nothing of the previous printer when the view changes to another one", async () => {
+    await show(single());
+    await scrollTo("p0");
+    await wait(1_000);
+    assert.equal(box("p0").all("img").length, 1);
+    await show(single({ id: "p1" }));
+    await scrollTo();
+    await wait(5_000);
+    assert.deepEqual([of("p1").length, box("p1").all("img").length], [0, 0]);
+    assert.doesNotMatch(box("p1").textContent, clock);
+    await scrollTo("p1");
+    assert.equal(of("p1").length, 1);
   });
 });
 

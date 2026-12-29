@@ -3,9 +3,12 @@ export const FRAME_STALE_MS = 30_000;
 
 // The Hub accepts 120 photos a minute per user. By itself a page asks for up to
 // 48: 8 at once, then one every 1.5 s. Two pages still leave room for the
-// photos that someone asks for.
+// photos that someone asks for. Those never wait: the automatic ones pause to
+// make up for them. The page never owes more than 10 photos, so that pause ends
+// about 4.5 s after the last request, however many there were.
 const PHOTO_EVERY_MS = 1_500;
 const PHOTOS_AT_ONCE = 8;
+const PHOTOS_OWED = 10;
 const CHECK_EVERY_MS = 250;
 
 export interface CameraTurn {
@@ -28,8 +31,14 @@ export class CameraSchedule {
   private observer: IntersectionObserver | null = null;
   private timer: number | undefined;
   private paidUntil = 0;
+  private session = 0;
 
-  add(element: Element, load: () => void): CameraTurn {
+  /** The pace carries over from page to page, but not to another sign-in session. */
+  add(element: Element, load: () => void, session: number): CameraTurn {
+    if (session !== this.session) {
+      this.session = session;
+      this.paidUntil = 0;
+    }
     const turn: CameraTurn = {
       element,
       load,
@@ -66,10 +75,13 @@ export class CameraSchedule {
     document.removeEventListener("visibilitychange", this.handleVisibility);
   }
 
-  /** Starts a photo now. It still counts, so the automatic ones make up for it. */
+  /** Starts a photo now, whatever the pace. */
   start(turn: CameraTurn): void {
     const now = performance.now();
-    this.paidUntil = Math.max(now, this.paidUntil) + PHOTO_EVERY_MS;
+    this.paidUntil = Math.min(
+      Math.max(now, this.paidUntil) + PHOTO_EVERY_MS,
+      now + PHOTOS_OWED * PHOTO_EVERY_MS,
+    );
     turn.wanted = false;
     turn.loading = true;
     turn.startedAt = now;
