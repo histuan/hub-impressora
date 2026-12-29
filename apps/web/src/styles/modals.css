@@ -176,6 +176,7 @@ dialog.dlg > form {
 }
 .dlg-b .cam {
   margin: 0;
+  flex-shrink: 0;
   aspect-ratio: 16 / 9;
   background: var(--cam-bg);
 }

@@ -81,6 +81,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Verify bed camera modal geometry
+        run: node --test scripts/ui-screenshots-bed-camera.test.mjs
+
   # Holds the write token, so it runs no project code: the validator is inline and the
   # artifacts are read as untrusted ZIPs. Each run gets its own ref outside refs/heads,
   # never forced, which keeps clones and the branch list clean. With only git access:
