@@ -6,12 +6,15 @@ import {
   type MouseEvent,
 } from "react";
 import type { PrinterWithStatus } from "../api/types.js";
-import { hubApi } from "../api/client.js";
+import { getSessionEpoch, hubApi } from "../api/client.js";
 import { formatClock } from "../core/formatters.js";
+import {
+  cameraSchedule,
+  FRAME_STALE_MS,
+  type CameraTurn,
+} from "../lib/camera-schedule.js";
 import { STRINGS } from "../strings/pt-br.js";
 import { Icon } from "./Icon.js";
-
-const FRAME_STALE_MS = 30_000;
 
 export type CameraLoadState = "loading" | "loaded" | "stale" | "error" | "unavailable";
 
@@ -33,7 +36,33 @@ export function printerHasCamera(printer: PrinterWithStatus): boolean {
   return Boolean(printer.profile.cameraUrl);
 }
 
-export function CameraView({
+export function CameraView(props: CameraViewProps) {
+  const { printer, onLoadStateChange } = props;
+  const hasCamera = printerHasCamera(printer);
+
+  useEffect(() => {
+    if (!hasCamera) onLoadStateChange?.("unavailable");
+  }, [printer.profile.id, hasCamera, onLoadStateChange]);
+
+  // A camera that comes back, or another printer's, starts with no photo, time or failure.
+  if (hasCamera) return <CameraFrame key={printer.profile.id} {...props} />;
+
+  return (
+    <div className="cam cam-empty">
+      <div className="cam-empty-inner">
+        <div className="cam-empty-ic" aria-hidden="true">
+          <Icon name="camera-off" />
+        </div>
+        <div className="cam-empty-copy">
+          <strong>{STRINGS.camera.noCameraTitle}</strong>
+          <span>{STRINGS.camera.noCameraDesc}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CameraFrame({
   printer,
   compact = false,
   autoRefreshMs = 0,
@@ -43,8 +72,9 @@ export function CameraView({
   externalTick = 0,
   onLoadStateChange,
 }: CameraViewProps) {
-  const hasCamera = printerHasCamera(printer);
-  const [tick, setTick] = useState(() => Date.now());
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const turnRef = useRef<CameraTurn | null>(null);
+  const [requestedAt, setRequestedAt] = useState<number | null>(null);
   const [receivedAt, setReceivedAt] = useState<number | null>(null);
   const [stale, setStale] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -54,13 +84,40 @@ export function CameraView({
   const manualRefreshPendingRef = useRef(false);
 
   useEffect(() => {
-    if (compact && hasCamera) onLoadStateChange?.("loading");
-  }, [compact, hasCamera, printer.profile.id, onLoadStateChange]);
+    if (compact) onLoadStateChange?.("loading");
+  }, [compact, onLoadStateChange]);
 
-  const effectiveTick = tick + externalTick;
   const isActive =
     printer.status.state === "printing" || printer.status.state === "heating";
   const isPaused = printer.status.state === "paused";
+  const isOffline = printer.status.state === "offline";
+
+  useEffect(() => {
+    if (!frameRef.current) return;
+    const turn = cameraSchedule.add(
+      frameRef.current,
+      () => setRequestedAt((last) => Math.max(Date.now(), (last ?? 0) + 1)),
+      getSessionEpoch(),
+    );
+    turnRef.current = turn;
+    return () => {
+      turnRef.current = null;
+      cameraSchedule.remove(turn);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!turnRef.current) return;
+    turnRef.current.repeatMs = isOffline ? 0 : autoRefreshMs;
+    turnRef.current.refreshOnReturn = !isOffline;
+  }, [autoRefreshMs, isOffline]);
+
+  const refreshNow = useCallback(() => {
+    if (!turnRef.current) return;
+    manualRefreshPendingRef.current = true;
+    setFailed(false);
+    cameraSchedule.start(turnRef.current);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -71,54 +128,31 @@ export function CameraView({
   }, []);
 
   useEffect(() => {
-    if (!hasCamera) return;
     if (prevExternalTickRef.current !== externalTick) {
       prevExternalTickRef.current = externalTick;
-      manualRefreshPendingRef.current = true;
-      setTick(Date.now());
+      refreshNow();
     }
-  }, [externalTick, hasCamera]);
+  }, [externalTick, refreshNow]);
 
   useEffect(() => {
-    if (!hasCamera) {
-      setReceivedAt(null);
-      setStale(false);
-      setFailed(false);
-      onLoadStateChange?.("unavailable");
-      return;
-    }
-    setFailed(false);
-    if (!compact) onLoadStateChange?.("loading");
-  }, [printer.profile.id, effectiveTick, hasCamera, compact, onLoadStateChange]);
+    // A failure stays on screen until a photo arrives or someone tries again.
+    if (!compact && !failed) onLoadStateChange?.("loading");
+  }, [requestedAt, compact, onLoadStateChange]);
 
   useEffect(() => {
-    if (!hasCamera || receivedAt === null) return;
+    if (receivedAt === null) return;
     // Age of the last successfully received frame, not a camera capture time.
     const id = window.setTimeout(() => {
       setStale(true);
       onLoadStateChange?.("stale");
     }, Math.max(0, receivedAt + FRAME_STALE_MS - Date.now()));
     return () => window.clearTimeout(id);
-  }, [receivedAt, hasCamera, onLoadStateChange]);
-
-  useEffect(() => {
-    if (!hasCamera || printer.status.state === "offline") return;
-    const refreshVisible = () => {
-      if (document.visibilityState === "visible") setTick(Date.now());
-    };
-    document.addEventListener("visibilitychange", refreshVisible);
-    const timer = autoRefreshMs > 0 ? window.setInterval(refreshVisible, autoRefreshMs) : undefined;
-    return () => {
-      document.removeEventListener("visibilitychange", refreshVisible);
-      window.clearInterval(timer);
-    };
-  }, [autoRefreshMs, printer.status.state, hasCamera]);
+  }, [receivedAt, onLoadStateChange]);
 
   const handleManualRefresh = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      manualRefreshPendingRef.current = true;
-      setTick(Date.now());
+      refreshNow();
       setSpinning(true);
       if (spinTimerRef.current !== null) {
         window.clearTimeout(spinTimerRef.current);
@@ -128,7 +162,7 @@ export function CameraView({
         setSpinning(false);
       }, 350);
     },
-    [],
+    [refreshNow],
   );
 
   const handleExpandClick = useCallback(
@@ -139,23 +173,6 @@ export function CameraView({
     [onExpand],
   );
 
-  if (!hasCamera) {
-    return (
-      <div className="cam cam-empty">
-        <div className="cam-empty-inner">
-          <div className="cam-empty-ic" aria-hidden="true">
-            <Icon name="camera-off" />
-          </div>
-          <div className="cam-empty-copy">
-            <strong>{STRINGS.camera.noCameraTitle}</strong>
-            <span>{STRINGS.camera.noCameraDesc}</span>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const snapshotUrl = hubApi.cameraSnapshotUrl(printer.profile.id, effectiveTick);
   const updatedClock = receivedAt === null ? null : formatClock(new Date(receivedAt));
   const isVerified = printer.status.state === "idle" &&
     printer.profile.bedState === "clear_confirmed";
@@ -163,10 +180,11 @@ export function CameraView({
 
   return (
     <div
+      ref={frameRef}
       className={clickable ? "cam cam-clickable" : "cam"}
       onClick={clickable && !compact ? onExpand : undefined}
     >
-      {failed ? (
+      {failed && (
         <div
           className="cam-fallback"
           role="status"
@@ -193,14 +211,18 @@ export function CameraView({
             {!compact && STRINGS.camera.retryFrame}
           </button>
         </div>
-      ) : (
+      )}
+      {requestedAt !== null && (
         <img
           className="cam-img"
-          src={snapshotUrl}
+          hidden={failed}
+          src={hubApi.cameraSnapshotUrl(printer.profile.id, requestedAt)}
           alt={STRINGS.camera.imageAlt(printer.profile.name)}
           onLoad={() => {
+            if (turnRef.current) turnRef.current.loading = false;
             setReceivedAt(Date.now());
             setStale(false);
+            setFailed(false);
             onLoadStateChange?.("loaded");
             if (manualRefreshPendingRef.current) {
               manualRefreshPendingRef.current = false;
@@ -208,6 +230,7 @@ export function CameraView({
             }
           }}
           onError={() => {
+            if (turnRef.current) turnRef.current.loading = false;
             manualRefreshPendingRef.current = false;
             setReceivedAt(null);
             setStale(false);

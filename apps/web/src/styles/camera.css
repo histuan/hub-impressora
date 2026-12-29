@@ -76,6 +76,9 @@
   object-fit: cover;
   transition: scale 240ms var(--ease);
 }
+.cam-img[hidden] {
+  display: none;
+}
 @media (hover: hover) and (pointer: fine) {
   .cam.cam-clickable:hover .cam-img {
     scale: 1.015;
