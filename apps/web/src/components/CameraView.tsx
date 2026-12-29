@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type MouseEvent,
@@ -73,15 +74,51 @@ function CameraFrame({
   onLoadStateChange,
 }: CameraViewProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const retryBtnRef = useRef<HTMLButtonElement | null>(null);
+  const refreshBtnRef = useRef<HTMLButtonElement | null>(null);
+  const expandBtnRef = useRef<HTMLButtonElement | null>(null);
   const turnRef = useRef<CameraTurn | null>(null);
   const [requestedAt, setRequestedAt] = useState<number | null>(null);
   const [receivedAt, setReceivedAt] = useState<number | null>(null);
   const [stale, setStale] = useState(false);
   const [failed, setFailed] = useState(false);
+  const failedRef = useRef(failed);
+  failedRef.current = failed;
+  const restoreFocusRef = useRef(false);
   const [spinning, setSpinning] = useState(false);
   const spinTimerRef = useRef<number | null>(null);
   const prevExternalTickRef = useRef(externalTick);
   const manualRefreshPendingRef = useRef(false);
+
+  // Remember when focus lived inside this camera right before its control unmounts.
+  const setFailedPreservingFocus = useCallback((nextFailed: boolean) => {
+    if (failedRef.current !== nextFailed) {
+      const active = document.activeElement;
+      const frame = frameRef.current;
+      if (active && frame && typeof frame.contains === "function" && frame.contains(active as Node)) {
+        restoreFocusRef.current = true;
+      }
+    }
+    setFailed(nextFailed);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!restoreFocusRef.current) return;
+    restoreFocusRef.current = false;
+    const frame = frameRef.current;
+    if (!frame || typeof frame.contains !== "function") return;
+    // Restore only if focus dropped because our button unmounted; never steal from another field, camera, or modal.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) {
+      return;
+    }
+    const target = failed
+      ? retryBtnRef.current
+      : (refreshBtnRef.current ??
+        expandBtnRef.current ??
+        frame.closest<HTMLElement>("dialog[open]"));
+    target?.focus?.({ preventScroll: true });
+  }, [failed]);
 
   useEffect(() => {
     if (compact) onLoadStateChange?.("loading");
@@ -115,9 +152,9 @@ function CameraFrame({
   const refreshNow = useCallback(() => {
     if (!turnRef.current) return;
     manualRefreshPendingRef.current = true;
-    setFailed(false);
+    setFailedPreservingFocus(false);
     cameraSchedule.start(turnRef.current);
-  }, []);
+  }, [setFailedPreservingFocus]);
 
   useEffect(() => {
     return () => {
@@ -204,6 +241,7 @@ function CameraFrame({
             <span>{STRINGS.camera.unavailableHint}</span>
           </div>
           <button
+            ref={retryBtnRef}
             type="button"
             className="cam-btn"
             onClick={handleManualRefresh}
@@ -228,7 +266,7 @@ function CameraFrame({
             if (turnRef.current) turnRef.current.loading = false;
             setReceivedAt(Date.now());
             setStale(false);
-            setFailed(false);
+            setFailedPreservingFocus(false);
             onLoadStateChange?.("loaded");
             if (manualRefreshPendingRef.current) {
               manualRefreshPendingRef.current = false;
@@ -240,7 +278,7 @@ function CameraFrame({
             manualRefreshPendingRef.current = false;
             setReceivedAt(null);
             setStale(false);
-            setFailed(true);
+            setFailedPreservingFocus(true);
             onLoadStateChange?.("error");
           }}
         />
@@ -278,6 +316,7 @@ function CameraFrame({
 
       {compact && clickable && (
         <button
+          ref={expandBtnRef}
           className="cam-expand"
           type="button"
           onClick={handleExpandClick}
@@ -288,6 +327,7 @@ function CameraFrame({
         <div className="cam-tools">
           {showRefreshButton && (
             <button
+              ref={refreshBtnRef}
               type="button"
               className="cam-btn icon-only"
               onClick={handleManualRefresh}
@@ -303,6 +343,7 @@ function CameraFrame({
           )}
           {clickable && (
             <button
+              ref={expandBtnRef}
               type="button"
               className="cam-btn"
               onClick={handleExpandClick}

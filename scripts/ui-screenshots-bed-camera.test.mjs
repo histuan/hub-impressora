@@ -100,7 +100,17 @@ function measureDialog() {
   }
 
   const sub = dlg.querySelector(".dlg-sub");
-  const subLines = sub ? (() => { const r = document.createRange(); r.selectNodeContents(sub); return r.getClientRects().length; })() : 0;
+  const subLines = sub
+    ? (() => {
+        const r = document.createRange();
+        r.selectNodeContents(sub);
+        const tops = [];
+        for (const rect of r.getClientRects()) {
+          if (rect.width > 0 && !tops.some((t) => Math.abs(t - rect.top) <= 2)) tops.push(rect.top);
+        }
+        return tops.length;
+      })()
+    : 0;
 
   return {
     title: document.title,
@@ -299,6 +309,7 @@ describe("Modal camera geometry in real Chrome", () => {
         assertClean(m, errors, `BedConfirmModal ${vp.name}`);
         assert.ok(cameraRequests > reqsBefore, `${vp.name}: loopback camera not requested`);
         if (vp.name === "320x568-font110") assert.ok(m.subLines >= 2, `Expected 2-line subtitle, got ${m.subLines}`);
+        if (vp.name === "1440x900") assert.equal(m.subLines, 1, `Expected 1-line subtitle at 1440px, got ${m.subLines}`);
 
         assertLoaded16x9(m, `BedConfirmModal ${vp.name}`);
         const tap = vp.width <= 720 ? 44 : 30;
@@ -397,11 +408,17 @@ describe("Modal camera geometry in real Chrome", () => {
     cameraMode = "ok";
   });
 
-  it("keeps 16:9 photo and 44px Atualizar when photo turns stale on 320x568 A+ and refreshes cleanly", async () => {
+  it("keeps 16:9 photo and 44px Atualizar when photo turns stale on 320x568 A+ and blocks confirmation", async () => {
     cameraMode = "ok";
     await withDialog(TALL_VIEWPORTS[0], "Confirmar mesa livre", async (page, errors) => {
       await page.clock.runFor(500);
       await waitImage(page);
+      const chk = page.locator('dialog[open] input[type="checkbox"]');
+      const nextBtn = page.locator("dialog[open]").getByRole("button", { name: "Continuar" });
+      await chk.check();
+      assert.equal(await nextBtn.isDisabled(), false, "Continuar should enable once fresh photo is checked");
+      await scrollBody(page, false);
+
       await page.clock.runFor(31_000);
       await page.locator("dialog[open] .cam-tag", { hasText: "Foto antiga" }).waitFor();
 
@@ -410,7 +427,9 @@ describe("Modal camera geometry in real Chrome", () => {
       assertLoaded16x9(m, "BedConfirmModal stale");
       assert.equal(m.tag?.text, "Foto antiga");
       assertBoxVisible(m.refreshBtn, "Stale Atualizar", { minH: 44, minW: 44 });
+      assert.equal(await chk.isChecked(), false, "Stale photo must uncheck confirmation");
       assert.equal(m.checkbox?.disabled, true);
+      assert.equal(await nextBtn.isDisabled(), true, "Stale photo must disable Continuar");
 
       const prevSrc = await page.locator("dialog[open] img.cam-img").getAttribute("src");
       await page.locator("dialog[open] .cam-tools button").click();
@@ -418,7 +437,115 @@ describe("Modal camera geometry in real Chrome", () => {
       await page.locator("dialog[open] .cam-tag", { hasText: "Snapshot" }).waitFor();
       await waitImage(page, { notSrc: prevSrc });
       assert.equal((await page.evaluate(measureDialog)).checkbox?.disabled, false);
+      assert.equal(await nextBtn.isDisabled(), true);
     }, { installClock: true });
+  });
+
+  it("preserves contextual keyboard focus across camera error and recovery without stealing focus", async () => {
+    const activeLabel = (page) =>
+      page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return "BODY";
+        return (el.getAttribute("aria-label") || el.textContent || el.tagName).trim().replace(/\s+/g, " ").slice(0, 60);
+      });
+
+    // 1. BedConfirmModal: Atualizar -> error moves focus to Tentar novamente -> recovery returns to Atualizar.
+    cameraMode = "ok";
+    await withDialog(TALL_VIEWPORTS[0], "Confirmar mesa livre", async (page, errors) => {
+      await waitImage(page);
+      const refreshBtn = page.locator("dialog[open] .cam-tools button");
+      await refreshBtn.focus();
+      cameraMode = "error";
+      await page.keyboard.press("Enter");
+      await page.locator("dialog[open] .cam-fallback").waitFor();
+      assert.equal(await activeLabel(page), "Tentar novamente", "BedConfirmModal lost focus on camera error");
+
+      cameraMode = "ok";
+      await page.keyboard.press("Enter");
+      await waitImage(page);
+      assert.match(await activeLabel(page), /^Atualizar snapshot/, "BedConfirmModal lost focus on recovery");
+      assert.deepEqual(errors, []);
+    }, { allowCameraErrors: true });
+
+    // 2. PrinterDetailPage (/printers/:id): automatic error while focused on Atualizar, recovery via Enter, and anti-steal.
+    cameraMode = "ok";
+    const ctx = await browser.newContext({
+      baseURL, viewport: { width: 1024, height: 768 }, locale: "pt-BR", timezoneId: "America/Fortaleza", reducedMotion: "reduce",
+      storageState: { cookies: [sessionCookie], origins: [] },
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(10_000);
+    await page.clock.install();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error" && !m.location().url?.includes("/camera/snapshot") && !m.location().url?.includes("/api/auth/me")) errors.push(m.text());
+    });
+    try {
+      await page.goto(`/printers/${printerId}`, { waitUntil: "networkidle" });
+      await page.clock.runFor(500);
+      await waitImage(page, { sel: ".detail-cam-card" });
+
+      // Automatic refresh failure while focus sits on Atualizar moves focus to Tentar novamente.
+      await page.locator(".detail-cam-card .cam-tools button").focus();
+      cameraMode = "error";
+      await page.clock.runFor(8_500);
+      await page.locator(".detail-cam-card .cam-fallback").waitFor();
+      assert.equal(await activeLabel(page), "Tentar novamente", "Detail page lost focus on automatic camera error");
+
+      // Enter on Tentar novamente recovers and returns focus to Atualizar.
+      cameraMode = "ok";
+      await page.keyboard.press("Enter");
+      await page.clock.runFor(500);
+      await waitImage(page, { sel: ".detail-cam-card" });
+      assert.match(await activeLabel(page), /^Atualizar snapshot/, "Detail page lost focus on recovery");
+
+      // Anti-steal: when focus is on another control, automatic error and recovery never steal focus.
+      await page.getByRole("button", { name: "Confirmar mesa livre" }).focus();
+      cameraMode = "error";
+      await page.clock.runFor(8_500);
+      await page.locator(".detail-cam-card .cam-fallback").waitFor();
+      assert.equal(await activeLabel(page), "Confirmar mesa livre", "Camera error stole focus from another control");
+      cameraMode = "ok";
+      await page.clock.runFor(8_500);
+      await waitImage(page, { sel: ".detail-cam-card" });
+      assert.equal(await activeLabel(page), "Confirmar mesa livre", "Camera recovery stole focus from another control");
+
+      // 3. Dashboard PrinterCard: automatic error while focused on Ampliar (.cam-expand), recovery, and anti-steal.
+      await page.goto("/", { waitUntil: "networkidle" });
+      await page.clock.runFor(500);
+      await waitImage(page, { sel: "article.printer-card" });
+      const triggerReturnRefresh = () =>
+        page.evaluate(() => {
+          Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+
+      await page.locator("article.printer-card .cam-expand").focus();
+      cameraMode = "error";
+      await triggerReturnRefresh();
+      await page.clock.runFor(500);
+      await page.locator("article.printer-card .cam-fallback").waitFor();
+      assert.equal(await activeLabel(page), "Tentar novamente", "Card lost focus from Ampliar on automatic error");
+
+      cameraMode = "ok";
+      await page.keyboard.press("Enter");
+      await page.clock.runFor(500);
+      await waitImage(page, { sel: "article.printer-card" });
+      assert.match(await activeLabel(page), /^Ampliar câmera/, "Card lost focus returning to Ampliar");
+
+      // Anti-steal on card when focus is on Confirmar mesa livre.
+      await page.getByRole("button", { name: "Confirmar mesa livre" }).focus();
+      cameraMode = "error";
+      await triggerReturnRefresh();
+      await page.clock.runFor(500);
+      await page.locator("article.printer-card .cam-fallback").waitFor();
+      assert.equal(await activeLabel(page), "Confirmar mesa livre", "Card error stole focus from another button");
+      assert.deepEqual(errors, []);
+    } finally {
+      cameraMode = "ok";
+      await ctx.close();
+    }
   });
 
   it("preserves CameraModal on tall viewports, adapts to 844x390 landscape, and keeps error states clean", async () => {
