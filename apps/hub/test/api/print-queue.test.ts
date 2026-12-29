@@ -3236,10 +3236,11 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
         const rows = (sql: string) => hub.db.prepare(sql).all().map((row) => ({ ...row }));
         return {
           printer: rows(
-            `SELECT bed_state, queue_paused, maintenance_mode, max_nozzle_temp
+            `SELECT bed_state, bed_confirmed_by, bed_confirmed_at, queue_paused, maintenance_mode,
+               max_nozzle_temp
              FROM printers WHERE id = '${PRINTER}'`,
           ),
-          queue: rows("SELECT filename, status FROM print_queue ORDER BY rowid"),
+          queue: rows("SELECT * FROM print_queue ORDER BY rowid"),
           jobs: rows("SELECT filename, state FROM jobs"),
           sessions: rows("SELECT COUNT(*) AS open FROM sessions"),
         };
@@ -3305,7 +3306,10 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       assert.equal(response.statusCode, 201, response.body);
       assert.equal(sent, 1);
       assert.deepEqual(after.jobs, [{ filename: "piece.gcode", state: "printing" }]);
-      assert.deepEqual(after.queue, [{ filename: "piece.gcode", status: "dispatched" }]);
+      assert.deepEqual(
+        after.queue.map(({ filename, status }) => ({ filename, status })),
+        [{ filename: "piece.gcode", status: "dispatched" }],
+      );
     });
 
     it("still starts a direct upload when the queue is paused", async (t) => {
@@ -3333,6 +3337,7 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       },
       { name: "its owner logs out", via: "queue", change: logOut, refusal: [401, "UNAUTHORIZED"] },
       { name: "its owner logs out", via: "preview", change: logOut, refusal: [401, "UNAUTHORIZED"] },
+      { name: "its owner logs out", via: "upload", change: logOut, refusal: [401, "UNAUTHORIZED"] },
       {
         name: "a piece joins the queue",
         via: "upload",
@@ -3377,6 +3382,7 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
         const { response, changed, after, sent } = await startDuring(t, via, change);
         assert.deepEqual([response.statusCode, response.json().error.code], refusal);
         assert.equal(sent, 0);
+        assert.deepEqual(after.jobs, []);
         assert.deepEqual(after, changed);
       });
     }
@@ -3394,9 +3400,15 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       });
       assert.deepEqual([response.statusCode, response.json().error.code], [409, "BED_NOT_CONFIRMED"]);
       assert.equal(sent, 0);
-      assert.equal(changed.printer[0]?.["bed_state"], "clear_confirmed");
-      assert.equal(after.printer[0]?.["bed_state"], "unknown");
       assert.deepEqual(after.jobs, []);
+      assert.equal(after.queue[0]?.["status"], "queued");
+      assert.deepEqual(after.queue, changed.queue);
+      const [confirmed] = changed.printer;
+      assert.equal(confirmed?.["bed_state"], "clear_confirmed");
+      assert.ok(confirmed["bed_confirmed_by"] && confirmed["bed_confirmed_at"]);
+      assert.deepEqual(after.printer, [
+        { ...confirmed, bed_state: "unknown", bed_confirmed_by: null, bed_confirmed_at: null },
+      ]);
     });
   });
 });
