@@ -4,6 +4,11 @@ import type { GcodeValidationResult, PrinterProfile } from "@lapin/shared";
 import { hashPassword, verifyPassword } from "../../dist/auth/password.js";
 import { evaluateBedForPrint } from "../../dist/core/bed-state.js";
 import { evaluatePrintStartGuard } from "../../dist/core/print-guard.js";
+import {
+  classifyOperationalAvailability,
+  collectPrinterReadinessFacts,
+  evaluatePrinterBedReadiness,
+} from "../../dist/core/printer-readiness.js";
 import { shouldRejectDuplicate } from "../../dist/core/queue-policy.js";
 
 const SAMPLE_PRINTER: PrinterProfile = {
@@ -329,6 +334,60 @@ describe("hub core guards & password hashing", () => {
         code: "BED_CONFIRMATION_EXPIRED",
         statusCode: 409,
         details: { bedState: "clear_confirmed" },
+      },
+    );
+  });
+
+  it("collects pure printer readiness facts with explicit time and bed-state boundaries", () => {
+    const confirmedAtMs = Date.parse(SAMPLE_PRINTER.bedConfirmedAt!);
+    const exactTtlMs = confirmedAtMs + 24 * 3600 * 1000;
+
+    assert.equal(classifyOperationalAvailability("offline", true), "offline");
+    assert.equal(classifyOperationalAvailability("error", true), "error");
+    assert.equal(classifyOperationalAvailability("idle", true), "busy");
+    assert.equal(classifyOperationalAvailability("heating", false), "busy");
+    assert.equal(classifyOperationalAvailability("printing", false), "busy");
+    assert.equal(classifyOperationalAvailability("paused", false), "busy");
+    assert.equal(classifyOperationalAvailability("idle", false), "idle");
+
+    assert.deepEqual(evaluatePrinterBedReadiness(SAMPLE_PRINTER, exactTtlMs, 24), {
+      ready: true,
+    });
+    assert.deepEqual(evaluatePrinterBedReadiness(SAMPLE_PRINTER, exactTtlMs + 1, 24), {
+      ready: false,
+      reason: "bed_expired",
+      code: "BED_CONFIRMATION_EXPIRED",
+    });
+    assert.deepEqual(
+      evaluatePrinterBedReadiness(
+        { ...SAMPLE_PRINTER, bedState: "printing" },
+        exactTtlMs,
+        24,
+      ),
+      {
+        ready: false,
+        reason: "bed_not_confirmed",
+        code: "BED_NOT_CONFIRMED",
+      },
+    );
+
+    assert.deepEqual(
+      collectPrinterReadinessFacts({
+        printer: { ...SAMPLE_PRINTER, maintenanceMode: true, queuePaused: true },
+        operationalState: "error",
+        hasActiveJob: false,
+        nowMs: exactTtlMs + 1,
+        bedConfirmTtlHours: 24,
+      }),
+      {
+        maintenance: true,
+        queuePaused: true,
+        operational: "error",
+        bed: {
+          ready: false,
+          reason: "bed_expired",
+          code: "BED_CONFIRMATION_EXPIRED",
+        },
       },
     );
   });

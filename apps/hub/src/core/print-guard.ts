@@ -4,7 +4,7 @@ import type {
   PrinterOperationalState,
   PrinterProfile,
 } from "@lapin/shared";
-import { evaluateBedForPrint } from "./bed-state.js";
+import { collectPrinterReadinessFacts } from "./printer-readiness.js";
 
 export interface PrintGuardInput {
   printer: PrinterProfile;
@@ -29,8 +29,15 @@ export function evaluatePrintStartGuard(
   input: PrintGuardInput,
 ): PrintGuardDecision {
   const { printer, operationalState, validation } = input;
+  const facts = collectPrinterReadinessFacts({
+    printer,
+    operationalState,
+    hasActiveJob: input.hasActiveJob,
+    nowMs: input.nowMs,
+    bedConfirmTtlHours: input.bedConfirmTtlHours,
+  });
 
-  if (printer.maintenanceMode) {
+  if (facts.maintenance) {
     return {
       allowed: false,
       code: "PRINTER_MAINTENANCE",
@@ -38,7 +45,7 @@ export function evaluatePrintStartGuard(
     };
   }
 
-  if (operationalState === "offline") {
+  if (facts.operational === "offline") {
     return {
       allowed: false,
       code: "PRINTER_OFFLINE",
@@ -46,7 +53,7 @@ export function evaluatePrintStartGuard(
     };
   }
 
-  if (input.hasActiveJob || operationalState !== "idle") {
+  if (facts.operational !== "idle") {
     return {
       allowed: false,
       code: "PRINTER_BUSY",
@@ -55,19 +62,10 @@ export function evaluatePrintStartGuard(
     };
   }
 
-  const bedCheck = evaluateBedForPrint(
-    {
-      bedState: printer.bedState,
-      bedConfirmedBy: printer.bedConfirmedBy,
-      bedConfirmedAt: printer.bedConfirmedAt,
-    },
-    input.nowMs,
-    input.bedConfirmTtlHours,
-  );
-  if (!bedCheck.ok) {
+  if (!facts.bed.ready) {
     return {
       allowed: false,
-      code: bedCheck.code,
+      code: facts.bed.code,
       statusCode: 409,
       details: { bedState: printer.bedState },
     };
