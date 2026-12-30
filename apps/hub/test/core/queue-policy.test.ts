@@ -257,6 +257,110 @@ describe("Q1 queue-policy pure rules & bed expiry", () => {
     assert.deepEqual(timeline.modelSummaries[0]?.readyPrinterIds, []);
   });
 
+  it("fixes evaluatePrinterQueueReadiness precedence (queue_paused before offline/error) and exact TTL boundary", () => {
+    const exactTtlMs = BASE_NOW_MS + 24 * 3600 * 1000;
+    const unconfirmed = { bedState: "unknown", bedConfirmedBy: null, bedConfirmedAt: null } as const;
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ ...unconfirmed, maintenanceMode: true, queuePaused: true }),
+        makeStatus("k1-a", { state: "offline" }),
+        true,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "maintenance" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ ...unconfirmed, queuePaused: true }),
+        makeStatus("k1-a", { state: "offline" }),
+        true,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "queue_paused" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ ...unconfirmed, queuePaused: true }),
+        makeStatus("k1-a", { state: "error" }),
+        true,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "queue_paused" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ ...unconfirmed }),
+        makeStatus("k1-a", { state: "offline" }),
+        true,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "offline" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ ...unconfirmed }),
+        makeStatus("k1-a", { state: "error" }),
+        true,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "error" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ ...unconfirmed }),
+        makeStatus("k1-a", { state: "idle" }),
+        true,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "busy" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter({ bedState: "printing" }),
+        makeStatus("k1-a", { state: "idle" }),
+        false,
+        exactTtlMs,
+        24,
+      ),
+      { ready: false, blockedReason: "bed_not_confirmed" },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter(),
+        makeStatus("k1-a", { state: "idle" }),
+        false,
+        exactTtlMs,
+        24,
+      ),
+      { ready: true, blockedReason: null },
+    );
+
+    assert.deepEqual(
+      evaluatePrinterQueueReadiness(
+        makePrinter(),
+        makeStatus("k1-a", { state: "idle" }),
+        false,
+        exactTtlMs + 1,
+        24,
+      ),
+      { ready: false, blockedReason: "bed_expired" },
+    );
+  });
+
   it("propagates etaIsLowerBound when a printer is paused or an item lacks estimatedTimeSec (R8)", () => {
     const k1Paused = makePrinter({ id: "k1-a" });
     const pausedStatus = makeStatus("k1-a", {
@@ -966,6 +1070,26 @@ describe("queue forecast across a fleet", () => {
         "none",
         null,
       ]);
+    });
+
+    it("keeps a confirmed bed ready at exact TTL and marks it expired 1 ms later", () => {
+      const exactTtlMs = BASE_NOW_MS + 24 * 3600 * 1000;
+      const file: GcodeAnalysis = {
+        sha256: "b".repeat(64),
+        sizeBytes: 2048,
+        isBinary: false,
+        dangerousCommands: [],
+        metadata: makeMetadata(),
+      };
+      const printers = [printerWith("k1")];
+
+      const atTtl = rankPrintersForGcodeAnalysis(file, printers, [], exactTtlMs, 24);
+      assert.equal(atTtl.matches[0]?.availability, "ready_now");
+      assert.equal(atTtl.matches[0]?.canPrintNow, true);
+
+      const afterTtl = rankPrintersForGcodeAnalysis(file, printers, [], exactTtlMs + 1, 24);
+      assert.equal(afterTtl.matches[0]?.availability, "bed_expired");
+      assert.equal(afterTtl.matches[0]?.canPrintNow, false);
     });
   });
 });

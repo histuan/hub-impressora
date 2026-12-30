@@ -163,7 +163,7 @@ describe("hub core guards & password hashing", () => {
       assert.equal(offline.statusCode, 503);
     }
 
-    for (const busyState of ["printing", "paused", "heating"] as const) {
+    for (const busyState of ["printing", "paused", "heating", "error"] as const) {
       const busy = evaluatePrintStartGuard({
         printer: SAMPLE_PRINTER,
         operationalState: busyState,
@@ -177,6 +177,7 @@ describe("hub core guards & password hashing", () => {
       if (!busy.allowed) {
         assert.equal(busy.code, "PRINTER_BUSY");
         assert.equal(busy.statusCode, 409);
+        assert.deepEqual(busy.details, { state: busyState });
       }
     }
 
@@ -244,5 +245,91 @@ describe("hub core guards & password hashing", () => {
     assert.equal(shouldRejectDuplicate(true, true, 300), false);
     assert.equal(shouldRejectDuplicate(true, false, 0), false);
     assert.equal(shouldRejectDuplicate(false, false, 300), false);
+  });
+
+  it("fixes evaluatePrintStartGuard precedence, ignores queuePaused, and distinguishes idle bedState=printing and exact TTL", () => {
+    const confirmedAtMs = Date.parse(SAMPLE_PRINTER.bedConfirmedAt!);
+    const exactTtlMs = confirmedAtMs + 24 * 3600 * 1000;
+    const invalidGcode: GcodeValidationResult = {
+      ...VALID_GCODE,
+      ok: false,
+      errors: [{ code: "GCODE_TEMP_EXCEEDED", severity: "error" }],
+    };
+    const base = {
+      validation: invalidGcode,
+      confirmWarnings: false,
+      hasActiveJob: true,
+      nowMs: exactTtlMs + 1,
+      bedConfirmTtlHours: 24,
+    };
+
+    assert.deepEqual(
+      evaluatePrintStartGuard({
+        ...base,
+        printer: { ...SAMPLE_PRINTER, maintenanceMode: true, queuePaused: true, bedState: "unknown", bedConfirmedAt: null },
+        operationalState: "offline",
+      }),
+      { allowed: false, code: "PRINTER_MAINTENANCE", statusCode: 409 },
+    );
+
+    assert.deepEqual(
+      evaluatePrintStartGuard({
+        ...base,
+        printer: { ...SAMPLE_PRINTER, queuePaused: true, bedState: "unknown", bedConfirmedAt: null },
+        operationalState: "offline",
+      }),
+      { allowed: false, code: "PRINTER_OFFLINE", statusCode: 503 },
+    );
+
+    assert.deepEqual(
+      evaluatePrintStartGuard({
+        ...base,
+        printer: { ...SAMPLE_PRINTER, queuePaused: true, bedState: "unknown", bedConfirmedAt: null },
+        operationalState: "error",
+        hasActiveJob: false,
+      }),
+      { allowed: false, code: "PRINTER_BUSY", statusCode: 409, details: { state: "error" } },
+    );
+
+    assert.deepEqual(
+      evaluatePrintStartGuard({
+        ...base,
+        printer: { ...SAMPLE_PRINTER, bedState: "printing" },
+        operationalState: "idle",
+        hasActiveJob: false,
+      }),
+      { allowed: false, code: "BED_NOT_CONFIRMED", statusCode: 409, details: { bedState: "printing" } },
+    );
+
+    assert.deepEqual(
+      evaluatePrintStartGuard({
+        printer: { ...SAMPLE_PRINTER, queuePaused: true },
+        operationalState: "idle",
+        validation: VALID_GCODE,
+        confirmWarnings: false,
+        hasActiveJob: false,
+        nowMs: exactTtlMs,
+        bedConfirmTtlHours: 24,
+      }),
+      { allowed: true },
+    );
+
+    assert.deepEqual(
+      evaluatePrintStartGuard({
+        printer: { ...SAMPLE_PRINTER, queuePaused: true },
+        operationalState: "idle",
+        validation: VALID_GCODE,
+        confirmWarnings: false,
+        hasActiveJob: false,
+        nowMs: exactTtlMs + 1,
+        bedConfirmTtlHours: 24,
+      }),
+      {
+        allowed: false,
+        code: "BED_CONFIRMATION_EXPIRED",
+        statusCode: 409,
+        details: { bedState: "clear_confirmed" },
+      },
+    );
   });
 });
