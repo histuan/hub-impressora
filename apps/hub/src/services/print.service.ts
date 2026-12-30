@@ -47,10 +47,13 @@ import type { HubEventBus } from "../events/event-bus.js";
 import { reportCleanupFailure } from "../storage/cleanup-failure.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
 import type { StagedUploadStore } from "../storage/staged-upload.store.js";
+import { jobEndEvent, type PrinterEventDelivery } from "./printer-event-delivery.js";
 import type { PrinterService } from "./printer.service.js";
 
 const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
 const MAX_CONCURRENT_VALIDATE_UPLOADS = 4;
+
+type JobOutcome = "completed" | "canceled" | "failed";
 
 export interface StartPrintOptions {
   confirmWarnings: boolean;
@@ -100,6 +103,7 @@ export class PrintService {
     private readonly sessionsRepo: SessionsRepository,
     private readonly queueRepo: QueueRepository,
     private readonly stagedUploadStore: StagedUploadStore,
+    private readonly printerEvents: PrinterEventDelivery,
   ) {}
 
   /**
@@ -113,7 +117,7 @@ export class PrintService {
     for (const job of activeJobs) {
       const profile = this.printersRepo.findById(job.printerId);
       let adapterActive = false;
-      let reconciledOutcome: "completed" | "canceled" | "failed" | null = null;
+      let reconciledOutcome: JobOutcome | null = null;
       let reconciledViaCallback = false;
       let externalPrintFilenameOnBoot: string | null = null;
 
@@ -153,7 +157,11 @@ export class PrintService {
               adapter.attachActiveJob(job.id, job.filename);
               const status = await retryMoonrakerStatusOnBoot(adapter);
               const freshJob = this.jobsRepo.findById(job.id);
-              if (!freshJob || !ACTIVE_JOB_STATES.has(freshJob.state)) {
+              if (
+                !freshJob ||
+                !ACTIVE_JOB_STATES.has(freshJob.state) ||
+                this.printerEvents.has(job.printerId, jobEndEvent(job.id))
+              ) {
                 reconciledViaCallback = true;
               } else {
                 const isActivelyPrinting =
@@ -433,11 +441,11 @@ export class PrintService {
     options: StartPrintOptions,
   ): Promise<{ job: PrintJob; validation: GcodeValidationResult }> {
     // Fast pre-check BEFORE streaming up to 200 MB to disk (prevents disk-exhaustion DoS
-    // against locked, busy, or maintenance printers). Flush any deferred offline bed
-    // revocation first (fail-closed if SQLite is still failing) while draining the upload stream cleanly.
+    // against locked, busy, or maintenance printers). Save anything the printer reported that is
+    // still unsaved first (fail-closed if SQLite is still failing) while draining the upload stream cleanly.
     let preProfile: ReturnType<PrinterService["requirePrinter"]>;
     try {
-      this.printerService.flushPendingOfflineBedRevocation(printerId);
+      this.printerService.flushUnsavedReports(printerId);
       preProfile = this.printerService.requirePrinter(printerId);
     } catch (err) {
       await drainStreamQuietly(stream);
@@ -602,7 +610,7 @@ export class PrintService {
     this.printerLocks.add(printerId);
     let sentToPrinter = false;
     try {
-      this.printerService.flushPendingOfflineBedRevocation(printerId);
+      this.printerService.flushUnsavedReports(printerId);
       const latestBeforeAdapter = this.printerService.requirePrinter(printerId);
       const adapter = this.registry.getOrCreate(latestBeforeAdapter);
       let status: Awaited<ReturnType<typeof adapter.getStatus>>;
@@ -641,7 +649,7 @@ export class PrintService {
 
       // Pre-validate G-code bounds, print guards, queue guards, and dedup BEFORE writing
       // thumbnail PNG so 422/409 rejections never leave orphan files or waste Pi 4 microSD writes.
-      this.printerService.flushPendingOfflineBedRevocation(printerId);
+      this.printerService.flushUnsavedReports(printerId);
       const latestAfterStatus = this.printerService.requirePrinter(printerId);
       const preCheckNowMs = Date.now();
       this.assertStartGuardsOrThrow(
@@ -661,9 +669,9 @@ export class PrintService {
           ? await this.gcodeStore.saveThumbnail(sha, candidateThumbnailBase64)
           : false;
 
-      // Flush again right before entering the SQLite write transaction in case an offline
+      // Flush again right before entering the SQLite write transaction in case a printer
       // event arrived during thumbnail persistence.
-      this.printerService.flushPendingOfflineBedRevocation(printerId);
+      this.printerService.flushUnsavedReports(printerId);
       const nowMs = Date.now();
       const reserved = withImmediateTransaction(this.db, () => {
         const profile = this.printerService.requirePrinter(printerId);
@@ -731,6 +739,8 @@ export class PrintService {
         });
       } catch (adapterErr) {
         sentToPrinter = !isRefusedBeforeSending(adapterErr);
+        // An end that the printer already reported says more about this job than the error does.
+        this.printerEvents.flush(printerId, jobEndEvent(reserved.job.id));
         const failedAt = new Date().toISOString();
         const errorCode =
           adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
@@ -1150,11 +1160,11 @@ export class PrintService {
   }
 
   handleAdapterJobCompleted(printerId: string, jobId: string): void {
-    this.recordJobEnd(printerId, jobId, "completed", { jobId });
+    this.finishJobFromPrinter(printerId, jobId, "completed", { jobId });
   }
 
   handleAdapterJobCanceled(printerId: string, jobId: string): void {
-    this.recordJobEnd(printerId, jobId, "canceled", {
+    this.finishJobFromPrinter(printerId, jobId, "canceled", {
       jobId,
       source: "printer_or_daemon",
     });
@@ -1165,19 +1175,32 @@ export class PrintService {
     jobId: string,
     reason: string,
   ): void {
-    this.recordJobEnd(printerId, jobId, "failed", { jobId, reason });
+    this.finishJobFromPrinter(printerId, jobId, "failed", { jobId, reason });
+  }
+
+  private finishJobFromPrinter(
+    printerId: string,
+    jobId: string,
+    outcome: JobOutcome,
+    auditDetails: Record<string, unknown>,
+  ): void {
+    const finishedAt = new Date().toISOString();
+    this.printerEvents.deliver(printerId, jobEndEvent(jobId), () =>
+      this.recordJobEnd(printerId, jobId, outcome, finishedAt, auditDetails),
+    );
   }
 
   /** Saves the end of a print and its occupied bed. A job that already ended stays as it is. */
   private recordJobEnd(
     printerId: string,
     jobId: string,
-    outcome: "completed" | "canceled" | "failed",
+    outcome: JobOutcome,
+    finishedAt: string,
     auditDetails: Record<string, unknown>,
   ): void {
     const result = withImmediateTransaction(this.db, () => {
       const updatedJob = this.jobsRepo.updateStateIfActive(jobId, outcome, {
-        finishedAt: new Date().toISOString(),
+        finishedAt,
         ...(outcome === "failed" ? { errorCode: "ADAPTER_ERROR" } : {}),
       });
       if (!updatedJob) {

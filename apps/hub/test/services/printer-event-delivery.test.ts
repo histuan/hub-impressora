@@ -1,0 +1,601 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { describe, it, type TestContext } from "node:test";
+import { AppError, type HubEvent, type SessionUser } from "@lapin/shared";
+import { MockPrinterAdapter, type MockAdapterCallbacks } from "../../dist/adapters/mock.adapter.js";
+import { createHubServices } from "../../dist/composition.js";
+import { loadHubConfig } from "../../dist/config.js";
+import { openDatabase } from "../../dist/db/database.js";
+import { PrintersRepository } from "../../dist/db/printers.repo.js";
+import { PrinterEventDelivery } from "../../dist/services/printer-event-delivery.js";
+import { GcodeStore } from "../../dist/storage/gcode-store.js";
+
+const K1 = "mock-k1-max";
+const ENDER = "mock-ender-3-v2";
+const START = Date.parse("2026-12-20T12:00:00.000Z");
+const TEN_MINUTES = 600_000;
+const GCODE = [
+  "; printer_model = Creality K1 Max",
+  "M140 S60",
+  "M104 S220",
+  "G28",
+  "G1 X20 Y20 Z0.2 F3000",
+  "G1 X140 Y140 E10 F1800",
+  "M104 S0",
+  "M140 S0",
+].join("\n");
+const PNG_1X1 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const THUMBNAIL_GCODE = `; thumbnail begin 1x1 ${PNG_1X1.length}
+; ${PNG_1X1}
+; thumbnail end
+${GCODE}`;
+const upload = (gcode = GCODE) => Readable.from([Buffer.from(gcode)]);
+const KEPT = "[printer-events] A printer event was not saved and will be tried again: constraint failed";
+
+/** In small steps, because a mocked timer that starts another one needs a later tick to run it. */
+function pass(t: TestContext, ms: number): void {
+  for (let elapsed = 0; elapsed < ms; elapsed += 250) t.mock.timers.tick(250);
+}
+
+/**
+ * What SQLite can be told to refuse, so no repository is replaced. The audit entry is the last
+ * write of its transaction, so refusing it also shows that the job and the bed are rolled back.
+ */
+const JOB_END = `INSERT ON main.audit_log
+  WHEN NEW.action IN ('print.completed', 'print.failed', 'print.canceled')`;
+const EXTERNAL_PRINT = `INSERT ON main.audit_log
+  WHEN NEW.action = 'printer.external_print_detected'`;
+const OCCUPIED_BED = "UPDATE ON main.printers WHEN NEW.bed_state = 'occupied'";
+const PAUSE = "UPDATE ON main.jobs WHEN NEW.state = 'paused'";
+
+type Rig = Awaited<ReturnType<typeof openRig>>;
+
+/** The real services over SQLite, with a clock that only moves when a test moves it. */
+async function openRig(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: START });
+  const logs = t.mock.method(console, "error", () => {});
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lapin-printer-events-"));
+  const config = loadHubConfig({
+    LAPIN_DB_PATH: ":memory:",
+    LAPIN_GCODE_DIR: dir,
+    LAPIN_SEED_MOCK_PRINTERS: "true",
+  });
+  const db = openDatabase(":memory:");
+  const startHub = () => createHubServices(config, db, { onSessionsRevoked: () => {} });
+  const hub = await startHub();
+  t.after(async () => {
+    await hub.dispose();
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const user: SessionUser = hub.usersRepo.create({
+    username: "jane.doe",
+    displayName: "Jane Doe",
+    passwordHash: "unused",
+    role: "master_admin",
+  });
+
+  const events: HubEvent[] = [];
+  hub.eventBus.subscribe((event) => {
+    if (event.type === "job.updated" || event.type === "printer.bed_state") events.push(event);
+  });
+  const starts = t.mock.method(MockPrinterAdapter.prototype, "startPrint");
+
+  let refusals = 0;
+  db.function("counts_as_refusal", () => (refusals += 1));
+  const accept = () => db.exec("DROP TRIGGER IF EXISTS temp.refusal");
+
+  const confirm = (printerId = K1) =>
+    hub.printerService.confirmBedClear(user, printerId, { mode: "local", confirmedTwice: true });
+  const adapter = (printerId = K1) => hub.registry.getMockAdapter(printerId)!;
+  const start = (gcode?: string) =>
+    hub.printService.startUploadedPrint(user, K1, "part.gcode", upload(gcode), {
+      confirmWarnings: false,
+      allowDuplicate: true,
+    });
+  await confirm();
+  await confirm(ENDER);
+
+  return {
+    db,
+    hub,
+    user,
+    logs,
+    starts,
+    startHub,
+    adapter,
+    confirm,
+    start,
+    /** What the composition hands the adapters. An adapter lets whatever this throws escape. */
+    report: Reflect.get(adapter(), "callbacks") as Required<MockAdapterCallbacks>,
+    /** SQLite refuses these writes until `accept`. */
+    refuse: (writes: string) =>
+      db.exec(`CREATE TEMP TRIGGER refusal BEFORE ${writes} AND counts_as_refusal()
+        BEGIN SELECT RAISE(ABORT, 'no: /data/part.gcode'); END`),
+    accept,
+    refusals: () => refusals,
+    /** A print started at the machine, over by the time anyone looks at the printer again. */
+    printAtTheMachine: async (filename = "local.gcode", printerId = K1) => {
+      adapter(printerId).simulateExternalPrint(filename);
+      await adapter(printerId).cancel();
+    },
+    printing: async () => {
+      const { job } = await start();
+      events.length = 0;
+      return job.id;
+    },
+    takeEvents: () =>
+      events.splice(0).map((event) =>
+        event.type === "job.updated"
+          ? `job ${event.job.state}`
+          : event.type === "printer.bed_state" && `bed ${event.bedState}`,
+      ),
+    bed: (printerId = K1) => hub.printerService.requirePrinter(printerId).bedState,
+    jobs: () =>
+      db
+        .prepare("SELECT state, finished_at, error_code FROM jobs ORDER BY created_at")
+        .all()
+        .map((row) => [row.state, row.finished_at, row.error_code]),
+    /** What the audit log says about the printer. The queue has entries of its own. */
+    audits: () =>
+      db
+        .prepare(
+          `SELECT action, details_json FROM audit_log
+           WHERE printer_id = ? AND action NOT LIKE 'queue.%' ORDER BY rowid`,
+        )
+        .all(K1)
+        .map((row) => ({ action: row.action, details: JSON.parse(String(row.details_json)) })),
+  };
+}
+
+const actions = (rig: Rig) => rig.audits().map(({ action }) => action);
+const jobStates = (rig: Rig) => rig.jobs().map(([state]) => state);
+
+/** The three ways to start a print. Each must be refused without a command to the printer. */
+async function assertNoStart(rig: Rig, refusal: Partial<AppError> | RegExp): Promise<void> {
+  const { hub, user } = rig;
+  const [item] = await hub.queueService.enqueueUploaded(user, "queued.gcode", upload(), {
+    targetScope: "printer",
+    targetPrinterId: K1,
+    copies: 1,
+    confirmWarnings: false,
+  });
+  const { stagedUploadId } = await hub.queueService.analyzeMultiPrinterUpload(user, "p.gcode", upload());
+  const before = rig.starts.mock.callCount();
+  const options = { confirmWarnings: false, allowDuplicate: true, overrideQueue: true };
+  await assert.rejects(
+    hub.printService.startUploadedPrint(user, K1, "direct.gcode", upload(), options),
+    refusal,
+  );
+  await assert.rejects(hub.printService.startStagedPrint(user, K1, stagedUploadId!, options), refusal);
+  await assert.rejects(
+    hub.queueService.startQueuedItem(user, item!.id, { printerId: K1, confirmWarnings: false }),
+    refusal,
+  );
+  assert.equal(rig.starts.mock.callCount(), before, "Nothing may reach the printer");
+  hub.queueService.deleteItem(user, item!.id);
+}
+
+/** The beds that the list shows, and the printers that the queue would start on. */
+async function seen({ hub, user }: Rig) {
+  const printers = await hub.printerService.listPrintersWithStatus("member");
+  const [item] = await hub.queueService.enqueueUploaded(user, "next.gcode", upload(), {
+    targetScope: "printer",
+    targetPrinterId: K1,
+    copies: 1,
+    confirmWarnings: false,
+  });
+  const { modelSummaries } = await hub.queueService.getQueueSnapshot("member");
+  hub.queueService.deleteItem(user, item!.id);
+  return {
+    beds: Object.fromEntries(printers.map(({ profile }) => [profile.id, profile.bedState])),
+    ready: modelSummaries.flatMap(({ readyPrinterIds }) => readyPrinterIds),
+  };
+}
+
+describe("The end of a print that the database refuses", () => {
+  const outcomes = [
+    {
+      outcome: "completed",
+      send: (rig: Rig, id: string) => rig.report.onJobCompleted(K1, id),
+      errorCode: null,
+      details: {},
+    },
+    {
+      outcome: "canceled",
+      send: (rig: Rig, id: string) => rig.report.onJobCanceled(K1, id),
+      errorCode: null,
+      details: { source: "printer_or_daemon" },
+    },
+    {
+      outcome: "failed",
+      send: (rig: Rig, id: string) => rig.report.onJobFailed(K1, id, "nozzle clog"),
+      errorCode: "ADAPTER_ERROR",
+      details: { reason: "nozzle clog" },
+    },
+  ];
+  for (const { outcome, send, errorCode, details } of outcomes) {
+    it(`is saved once as ${outcome}, at the time it was reported`, async (t) => {
+      const rig = await openRig(t);
+      const id = await rig.printing();
+      pass(t, TEN_MINUTES);
+      const reportedAt = new Date().toISOString();
+
+      rig.refuse(JOB_END);
+      send(rig, id);
+      pass(t, 250);
+      pass(t, 1_000);
+      assert.equal(rig.refusals(), 3);
+      assert.deepEqual(rig.jobs(), [["printing", null, null]]);
+      assert.equal(rig.bed(), "printing");
+      assert.deepEqual(rig.takeEvents(), [], "Nobody hears of an end that is not saved");
+      await assertNoStart(rig, /constraint|no:|busy|PRINTER_BUSY/i);
+      assert.deepEqual(rig.takeEvents(), []);
+
+      rig.accept();
+      pass(t, 5_000);
+      assert.deepEqual(rig.jobs(), [[outcome, reportedAt, errorCode]]);
+      assert.equal(rig.bed(), "occupied");
+      assert.deepEqual(rig.takeEvents(), [`job ${outcome}`, "bed occupied"]);
+
+      send(rig, id);
+      pass(t, TEN_MINUTES);
+      assert.deepEqual(rig.takeEvents(), []);
+      assert.deepEqual(actions(rig), ["bed.confirmed_clear", "print.started", `print.${outcome}`]);
+      assert.deepEqual(rig.audits().at(-1)!.details, { jobId: id, ...details });
+      await rig.adapter().cancel(); // Only stops the simulated machine.
+      await assertNoStart(rig, { code: "BED_NOT_CONFIRMED" });
+    });
+  }
+
+  it("keeps the first report when another arrives meanwhile", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(JOB_END);
+    rig.report.onJobCompleted(K1, id);
+    rig.report.onJobFailed(K1, id, "late");
+    rig.report.onJobCanceled(K1, id);
+    rig.accept();
+    pass(t, 250);
+    assert.deepEqual(jobStates(rig), ["completed"]);
+    assert.deepEqual(actions(rig).slice(-1), ["print.completed"]);
+    assert.deepEqual(rig.takeEvents(), ["job completed", "bed occupied"]);
+  });
+
+  it("leaves a print canceled from the Hub canceled, with one end", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(JOB_END);
+    rig.report.onJobCompleted(K1, id);
+    rig.accept();
+    await rig.hub.printService.cancelPrint(rig.user, K1);
+    await rig.confirm();
+    pass(t, TEN_MINUTES);
+    assert.deepEqual(jobStates(rig), ["canceled"]);
+    assert.equal(rig.bed(), "clear_confirmed", "A later confirmation must stand");
+    assert.deepEqual(actions(rig).slice(-3), ["print.started", "print.canceled", "bed.confirmed_clear"]);
+  });
+
+  it("does not touch the next print of the same printer", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(JOB_END);
+    rig.report.onJobCompleted(K1, id);
+    rig.accept();
+    await rig.adapter().cancel();
+    // The person at the printer does not have to wait for the next try.
+    await rig.confirm();
+    await rig.start();
+    rig.takeEvents();
+    pass(t, TEN_MINUTES);
+    assert.deepEqual(jobStates(rig).sort(), ["completed", "printing"]);
+    assert.equal(rig.bed(), "printing");
+    assert.deepEqual(rig.takeEvents(), []);
+  });
+
+  for (const answer of ["accepts", "fails"]) {
+    it(`wins over a start command that ${answer} after it`, async (t) => {
+      const rig = await openRig(t);
+      rig.starts.mock.mockImplementationOnce(async ({ jobId }) => {
+        rig.refuse(JOB_END);
+        rig.report.onJobCompleted(K1, jobId);
+        rig.accept();
+        if (answer === "fails") throw new Error("connection lost");
+      });
+      const started = rig.start();
+      await (answer === "fails" ? assert.rejects(started, /connection lost/) : started);
+      pass(t, 250);
+      assert.deepEqual(jobStates(rig), ["completed"]);
+      assert.equal(rig.bed(), "occupied");
+      assert.equal(actions(rig).filter((action) => action === "print.completed").length, 1);
+    });
+  }
+
+  it("survives a start command that fails while the database still refuses", async (t) => {
+    const rig = await openRig(t);
+    rig.starts.mock.mockImplementationOnce(async ({ jobId }) => {
+      rig.refuse(JOB_END);
+      rig.report.onJobCompleted(K1, jobId);
+      throw new Error("connection lost");
+    });
+    await assert.rejects(rig.start());
+    assert.equal(rig.bed(), "printing");
+    await assertNoStart(rig, /no:|PRINTER_BUSY/);
+    rig.accept();
+    pass(t, 5_000);
+    assert.deepEqual(jobStates(rig), ["completed"]);
+    assert.equal(rig.bed(), "occupied");
+  });
+});
+
+describe("A print started at the machine that the database refuses", () => {
+  it("blocks every start until it is saved, and shows only that bed as unknown", async (t) => {
+    const rig = await openRig(t);
+    assert.deepEqual(await seen(rig), {
+      beds: { [K1]: "clear_confirmed", [ENDER]: "clear_confirmed" },
+      ready: [K1],
+    });
+    rig.takeEvents();
+    rig.refuse(EXTERNAL_PRINT);
+    await rig.printAtTheMachine();
+    assert.equal(rig.bed(), "clear_confirmed", "The refused write is the reason for the rest");
+    await assertNoStart(rig, /no:/);
+    const refusals = rig.refusals();
+    assert.deepEqual(await seen(rig), {
+      beds: { [K1]: "unknown", [ENDER]: "clear_confirmed" },
+      ready: [],
+    });
+    assert.equal(rig.refusals(), refusals, "Reading must not write");
+    await assert.rejects(rig.confirm(), /no:/);
+
+    // No clock tick here: the start itself saves the event, then finds the bed occupied.
+    rig.accept();
+    await assertNoStart(rig, { code: "BED_NOT_CONFIRMED" });
+    assert.equal(rig.bed(), "occupied");
+    assert.deepEqual(rig.takeEvents(), ["bed occupied"]);
+    assert.deepEqual(rig.audits().slice(1), [
+      { action: "printer.external_print_detected", details: { filename: "local.gcode" } },
+    ]);
+    pass(t, TEN_MINUTES);
+    assert.deepEqual(rig.takeEvents(), []);
+  });
+
+  it("does not take back a later confirmation, and keeps its own audit entry", async (t) => {
+    const rig = await openRig(t);
+    rig.refuse(EXTERNAL_PRINT);
+    await rig.printAtTheMachine();
+    rig.accept();
+    await rig.confirm();
+    pass(t, TEN_MINUTES);
+    assert.equal(rig.bed(), "clear_confirmed");
+    assert.deepEqual(actions(rig).slice(-2), [
+      "printer.external_print_detected",
+      "bed.confirmed_clear",
+    ]);
+    await rig.start();
+    assert.equal(rig.starts.mock.callCount(), 1);
+  });
+
+  const moments = [
+    { during: "the upload", target: GcodeStore.prototype, method: "ingestStream" },
+    { during: "the status check", target: MockPrinterAdapter.prototype, method: "getStatus" },
+    { during: "the thumbnail write", target: GcodeStore.prototype, method: "saveThumbnail" },
+  ];
+  for (const { during, target, method } of moments) {
+    it(`stops a start already past ${during}`, async (t) => {
+      const rig = await openRig(t);
+      type Methods = Record<string, (...args: unknown[]) => Promise<unknown>>;
+      const original = Reflect.get(target, method) as Methods[string];
+      let reported = false;
+      t.mock.method(
+        target as unknown as Methods,
+        method,
+        async function (this: unknown, ...args: unknown[]) {
+          const result = await original.apply(this, args);
+          if (!reported) {
+            rig.refuse(EXTERNAL_PRINT);
+            rig.report.onExternalPrintDetected(K1, "local.gcode");
+          }
+          reported = true;
+          return result;
+        },
+      );
+      await assert.rejects(rig.start(THUMBNAIL_GCODE), /no:/);
+      assert.equal(reported, true);
+      assert.equal(rig.starts.mock.callCount(), 0);
+      assert.deepEqual(rig.jobs(), []);
+    });
+  }
+
+  it("is not blamed on the machine at a new address", async (t) => {
+    const rig = await openRig(t);
+    rig.refuse(EXTERNAL_PRINT);
+    await rig.printAtTheMachine();
+    rig.accept();
+    await rig.hub.printerService.updatePrinter(rig.user, K1, {
+      connectionConfig: { type: "mock", preset: "ender-3-v2", speedMultiplier: 60 },
+    });
+    assert.deepEqual(actions(rig).slice(-2), ["printer.external_print_detected", "printer.updated"]);
+    const bed = rig.bed();
+    pass(t, TEN_MINUTES);
+    assert.equal(rig.bed(), bed, "Nothing may reach the new machine later");
+  });
+
+  it("stops being retried once its printer is deleted", async (t) => {
+    const rig = await openRig(t);
+    rig.refuse(EXTERNAL_PRINT);
+    await rig.printAtTheMachine();
+    await rig.hub.printerService.deletePrinter(rig.user, K1);
+    const updates = t.mock.method(PrintersRepository.prototype, "updateBedState");
+    pass(t, 250);
+    assert.equal(updates.mock.callCount(), 1);
+    pass(t, TEN_MINUTES);
+    assert.equal(updates.mock.callCount(), 1);
+    assert.deepEqual(actions(rig).slice(-1), ["printer.deleted"]);
+  });
+});
+
+describe("An offline printer whose bed the database does not take back", () => {
+  it("reads as unknown in the list and in the queue, which still answers", async (t) => {
+    const rig = await openRig(t);
+    rig.refuse("UPDATE ON main.printers WHEN NEW.bed_state = 'unknown'");
+    rig.adapter().setOffline(true);
+    rig.adapter().setOffline(false);
+    assert.equal(rig.bed(), "clear_confirmed");
+    assert.deepEqual(await seen(rig), {
+      beds: { [K1]: "unknown", [ENDER]: "clear_confirmed" },
+      ready: [],
+    });
+    await assertNoStart(rig, /no:/);
+    rig.accept();
+    await seen(rig);
+    assert.equal(rig.bed(), "unknown");
+  });
+});
+
+describe("A pause that the database refuses", () => {
+  it("is reported, never repeated, and corrected by the end of the print", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(PAUSE);
+    rig.report.onJobPaused(K1, id);
+    rig.accept();
+    pass(t, TEN_MINUTES);
+    assert.deepEqual(jobStates(rig), ["printing"]);
+    rig.report.onJobCompleted(K1, id);
+    assert.deepEqual(jobStates(rig), ["completed"]);
+    assert.deepEqual(rig.logs.mock.calls.map((call) => call.arguments), [
+      ["[printer-events] A pause or resume was not saved"],
+    ]);
+  });
+});
+
+describe("Printer events kept through an outage", () => {
+  it("cost a bounded amount of memory and log, and no file name reaches the log", async (t) => {
+    const rig = await openRig(t);
+    rig.refuse(EXTERNAL_PRINT);
+    for (let i = 0; i < 40; i += 1) {
+      rig.report.onExternalPrintDetected(K1, `local-${i}.gcode`);
+      rig.report.onExternalPrintDetected(K1, `local-${i}.gcode`);
+    }
+    const refusals = rig.refusals();
+    pass(t, TEN_MINUTES);
+    assert.equal(rig.refusals() - refusals, 3 + Math.floor((TEN_MINUTES - 6_250) / 15_000));
+    assert.deepEqual(rig.logs.mock.calls.map((call) => call.arguments), [
+      ...Array(9).fill([KEPT]),
+      [
+        "[printer-events] Too many events of one printer are not saved. Later ones will be lost: constraint failed",
+      ],
+    ]);
+
+    rig.accept();
+    pass(t, 15_000);
+    assert.equal(rig.bed(), "occupied");
+    assert.equal(
+      actions(rig).filter((action) => action === "printer.external_print_detected").length,
+      10,
+    );
+  });
+
+  it("are saved while the Hub stops", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(JOB_END);
+    rig.report.onJobCompleted(K1, id);
+    rig.accept();
+    await rig.hub.dispose();
+    assert.deepEqual(jobStates(rig), ["completed"]);
+    assert.equal(rig.bed(), "occupied");
+  });
+
+  it("are gone after a stop that could not save them, and the next Hub trusts no bed", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(OCCUPIED_BED); // Part of both the end of a print and an external one.
+    rig.report.onJobCompleted(K1, id);
+    await rig.printAtTheMachine("local.gcode", ENDER);
+    assert.deepEqual([rig.bed(), rig.bed(ENDER)], ["printing", "clear_confirmed"]);
+    await rig.hub.dispose();
+    assert.deepEqual(rig.logs.mock.calls.at(-1)!.arguments, [
+      "[printer-events] The Hub stopped with printer events not saved",
+    ]);
+    pass(t, TEN_MINUTES);
+    rig.accept();
+
+    const next = await rig.startHub();
+    t.after(() => next.dispose());
+    assert.deepEqual([rig.bed(), rig.bed(ENDER)], ["unknown", "unknown"]);
+    // The simulated printer forgets its print. A real one is asked how it ended.
+    assert.deepEqual(jobStates(rig), ["failed"]);
+  });
+});
+
+describe("PrinterEventDelivery", () => {
+  /** A write that fails, slowly if asked to, until `works` is set. */
+  function write(t: TestContext, name: string, order: string[], takesMs = 0) {
+    const state = { works: false, tries: 0 };
+    return Object.assign(state, {
+      save: () => {
+        state.tries += 1;
+        if (state.works) return void order.push(name);
+        clock(t).ms += takesMs;
+        throw new Error(name);
+      },
+    });
+  }
+  const clocks = new WeakMap<TestContext, { ms: number }>();
+  const clock = (t: TestContext) => clocks.get(t)!;
+  function open(t: TestContext) {
+    clocks.set(t, { ms: 0 });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(performance, "now", () => clock(t).ms);
+    t.mock.method(console, "error", () => {});
+    return { delivery: new PrinterEventDelivery(), order: [] as string[] };
+  }
+
+  it("saves the events of a printer in order, and others past one that always fails", (t) => {
+    const { delivery, order } = open(t);
+    const [stuck, first, second] = ["stuck", "first", "second"].map((name) => write(t, name, order));
+    delivery.deliver("a", "stuck", stuck!.save);
+    delivery.deliver("b", "first", first!.save);
+    delivery.deliver("b", "second", second!.save);
+    assert.equal(second!.tries, 0, "The second event may not pass the first");
+    first!.works = second!.works = true;
+    pass(t, 250);
+    assert.deepEqual(order, ["first", "second"]);
+    assert.deepEqual([delivery.has("a"), delivery.has("b")], [true, false]);
+  });
+
+  it("gives up on a round once a failure is slow, also while stopping", (t) => {
+    const { delivery, order } = open(t);
+    const writes = ["a", "b", "c"].map((name) => write(t, name, order, 5_000));
+    for (const [i, { save }] of writes.entries()) delivery.deliver(`printer-${i}`, "event", save);
+    const tries = () => writes.reduce((sum, { tries }) => sum + tries, 0) - writes.length;
+    pass(t, 250);
+    assert.equal(tries(), 1);
+    delivery.dispose();
+    assert.equal(tries(), 2);
+    const late = write(t, "late", order);
+    delivery.deliver("printer-0", "late", late.save);
+    pass(t, TEN_MINUTES);
+    assert.deepEqual([tries(), late.tries], [2, 1], "Nothing is retried after the stop");
+  });
+
+  it("tries sooner again after everything was saved", (t) => {
+    const { delivery, order } = open(t);
+    const outage = write(t, "outage", order);
+    delivery.deliver("a", "outage", outage.save);
+    pass(t, 60_000);
+    outage.works = true;
+    pass(t, 15_000);
+    const next = write(t, "next", order);
+    delivery.deliver("a", "next", next.save);
+    next.works = true;
+    pass(t, 250);
+    assert.deepEqual(order, ["outage", "next"]);
+  });
+});

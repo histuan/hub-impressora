@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -17,7 +20,11 @@ import {
   type MoonrakerWebSocketLike,
 } from "../../dist/adapters/moonraker.adapter.js";
 import { createHubApp } from "../../dist/app.js";
+import { createHubServices } from "../../dist/composition.js";
 import { loadHubConfig } from "../../dist/config.js";
+import { openDatabase } from "../../dist/db/database.js";
+import { JobsRepository } from "../../dist/db/jobs.repo.js";
+import { PrintersRepository } from "../../dist/db/printers.repo.js";
 
 interface ReceivedUpload {
   apiKey: string | undefined;
@@ -1830,6 +1837,109 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       .find((j) => j.id === "job-stale-starting");
     assert.equal(staleJob?.state, "failed");
     assert.equal(hub4.services.printers.requirePrinter(printerId).bedState, "unknown");
+  });
+
+  it("keeps the Hub running and saves what the K1 reported when SQLite refuses it", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+    const gcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-mr-events-"));
+    disposables.push(() => fs.rmSync(gcodeDir, { recursive: true, force: true }));
+
+    const gcode = "; printer_model = Creality K1 Max\nG28\nG1 X50 Y50 Z0.2 F1500\nG1 X90 Y90 E2 F1200\nM84";
+    const child = fork(
+      fileURLToPath(new URL("./printer-events.child.js", import.meta.url)),
+      [
+        JSON.stringify({
+          env: { LAPIN_GCODE_DIR: gcodeDir, LAPIN_SEED_MOCK_PRINTERS: "false" },
+          baseUrl: server.baseUrl,
+          gcode,
+        }),
+      ],
+      { silent: true, timeout: 20_000, killSignal: "SIGKILL" },
+    );
+    let report: unknown = null;
+    child.on("message", (message: Record<string, unknown>) => {
+      if (!message["state"]) report = message;
+      else void waitFor(() => server.getState().subscribeMessages.length > 0).then(() =>
+        server.broadcastStatusUpdate({ print_stats: message }),
+      );
+    });
+    const [code, signal] = await once(child, "exit");
+
+    assert.deepEqual(
+      { code, signal, report },
+      {
+        code: 0,
+        signal: null,
+        report: {
+          notRefused: [],
+          jobs: ["completed"],
+          bed: "occupied",
+          audits: [
+            "bed.confirmed_clear",
+            "bed.confirmed_clear",
+            "print.completed",
+            "print.started",
+            "printer.created",
+            "printer.external_print_detected",
+          ],
+        },
+      },
+    );
+  });
+
+  it("does not record as failed a print whose end SQLite refuses during start-up", async (t) => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+    const gcodeDir = fs.mkdtempSync(path.join(os.tmpdir(), "lapin-mr-boot-"));
+    disposables.push(() => fs.rmSync(gcodeDir, { recursive: true, force: true }));
+    t.mock.method(console, "error", () => {});
+
+    const db = openDatabase(":memory:");
+    disposables.push(() => db.close());
+    const { id: printerId } = new PrintersRepository(db).create({
+      name: "K1 Boot Test",
+      model: "Creality K1 Max",
+      bedX: 300,
+      bedY: 300,
+      bedZ: 300,
+      maxNozzleTemp: 300,
+      maxBedTemp: 100,
+      connectionConfig: { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      cameraUrl: null,
+      maintenanceMode: false,
+    });
+    const { id: jobId } = new JobsRepository(db).create({
+      printerId,
+      userId: "u1",
+      userDisplayName: "Jane Doe",
+      filename: "part.gcode",
+      sha256: "a".repeat(64),
+      filePath: path.join(gcodeDir, "part.gcode"),
+      state: "printing",
+      metadata: null,
+    });
+    db.exec("UPDATE printers SET bed_state = 'printing'");
+    server.setQueryStatus({ print_stats: { state: "complete", filename: "lapin/part.gcode" } });
+
+    let refusals = 0;
+    db.function("refuse_first", () => Number((refusals += 1) === 1));
+    db.exec(`CREATE TEMP TRIGGER refusal BEFORE UPDATE ON main.jobs WHEN NEW.state = 'completed'
+      AND refuse_first() BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+    const hub = await createHubServices(
+      loadHubConfig({ LAPIN_GCODE_DIR: gcodeDir, LAPIN_SEED_MOCK_PRINTERS: "false" }),
+      db,
+      { onSessionsRevoked: () => {} },
+    );
+    disposables.push(() => hub.dispose());
+    const saved = () => ({
+      job: hub.printService.listJobs().find((job) => job.id === jobId)?.state,
+      bed: hub.printerService.requirePrinter(printerId).bedState,
+    });
+    assert.equal(refusals, 1);
+    assert.deepEqual(saved(), { job: "printing", bed: "printing" });
+    await waitFor(() => saved().bed === "occupied");
+    assert.equal(saved().job, "completed");
   });
 
   it("enforces same-host webcam discovery, caches getCameraSource, includes fileSize in storage guard, ignores residual complete, and disconnects silent half-open WS", async () => {

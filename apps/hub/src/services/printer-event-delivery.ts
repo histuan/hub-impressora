@@ -1,0 +1,119 @@
+const RETRY_DELAYS_MS = [250, 1_000, 5_000, 15_000] as const;
+/** A write that finds the database locked can hold the process for 5 s before it fails. */
+const SLOW_FAILURE_MS = 1_000;
+/** A real printer stays far below this: it has one Hub job, and each other entry is another file. */
+const MAX_KEPT_PER_PRINTER = 10;
+
+type Save = () => void;
+
+export const jobEndEvent = (jobId: string): string => `job:${jobId}`;
+export const externalPrintEvent = (filename: string): string => `external:${filename}`;
+
+/**
+ * Printer events that the database has not accepted yet. An adapter reports the end of a print
+ * or a print started at the machine only once, so a failed write is kept in memory and tried
+ * again. The error stops here: thrown into an adapter, it would end the Hub process.
+ *
+ * A save must do its whole write in one transaction and throw only if nothing was written.
+ */
+export class PrinterEventDelivery {
+  /** By printer, in the order reported. */
+  private readonly kept = new Map<string, Map<string, Save>>();
+  private timer: NodeJS.Timeout | null = null;
+  private failedRounds = 0;
+  private disposed = false;
+
+  /** Saves the event now or keeps it. While it is kept, later reports of it change nothing. */
+  deliver(printerId: string, event: string, save: Save): void {
+    if (this.has(printerId, event)) return;
+    try {
+      // No event is saved before an earlier one from the same printer.
+      this.flush(printerId);
+      save();
+    } catch (err) {
+      this.keep(printerId, event, save, err);
+    }
+  }
+
+  /** For a pause or a resume. Repeated late, it could undo a newer one, so it is only reported. */
+  attempt(save: Save): void {
+    try {
+      save();
+    } catch {
+      console.error("[printer-events] A pause or resume was not saved");
+    }
+  }
+
+  has(printerId: string, event?: string): boolean {
+    const events = this.kept.get(printerId);
+    return event === undefined ? events !== undefined : events?.has(event) === true;
+  }
+
+  /** Saves the events kept for a printer, or only the one given. Throws at the first failure. */
+  flush(printerId: string, only?: string): void {
+    const events = this.kept.get(printerId);
+    if (!events) return;
+    for (const [event, save] of events) {
+      if (only !== undefined && event !== only) continue;
+      save();
+      events.delete(event);
+    }
+    if (events.size === 0) this.kept.delete(printerId);
+  }
+
+  /** Stops retrying after one last try. Call it before the database closes. */
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (!this.flushAll()) {
+      console.error("[printer-events] The Hub stopped with printer events not saved");
+    }
+    this.kept.clear();
+  }
+
+  private keep(printerId: string, event: string, save: Save, err: unknown): void {
+    const events = this.kept.get(printerId) ?? new Map<string, Save>();
+    if (events.size >= MAX_KEPT_PER_PRINTER) return;
+    events.set(event, save);
+    this.kept.set(printerId, events);
+    // SQLite's own text for the error code. The message can carry names and paths.
+    const reason = (err as { errstr?: string } | null)?.errstr ?? "unexpected error";
+    console.error(
+      events.size < MAX_KEPT_PER_PRINTER
+        ? `[printer-events] A printer event was not saved and will be tried again: ${reason}`
+        : `[printer-events] Too many events of one printer are not saved. Later ones will be lost: ${reason}`,
+    );
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.timer || this.disposed) return;
+    const delay = RETRY_DELAYS_MS[Math.min(this.failedRounds, RETRY_DELAYS_MS.length - 1)];
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.flushAll()) {
+        this.failedRounds = 0;
+      } else {
+        this.failedRounds += 1;
+        this.schedule();
+      }
+    }, delay);
+    this.timer.unref();
+  }
+
+  /** Tries every printer, but gives up on the round once failing gets slow. */
+  private flushAll(): boolean {
+    const startedAt = performance.now();
+    let saved = true;
+    for (const printerId of [...this.kept.keys()]) {
+      try {
+        this.flush(printerId);
+      } catch {
+        saved = false;
+        if (performance.now() - startedAt >= SLOW_FAILURE_MS) break;
+      }
+    }
+    return saved;
+  }
+}

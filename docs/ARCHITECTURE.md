@@ -91,6 +91,10 @@ stateDiagram-v2
 
 If an adapter observes a printer entering `printing` outside the Hub (e.g., started from the K1 touchscreen or SD card), the Hub transitions its bed state to `occupied` automatically.
 
+**Reports that SQLite refuses.** An adapter reports the end of a print or an external print only once. If the write fails, [PrinterEventDelivery](../apps/hub/src/services/printer-event-delivery.ts) keeps the report in memory, up to ten per printer, and tries again after 250 ms, 1 s and 5 s, then every 15 s. A finished job keeps the time of the first report. Until everything a printer reported is saved, no start is accepted on it, and a saved `clear_confirmed` reads as `unknown` in the printer list and in the queue. Confirming the bed or changing the printer's address saves the reports first. A pause or a resume is only logged, because a late one could undo a newer one. Shutdown tries once more.
+
+A report still in memory is lost if the Hub process ends. At the next start, the Hub asks the printer about each job that still looks active: Moonraker's current file and state, or the last job that the serial daemon finished. If the printer no longer knows, the job is recorded as `failed` and the bed as `unknown`. For an external print only the audit entry is lost, because no `clear_confirmed` bed survives a start and someone has to confirm it again.
+
 The default confirmation lifetime is 24 hours (`LAPIN_BED_CONFIRM_TTL_HOURS`). [Bed checks](../apps/hub/src/core/bed-state.ts) reject expired confirmations even if the stored state still reads `clear_confirmed`. The server supplies the expiration time to the UI.
 
 ### 3.3 Temperature freshness

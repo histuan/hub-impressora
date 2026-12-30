@@ -35,6 +35,7 @@ import type { JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
+import { externalPrintEvent, type PrinterEventDelivery } from "./printer-event-delivery.js";
 
 export interface PrinterWithStatus {
   profile: PrinterProfile;
@@ -88,6 +89,7 @@ export class PrinterService {
     private readonly eventBus: HubEventBus,
     private readonly printerLocks: Set<string>,
     private readonly usersRepo: UsersRepository,
+    private readonly printerEvents: PrinterEventDelivery,
     private readonly bedConfirmTtlHours: number = 24,
     private readonly brand: BrandId = DEFAULT_BRAND_ID,
   ) {
@@ -270,6 +272,8 @@ export class PrinterService {
     try {
       if (touchesLiveHardwareConfig) {
         await this.assertNotPrintingOrBusy(existingPre);
+        // What this machine reported must not be saved later against another address.
+        this.printerEvents.flush(printerId);
       }
 
       const { updated, bedResetToUnknown } = withImmediateTransaction(this.db, () => {
@@ -477,6 +481,8 @@ export class PrinterService {
     }
     this.printerLocks.add(printerId);
     try {
+      // Saved after the confirmation, an earlier event would take it back.
+      this.printerEvents.flush(printerId);
       const externalVersionBefore = this.externalEventVersions.get(printerId) ?? 0;
       const activeVersionBefore = this.activeTransitionVersions.get(printerId) ?? 0;
       const offlineVersionBefore = this.offlineTransitionVersions.get(printerId) ?? 0;
@@ -637,21 +643,31 @@ export class PrinterService {
       printerId,
       (this.externalEventVersions.get(printerId) ?? 0) + 1,
     );
-    const next = transitionToOccupied();
-    const updated = this.printersRepo.updateBedState(
-      printerId,
-      next.bedState,
-      next.bedConfirmedBy,
-      next.bedConfirmedAt,
+    this.printerEvents.deliver(printerId, externalPrintEvent(filename), () =>
+      this.recordExternalPrint(printerId, filename),
     );
-    if (!updated) return;
+  }
 
-    this.auditRepo.record({
-      userId: null,
-      printerId,
-      action: "printer.external_print_detected",
-      details: { filename },
+  private recordExternalPrint(printerId: string, filename: string): void {
+    const updated = withImmediateTransaction(this.db, () => {
+      const next = transitionToOccupied();
+      const saved = this.printersRepo.updateBedState(
+        printerId,
+        next.bedState,
+        next.bedConfirmedBy,
+        next.bedConfirmedAt,
+      );
+      if (saved) {
+        this.auditRepo.record({
+          userId: null,
+          printerId,
+          action: "printer.external_print_detected",
+          details: { filename },
+        });
+      }
+      return saved;
     });
+    if (!updated) return;
 
     this.eventBus.emit({
       type: "printer.bed_state",
@@ -664,17 +680,30 @@ export class PrinterService {
   }
 
   /**
-   * Fail-closed retry hook invoked before authorizing a new print: if an earlier
-   * offline transition failed transiently in SQLite, re-runs revocation now and
-   * propagates any persistent DB error so a print can never start across an
-   * unrevoked offline gap (I04).
+   * Fail-closed retry hook invoked before authorizing a new print: if SQLite refused the end
+   * of a print, an external print or an offline transition (I04), saves it now and propagates
+   * any persistent DB error so a print can never start on a bed that only looks clear.
    */
-  flushPendingOfflineBedRevocation(printerId: string): void {
+  flushUnsavedReports(printerId: string): void {
+    this.printerEvents.flush(printerId);
     if (!this.pendingOfflineBedRevocations.has(printerId)) {
       return;
     }
     this.revokeClearConfirmedOnOffline(printerId);
     this.pendingOfflineBedRevocations.delete(printerId);
+  }
+
+  /**
+   * The profile to show or to plan the queue with. While SQLite refuses something the printer
+   * reported, a saved `clear_confirmed` is out of date, so the bed reads `unknown`. It only
+   * reads, so one printer that cannot be saved never fails the answer about the others.
+   */
+  withTrustedBed(profile: PrinterProfile): PrinterProfile {
+    const outOfDate =
+      profile.bedState === "clear_confirmed" &&
+      (this.printerEvents.has(profile.id) ||
+        this.pendingOfflineBedRevocations.has(profile.id));
+    return outOfDate ? { ...profile, ...transitionToUnknown() } : profile;
   }
 
   /**
@@ -882,9 +911,10 @@ export class PrinterService {
   }
 
   private presentProfile(
-    profile: PrinterProfile,
+    saved: PrinterProfile,
     viewerRole: UserRole,
   ): PrinterProfile {
+    const profile = this.withTrustedBed(saved);
     return {
       ...sanitizePrinterProfile(profile, viewerRole),
       bedConfirmExpiresAt: this.computeExpiresAt(profile),
