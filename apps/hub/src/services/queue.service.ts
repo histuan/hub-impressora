@@ -33,6 +33,7 @@ import {
   rankPrintersForGcodeAnalysis,
   type QueuePrinterSnapshot,
 } from "../core/queue-policy.js";
+import { toValidationProfile } from "../core/validation-profile.js";
 import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
 import type { JobsRepository, StoredJob } from "../db/jobs.repo.js";
@@ -889,14 +890,10 @@ export class QueueService {
       if (targetChanged && revalidatedAnalysis) {
         if (nextScope === "printer" && nextPrinterId) {
           const targetPrinter = this.printerService.requirePrinter(nextPrinterId);
-          const validation = validateGcodeForPrinter(revalidatedAnalysis, {
-            model: targetPrinter.model,
-            bedX: targetPrinter.bedX,
-            bedY: targetPrinter.bedY,
-            bedZ: targetPrinter.bedZ,
-            maxNozzleTemp: targetPrinter.maxNozzleTemp,
-            maxBedTemp: targetPrinter.maxBedTemp,
-          });
+          const validation = validateGcodeForPrinter(
+            revalidatedAnalysis,
+            toValidationProfile(targetPrinter),
+          );
           if (!validation.ok) {
             throw new AppError("QUEUE_PRINTER_INCOMPATIBLE", 422, {
               errors: validation.errors,
@@ -915,14 +912,7 @@ export class QueueService {
             );
           const anyCompatible = matchingPrinters.some(
             (p) =>
-              validateGcodeForPrinter(revalidatedAnalysis!, {
-                model: p.model,
-                bedX: p.bedX,
-                bedY: p.bedY,
-                bedZ: p.bedZ,
-                maxNozzleTemp: p.maxNozzleTemp,
-                maxBedTemp: p.maxBedTemp,
-              }).ok,
+              validateGcodeForPrinter(revalidatedAnalysis!, toValidationProfile(p)).ok,
           );
           if (!anyCompatible) {
             throw new AppError("QUEUE_PRINTER_INCOMPATIBLE", 422, {
@@ -1159,14 +1149,7 @@ export class QueueService {
         null;
       let passedPrinter: PrinterProfile | null = null;
       for (const printer of matchingPrinters) {
-        const res = validateGcodeForPrinter(analysis, {
-          model: printer.model,
-          bedX: printer.bedX,
-          bedY: printer.bedY,
-          bedZ: printer.bedZ,
-          maxNozzleTemp: printer.maxNozzleTemp,
-          maxBedTemp: printer.maxBedTemp,
-        });
+        const res = validateGcodeForPrinter(analysis, toValidationProfile(printer));
         if (res.ok) {
           passedPrinter = printer;
           break;
@@ -1200,14 +1183,7 @@ export class QueueService {
       });
     }
     const printer = this.printerService.requirePrinter(targetPrinterId);
-    const validation = validateGcodeForPrinter(analysis, {
-      model: printer.model,
-      bedX: printer.bedX,
-      bedY: printer.bedY,
-      bedZ: printer.bedZ,
-      maxNozzleTemp: printer.maxNozzleTemp,
-      maxBedTemp: printer.maxBedTemp,
-    });
+    const validation = validateGcodeForPrinter(analysis, toValidationProfile(printer));
 
     if (!validation.ok) {
       const firstErr = validation.errors[0];

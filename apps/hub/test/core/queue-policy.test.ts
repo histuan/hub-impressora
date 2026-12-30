@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { GcodeAnalysis } from "@lapin/gcode";
 import type {
   GcodeMetadata,
+  PrinterPhysicalLimits,
   PrinterProfile,
   PrinterStatus,
   QueueItem,
@@ -602,6 +603,30 @@ describe("Q1 queue-policy pure rules & bed expiry", () => {
     assert.equal(multiTimeline.nextByPrinterId["k1-small"]?.eligibleCount, 1);
     assert.equal(multiTimeline.nextByPrinterId["k1-full"]?.itemId, "q-big");
     assert.equal(multiTimeline.nextByPrinterId["k1-full"]?.eligibleCount, 3);
+  });
+
+  it("compares an item with the printer limits only when all five are present", () => {
+    // The item breaks every limit, so the ones left would still refuse it.
+    const item = makeQueueItem({
+      metadata: makeMetadata({
+        bounds: { minX: 10, maxX: 140, minY: 10, maxY: 140, minZ: 0.2, maxZ: 140 },
+        maxNozzleTemp: 260,
+        maxBedTemp: 95,
+      }),
+    });
+    const printer = { id: "k1-small", model: "Creality K1 Max" };
+    const limits = { bedX: 100, bedY: 100, bedZ: 100, maxNozzleTemp: 240, maxBedTemp: 80 };
+
+    for (const missing of ["bedX", "bedY", "bedZ", "maxNozzleTemp", "maxBedTemp"] as const) {
+      const partial: Partial<PrinterPhysicalLimits> = { ...limits };
+      delete partial[missing];
+      assert.equal(doesQueueItemMatchPrinter(item, { ...printer, ...partial }), true, missing);
+    }
+    assert.equal(doesQueueItemMatchPrinter(item, { ...printer, ...limits }), false);
+    assert.equal(
+      doesQueueItemMatchPrinter({ ...item, metadata: null }, { ...printer, ...limits }),
+      true,
+    );
   });
 
   it("M05: distinguishes unknown duration on an idle printer from an actually paused printer", () => {

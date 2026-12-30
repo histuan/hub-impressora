@@ -31,6 +31,7 @@ import {
   shouldRejectDuplicate,
 } from "../core/queue-policy.js";
 import { isRefusedBeforeSending, markSentToPrinter } from "../core/sent-to-printer.js";
+import { toValidationProfile } from "../core/validation-profile.js";
 import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
 import { toPublicJob, type JobsRepository } from "../db/jobs.repo.js";
@@ -411,14 +412,7 @@ export class PrintService {
       const { analysis } = await this.gcodeStore.ingestStream(stream, {
         persist: false,
       });
-      const validation = validateGcodeForPrinter(analysis, {
-        model: profile.model,
-        bedX: profile.bedX,
-        bedY: profile.bedY,
-        bedZ: profile.bedZ,
-        maxNozzleTemp: profile.maxNozzleTemp,
-        maxBedTemp: profile.maxBedTemp,
-      });
+      const validation = validateGcodeForPrinter(analysis, toValidationProfile(profile));
 
       return { filename, sha256: analysis.sha256, validation };
     } catch (err) {
@@ -492,14 +486,7 @@ export class PrintService {
     if (!filePath) {
       await cleanupOrphanFile();
       // Binary G-code returns filePath: null from ingestStream; run validation to emit GCODE_BINARY_UNSUPPORTED.
-      const validation = validateGcodeForPrinter(analysis, {
-        model: preProfile.model,
-        bedX: preProfile.bedX,
-        bedY: preProfile.bedY,
-        bedZ: preProfile.bedZ,
-        maxNozzleTemp: preProfile.maxNozzleTemp,
-        maxBedTemp: preProfile.maxBedTemp,
-      });
+      const validation = validateGcodeForPrinter(analysis, toValidationProfile(preProfile));
       const firstError = validation.errors[0];
       throw new AppError(firstError?.code ?? "GCODE_BINARY_UNSUPPORTED", 422, {
         errors: validation.errors,
@@ -1391,14 +1378,7 @@ export class PrintService {
     }
 
     const activeJob = this.jobsRepo.findActiveForPrinter(profile.id);
-    const validation = validateGcodeForPrinter(analysis, {
-      model: profile.model,
-      bedX: profile.bedX,
-      bedY: profile.bedY,
-      bedZ: profile.bedZ,
-      maxNozzleTemp: profile.maxNozzleTemp,
-      maxBedTemp: profile.maxBedTemp,
-    });
+    const validation = validateGcodeForPrinter(analysis, toValidationProfile(profile));
 
     const decision = evaluatePrintStartGuard({
       printer: profile,
