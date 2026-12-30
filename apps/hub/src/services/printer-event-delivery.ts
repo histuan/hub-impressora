@@ -21,18 +21,24 @@ export class PrinterEventDelivery {
   private readonly kept = new Map<string, Map<string, Save>>();
   private timer: NodeJS.Timeout | null = null;
   private failedRounds = 0;
+  private lastReason = "";
   private disposed = false;
 
-  /** Saves the event now or keeps it. While it is kept, later reports of it change nothing. */
+  /**
+   * Saves the event now or keeps it. Behind an event of the same printer that is still kept, it
+   * only takes its place in line: a try for each report could block the Hub again and again.
+   */
   deliver(printerId: string, event: string, save: Save): void {
-    if (this.has(printerId, event)) return;
-    try {
-      // No event is saved before an earlier one from the same printer.
-      this.flush(printerId);
-      save();
-    } catch (err) {
-      this.keep(printerId, event, save, err);
+    if (!this.kept.has(printerId)) {
+      try {
+        save();
+        return;
+      } catch (err) {
+        // SQLite's own text for the error code. The message can carry names and paths.
+        this.lastReason = (err as { errstr?: string } | null)?.errstr ?? "unexpected error";
+      }
     }
+    this.keep(printerId, event, save);
   }
 
   /** For a pause or a resume. Repeated late, it could undo a newer one, so it is only reported. */
@@ -72,17 +78,16 @@ export class PrinterEventDelivery {
     this.kept.clear();
   }
 
-  private keep(printerId: string, event: string, save: Save, err: unknown): void {
+  /** While an event is kept, later reports of it change nothing. */
+  private keep(printerId: string, event: string, save: Save): void {
     const events = this.kept.get(printerId) ?? new Map<string, Save>();
-    if (events.size >= MAX_KEPT_PER_PRINTER) return;
+    if (events.has(event) || events.size >= MAX_KEPT_PER_PRINTER) return;
     events.set(event, save);
     this.kept.set(printerId, events);
-    // SQLite's own text for the error code. The message can carry names and paths.
-    const reason = (err as { errstr?: string } | null)?.errstr ?? "unexpected error";
     console.error(
       events.size < MAX_KEPT_PER_PRINTER
-        ? `[printer-events] A printer event was not saved and will be tried again: ${reason}`
-        : `[printer-events] Too many events of one printer are not saved. Later ones will be lost: ${reason}`,
+        ? `[printer-events] A printer event was not saved and will be tried again: ${this.lastReason}`
+        : `[printer-events] Too many events of one printer are not saved. Later ones will be lost: ${this.lastReason}`,
     );
     this.schedule();
   }

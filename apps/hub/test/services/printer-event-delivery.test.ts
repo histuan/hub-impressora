@@ -483,6 +483,7 @@ describe("Printer events kept through an outage", () => {
       rig.report.onExternalPrintDetected(K1, `local-${i}.gcode`);
     }
     const refusals = rig.refusals();
+    assert.equal(refusals, 1, "A burst may not try the database once for each report");
     pass(t, TEN_MINUTES);
     assert.equal(rig.refusals() - refusals, 3 + Math.floor((TEN_MINUTES - 6_250) / 15_000));
     assert.deepEqual(rig.logs.mock.calls.map((call) => call.arguments), [
