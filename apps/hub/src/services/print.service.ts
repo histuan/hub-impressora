@@ -705,12 +705,8 @@ export class PrintService {
           hasThumbnail: thumbnailSaved || queueItemHasThumbnail,
         });
 
-        let claimedQueueItem: StoredQueueItem | null = null;
         if (queueItemId) {
-          if (!this.queueRepo) {
-            throw new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId });
-          }
-          claimedQueueItem = this.queueRepo.claimForDispatch(
+          const claimedQueueItem = this.queueRepo.claimForDispatch(
             queueItemId,
             printerId,
             job.id,
@@ -721,7 +717,7 @@ export class PrintService {
           }
         }
 
-        return { job, previousBed, validation, claimedQueueItem };
+        return { job, previousBed, validation };
       });
 
       sentToPrinter = true;
@@ -1324,9 +1320,6 @@ export class PrintService {
 
     let queueItemHasThumbnail = false;
     if (queueItemId) {
-      if (!this.queueRepo) {
-        throw new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId });
-      }
       if (profile.queuePaused) {
         throw new AppError("QUEUE_PAUSED", 409, { printerId: profile.id });
       }
