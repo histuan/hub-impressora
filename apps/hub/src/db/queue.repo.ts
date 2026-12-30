@@ -315,22 +315,19 @@ export class QueueRepository {
     return this.findById(id);
   }
 
+  /** Only for the job that claimed the item, so a late call cannot touch another one. */
   markDispatched(
     id: string,
-    printerId: string,
     jobId: string,
     nowIso = new Date().toISOString(),
   ): StoredQueueItem | null {
     const res = this.db
       .prepare(
         `UPDATE print_queue
-         SET status = 'dispatched',
-             dispatched_printer_id = ?,
-             dispatched_job_id = ?,
-             updated_at = ?
-         WHERE id = ? AND status = 'dispatching'`,
+         SET status = 'dispatched', updated_at = ?
+         WHERE id = ? AND dispatched_job_id = ? AND status = 'dispatching'`,
       )
-      .run(printerId, jobId, nowIso, id);
+      .run(nowIso, id, jobId);
     if (Number(res.changes) === 0) {
       return null;
     }

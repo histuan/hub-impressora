@@ -1,18 +1,20 @@
 const RETRY_DELAYS_MS = [250, 1_000, 5_000, 15_000] as const;
 /** A write that finds the database locked can hold the process for 5 s before it fails. */
 const SLOW_FAILURE_MS = 1_000;
-/** A real printer stays far below this: it has one Hub job, and each other entry is another file. */
+/** A real printer stays far below this: one Hub job, its queue item, and one entry for each other file. */
 const MAX_KEPT_PER_PRINTER = 10;
 
 type Save = () => void;
 
 export const jobEndEvent = (jobId: string): string => `job:${jobId}`;
+export const queueItemEvent = (jobId: string): string => `queue:${jobId}`;
 export const externalPrintEvent = (filename: string): string => `external:${filename}`;
 
 /**
  * Printer events that the database has not accepted yet. An adapter reports the end of a print
  * or a print started at the machine only once, so a failed write is kept in memory and tried
- * again. The error stops here: thrown into an adapter, it would end the Hub process.
+ * again. The error stops here: thrown into an adapter, it would end the Hub process. The queue
+ * item of a print that was sent is kept the same way.
  *
  * A save must do its whole write in one transaction and throw only if nothing was written.
  */

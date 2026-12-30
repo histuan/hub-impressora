@@ -47,7 +47,11 @@ import type { HubEventBus } from "../events/event-bus.js";
 import { reportCleanupFailure } from "../storage/cleanup-failure.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
 import type { StagedUploadStore } from "../storage/staged-upload.store.js";
-import { jobEndEvent, type PrinterEventDelivery } from "./printer-event-delivery.js";
+import {
+  jobEndEvent,
+  queueItemEvent,
+  type PrinterEventDelivery,
+} from "./printer-event-delivery.js";
 import type { PrinterService } from "./printer.service.js";
 
 const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
@@ -609,6 +613,8 @@ export class PrintService {
 
     this.printerLocks.add(printerId);
     let sentToPrinter = false;
+    // The job that was sent, until its queue item is saved and announced as dispatched.
+    let unsettledJobId: string | null = null;
     try {
       this.printerService.flushUnsavedReports(printerId);
       const latestBeforeAdapter = this.printerService.requirePrinter(printerId);
@@ -729,6 +735,7 @@ export class PrintService {
       });
 
       sentToPrinter = true;
+      unsettledJobId = reserved.job.id;
       try {
         await adapter.startPrint({
           jobId: reserved.job.id,
@@ -741,6 +748,7 @@ export class PrintService {
         sentToPrinter = !isRefusedBeforeSending(adapterErr);
         // An end that the printer already reported says more about this job than the error does.
         this.printerEvents.flush(printerId, jobEndEvent(reserved.job.id));
+        if (isDeterministicPreStartError(adapterErr)) unsettledJobId = null;
         const failedAt = new Date().toISOString();
         const errorCode =
           adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
@@ -754,7 +762,6 @@ export class PrintService {
           },
         );
         const jobAlreadyTerminal = markedFailed === null;
-        const failedJob = markedFailed ?? this.jobsRepo.findById(reserved.job.id);
         const deterministicPreStart =
           !jobAlreadyTerminal && isDeterministicPreStartError(adapterErr);
 
@@ -783,12 +790,7 @@ export class PrintService {
           if (deterministicPreStart) {
             this.queueRepo.revertDispatchToQueued(queueItemId, failedAt);
           } else {
-            this.queueRepo.markDispatched(
-              queueItemId,
-              printerId,
-              reserved.job.id,
-              failedAt,
-            );
+            this.queueRepo.markDispatched(queueItemId, reserved.job.id, failedAt);
           }
         }
 
@@ -812,10 +814,10 @@ export class PrintService {
           },
         });
 
-        if (failedJob) {
+        if (markedFailed) {
           this.eventBus.emit({
             type: "job.updated",
-            job: toPublicJob(failedJob),
+            job: toPublicJob(markedFailed),
           });
         }
         if (updatedPrinter) {
@@ -835,17 +837,20 @@ export class PrintService {
             itemId: queueItemId,
             printerId,
           });
+          unsettledJobId = null;
         }
         this.pruneStoredGcodeFilesInBackground();
         throw adapterErr;
       }
+
+      // If the print already ended, it is saved as ended before anyone is told that it is printing.
+      this.printerEvents.flush(printerId, jobEndEvent(reserved.job.id));
 
       let dispatchedQueueItem: StoredQueueItem | null = null;
       const startedIso = new Date().toISOString();
       if (queueItemId && this.queueRepo) {
         dispatchedQueueItem = this.queueRepo.markDispatched(
           queueItemId,
-          printerId,
           reserved.job.id,
           startedIso,
         );
@@ -863,8 +868,8 @@ export class PrintService {
         reserved.job;
 
       const publicJob = toPublicJob(printingJob);
-      this.eventBus.emit({ type: "job.updated", job: publicJob });
       if (printingJob.state === "printing" || printingJob.state === "paused") {
+        this.eventBus.emit({ type: "job.updated", job: publicJob });
         this.auditRepo.record({
           userId: actor.id,
           printerId,
@@ -902,6 +907,9 @@ export class PrintService {
           : {}),
       };
     } catch (err) {
+      if (queueItemId && unsettledJobId) {
+        this.settleQueueItem(printerId, queueItemId, unsettledJobId);
+      }
       // Queue starts keep their errors as they are: the queue has its own rule for them.
       throw queueItemId ? err : markSentToPrinter(err, sentToPrinter);
     } finally {
@@ -933,6 +941,7 @@ export class PrintService {
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
       const adapter = this.registry.getOrCreate(profile);
       await adapter.pause();
+      if (capturedJob) this.printerEvents.flush(printerId, jobEndEvent(capturedJob.id));
 
       const updated = withImmediateTransaction(this.db, () => {
         if (
@@ -981,6 +990,7 @@ export class PrintService {
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
       const adapter = this.registry.getOrCreate(profile);
       await adapter.resume();
+      if (capturedJob) this.printerEvents.flush(printerId, jobEndEvent(capturedJob.id));
 
       const updated = withImmediateTransaction(this.db, () => {
         if (
@@ -1188,6 +1198,26 @@ export class PrintService {
     this.printerEvents.deliver(printerId, jobEndEvent(jobId), () =>
       this.recordJobEnd(printerId, jobId, outcome, finishedAt, auditDetails),
     );
+  }
+
+  /**
+   * Marks the queue item of a print that was sent as dispatched, now or once SQLite accepts it.
+   * It never goes back to `queued`, and an item that belongs to another job is left alone.
+   */
+  private settleQueueItem(printerId: string, queueItemId: string, jobId: string): void {
+    const nowIso = new Date().toISOString();
+    this.printerEvents.deliver(printerId, queueItemEvent(jobId), () => {
+      const item =
+        this.queueRepo.markDispatched(queueItemId, jobId, nowIso) ??
+        this.queueRepo.findById(queueItemId);
+      if (item?.status !== "dispatched" || item.dispatchedJobId !== jobId) return;
+      this.eventBus.emit({
+        type: "queue.updated",
+        action: "dispatched",
+        itemId: queueItemId,
+        printerId,
+      });
+    });
   }
 
   /** Saves the end of a print and its occupied bed. A job that already ended stays as it is. */

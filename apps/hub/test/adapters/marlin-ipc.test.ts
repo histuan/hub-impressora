@@ -1905,8 +1905,14 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
     }
   });
 
-  for (const outcome of ["completed", "failed", "canceled"] as const) {
-    it(`C02 in the Hub: saves the ${outcome} print of an Ender once SQLite accepts it`, async (t) => {
+  for (const [outcome, fromQueue] of [
+    ["completed", false],
+    ["failed", false],
+    ["canceled", false],
+    ["completed", true],
+  ] as const) {
+    const print = `${outcome} print${fromQueue ? " and the queue item" : ""}`;
+    it(`C02 in the Hub: saves the ${print} of an Ender once SQLite accepts it`, async (t) => {
       const daemon = new FakeSerialDaemonServer(TEST_IPC_TOKEN);
       servers.push(daemon);
       const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "lapin-hub-marlin-events-"));
@@ -1923,7 +1929,7 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
         }),
       );
       hubs.push(hub);
-      const { printers, prints, auth } = hub.services;
+      const { printers, prints, queue, auth } = hub.services;
       const { user } = await auth.login({ username: "admin", password: "AdminPassword123!" });
       const { id } = await printers.createPrinter(user, {
         name: "Ender-3 V2 Bench",
@@ -1952,10 +1958,26 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
           { confirmWarnings: false, allowDuplicate: true },
         );
       await confirm();
-      await start();
+      const logs = t.mock.method(console, "error", () => {});
+      if (fromQueue) {
+        const [item] = await queue.enqueueUploaded(
+          user,
+          "part.gcode",
+          Readable.from([Buffer.from(SAMPLE_VALID_GCODE)]),
+          { targetScope: "printer", targetPrinterId: id, copies: 1, confirmWarnings: false },
+        );
+        // The daemon accepts the print, and SQLite does not save that.
+        hub.db.exec(`CREATE TEMP TRIGGER refusal_item BEFORE UPDATE ON main.print_queue
+          WHEN NEW.status = 'dispatched' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+        await assert.rejects(
+          queue.startQueuedItem(user, item!.id, { printerId: id, confirmWarnings: false }),
+        );
+      } else {
+        await start();
+      }
       await waitFor(() => daemon.getSseClientCount() >= 1);
 
-      const logs = t.mock.method(console, "error", () => {});
+      logs.mock.resetCalls();
       hub.db.exec(`CREATE TEMP TRIGGER refusal BEFORE UPDATE ON main.jobs
         WHEN NEW.state = '${outcome}' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
       if (outcome === "completed") daemon.completeActiveJob(id);
@@ -1963,20 +1985,22 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
       else daemon.cancelActiveJob(id);
       await waitFor(() => logs.mock.callCount() > 0);
       await hub.registry.get(id)!.getStatus();
-      assert.deepEqual(prints.listJobs().map((job) => job.state), ["printing"]);
+      assert.equal(prints.listJobs()[0]!.finishedAt, null);
       await assert.rejects(start());
 
-      hub.db.exec("DROP TRIGGER temp.refusal");
+      hub.db.exec("DROP TRIGGER temp.refusal; DROP TRIGGER IF EXISTS temp.refusal_item");
       await waitFor(() => printers.requirePrinter(id).bedState === "occupied", 6_000);
       await hub.registry.get(id)!.getStatus();
       assert.deepEqual(prints.listJobs().map((job) => job.state), [outcome]);
+      assert.deepEqual((await queue.getQueueSnapshot("admin")).items, []);
       assert.deepEqual(
         printers
           .getAuditLog(id, 50, "admin")
           .filter(({ action }) => action.startsWith("print."))
           .map(({ action }) => action)
           .sort(),
-        [`print.${outcome}`, "print.started"].sort(),
+        // The start was not saved either when it came from the queue.
+        [`print.${outcome}`, ...(fromQueue ? [] : ["print.started"])].sort(),
       );
       if (outcome === "failed") return; // The fake daemon stays offline after a failure.
       await confirm();
