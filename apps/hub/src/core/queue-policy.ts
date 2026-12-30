@@ -24,6 +24,7 @@ import {
   computeBedConfirmExpiresAt,
   evaluateBedForPrint,
 } from "./bed-state.js";
+import { toValidationProfile } from "./validation-profile.js";
 
 export interface QueuePrinterSnapshot {
   profile: PrinterProfile;
@@ -664,14 +665,7 @@ export function rankPrintersForGcodeAnalysis(
 
   const matches: GcodePrinterMatch[] = printers.map((entry) => {
     const { profile, status } = entry;
-    const validation = validateGcodeForPrinter(analysis, {
-      model: profile.model,
-      bedX: profile.bedX,
-      bedY: profile.bedY,
-      bedZ: profile.bedZ,
-      maxNozzleTemp: profile.maxNozzleTemp,
-      maxBedTemp: profile.maxBedTemp,
-    });
+    const validation = validateGcodeForPrinter(analysis, toValidationProfile(profile));
     const compatible = validation.ok;
     const hasActiveJob = entry.hasActiveJob === true;
     const queueAhead = orderedActive.filter(
