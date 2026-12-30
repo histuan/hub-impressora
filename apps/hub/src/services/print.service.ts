@@ -632,6 +632,13 @@ export class PrintService {
         }
       }
 
+      const startOptions: StartPrintOptions = {
+        confirmWarnings,
+        allowDuplicate: queueItemId ? true : allowDuplicate,
+        overrideQueue,
+        sessionTokenHash,
+      };
+
       // Pre-validate G-code bounds, print guards, queue guards, and dedup BEFORE writing
       // thumbnail PNG so 422/409 rejections never leave orphan files or waste Pi 4 microSD writes.
       this.printerService.flushPendingOfflineBedRevocation(printerId);
@@ -642,12 +649,7 @@ export class PrintService {
         latestAfterStatus,
         status.state,
         analysis,
-        {
-          confirmWarnings,
-          allowDuplicate: queueItemId ? true : allowDuplicate,
-          overrideQueue,
-          sessionTokenHash,
-        },
+        startOptions,
         preCheckNowMs,
         queueItemId,
       );
@@ -667,28 +669,15 @@ export class PrintService {
         const profile = this.printerService.requirePrinter(printerId);
         // Re-validate against the FRESH printer profile & actor inside the transaction so
         // concurrent admin limit/model/user/queue changes can never be bypassed.
-        const validation = this.assertStartGuardsOrThrow(
+        const { validation, queueItemHasThumbnail } = this.assertStartGuardsOrThrow(
           actor,
           profile,
           status.state,
           analysis,
-          {
-            confirmWarnings,
-            allowDuplicate: queueItemId ? true : allowDuplicate,
-            overrideQueue,
-            sessionTokenHash,
-          },
+          startOptions,
           nowMs,
           queueItemId,
         );
-
-        const existingQueueItem =
-          queueItemId && this.queueRepo
-            ? this.queueRepo.findById(queueItemId)
-            : null;
-        if (queueItemId && (!existingQueueItem || existingQueueItem.status !== "queued" || existingQueueItem.skipped)) {
-          throw new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId });
-        }
 
         const previousBed = {
           bedState: profile.bedState,
@@ -713,15 +702,11 @@ export class PrintService {
           filePath,
           state: "starting",
           metadata: validation.metadata,
-          hasThumbnail: thumbnailSaved || Boolean(existingQueueItem?.hasThumbnail),
+          hasThumbnail: thumbnailSaved || queueItemHasThumbnail,
         });
 
-        let claimedQueueItem: StoredQueueItem | null = null;
         if (queueItemId) {
-          if (!this.queueRepo) {
-            throw new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId });
-          }
-          claimedQueueItem = this.queueRepo.claimForDispatch(
+          const claimedQueueItem = this.queueRepo.claimForDispatch(
             queueItemId,
             printerId,
             job.id,
@@ -732,7 +717,7 @@ export class PrintService {
           }
         }
 
-        return { job, previousBed, validation, claimedQueueItem };
+        return { job, previousBed, validation };
       });
 
       sentToPrinter = true;
@@ -1312,7 +1297,7 @@ export class PrintService {
     options: StartPrintOptions,
     nowMs: number,
     queueItemId?: string | undefined,
-  ): GcodeValidationResult {
+  ): { validation: GcodeValidationResult; queueItemHasThumbnail: boolean } {
     let actorRole = actor.role;
     if (this.usersRepo) {
       const freshActor = this.usersRepo.findById(actor.id);
@@ -1333,7 +1318,8 @@ export class PrintService {
       }
     }
 
-    if (queueItemId && this.queueRepo) {
+    let queueItemHasThumbnail = false;
+    if (queueItemId) {
       if (profile.queuePaused) {
         throw new AppError("QUEUE_PAUSED", 409, { printerId: profile.id });
       }
@@ -1361,6 +1347,7 @@ export class PrintService {
           requestedQueueItemId: queueItemId,
         });
       }
+      queueItemHasThumbnail = item.hasThumbnail;
     } else if (this.queueRepo) {
       const queueDecision = shouldBlockDirectPrintForQueue({
         printer: profile,
@@ -1412,7 +1399,7 @@ export class PrintService {
       });
     }
 
-    return validation;
+    return { validation, queueItemHasThumbnail };
   }
 
   private checkFastPreconditions(

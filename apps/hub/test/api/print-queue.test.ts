@@ -10,6 +10,7 @@ import { createHubApp, type HubAppContext } from "../../dist/app.js";
 import { loadHubConfig } from "../../dist/config.js";
 import { JobsRepository } from "../../dist/db/jobs.repo.js";
 import { PrintersRepository } from "../../dist/db/printers.repo.js";
+import { QueueRepository } from "../../dist/db/queue.repo.js";
 import { GcodeStore } from "../../dist/storage/gcode-store.js";
 
 const VALID_K1_GCODE = [
@@ -3268,9 +3269,10 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       t: TestContext,
       via: keyof typeof ways,
       change: (race: Race) => unknown,
+      options: { thumbnailSaved?: boolean; afterThumbnail?: () => void } = {},
     ) {
       const race = await openRace(t);
-      const { saved, startPrint } = race;
+      const { hub, saved, startPrint } = race;
       const start = await ways[via](race);
       let changed = saved();
       const { saveThumbnail } = GcodeStore.prototype;
@@ -3280,12 +3282,17 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
         async function (this: GcodeStore, sha: string, png: string) {
           await change(race);
           changed = saved();
-          return saveThumbnail.call(this, sha, png);
+          const savedThumb =
+            options.thumbnailSaved !== undefined
+              ? options.thumbnailSaved
+              : await saveThumbnail.call(this, sha, png);
+          options.afterThumbnail?.();
+          return savedThumb;
         },
       );
       const response = await start();
       assert.equal(barrier.mock.callCount(), 1);
-      return { response, changed, after: saved(), sent: startPrint.mock.callCount() };
+      return { hub, response, changed, after: saved(), sent: startPrint.mock.callCount() };
     }
 
     const accepted = async (response: ReturnType<Race["send"]>) => {
@@ -3299,10 +3306,43 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
     it("checks before and after the wait, and starts the piece once when nothing changes", async (t) => {
       // The search for a recent copy of the file closes each check.
       const checks = t.mock.method(JobsRepository.prototype, "findRecentBySha256");
-      const { response, after, sent } = await startDuring(t, "queue", () =>
-        assert.equal(checks.mock.callCount(), 1),
+      let inPreWriteReservation = false;
+      let preWriteItemReads = 0;
+      const origFindById = QueueRepository.prototype.findById;
+      t.mock.method(
+        QueueRepository.prototype,
+        "findById",
+        function (this: QueueRepository, id: string) {
+          if (inPreWriteReservation) {
+            preWriteItemReads += 1;
+          }
+          return origFindById.call(this, id);
+        },
+      );
+      const origUpdateBedState = PrintersRepository.prototype.updateBedState;
+      t.mock.method(
+        PrintersRepository.prototype,
+        "updateBedState",
+        function (
+          this: PrintersRepository,
+          ...args: Parameters<PrintersRepository["updateBedState"]>
+        ) {
+          inPreWriteReservation = false;
+          return origUpdateBedState.apply(this, args);
+        },
+      );
+      const { response, after, sent } = await startDuring(
+        t,
+        "queue",
+        () => assert.equal(checks.mock.callCount(), 1),
+        {
+          afterThumbnail: () => {
+            inPreWriteReservation = true;
+          },
+        },
       );
       assert.equal(checks.mock.callCount(), 2);
+      assert.equal(preWriteItemReads, 1);
       assert.equal(response.statusCode, 201, response.body);
       assert.equal(sent, 1);
       assert.deepEqual(after.jobs, [{ filename: "piece.gcode", state: "printing" }]);
@@ -3320,6 +3360,46 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       assert.equal(after.printer[0]?.["queue_paused"], 1);
     });
 
+    it("keeps the queued item thumbnail when saveThumbnail returns false and has_thumbnail stays 1", async (t) => {
+      const { hub, response, after, sent } = await startDuring(
+        t,
+        "queue",
+        ({ saved }) => assert.equal(saved().queue[0]?.["has_thumbnail"], 1),
+        { thumbnailSaved: false },
+      );
+      assert.equal(response.statusCode, 201, response.body);
+      assert.equal(sent, 1);
+      assert.equal(response.json().job.hasThumbnail, true);
+      assert.deepEqual(after.jobs, [{ filename: "piece.gcode", state: "printing" }]);
+      const jobRow = hub.db
+        .prepare("SELECT has_thumbnail FROM jobs WHERE id = ?")
+        .get(response.json().job.id) as { has_thumbnail: number };
+      assert.equal(jobRow.has_thumbnail, 1);
+    });
+
+    it("uses the reservation-time has_thumbnail when it changes from 1 to 0 during the wait and saveThumbnail returns false", async (t) => {
+      const { hub, response, after, sent } = await startDuring(
+        t,
+        "queue",
+        ({ hub: raceHub, saved }) => {
+          const item = saved().queue[0];
+          assert.equal(item?.["has_thumbnail"], 1);
+          raceHub.db
+            .prepare("UPDATE print_queue SET has_thumbnail = 0 WHERE id = ?")
+            .run(String(item!["id"]));
+        },
+        { thumbnailSaved: false },
+      );
+      assert.equal(response.statusCode, 201, response.body);
+      assert.equal(sent, 1);
+      assert.equal(response.json().job.hasThumbnail, false);
+      assert.deepEqual(after.jobs, [{ filename: "piece.gcode", state: "printing" }]);
+      const jobRow = hub.db
+        .prepare("SELECT has_thumbnail FROM jobs WHERE id = ?")
+        .get(response.json().job.id) as { has_thumbnail: number };
+      assert.equal(jobRow.has_thumbnail, 0);
+    });
+
     const refusals: Array<{
       name: string;
       via: keyof typeof ways;
@@ -3328,6 +3408,15 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
     }> = [
       // Actions of people, through the API.
       { name: "the queue is paused", via: "queue", change: pauseQueue, refusal: [409, "QUEUE_PAUSED"] },
+      {
+        name: "the queued item is skipped",
+        via: "queue",
+        change: ({ send, saved }) =>
+          accepted(
+            send("PATCH", `/api/queue/${String(saved().queue[0]?.["id"])}`, { skipped: true }),
+          ),
+        refusal: [409, "QUEUE_ITEM_NOT_ACTIVE"],
+      },
       {
         name: "the printer goes into maintenance",
         via: "queue",
@@ -3365,7 +3454,17 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
         },
         refusal: [409, "BED_CONFIRMATION_EXPIRED"],
       },
-      // An injected fault: during a start the API refuses new limits, so SQLite gets them directly.
+      // Injected faults behind the Hub.
+      {
+        name: "the queued item disappears behind the Hub",
+        via: "queue",
+        change: ({ hub, saved }) => {
+          hub.db
+            .prepare("DELETE FROM print_queue WHERE id = ?")
+            .run(String(saved().queue[0]?.["id"]));
+        },
+        refusal: [404, "QUEUE_ITEM_NOT_FOUND"],
+      },
       {
         name: "the limits shrink behind the Hub",
         via: "upload",
@@ -3386,6 +3485,32 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
         assert.deepEqual(after, changed);
       });
     }
+
+    it("rolls back bed and job writes when claimForDispatch returns null", async (t) => {
+      const race = await openRace(t);
+      const start = await ways.queue(race);
+      const before = race.saved();
+      let inTxState: { bedState: unknown; jobCount: number } | null = null;
+      const claim = t.mock.method(QueueRepository.prototype, "claimForDispatch", () => {
+        const current = race.saved();
+        inTxState = {
+          bedState: current.printer[0]?.["bed_state"],
+          jobCount: current.jobs.length,
+        };
+        return null;
+      });
+
+      const response = await start();
+
+      assert.equal(claim.mock.callCount(), 1);
+      assert.deepEqual(inTxState, { bedState: "printing", jobCount: 1 });
+      assert.deepEqual(
+        [response.statusCode, response.json().error.code],
+        [409, "QUEUE_ITEM_NOT_ACTIVE"],
+      );
+      assert.equal(race.startPrint.mock.callCount(), 0);
+      assert.deepEqual(race.saved(), before);
+    });
 
     it("refuses the start when the printer drops and SQLite cannot save it at once", async (t) => {
       // The failure is injected. The Hub logs it and owes the bed change until the reservation.
