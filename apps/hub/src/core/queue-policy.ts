@@ -77,6 +77,18 @@ export function shouldRejectDuplicate(
   return hasRecentMatch;
 }
 
+function hasPhysicalLimits(
+  p: Partial<PrinterPhysicalLimits>,
+): p is PrinterPhysicalLimits {
+  return (
+    p.bedX !== undefined &&
+    p.bedY !== undefined &&
+    p.bedZ !== undefined &&
+    p.maxNozzleTemp !== undefined &&
+    p.maxBedTemp !== undefined
+  );
+}
+
 /**
  * Pure matching rule respecting explicit `targetScope` AND physical/thermal
  * profile compatibility (A04):
@@ -125,22 +137,11 @@ export function doesQueueItemMatchPrinter(
     return false;
   }
 
-  if (
-    item.metadata &&
-    printer.bedX !== undefined &&
-    printer.bedY !== undefined &&
-    printer.bedZ !== undefined &&
-    printer.maxNozzleTemp !== undefined &&
-    printer.maxBedTemp !== undefined
-  ) {
-    const compat = validateGcodeMetadataForPrinter(item.metadata, {
-      model: printer.model,
-      bedX: printer.bedX,
-      bedY: printer.bedY,
-      bedZ: printer.bedZ,
-      maxNozzleTemp: printer.maxNozzleTemp,
-      maxBedTemp: printer.maxBedTemp,
-    });
+  if (item.metadata && hasPhysicalLimits(printer)) {
+    const compat = validateGcodeMetadataForPrinter(
+      item.metadata,
+      toValidationProfile(printer),
+    );
     if (!compat.ok) {
       return false;
     }
