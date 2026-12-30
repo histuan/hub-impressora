@@ -20,10 +20,11 @@ import {
   type QueueStartBlockedReason,
   type QueueTimelineItem,
 } from "@lapin/shared";
+import { computeBedConfirmExpiresAt } from "./bed-state.js";
 import {
-  computeBedConfirmExpiresAt,
-  evaluateBedForPrint,
-} from "./bed-state.js";
+  classifyOperationalAvailability,
+  collectPrinterReadinessFacts,
+} from "./printer-readiness.js";
 import { toValidationProfile } from "./validation-profile.js";
 
 export interface QueuePrinterSnapshot {
@@ -201,40 +202,42 @@ export function evaluatePrinterQueueReadiness(
   nowMs: number,
   bedConfirmTtlHours: number,
 ): PrinterQueueReadiness {
-  if (printer.maintenanceMode) {
-    return { ready: false, blockedReason: "maintenance" };
-  }
-  if (printer.queuePaused) {
-    return { ready: false, blockedReason: "queue_paused" };
-  }
-  if (status.state === "offline") {
-    return { ready: false, blockedReason: "offline" };
-  }
-  if (status.state === "error") {
-    return { ready: false, blockedReason: "error" };
-  }
-  if (hasActiveJob || status.state !== "idle") {
-    return { ready: false, blockedReason: "busy" };
-  }
-  const bedCheck = evaluateBedForPrint(
-    {
-      bedState: printer.bedState,
-      bedConfirmedBy: printer.bedConfirmedBy,
-      bedConfirmedAt: printer.bedConfirmedAt,
-    },
+  const facts = collectPrinterReadinessFacts({
+    printer,
+    operationalState: status.state,
+    hasActiveJob,
     nowMs,
     bedConfirmTtlHours,
-  );
-  if (!bedCheck.ok) {
-    return {
-      ready: false,
-      blockedReason:
-        bedCheck.code === "BED_CONFIRMATION_EXPIRED"
-          ? "bed_expired"
-          : "bed_not_confirmed",
-    };
+  });
+
+  if (facts.maintenance) {
+    return { ready: false, blockedReason: "maintenance" };
+  }
+  if (facts.queuePaused) {
+    return { ready: false, blockedReason: "queue_paused" };
+  }
+  if (facts.operational !== "idle") {
+    return { ready: false, blockedReason: facts.operational };
+  }
+  if (!facts.bed.ready) {
+    return { ready: false, blockedReason: facts.bed.reason };
   }
   return { ready: true, blockedReason: null };
+}
+
+export function checkDirectPrintQueueOverride(
+  overrideQueue: boolean,
+  actorIsAdmin: boolean,
+): DirectPrintQueueBlockDecision | null {
+  if (overrideQueue && !actorIsAdmin) {
+    return {
+      blocked: true,
+      code: "FORBIDDEN",
+      statusCode: 403,
+      details: { reason: "Only admins may override active print queue" },
+    };
+  }
+  return null;
 }
 
 export function shouldBlockDirectPrintForQueue(input: {
@@ -243,13 +246,12 @@ export function shouldBlockDirectPrintForQueue(input: {
   overrideQueue: boolean;
   actorIsAdmin: boolean;
 }): DirectPrintQueueBlockDecision {
-  if (input.overrideQueue && !input.actorIsAdmin) {
-    return {
-      blocked: true,
-      code: "FORBIDDEN",
-      statusCode: 403,
-      details: { reason: "Only admins may override active print queue" },
-    };
+  const overrideBlock = checkDirectPrintQueueOverride(
+    input.overrideQueue,
+    input.actorIsAdmin,
+  );
+  if (overrideBlock) {
+    return overrideBlock;
   }
   if (input.overrideQueue && input.actorIsAdmin) {
     return { blocked: false };
@@ -288,22 +290,22 @@ function createSimulationSlots(
   const slots: SimPrinterSlot[] = [];
   for (const entry of printers) {
     const { profile, status } = entry;
+    const operational = classifyOperationalAvailability(
+      status.state,
+      entry.hasActiveJob === true,
+    );
     if (
       profile.maintenanceMode ||
       profile.queuePaused ||
-      status.state === "offline" ||
-      status.state === "error"
+      operational === "offline" ||
+      operational === "error"
     ) {
       continue;
     }
 
     let freeAtSec = 0;
     let lowerBound = false;
-    const isBusy =
-      entry.hasActiveJob === true ||
-      status.state === "printing" ||
-      status.state === "heating" ||
-      status.state === "paused";
+    const isBusy = operational === "busy";
 
     if (status.state === "paused") {
       lowerBound = true;
@@ -701,47 +703,41 @@ export function rankPrintersForGcodeAnalysis(
     }
 
     const slot = slotByPrinterId.get(profile.id);
-    const bedCheck = evaluateBedForPrint(
-      {
-        bedState: profile.bedState,
-        bedConfirmedBy: profile.bedConfirmedBy,
-        bedConfirmedAt: profile.bedConfirmedAt,
-      },
+    const facts = collectPrinterReadinessFacts({
+      printer: profile,
+      operationalState: status.state,
+      hasActiveJob,
       nowMs,
       bedConfirmTtlHours,
-    );
+    });
 
     let availability: GcodePrinterAvailability;
     let canPrintNow = false;
     let estimatedStartInSec: number | null = slot ? Math.round(slot.freeAtSec) : null;
     let etaIsLowerBound = slot ? slot.lowerBound : false;
 
-    if (profile.maintenanceMode) {
+    if (facts.maintenance) {
       availability = "maintenance";
       estimatedStartInSec = null;
       etaIsLowerBound = false;
-    } else if (status.state === "offline") {
-      availability = "offline";
+    } else if (facts.operational === "offline" || facts.operational === "error") {
+      availability = facts.operational;
       estimatedStartInSec = null;
       etaIsLowerBound = false;
-    } else if (status.state === "error") {
-      availability = "error";
-      estimatedStartInSec = null;
-      etaIsLowerBound = false;
-    } else if (profile.queuePaused) {
+    } else if (facts.queuePaused) {
       availability = "queue_paused";
       estimatedStartInSec = null;
       etaIsLowerBound = false;
-    } else if (hasActiveJob || status.state !== "idle") {
+    } else if (facts.operational === "busy") {
       availability = "busy";
     } else if (queueAhead > 0) {
       availability = "queued_ahead";
-    } else if (bedCheck.ok) {
+    } else if (facts.bed.ready) {
       availability = "ready_now";
       canPrintNow = true;
       estimatedStartInSec = 0;
       etaIsLowerBound = false;
-    } else if (bedCheck.code === "BED_CONFIRMATION_EXPIRED") {
+    } else if (facts.bed.reason === "bed_expired") {
       availability = "bed_expired";
       estimatedStartInSec = 0;
       etaIsLowerBound = false;

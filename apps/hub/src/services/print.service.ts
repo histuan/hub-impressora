@@ -16,13 +16,14 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HubConfig } from "../config.js";
 import {
   computeBedConfirmExpiresAt,
-  evaluateBedForPrint,
   transitionToOccupied,
   transitionToPrinting,
   transitionToUnknown,
 } from "../core/bed-state.js";
 import { evaluatePrintStartGuard } from "../core/print-guard.js";
+import { evaluatePrinterBedReadiness } from "../core/printer-readiness.js";
 import {
+  checkDirectPrintQueueOverride,
   computeDedupCutoffIso,
   doesQueueItemMatchPrinter,
   findNextEligibleItemForPrinter,
@@ -1419,10 +1420,16 @@ export class PrintService {
     actor: SessionUser,
     options: StartPrintOptions,
   ): AppError | null {
-    if (options.overrideQueue && !isAdminRole(actor.role)) {
-      return new AppError("FORBIDDEN", 403, {
-        reason: "Only admins may override active print queue",
-      });
+    const overrideBlock = checkDirectPrintQueueOverride(
+      Boolean(options.overrideQueue),
+      isAdminRole(actor.role),
+    );
+    if (overrideBlock) {
+      return new AppError(
+        overrideBlock.code ?? "FORBIDDEN",
+        overrideBlock.statusCode ?? 403,
+        overrideBlock.details,
+      );
     }
     if (profile.maintenanceMode) {
       return new AppError("PRINTER_MAINTENANCE", 409, { printerId: profile.id });
@@ -1436,17 +1443,13 @@ export class PrintService {
     ) {
       return new AppError("PRINTER_BUSY", 409, { printerId: profile.id });
     }
-    const bedCheck = evaluateBedForPrint(
-      {
-        bedState: profile.bedState,
-        bedConfirmedBy: profile.bedConfirmedBy,
-        bedConfirmedAt: profile.bedConfirmedAt,
-      },
+    const bed = evaluatePrinterBedReadiness(
+      profile,
       Date.now(),
       this.config.bedConfirmTtlHours,
     );
-    if (!bedCheck.ok) {
-      return new AppError(bedCheck.code, 409, {
+    if (!bed.ready) {
+      return new AppError(bed.code, 409, {
         bedState: profile.bedState,
         bedConfirmedAt: profile.bedConfirmedAt,
       });
