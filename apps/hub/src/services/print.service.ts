@@ -1150,93 +1150,14 @@ export class PrintService {
   }
 
   handleAdapterJobCompleted(printerId: string, jobId: string): void {
-    const result = withImmediateTransaction(this.db, () => {
-      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "completed", {
-        finishedAt: new Date().toISOString(),
-      });
-      if (!updatedJob) {
-        return null;
-      }
-      const nextBed = transitionToOccupied();
-      const updatedPrinter = this.printersRepo.updateBedState(
-        printerId,
-        nextBed.bedState,
-        nextBed.bedConfirmedBy,
-        nextBed.bedConfirmedAt,
-      );
-      this.auditRepo.record({
-        userId: null,
-        printerId,
-        action: "print.completed",
-        details: { jobId },
-      });
-      return { updatedJob, updatedPrinter };
-    });
-
-    if (!result) return;
-    this.eventBus.emit({
-      type: "job.updated",
-      job: toPublicJob(result.updatedJob),
-    });
-    if (result.updatedPrinter) {
-      this.eventBus.emit({
-        type: "printer.bed_state",
-        printerId,
-        bedState: result.updatedPrinter.bedState,
-        bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
-        bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
-        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
-          result.updatedPrinter,
-          this.config.bedConfirmTtlHours,
-        ),
-      });
-    }
-    this.pruneStoredGcodeFilesInBackground();
+    this.recordJobEnd(printerId, jobId, "completed", { jobId });
   }
 
   handleAdapterJobCanceled(printerId: string, jobId: string): void {
-    const result = withImmediateTransaction(this.db, () => {
-      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "canceled", {
-        finishedAt: new Date().toISOString(),
-      });
-      if (!updatedJob) {
-        return null;
-      }
-      const nextBed = transitionToOccupied();
-      const updatedPrinter = this.printersRepo.updateBedState(
-        printerId,
-        nextBed.bedState,
-        nextBed.bedConfirmedBy,
-        nextBed.bedConfirmedAt,
-      );
-      this.auditRepo.record({
-        userId: null,
-        printerId,
-        action: "print.canceled",
-        details: { jobId, source: "printer_or_daemon" },
-      });
-      return { updatedJob, updatedPrinter };
+    this.recordJobEnd(printerId, jobId, "canceled", {
+      jobId,
+      source: "printer_or_daemon",
     });
-
-    if (!result) return;
-    this.eventBus.emit({
-      type: "job.updated",
-      job: toPublicJob(result.updatedJob),
-    });
-    if (result.updatedPrinter) {
-      this.eventBus.emit({
-        type: "printer.bed_state",
-        printerId,
-        bedState: result.updatedPrinter.bedState,
-        bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
-        bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
-        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
-          result.updatedPrinter,
-          this.config.bedConfirmTtlHours,
-        ),
-      });
-    }
-    this.pruneStoredGcodeFilesInBackground();
   }
 
   handleAdapterJobFailed(
@@ -1244,10 +1165,20 @@ export class PrintService {
     jobId: string,
     reason: string,
   ): void {
+    this.recordJobEnd(printerId, jobId, "failed", { jobId, reason });
+  }
+
+  /** Saves the end of a print and its occupied bed. A job that already ended stays as it is. */
+  private recordJobEnd(
+    printerId: string,
+    jobId: string,
+    outcome: "completed" | "canceled" | "failed",
+    auditDetails: Record<string, unknown>,
+  ): void {
     const result = withImmediateTransaction(this.db, () => {
-      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, "failed", {
+      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, outcome, {
         finishedAt: new Date().toISOString(),
-        errorCode: "ADAPTER_ERROR",
+        ...(outcome === "failed" ? { errorCode: "ADAPTER_ERROR" } : {}),
       });
       if (!updatedJob) {
         return null;
@@ -1262,8 +1193,8 @@ export class PrintService {
       this.auditRepo.record({
         userId: null,
         printerId,
-        action: "print.failed",
-        details: { jobId, reason },
+        action: `print.${outcome}`,
+        details: auditDetails,
       });
       return { updatedJob, updatedPrinter };
     });
