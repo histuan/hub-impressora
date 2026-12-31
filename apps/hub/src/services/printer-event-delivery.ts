@@ -13,13 +13,15 @@ export const externalPrintEvent = (filename: string): string => `external:${file
 export const failedCancelEvent = "cancel-failed";
 /** One for each person, so a second one keeps an audit entry and repeated clicks add nothing. */
 export const cancelWithoutJobEvent = (userId: string): string => `cancel:${userId}`;
+/** One for each job and person, keeping separate audits without duplicating retries by the same person. */
+export const cancelJobEvent = (jobId: string, userId: string): string => `cancel:${jobId}:${userId}`;
 
 /**
  * Printer events that the database has not accepted yet. An adapter reports the end of a print
  * or a print started at the machine only once, so a failed write is kept in memory and tried
  * again. The error stops here: thrown into an adapter, it would end the Hub process. The queue
- * item of a print that was sent, a start that was refused and the result of a cancel with no Hub
- * job are kept the same way.
+ * item of a print that was sent, a start that was refused, and the result of a manual cancel
+ * are kept the same way.
  *
  * A save must do its whole write in one transaction and throw only if nothing was written.
  */
@@ -62,6 +64,22 @@ export class PrinterEventDelivery {
     }
   }
 
+  /**
+   * For a request that must take effect ahead of kept printer reports when SQLite accepts writes
+   * (such as canceling an active print): tries this event first and clears any older kept copy of
+   * the same key on success. If SQLite refuses, keeps it behind what was already kept and rethrows.
+   */
+  saveAheadOrKeep(printerId: string, event: string, save: Save): void {
+    try {
+      save();
+      this.forget(printerId, event);
+    } catch (err) {
+      this.lastReason = reasonOf(err);
+      this.keep(printerId, event, save);
+      throw err;
+    }
+  }
+
   /** For a pause or a resume. Repeated late, it could undo a newer one, so it is only reported. */
   attempt(save: Save): void {
     try {
@@ -97,6 +115,13 @@ export class PrinterEventDelivery {
       console.error("[printer-events] The Hub stopped with printer events not saved");
     }
     this.kept.clear();
+  }
+
+  private forget(printerId: string, event: string): void {
+    const events = this.kept.get(printerId);
+    if (!events) return;
+    events.delete(event);
+    if (events.size === 0) this.kept.delete(printerId);
   }
 
   /** While an event is kept, later reports of it change nothing. */
