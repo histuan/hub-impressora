@@ -62,6 +62,16 @@ const MAX_CONCURRENT_VALIDATE_UPLOADS = 4;
 
 type JobOutcome = "completed" | "canceled" | "failed";
 
+/** Everything needed to record the end of a print. */
+interface PrintEnd {
+  printerId: string;
+  jobId: string | null;
+  outcome: JobOutcome;
+  finishedAt: string;
+  actorId: string | null;
+  details: Record<string, unknown>;
+}
+
 /** A start that the adapter did not complete, kept as it was when it failed. */
 interface FailedStart {
   actor: SessionUser;
@@ -992,7 +1002,16 @@ export class PrintService {
         throw err;
       }
 
-      const save = () => this.recordCancel(actor, printerId, capturedJob);
+      const finishedAt = new Date().toISOString();
+      const save = () =>
+        this.recordManualCancelEnd({
+          printerId,
+          jobId: capturedJob?.id ?? null,
+          outcome: "canceled",
+          finishedAt,
+          actorId: actor.id,
+          details: { jobId: capturedJob?.id ?? null },
+        });
       if (capturedJob) {
         save();
       } else {
@@ -1004,55 +1023,6 @@ export class PrintService {
       if (!this.pauseResumeLocks.has(printerId)) {
         this.printerLocks.delete(printerId);
       }
-    }
-  }
-
-  private recordCancel(
-    actor: SessionUser,
-    printerId: string,
-    capturedJob: PrintJob | null,
-  ): void {
-    const nowIso = new Date().toISOString();
-    const { updatedJob, updatedPrinter } = withImmediateTransaction(
-      this.db,
-      () => {
-        const nextJob = capturedJob
-          ? this.jobsRepo.updateStateIfActive(capturedJob.id, "canceled", {
-              finishedAt: nowIso,
-            })
-          : null;
-        const nextBed = transitionToOccupied();
-        const printerRow = this.printersRepo.updateBedState(
-          printerId,
-          nextBed.bedState,
-          nextBed.bedConfirmedBy,
-          nextBed.bedConfirmedAt,
-        );
-        this.auditRepo.record({
-          userId: actor.id,
-          printerId,
-          action: "print.canceled",
-          details: { jobId: capturedJob?.id ?? null },
-        });
-        return { updatedJob: nextJob, updatedPrinter: printerRow };
-      },
-    );
-
-    if (updatedJob) {
-      this.eventBus.emit({ type: "job.updated", job: toPublicJob(updatedJob) });
-    }
-    if (updatedPrinter) {
-      this.eventBus.emit({
-        type: "printer.bed_state",
-        printerId,
-        bedState: updatedPrinter.bedState,
-        bedConfirmedBy: updatedPrinter.bedConfirmedBy,
-        bedConfirmedAt: updatedPrinter.bedConfirmedAt,
-        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
-          updatedPrinter,
-          this.config.bedConfirmTtlHours,
-        ),
-      });
     }
   }
 
@@ -1154,12 +1124,23 @@ export class PrintService {
     printerId: string,
     jobId: string,
     outcome: JobOutcome,
-    auditDetails: Record<string, unknown>,
+    details: Record<string, unknown>,
   ): void {
     const finishedAt = new Date().toISOString();
-    this.printerEvents.deliver(printerId, jobEndEvent(jobId), () =>
-      this.recordJobEnd(printerId, jobId, outcome, finishedAt, auditDetails),
-    );
+    this.printerEvents.deliver(printerId, jobEndEvent(jobId), () => {
+      if (
+        this.recordPrinterReportedEnd({
+          printerId,
+          jobId,
+          outcome,
+          finishedAt,
+          actorId: null,
+          details,
+        })
+      ) {
+        this.pruneStoredGcodeFilesInBackground();
+      }
+    });
   }
 
   /**
@@ -1280,57 +1261,95 @@ export class PrintService {
     });
   }
 
-  /** Saves the end of a print and its occupied bed. A job that already ended stays as it is. */
-  private recordJobEnd(
-    printerId: string,
-    jobId: string,
-    outcome: JobOutcome,
-    finishedAt: string,
-    auditDetails: Record<string, unknown>,
+  /**
+   * Records a cancel requested by a person. Always marks the bed occupied and writes
+   * the audit entry, even without a Hub job or when the job has already ended.
+   */
+  private recordManualCancelEnd(
+    end: PrintEnd & { outcome: "canceled"; actorId: string },
   ): void {
-    const result = withImmediateTransaction(this.db, () => {
-      const updatedJob = this.jobsRepo.updateStateIfActive(jobId, outcome, {
-        finishedAt,
-        ...(outcome === "failed" ? { errorCode: "ADAPTER_ERROR" } : {}),
-      });
+    const { updatedJob, updatedPrinter } = withImmediateTransaction(
+      this.db,
+      () => {
+        const updatedJob = this.closeActiveJob(end);
+        const updatedPrinter = this.writeOccupiedBedAndAudit(end);
+        return { updatedJob, updatedPrinter };
+      },
+    );
+    this.announcePrintEnd(end.printerId, updatedJob, updatedPrinter);
+  }
+
+  /**
+   * Records a print end reported by the printer or daemon. Only updates the bed,
+   * writes the audit entry, and notifies listeners if the job was still active.
+   */
+  private recordPrinterReportedEnd(
+    end: PrintEnd & { jobId: string; actorId: null },
+  ): boolean {
+    const saved = withImmediateTransaction(this.db, () => {
+      const updatedJob = this.closeActiveJob(end);
       if (!updatedJob) {
         return null;
       }
-      const nextBed = transitionToOccupied();
-      const updatedPrinter = this.printersRepo.updateBedState(
-        printerId,
-        nextBed.bedState,
-        nextBed.bedConfirmedBy,
-        nextBed.bedConfirmedAt,
-      );
-      this.auditRepo.record({
-        userId: null,
-        printerId,
-        action: `print.${outcome}`,
-        details: auditDetails,
-      });
+      const updatedPrinter = this.writeOccupiedBedAndAudit(end);
       return { updatedJob, updatedPrinter };
     });
 
-    if (!result) return;
-    this.eventBus.emit({
-      type: "job.updated",
-      job: toPublicJob(result.updatedJob),
+    if (!saved) {
+      return false;
+    }
+    this.announcePrintEnd(end.printerId, saved.updatedJob, saved.updatedPrinter);
+    return true;
+  }
+
+  private closeActiveJob(end: PrintEnd): StoredJob | null {
+    if (!end.jobId) {
+      return null;
+    }
+    return this.jobsRepo.updateStateIfActive(end.jobId, end.outcome, {
+      finishedAt: end.finishedAt,
+      ...(end.outcome === "failed" ? { errorCode: "ADAPTER_ERROR" } : {}),
     });
-    if (result.updatedPrinter) {
+  }
+
+  private writeOccupiedBedAndAudit(end: PrintEnd): PrinterProfile | null {
+    const nextBed = transitionToOccupied();
+    const updatedPrinter = this.printersRepo.updateBedState(
+      end.printerId,
+      nextBed.bedState,
+      nextBed.bedConfirmedBy,
+      nextBed.bedConfirmedAt,
+    );
+    this.auditRepo.record({
+      userId: end.actorId,
+      printerId: end.printerId,
+      action: `print.${end.outcome}`,
+      details: end.details,
+    });
+    return updatedPrinter;
+  }
+
+  private announcePrintEnd(
+    printerId: string,
+    updatedJob: StoredJob | null,
+    updatedPrinter: PrinterProfile | null,
+  ): void {
+    if (updatedJob) {
+      this.eventBus.emit({ type: "job.updated", job: toPublicJob(updatedJob) });
+    }
+    if (updatedPrinter) {
       this.eventBus.emit({
         type: "printer.bed_state",
         printerId,
-        bedState: result.updatedPrinter.bedState,
-        bedConfirmedBy: result.updatedPrinter.bedConfirmedBy,
-        bedConfirmedAt: result.updatedPrinter.bedConfirmedAt,
+        bedState: updatedPrinter.bedState,
+        bedConfirmedBy: updatedPrinter.bedConfirmedBy,
+        bedConfirmedAt: updatedPrinter.bedConfirmedAt,
         bedConfirmExpiresAt: computeBedConfirmExpiresAt(
-          result.updatedPrinter,
+          updatedPrinter,
           this.config.bedConfirmTtlHours,
         ),
       });
     }
-    this.pruneStoredGcodeFilesInBackground();
   }
 
   private assertStartGuardsOrThrow(
