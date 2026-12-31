@@ -2319,8 +2319,11 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     server.broadcastStatusUpdate({ print_stats: { state: "printing" } });
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(
-      (adapterC as unknown as { hubJobConfirmedPrinting: boolean })
-        .hubJobConfirmedPrinting,
+      (
+        adapterC as unknown as {
+          printOwnership: { hubJobConfirmedPrinting: boolean };
+        }
+      ).printOwnership.hubJobConfirmedPrinting,
       false,
     );
 
@@ -2335,8 +2338,11 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     });
     await waitFor(
       () =>
-        (adapterC as unknown as { hubJobConfirmedPrinting: boolean })
-          .hubJobConfirmedPrinting === true,
+        (
+          adapterC as unknown as {
+            printOwnership: { hubJobConfirmedPrinting: boolean };
+          }
+        ).printOwnership.hubJobConfirmedPrinting === true,
     );
     server.broadcastStatusUpdate({ print_stats: { state: "complete" } });
     await waitFor(() => completedC.length === 1);

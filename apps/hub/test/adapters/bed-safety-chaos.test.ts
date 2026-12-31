@@ -1064,7 +1064,11 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
     disposables.push(() => unitAdapter.dispose());
     unitAdapter.attachActiveJob("j-unit", "part.gcode");
     assert.equal(
-      (unitAdapter as unknown as { hubJobConfirmedPrinting: boolean }).hubJobConfirmedPrinting,
+      (
+        unitAdapter as unknown as {
+          printOwnership: { hubJobConfirmedPrinting: boolean };
+        }
+      ).printOwnership.hubJobConfirmedPrinting,
       false,
       "attachActiveJob must not set hubJobConfirmedPrinting=true before Moonraker confirms snapshot",
     );
@@ -1130,7 +1134,11 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
 
     const adapter = hub.registry.get(printerId) as MoonrakerAdapter;
     assert.equal(
-      (adapter as unknown as { activeHubFilename: string | null }).activeHubFilename,
+      (
+        adapter as unknown as {
+          printOwnership: { activeHubFilename: string | null };
+        }
+      ).printOwnership.activeHubFilename,
       null,
       "notify_klippy_shutdown must clear activeHubFilename",
     );
