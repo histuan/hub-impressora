@@ -283,36 +283,31 @@ export class PrintService {
       }
 
       if (reconciledOutcome !== null) {
-        const finishedAt = new Date().toISOString();
-        this.jobsRepo.updateState(job.id, reconciledOutcome, {
-          finishedAt,
-          ...(reconciledOutcome === "failed"
-            ? { errorCode: "ADAPTER_ERROR" }
-            : {}),
-        });
-        this.markBedOccupied(job.printerId);
-        this.auditRepo.record({
-          userId: null,
+        this.recordPrinterReportedEnd({
           printerId: job.printerId,
-          action:
-            reconciledOutcome === "completed"
-              ? "print.completed"
-              : reconciledOutcome === "canceled"
-                ? "print.canceled"
-                : "print.failed",
+          jobId: job.id,
+          outcome: reconciledOutcome,
+          finishedAt: new Date().toISOString(),
+          actorId: null,
           details: { jobId: job.id, reason: "hub_restarted_reconciled" },
         });
       } else if (!adapterActive) {
         const finishedAt = new Date().toISOString();
-        this.jobsRepo.updateState(job.id, "failed", {
-          finishedAt,
-          errorCode: "ADAPTER_ERROR",
-        });
-        this.auditRepo.record({
-          userId: null,
-          printerId: job.printerId,
-          action: "print.failed",
-          details: { jobId: job.id, reason: "hub_restarted_reconciled" },
+        withImmediateTransaction(this.db, () => {
+          if (
+            !this.jobsRepo.updateStateIfActive(job.id, "failed", {
+              finishedAt,
+              errorCode: "ADAPTER_ERROR",
+            })
+          ) {
+            return;
+          }
+          this.auditRepo.record({
+            userId: null,
+            printerId: job.printerId,
+            action: "print.failed",
+            details: { jobId: job.id, reason: "hub_restarted_reconciled" },
+          });
         });
         if (externalPrintFilenameOnBoot !== null) {
           this.printerService.handleExternalPrintDetected(
@@ -1520,26 +1515,6 @@ export class PrintService {
       }
     }
     return null;
-  }
-
-  private markBedOccupied(printerId: string): void {
-    const next = transitionToOccupied();
-    const updated = this.printersRepo.updateBedState(
-      printerId,
-      next.bedState,
-      next.bedConfirmedBy,
-      next.bedConfirmedAt,
-    );
-    if (updated) {
-      this.eventBus.emit({
-        type: "printer.bed_state",
-        printerId,
-        bedState: updated.bedState,
-        bedConfirmedBy: updated.bedConfirmedBy,
-        bedConfirmedAt: updated.bedConfirmedAt,
-        bedConfirmExpiresAt: null,
-      });
-    }
   }
 }
 
