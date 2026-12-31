@@ -1,18 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
-import http, { type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
-import {
-  AppError,
-  type ErrorCode,
-  type HubEvent,
-  type PrinterStatus,
-  type SessionUser,
-} from "@lapin/shared";
+import { AppError, type ErrorCode, type HubEvent, type SessionUser } from "@lapin/shared";
 import { MockPrinterAdapter, type MockAdapterCallbacks } from "../../dist/adapters/mock.adapter.js";
 import { createHubServices } from "../../dist/composition.js";
 import { loadHubConfig } from "../../dist/config.js";
@@ -20,6 +12,11 @@ import { openDatabase } from "../../dist/db/database.js";
 import { PrintersRepository } from "../../dist/db/printers.repo.js";
 import { PrinterEventDelivery } from "../../dist/services/printer-event-delivery.js";
 import { GcodeStore } from "../../dist/storage/gcode-store.js";
+import {
+  ENDER_GCODE,
+  SIMULATED_MARLIN_IPC_TOKEN,
+  SimulatedMarlinDaemon,
+} from "./simulated-marlin-daemon.js";
 
 const K1 = "mock-k1-max";
 const ENDER = "mock-ender-3-v2";
@@ -1676,133 +1673,10 @@ describe("A manual cancel of an active print that the database refuses", () => {
 });
 
 describe("An Ender manual cancel preserves both machine and person audit entries", () => {
-  const ENDER_GCODE = [
-    "; printer_model = Creality Ender-3 V2",
-    "M140 S60",
-    "M104 S205",
-    "G28",
-    "G1 X20 Y20 Z0.2 F1500",
-    "G1 X50 Y50 E1.8 F1200",
-    "M104 S0",
-    "M140 S0",
-  ].join("\n");
-
   async function openEnderCancelRig(t: TestContext) {
     const dir = await mkdtemp(path.join(os.tmpdir(), "lapin-ender-cancel-"));
-    const token = "ender-cancel-test-token-0123456789";
-    let activeJobId: string | null = null;
-    let cancelCalls = 0;
-    const sseClients = new Set<ServerResponse>();
-    const makeStatus = (printerId: string, state: PrinterStatus["state"]): PrinterStatus => ({
-      printerId,
-      state,
-      temperatures: { nozzleCurrent: 25, nozzleTarget: 0, bedCurrent: 24, bedTarget: 0 },
-      progress: 0,
-      currentFilename: null,
-      printDurationSec: 0,
-      estimatedTotalSec: null,
-      message: null,
-      updatedAt: new Date().toISOString(),
-    });
-    let registeredPrinterId: string | null = null;
-
-    const server = http.createServer(async (req, res) => {
-      if (req.headers["x-lapin-ipc-token"] !== token) {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "UNAUTHORIZED" }));
-        return;
-      }
-      const method = req.method ?? "GET";
-      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-      if (method === "GET" && pathname === "/v1/events") {
-        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-        res.flushHeaders();
-        sseClients.add(res);
-        const printers = registeredPrinterId
-          ? [
-              {
-                printerId: registeredPrinterId,
-                activeJobId,
-                lastTerminalJob: null,
-                status: makeStatus(registeredPrinterId, activeJobId ? "printing" : "idle"),
-              },
-            ]
-          : [];
-        res.write(`event: daemon.snapshot\ndata: ${JSON.stringify({ ok: true, printers })}\n\n`);
-        req.on("close", () => sseClients.delete(res));
-        return;
-      }
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      const body = chunks.length ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>) : {};
-      const segs = pathname.split("/").filter(Boolean);
-      const printerId = segs[2] ? decodeURIComponent(segs[2]) : "";
-      const action = segs[3] ?? "";
-
-      if (method === "POST" && action === "ensure") {
-        registeredPrinterId = printerId;
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          snapshot: {
-            printerId,
-            activeJobId,
-            lastTerminalJob: null,
-            status: makeStatus(printerId, activeJobId ? "printing" : "idle"),
-          },
-        }));
-        return;
-      }
-      if (method === "GET" && action === "status" && registeredPrinterId === printerId) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          snapshot: {
-            printerId,
-            activeJobId,
-            lastTerminalJob: null,
-            status: makeStatus(printerId, activeJobId ? "printing" : "idle"),
-          },
-        }));
-        return;
-      }
-      if (method === "POST" && action === "print") {
-        activeJobId = String(body["jobId"]);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          snapshot: {
-            printerId,
-            activeJobId,
-            lastTerminalJob: null,
-            status: makeStatus(printerId, "printing"),
-          },
-        }));
-        return;
-      }
-      if (method === "POST" && action === "cancel") {
-        cancelCalls += 1;
-        const jobId = activeJobId;
-        activeJobId = null;
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          snapshot: {
-            printerId,
-            activeJobId: null,
-            lastTerminalJob: jobId
-              ? { jobId, outcome: "canceled", reason: null, finishedAt: new Date().toISOString() }
-              : null,
-            status: makeStatus(printerId, "idle"),
-          },
-        }));
-        return;
-      }
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: "NOT_FOUND" }));
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const daemonUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const daemon = new SimulatedMarlinDaemon();
+    const daemonUrl = await daemon.start();
 
     const db = openDatabase(":memory:");
     const config = loadHubConfig({
@@ -1810,14 +1684,13 @@ describe("An Ender manual cancel preserves both machine and person audit entries
       LAPIN_GCODE_DIR: dir,
       LAPIN_SEED_MOCK_PRINTERS: "false",
       LAPIN_SERIAL_DAEMON_URL: daemonUrl,
-      LAPIN_SERIAL_IPC_TOKEN: token,
+      LAPIN_SERIAL_IPC_TOKEN: SIMULATED_MARLIN_IPC_TOKEN,
     });
     const hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
     t.after(async () => {
       await hub.dispose();
       db.close();
-      for (const client of sseClients) client.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await daemon.stop();
       await rm(dir, { recursive: true, force: true });
     });
 
@@ -1867,7 +1740,7 @@ describe("An Ender manual cancel preserves both machine and person audit entries
       user,
       printerId: printer.id,
       jobId: job.id,
-      cancelCalls: () => cancelCalls,
+      cancelCalls: () => daemon.cancelCalls(printer.id),
       cancelAudits,
       refuse: () =>
         db.exec(`CREATE TEMP TRIGGER refusal BEFORE ${JOB_END}
