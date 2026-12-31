@@ -17,6 +17,7 @@ import { matchesMoonrakerLapinFilename } from "../../dist/adapters/moonraker-pro
 import {
   createPinnedMoonrakerWebSocket,
   MoonrakerAdapter,
+  type MoonrakerAdapterCallbacks,
   type MoonrakerWebSocketLike,
 } from "../../dist/adapters/moonraker.adapter.js";
 import { createHubApp } from "../../dist/app.js";
@@ -3854,5 +3855,582 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     );
     assert.equal(sRecovered.bedTempUpdatedAt, null);
     assert.equal(sRecovered.temperaturesAvailable, false);
+  });
+
+  function startControllableMoonrakerHttp() {
+    type HoldSlot<T extends unknown[]> = {
+      hold: boolean;
+      release: ((...args: T) => void) | null;
+      notify: (() => void) | null;
+    };
+    const makeSlot = <T extends unknown[]>(): HoldSlot<T> => ({
+      hold: false,
+      release: null,
+      notify: null,
+    });
+    const waitSlot = <T extends unknown[]>(slot: HoldSlot<T>) =>
+      new Promise<void>((resolve) => {
+        if (slot.release) resolve();
+        else slot.notify = resolve;
+      });
+    const fireSlot = <T extends unknown[]>(slot: HoldSlot<T>, ...args: T) => {
+      const fn = slot.release;
+      slot.release = null;
+      fn?.(...args);
+    };
+
+    let upload = makeSlot<[number, unknown]>();
+    let pause = makeSlot<[number?]>();
+    let cancel = makeSlot<[number?]>();
+    let query = makeSlot<[Record<string, unknown>]>();
+    let queryStatus: Record<string, unknown> = {
+      print_stats: { state: "standby", filename: "" },
+    };
+
+    const replyJson = (res: http.ServerResponse, code: number, body: unknown) => {
+      if (res.destroyed || res.writableEnded) return;
+      try {
+        res.writeHead(code, { "content-type": "application/json", connection: "close" });
+        res.end(JSON.stringify(body));
+      } catch {
+        // Ignore socket teardown after client-side abort.
+      }
+    };
+
+    const server = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (pathname === "/server/files/directory") {
+        replyJson(res, 200, {
+          result: { disk_usage: { total: 8e9, used: 1e9, free: 7e9 } },
+        });
+        return;
+      }
+      if (pathname === "/server/files/upload") {
+        req.resume();
+        req.on("end", () => {
+          upload.release = (code, body) =>
+            replyJson(res, code, code < 300 ? { result: body } : body);
+          upload.notify?.();
+        });
+        return;
+      }
+      req.resume();
+      if (pathname === "/printer/print/pause" && pause.hold) {
+        pause.release = (code = 200) => replyJson(res, code, { result: "ok" });
+        pause.notify?.();
+        return;
+      }
+      if (pathname === "/printer/print/cancel" && cancel.hold) {
+        cancel.release = (code = 200) => replyJson(res, code, { result: "ok" });
+        cancel.notify?.();
+        return;
+      }
+      if (pathname === "/printer/objects/query") {
+        if (query.hold) {
+          query.release = (snap) => replyJson(res, 200, { result: { status: snap } });
+          query.notify?.();
+          return;
+        }
+        replyJson(res, 200, { result: { status: queryStatus } });
+        return;
+      }
+      replyJson(res, 200, { result: "ok" });
+    });
+
+    const ready = new Promise<string>((resolve) => {
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        assert.ok(addr && typeof addr !== "string");
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    disposables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        }),
+    );
+
+    return {
+      ready,
+      reset() {
+        upload = makeSlot<[number, unknown]>();
+        pause = makeSlot<[number?]>();
+        cancel = makeSlot<[number?]>();
+        query = makeSlot<[Record<string, unknown>]>();
+        queryStatus = { print_stats: { state: "standby", filename: "" } };
+      },
+      setQueryStatus(snap: Record<string, unknown>) {
+        queryStatus = snap;
+      },
+      holdPause() {
+        pause.hold = true;
+      },
+      holdCancel() {
+        cancel.hold = true;
+      },
+      holdQuery() {
+        query.hold = true;
+      },
+      waitUpload: () => waitSlot(upload),
+      releaseUpload: (code: number, body: unknown) => fireSlot(upload, code, body),
+      waitPause: () => waitSlot(pause),
+      releasePause: (code = 200) => fireSlot(pause, code),
+      waitCancel: () => waitSlot(cancel),
+      releaseCancel: (code = 200) => fireSlot(cancel, code),
+      waitQuery: () => waitSlot(query),
+      releaseQuery: (snap: Record<string, unknown>) => fireSlot(query, snap),
+    };
+  }
+
+  async function mountFakeWsAdapter(
+    id: string,
+    baseUrl: string,
+    callbacks: MoonrakerAdapterCallbacks,
+    options?: {
+      autoConnect?: boolean;
+      onSocketClose?: (sendPatch: (patch: Record<string, unknown>) => void) => void;
+    },
+  ) {
+    let subscribeId: number | null = null;
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const fire = (type: string, ev: unknown = {}) => {
+      for (const fn of listeners.get(type) ?? []) fn(ev);
+    };
+    const emitMsg = (obj: unknown) => fire("message", { data: JSON.stringify(obj) });
+    const sendPatch = (patch: Record<string, unknown>) =>
+      emitMsg({ jsonrpc: "2.0", method: "notify_status_update", params: [patch, 1] });
+
+    let created = false;
+    const socket: MoonrakerWebSocketLike = {
+      readyState: 1,
+      send(data: string) {
+        const parsed = JSON.parse(data) as { id?: number; method?: string };
+        if (parsed.method === "printer.objects.subscribe" && typeof parsed.id === "number") {
+          subscribeId = parsed.id;
+        }
+      },
+      close() {
+        (socket as { readyState: number }).readyState = 3;
+        options?.onSocketClose?.(sendPatch);
+      },
+      terminate() {
+        (socket as { readyState: number }).readyState = 3;
+        options?.onSocketClose?.(sendPatch);
+      },
+      addEventListener(type, listener) {
+        const list = listeners.get(type) ?? [];
+        list.push(listener);
+        listeners.set(type, list);
+      },
+      removeEventListener() {},
+    };
+
+    const adapter = new MoonrakerAdapter(
+      id,
+      { type: "moonraker", baseUrl, minFreeStorageMb: 10 },
+      callbacks,
+      {
+        autoConnect: options?.autoConnect ?? true,
+        offlinePollCooldownMs: 0,
+        createWebSocket: () => {
+          created = true;
+          return socket;
+        },
+      },
+    );
+    disposables.push(() => adapter.dispose());
+
+    if (options?.autoConnect !== false) {
+      await waitFor(() => created);
+      fire("open");
+      assert.notEqual(subscribeId, null);
+      emitMsg({
+        jsonrpc: "2.0",
+        id: subscribeId,
+        result: {
+          status: {
+            print_stats: { state: "standby", filename: "" },
+            extruder: { temperature: 25, target: 0 },
+            heater_bed: { temperature: 25, target: 0 },
+          },
+        },
+      });
+    }
+
+    return { adapter, sendPatch };
+  }
+
+  it("handles printer cancel fallback without onJobCanceled across steady print, upload and Hub cancel echo", async () => {
+    const ctrl = startControllableMoonrakerHttp();
+    const baseUrl = await ctrl.ready;
+    const gcode = createTempGcodeFile(1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+    const req = (jobId: string) => ({
+      jobId,
+      filename: "part.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+      sizeBytes: gcode.byteLength,
+    });
+
+    // (a) Steady print canceled on printer without onJobCanceled:
+    // publishes idle before onJobFailed with exact text, bumps controlGeneration against late pause(), and ignores follow-up error.
+    {
+      ctrl.reset();
+      const events: string[] = [];
+      const { adapter, sendPatch } = await mountFakeWsAdapter("k1-cancel-steady", baseUrl, {
+        onStatusChange: (s) => events.push(`status:${s.state}:${s.message ?? "-"}`),
+        onJobFailed: (_p, j, reason) => events.push(`failed:${j}:${reason}`),
+        onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+      });
+
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-steady"));
+      await uploadWait;
+      ctrl.releaseUpload(201, { print_started: true, print_queued: false });
+      await startP;
+      sendPatch({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+
+      ctrl.holdPause();
+      const pauseWait = ctrl.waitPause();
+      const pauseP = adapter.pause();
+      await pauseWait;
+
+      events.length = 0;
+      sendPatch({
+        print_stats: { state: "cancelled", filename: "lapin/part.gcode", message: "Stopped on K1 LCD" },
+      });
+      assert.deepEqual(events, [
+        "status:idle:Stopped on K1 LCD",
+        "failed:j-steady:Print canceled on printer",
+      ]);
+
+      ctrl.releasePause(200);
+      await pauseP;
+      assert.equal((await adapter.getStatus()).state, "idle");
+
+      const beforeLateError = events.length;
+      sendPatch({ print_stats: { state: "error", filename: "lapin/part.gcode", message: "Late fault" } });
+      assert.equal(events.slice(beforeLateError).filter((e) => e.startsWith("failed:")).length, 0);
+      await adapter.dispose();
+    }
+
+    // (b) Printer cancel during startPrint upload without onJobCanceled preserves idle even on empty 201 {}.
+    {
+      ctrl.reset();
+      const events: string[] = [];
+      const { adapter, sendPatch } = await mountFakeWsAdapter("k1-cancel-upload", baseUrl, {
+        onStatusChange: (s) => events.push(`status:${s.state}:${s.message ?? "-"}`),
+        onJobFailed: (_p, j, reason) => events.push(`failed:${j}:${reason}`),
+      });
+
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-upload"));
+      await uploadWait;
+      events.length = 0;
+
+      sendPatch({
+        print_stats: { state: "cancelled", filename: "lapin/part.gcode", message: "Early cancel" },
+      });
+      assert.deepEqual(events, [
+        "status:idle:Early cancel",
+        "failed:j-upload:Print canceled on printer",
+      ]);
+
+      ctrl.releaseUpload(201, {});
+      await startP;
+      assert.equal((await adapter.getStatus()).state, "idle");
+      await adapter.dispose();
+    }
+
+    // (c) Hub-initiated cancel() without onJobCanceled never triggers onJobFailed on WS echo during or after POST.
+    {
+      ctrl.reset();
+      const events: string[] = [];
+      const { adapter, sendPatch } = await mountFakeWsAdapter("k1-cancel-hub", baseUrl, {
+        onJobFailed: (_p, j, reason) => events.push(`failed:${j}:${reason}`),
+        onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+      });
+
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-hub"));
+      await uploadWait;
+      ctrl.releaseUpload(201, { print_started: true, print_queued: false });
+      await startP;
+      sendPatch({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+
+      ctrl.holdCancel();
+      const cancelWait = ctrl.waitCancel();
+      const cancelP = adapter.cancel();
+      await cancelWait;
+
+      sendPatch({ print_stats: { state: "cancelled", filename: "lapin/part.gcode" } });
+      ctrl.releaseCancel(200);
+      await cancelP;
+      sendPatch({ print_stats: { state: "cancelled", filename: "lapin/part.gcode" } });
+      assert.deepEqual(events, []);
+      await adapter.dispose();
+    }
+  });
+
+  it("aborts upload and captures failure reason before emitting status, then dispatches callbacks", async () => {
+    const ctrl = startControllableMoonrakerHttp();
+    const baseUrl = await ctrl.ready;
+    const gcode = createTempGcodeFile(1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+    const req = (jobId: string) => ({
+      jobId,
+      filename: "part.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+      sizeBytes: gcode.byteLength,
+    });
+
+    const isExternalUploadAbort = (err: unknown): boolean =>
+      err instanceof AppError &&
+      err.code === "BED_NOT_CONFIRMED" &&
+      err.statusCode === 409 &&
+      err.details?.["reason"] === "External print activity detected during upload";
+
+    // Normal flow: onStatusChange fires strictly before onExternalPrintDetected.
+    {
+      ctrl.reset();
+      const events: string[] = [];
+      const { adapter, sendPatch } = await mountFakeWsAdapter("k1-order-normal", baseUrl, {
+        onStatusChange: (s) => events.push(`status:${s.state}:${s.currentFilename ?? "-"}`),
+        onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+      });
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-normal"));
+      await uploadWait;
+      events.length = 0;
+
+      sendPatch({ print_stats: { state: "printing", filename: "screen.gcode" } });
+      await assert.rejects(startP, isExternalUploadAbort);
+      assert.deepEqual(events, ["status:printing:screen.gcode", "external:screen.gcode"]);
+      await adapter.dispose();
+    }
+
+    // Throwing probe in onStatusChange proves abort() already ran before emitStatus() for both printing and paused.
+    for (const rawState of ["printing", "paused"] as const) {
+      ctrl.reset();
+      const events: string[] = [];
+      const { adapter, sendPatch } = await mountFakeWsAdapter(`k1-abort-${rawState}`, baseUrl, {
+        onStatusChange: (s) => {
+          events.push(`status:${s.state}:${s.currentFilename ?? "-"}`);
+          if (s.currentFilename === "screen.gcode") throw new Error("stop-at-emitStatus");
+        },
+        onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+      });
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req(`j-${rawState}`));
+      await uploadWait;
+      events.length = 0;
+
+      assert.throws(
+        () => sendPatch({ print_stats: { state: rawState, filename: "screen.gcode" } }),
+        /stop-at-emitStatus/,
+      );
+      await assert.rejects(startP, isExternalUploadAbort);
+      assert.deepEqual(events, [`status:${rawState}:screen.gcode`]);
+      await adapter.dispose();
+    }
+
+    // Failure reason is captured before emitStatus(), even if onStatusChange triggers a message overwrite.
+    {
+      ctrl.reset();
+      const failedReasons: string[] = [];
+      let injected = false;
+      let sendRef: ((patch: Record<string, unknown>) => void) | null = null;
+      const { adapter, sendPatch } = await mountFakeWsAdapter("k1-reason-order", baseUrl, {
+        onStatusChange: (s) => {
+          if (!injected && s.state === "error") {
+            injected = true;
+            sendRef?.({ print_stats: { message: "Overwritten during emitStatus" } });
+          }
+        },
+        onJobFailed: (_p, _j, reason) => failedReasons.push(reason),
+      });
+      sendRef = sendPatch;
+
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-reason"));
+      await uploadWait;
+      ctrl.releaseUpload(201, { print_started: true, print_queued: false });
+      await startP;
+      sendPatch({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+      sendPatch({
+        print_stats: { state: "error", filename: "lapin/part.gcode", message: "Heater fault" },
+      });
+      assert.equal(injected, true);
+      assert.deepEqual(failedReasons, ["Heater fault"]);
+      await adapter.dispose();
+    }
+  });
+
+  it("suppresses callbacks and reports upload abort on dispose during in-transit and re-entrant status patches", async () => {
+    const ctrl = startControllableMoonrakerHttp();
+    const baseUrl = await ctrl.ready;
+    const gcode = createTempGcodeFile(1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+    const req = (jobId: string) => ({
+      jobId,
+      filename: "part.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+      sizeBytes: gcode.byteLength,
+    });
+
+    const isDisposeUploadAbort = (err: unknown): boolean =>
+      err instanceof AppError &&
+      err.code === "ADAPTER_ERROR" &&
+      err.statusCode === 503 &&
+      err.details?.["reason"] === "Moonraker upload aborted";
+
+    // (a) WS frame emitted inside socket.close() and after dispose() during startPrint.
+    {
+      ctrl.reset();
+      const events: string[] = [];
+      const { adapter, sendPatch } = await mountFakeWsAdapter(
+        "k1-dispose-ws",
+        baseUrl,
+        {
+          onStatusChange: (s) => events.push(`status:${s.state}`),
+          onJobFailed: (_p, j) => events.push(`failed:${j}`),
+          onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+        },
+        {
+          onSocketClose: (emit) =>
+            emit({ print_stats: { state: "printing", filename: "screen.gcode" } }),
+        },
+      );
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-dispose-ws"));
+      await uploadWait;
+      events.length = 0;
+
+      await adapter.dispose();
+      sendPatch({ print_stats: { state: "cancelled", filename: "lapin/part.gcode" } });
+      await assert.rejects(startP, isDisposeUploadAbort);
+      assert.deepEqual(events, []);
+      assert.equal((await adapter.getStatus()).state, "offline");
+    }
+
+    // (b) In-flight HTTP poll resolving after dispose() during startPrint emits zero callbacks.
+    {
+      ctrl.reset();
+      ctrl.holdQuery();
+      const events: string[] = [];
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-dispose-poll",
+        baseUrl,
+        {
+          onStatusChange: (s) => events.push(`status:${s.state}`),
+          onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+        },
+        { autoConnect: false },
+      );
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-dispose-poll"));
+      await uploadWait;
+
+      const queryWait = ctrl.waitQuery();
+      const pollP = adapter.getStatus({ bypassCooldown: true });
+      await queryWait;
+
+      events.length = 0;
+      await adapter.dispose();
+      ctrl.releaseQuery({ print_stats: { state: "printing", filename: "screen.gcode" } });
+      await assert.rejects(startP, isDisposeUploadAbort);
+      await pollP;
+      assert.deepEqual(events, []);
+    }
+
+    // (c) Re-entrant dispose() inside stampObservedStatus mid-applyStatusPatch (WS external, WS cancel fallback, HTTP poll cancel fallback).
+    for (const scenario of [
+      {
+        name: "external printing mid-upload",
+        patch: { print_stats: { state: "printing", filename: "screen.gcode" } },
+        match: (s: PrinterStatus) => s.currentFilename === "screen.gcode",
+      },
+      {
+        name: "cancelled fallback mid-upload",
+        patch: {
+          print_stats: {
+            state: "cancelled",
+            filename: "lapin/part.gcode",
+            message: "LCD cancel mid-dispose",
+          },
+        },
+        match: (s: PrinterStatus) => s.message === "LCD cancel mid-dispose",
+      },
+    ]) {
+      ctrl.reset();
+      const events: string[] = [];
+      let triggered = false;
+      let adapterRef: MoonrakerAdapter | null = null;
+      const { adapter, sendPatch } = await mountFakeWsAdapter(`k1-reentrant-${scenario.name}`, baseUrl, {
+        onStatusChange: (s) => events.push(`status:${s.state}`),
+        onJobFailed: (_p, j) => events.push(`failed:${j}`),
+        onExternalPrintDetected: (_p, fn) => events.push(`external:${fn}`),
+        stampObservedStatus: (s) => {
+          if (!triggered && scenario.match(s)) {
+            triggered = true;
+            void adapterRef?.dispose();
+          }
+          return s;
+        },
+      });
+      adapterRef = adapter;
+
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-reentrant"));
+      await uploadWait;
+      events.length = 0;
+
+      sendPatch(scenario.patch);
+      assert.equal(triggered, true, scenario.name);
+      await assert.rejects(startP, isDisposeUploadAbort, scenario.name);
+      assert.deepEqual(events, [], scenario.name);
+    }
+
+    {
+      ctrl.reset();
+      ctrl.setQueryStatus({
+        print_stats: {
+          state: "cancelled",
+          filename: "lapin/part.gcode",
+          message: "Poll cancel mid-dispose",
+        },
+      });
+      const events: string[] = [];
+      let triggered = false;
+      let adapterRef: MoonrakerAdapter | null = null;
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-reentrant-poll",
+        baseUrl,
+        {
+          onStatusChange: (s) => events.push(`status:${s.state}`),
+          onJobFailed: (_p, j) => events.push(`failed:${j}`),
+          stampObservedStatus: (s) => {
+            if (!triggered && s.message === "Poll cancel mid-dispose") {
+              triggered = true;
+              void adapterRef?.dispose();
+            }
+            return s;
+          },
+        },
+        { autoConnect: false },
+      );
+      adapterRef = adapter;
+      adapter.attachActiveJob("j-poll-reentrant", "part.gcode", { confirmedPrinting: true });
+      events.length = 0;
+      await adapter.getStatus({ bypassCooldown: true });
+      assert.equal(triggered, true);
+      assert.deepEqual(events, []);
+    }
   });
 });
