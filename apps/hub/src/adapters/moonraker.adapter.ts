@@ -28,6 +28,16 @@ import {
   uploadGcodeStreamToMoonraker,
 } from "./moonraker-http.js";
 import {
+  EMPTY_PRINT_OWNERSHIP_STATE,
+  attachHubJobOwnership,
+  clearExternalPrintOwnership,
+  completeHubJobStart,
+  evaluatePrintOwnershipTransition,
+  releaseHubJobOwnership,
+  reserveHubJobStart,
+  type MoonrakerPrintOwnershipState,
+} from "./moonraker-print-ownership.js";
+import {
   asPlainRecord,
   assertValidSha256,
   buildMoonrakerHttpUrl,
@@ -35,7 +45,6 @@ import {
   buildMoonrakerWsUrl,
   computeEstimatedTotalSec,
   mapMoonrakerOperationalState,
-  matchesMoonrakerLapinFilename,
   normalizeMoonrakerBaseUrl,
   parseDiskUsageResponse,
   parseMoonrakerStatusPatch,
@@ -190,15 +199,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private cachedStatus: PrinterStatus;
 
   // Active Hub job tracking & external print guards
-  private activeHubJobId: string | null = null;
-  private activeHubFilename: string | null = null;
-  private startingHubJob = false;
-  private hubJobConfirmedPrinting = false;
-  private hubJobFilenameObserved = false;
-  private hubJobTerminalObservedDuringStart = false;
-  private attachedJobAwaitingFilename = false;
-  private cancelRequested = false;
-  private externalPrintActive = false;
+  private printOwnership: MoonrakerPrintOwnershipState =
+    EMPTY_PRINT_OWNERSHIP_STATE;
   private externalEventVersion = 0;
   private uploadAbortController: AbortController | null = null;
   private klippyShutdown = false;
@@ -425,15 +427,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
     const confirmed = options?.confirmedPrinting ?? false;
-    this.activeHubJobId = jobId;
-    this.activeHubFilename = filename ? sanitizeUploadFilename(filename) : null;
-    this.startingHubJob = false;
-    this.hubJobConfirmedPrinting = confirmed;
-    this.hubJobFilenameObserved = confirmed;
-    this.hubJobTerminalObservedDuringStart = false;
-    this.attachedJobAwaitingFilename = !confirmed && this.activeHubFilename !== null;
-    this.cancelRequested = false;
-    this.externalPrintActive = false;
+    const safeFilename = filename ? sanitizeUploadFilename(filename) : null;
+    this.printOwnership = attachHubJobOwnership(jobId, safeFilename, confirmed);
   }
 
   /**
@@ -441,15 +436,14 @@ export class MoonrakerAdapter implements PrinterAdapter {
    * preventing stale job IDs from firing callbacks if the printer reconnects later.
    */
   detachActiveJob(jobId?: string): void {
-    if (jobId === undefined || this.activeHubJobId === jobId) {
-      this.activeHubJobId = null;
-      this.activeHubFilename = null;
-      this.startingHubJob = false;
-      this.hubJobConfirmedPrinting = false;
-      this.hubJobFilenameObserved = false;
-      this.hubJobTerminalObservedDuringStart = false;
-      this.attachedJobAwaitingFilename = false;
-      this.cancelRequested = false;
+    if (
+      jobId === undefined ||
+      this.printOwnership.activeHubJobId === jobId
+    ) {
+      this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
+        clearStart: true,
+        clearCancelRequested: true,
+      });
     }
   }
 
@@ -495,7 +489,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.assertNotDisposed();
 
     if (
-      this.externalPrintActive ||
+      this.printOwnership.externalPrintActive ||
       this.state === "printing" ||
       this.state === "paused" ||
       this.state === "heating"
@@ -519,7 +513,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.assertNotDisposed();
     const stateAfterStorageCheck = this.snapshotStatus().state;
     if (
-      this.externalPrintActive ||
+      this.printOwnership.externalPrintActive ||
       this.externalEventVersion !== externalVersionBefore ||
       stateAfterStorageCheck === "printing" ||
       stateAfterStorageCheck === "paused" ||
@@ -543,14 +537,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
     // Reserve active Hub job BEFORE uploading so a rapid WebSocket `printing` event
     // during upload completion is never misclassified as an external print.
     this.controlGeneration += 1;
-    this.startingHubJob = true;
-    this.activeHubJobId = request.jobId;
-    this.activeHubFilename = safeFilename;
-    this.hubJobConfirmedPrinting = false;
-    this.hubJobFilenameObserved = false;
-    this.hubJobTerminalObservedDuringStart = false;
-    this.attachedJobAwaitingFilename = false;
-    this.cancelRequested = false;
+    this.printOwnership = reserveHubJobStart(
+      this.printOwnership,
+      request.jobId,
+      safeFilename,
+    );
 
     const uploadUrl = buildMoonrakerHttpUrl(
       this.baseUrl,
@@ -605,9 +596,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
           });
         }
         const hasAnyStartTelemetry =
-          this.hubJobConfirmedPrinting ||
-          this.hubJobFilenameObserved ||
-          this.hubJobTerminalObservedDuringStart;
+          this.printOwnership.hubJobConfirmedPrinting ||
+          this.printOwnership.hubJobFilenameObserved ||
+          this.printOwnership.hubJobTerminalObservedDuringStart;
         if (
           !hasAnyStartTelemetry &&
           !this.klippyShutdown &&
@@ -635,12 +626,13 @@ export class MoonrakerAdapter implements PrinterAdapter {
       const printQueued =
         uploadResult?.["print_queued"] ?? uploadBody?.["print_queued"];
       const hasLiveStartTelemetry =
-        (this.hubJobConfirmedPrinting && this.hubJobFilenameObserved) ||
-        this.hubJobTerminalObservedDuringStart;
+        (this.printOwnership.hubJobConfirmedPrinting &&
+          this.printOwnership.hubJobFilenameObserved) ||
+        this.printOwnership.hubJobTerminalObservedDuringStart;
       const hasAnyStartTelemetry =
-        this.hubJobConfirmedPrinting ||
-        this.hubJobFilenameObserved ||
-        this.hubJobTerminalObservedDuringStart;
+        this.printOwnership.hubJobConfirmedPrinting ||
+        this.printOwnership.hubJobFilenameObserved ||
+        this.printOwnership.hubJobTerminalObservedDuringStart;
 
       if (printQueued === true) {
         throw new AppError("ADAPTER_ERROR", 502, {
@@ -665,18 +657,16 @@ export class MoonrakerAdapter implements PrinterAdapter {
         });
       }
 
-      this.startingHubJob = false;
-      this.hubJobTerminalObservedDuringStart = false;
-      this.externalPrintActive = false;
+      this.printOwnership = completeHubJobStart(this.printOwnership);
 
       // If a terminal WS event (e.g. immediate START_PRINT error, Klippy shutdown,
       // cancel, or ultra-short completion) already finalized this job while the HTTP
       // upload response was in flight, preserve the live terminal/error state.
-      if (this.activeHubJobId !== request.jobId) {
+      if (this.printOwnership.activeHubJobId !== request.jobId) {
         return;
       }
 
-      if (!this.hubJobConfirmedPrinting) {
+      if (!this.printOwnership.hubJobConfirmedPrinting) {
         this.rawPrintState = null;
         this.state = "heating";
         this.currentFilename = buildMoonrakerLapinPath(safeFilename);
@@ -687,13 +677,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.emitStatus();
       }
     } catch (err) {
-      this.startingHubJob = false;
-      this.activeHubJobId = null;
-      this.activeHubFilename = null;
-      this.hubJobConfirmedPrinting = false;
-      this.hubJobFilenameObserved = false;
-      this.hubJobTerminalObservedDuringStart = false;
-      this.attachedJobAwaitingFilename = false;
+      this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
+        clearStart: true,
+      });
       if (uploadController.signal.aborted && !this.disposed) {
         throw new AppError("BED_NOT_CONFIRMED", 409, {
           reason: "External print activity detected during upload",
@@ -701,7 +687,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
       }
       throw err;
     } finally {
-      this.hubJobTerminalObservedDuringStart = false;
+      if (this.printOwnership.hubJobTerminalObservedDuringStart) {
+        this.printOwnership = {
+          ...this.printOwnership,
+          hubJobTerminalObservedDuringStart: false,
+        };
+      }
       this.disposeController.signal.removeEventListener("abort", onDisposeAbort);
       if (this.uploadAbortController === uploadController) {
         this.uploadAbortController = null;
@@ -712,14 +703,14 @@ export class MoonrakerAdapter implements PrinterAdapter {
   async pause(): Promise<void> {
     this.assertNotDisposed();
     const generation = this.controlGeneration;
-    const jobId = this.activeHubJobId;
+    const jobId = this.printOwnership.activeHubJobId;
     await this.sendPrintControlCommand("/printer/print/pause", "pause");
     if (
       this.disposed ||
       this.controlGeneration !== generation ||
-      this.cancelRequested ||
+      this.printOwnership.cancelRequested ||
       this.klippyShutdown ||
-      (jobId !== null && this.activeHubJobId !== jobId)
+      (jobId !== null && this.printOwnership.activeHubJobId !== jobId)
     ) {
       return;
     }
@@ -733,14 +724,14 @@ export class MoonrakerAdapter implements PrinterAdapter {
   async resume(): Promise<void> {
     this.assertNotDisposed();
     const generation = this.controlGeneration;
-    const jobId = this.activeHubJobId;
+    const jobId = this.printOwnership.activeHubJobId;
     await this.sendPrintControlCommand("/printer/print/resume", "resume");
     if (
       this.disposed ||
       this.controlGeneration !== generation ||
-      this.cancelRequested ||
+      this.printOwnership.cancelRequested ||
       this.klippyShutdown ||
-      (jobId !== null && this.activeHubJobId !== jobId)
+      (jobId !== null && this.printOwnership.activeHubJobId !== jobId)
     ) {
       return;
     }
@@ -754,22 +745,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
   async cancel(): Promise<void> {
     this.assertNotDisposed();
     this.controlGeneration += 1;
-    this.cancelRequested = true;
+    this.printOwnership = {
+      ...this.printOwnership,
+      cancelRequested: true,
+    };
     try {
       await this.sendPrintControlCommand("/printer/print/cancel", "cancel");
     } catch (err) {
-      this.cancelRequested = false;
+      this.printOwnership = {
+        ...this.printOwnership,
+        cancelRequested: false,
+      };
       throw err;
     }
 
-    this.activeHubJobId = null;
-    this.activeHubFilename = null;
-    this.startingHubJob = false;
-    this.hubJobConfirmedPrinting = false;
-    this.hubJobFilenameObserved = false;
-    this.hubJobTerminalObservedDuringStart = false;
-    this.attachedJobAwaitingFilename = false;
-    this.externalPrintActive = false;
+    this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
+      clearStart: true,
+      clearExternalPrint: true,
+    });
     this.rawPrintState = "cancelled";
     this.state = "idle";
     this.progress = 0;
@@ -787,8 +780,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   async resetError(): Promise<void> {
     this.assertNotDisposed();
     if (
-      this.activeHubJobId !== null ||
-      this.startingHubJob ||
+      this.printOwnership.activeHubJobId !== null ||
+      this.printOwnership.startingHubJob ||
       this.state === "printing" ||
       this.state === "heating" ||
       this.state === "paused"
@@ -1352,7 +1345,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     if (method === "notify_klippy_disconnected") {
       this.wsSubscribed = false;
       this.resetPendingTempRefresh();
-      this.externalPrintActive = false;
+      this.printOwnership = clearExternalPrintOwnership(this.printOwnership);
       if (!this.klippyShutdown) {
         this.markOffline("Klippy disconnected", true);
       }
@@ -1383,15 +1376,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.wsSubscribed = false;
     this.resetPendingTempRefresh();
     this.klippyShutdown = true;
-    const failedJobId = this.activeHubJobId;
-    this.activeHubJobId = null;
-    this.activeHubFilename = null;
-    this.startingHubJob = false;
-    this.hubJobConfirmedPrinting = false;
-    this.hubJobFilenameObserved = false;
-    this.hubJobTerminalObservedDuringStart = false;
-    this.attachedJobAwaitingFilename = false;
-    this.externalPrintActive = false;
+    const failedJobId = this.printOwnership.activeHubJobId;
+    this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
+      clearStart: true,
+      clearExternalPrint: true,
+    });
     this.rawPrintState = "error";
     this.state = "error";
     this.message = "Klippy shutdown";
@@ -1479,7 +1468,10 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.rawPrintState = reportedRawState;
     }
 
-    if (this.rawPrintState === null && this.activeHubJobId !== null) {
+    if (
+      this.rawPrintState === null &&
+      this.printOwnership.activeHubJobId !== null
+    ) {
       this.state = "heating";
     } else {
       this.state = mapMoonrakerOperationalState({
@@ -1496,273 +1488,32 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
     this.recordStatusObservation();
 
-    let pausedJobId: string | null = null;
-    let resumedJobId: string | null = null;
-    let completedJobId: string | null = null;
-    let canceledJobId: string | null = null;
-    let failedJob: { jobId: string; reason: string } | null = null;
-    let externalFilename: string | null = null;
-
-    const patchMatchesActiveFile =
-      this.activeHubFilename !== null &&
-      patch.filename !== undefined &&
-      matchesMoonrakerLapinFilename(patch.filename, this.activeHubFilename);
-    if (patchMatchesActiveFile) {
-      this.hubJobFilenameObserved = true;
-      this.attachedJobAwaitingFilename = false;
-    }
-
-    const lastObservedMatchesActiveFile =
-      this.activeHubFilename !== null &&
-      this.lastObservedFilename !== null &&
-      matchesMoonrakerLapinFilename(
-        this.lastObservedFilename,
-        this.activeHubFilename,
-      );
-    if (lastObservedMatchesActiveFile) {
-      this.attachedJobAwaitingFilename = false;
-    }
-
-    // Any patch explicitly naming a DIFFERENT non-empty file (including case-only differences
-    // on Linux, e.g. `lapin/PART.gcode` vs `lapin/part.gcode`), OR a subsequent filename-omitted
-    // delta after observing a foreign filename (`lastObservedFilename`), is ALWAYS foreign even
-    // after printing has been confirmed for the active Hub job (R05).
-    // Empty filename (`""` -> `null`, which also clears `lastObservedFilename` to `null`) is
-    // treated as residual only BEFORE confirmation so firmware macros that clear `filename`
-    // alongside `cancelled`/`error`/`complete` still finalize an already-confirmed job cleanly.
-    const hasForeignExplicitFilename =
-      this.activeHubFilename !== null &&
-      (patch.filename !== undefined
-        ? patch.filename !== null && !patchMatchesActiveFile
-        : this.lastObservedFilename !== null && !lastObservedMatchesActiveFile);
-
-    // Protect an active or freshly uploaded/re-attached job against foreign or residual states
-    // belonging to a DIFFERENT or non-`lapin/` filename.
-    // Compare against `lastObservedFilename` (never optimistic `currentFilename`).
-    const isResidualPreviousFileState =
-      hasForeignExplicitFilename ||
-      (!this.hubJobConfirmedPrinting &&
-        this.activeHubFilename !== null &&
-        (patch.filename !== undefined
-          ? !patchMatchesActiveFile
-          : this.lastObservedFilename !== null && !lastObservedMatchesActiveFile));
-
-    const hasActiveFileEvidence =
-      !hasForeignExplicitFilename &&
-      (this.hubJobConfirmedPrinting ||
-        patchMatchesActiveFile ||
-        this.hubJobFilenameObserved ||
-        lastObservedMatchesActiveFile);
-
-    const canConfirmHubPrinting =
-      !isResidualPreviousFileState &&
-      (!this.attachedJobAwaitingFilename || hasActiveFileEvidence);
-
-    const canProcessTerminalDuringStart =
-      !this.startingHubJob ||
-      this.hubJobConfirmedPrinting ||
-      patchMatchesActiveFile ||
-      this.hubJobFilenameObserved;
-
-    const clearActiveHubJob = (): void => {
+    const transition = evaluatePrintOwnershipTransition(this.printOwnership, {
+      reportedRawState,
+      prevRawState,
+      patchFilename: patch.filename,
+      prevFilename,
+      currentFilename: this.currentFilename,
+      lastObservedFilename: this.lastObservedFilename,
+    });
+    this.printOwnership = transition.state;
+    if (transition.releasedActiveJob) {
       this.controlGeneration += 1;
-      this.activeHubJobId = null;
-      this.activeHubFilename = null;
-      this.hubJobConfirmedPrinting = false;
-      this.hubJobFilenameObserved = false;
-      this.attachedJobAwaitingFilename = false;
-    };
-
-    if (reportedRawState === "printing") {
-      this.cancelRequested = false;
-      if (this.activeHubJobId !== null || this.startingHubJob) {
-        if (canConfirmHubPrinting) {
-          this.hubJobConfirmedPrinting = true;
-          if (this.activeHubJobId !== null && prevRawState === "paused") {
-            resumedJobId = this.activeHubJobId;
-          }
-        } else if (
-          isResidualPreviousFileState &&
-          this.startingHubJob &&
-          prevRawState !== "printing" &&
-          prevRawState !== "paused"
-        ) {
-          // A new external print with a different filename started on the printer screen
-          // while the Hub was still streaming the upload: abort upload immediately.
-          this.externalPrintActive = true;
-          externalFilename =
-            this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
-          this.uploadAbortController?.abort();
-        }
-      } else if (!this.externalPrintActive) {
-        this.externalPrintActive = true;
-        externalFilename =
-          this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
-      }
-    } else if (reportedRawState === "paused") {
-      this.cancelRequested = false;
-      if (this.activeHubJobId !== null || this.startingHubJob) {
-        if (canConfirmHubPrinting) {
-          this.hubJobConfirmedPrinting = true;
-          if (this.activeHubJobId !== null && prevRawState !== "paused") {
-            pausedJobId = this.activeHubJobId;
-          }
-        } else if (
-          isResidualPreviousFileState &&
-          this.startingHubJob &&
-          prevRawState !== "printing" &&
-          prevRawState !== "paused"
-        ) {
-          this.externalPrintActive = true;
-          externalFilename =
-            this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
-          this.uploadAbortController?.abort();
-        }
-      } else if (!this.externalPrintActive) {
-        this.externalPrintActive = true;
-        externalFilename =
-          this.lastObservedFilename ?? this.currentFilename ?? "external.gcode";
-      }
-    } else if (reportedRawState === "complete") {
-      const hadExternalPrint = this.externalPrintActive;
-      this.externalPrintActive = false;
-      this.cancelRequested = false;
-      const isSameStateResidualDuringStart =
-        this.startingHubJob &&
-        !this.hubJobConfirmedPrinting &&
-        prevRawState === "complete";
-      if (
-        this.activeHubJobId !== null &&
-        canProcessTerminalDuringStart &&
-        !isResidualPreviousFileState &&
-        !isSameStateResidualDuringStart &&
-        hasActiveFileEvidence
-      ) {
-        if (
-          this.startingHubJob &&
-          (patchMatchesActiveFile || this.hubJobFilenameObserved)
-        ) {
-          this.hubJobTerminalObservedDuringStart = true;
-        }
-        completedJobId = this.activeHubJobId;
-        clearActiveHubJob();
-      } else if (
-        this.activeHubJobId === null &&
-        !this.startingHubJob &&
-        (hadExternalPrint ||
-          (prevRawState !== null &&
-            (prevRawState === "standby" ||
-              prevRawState === "printing" ||
-              prevRawState === "paused")) ||
-          (prevRawState === "complete" &&
-            patch.filename !== undefined &&
-            patch.filename !== null &&
-            prevFilename !== null &&
-            patch.filename !== prevFilename))
-      ) {
-        externalFilename = this.currentFilename ?? "external.gcode";
-      }
-    } else if (reportedRawState === "error") {
-      const hadExternalPrint = this.externalPrintActive;
-      this.externalPrintActive = false;
-      this.cancelRequested = false;
-      if (
-        this.activeHubJobId !== null &&
-        canProcessTerminalDuringStart &&
-        !isResidualPreviousFileState
-      ) {
-        if (
-          this.startingHubJob &&
-          (patchMatchesActiveFile || this.hubJobFilenameObserved)
-        ) {
-          this.hubJobTerminalObservedDuringStart = true;
-        }
-        failedJob = {
-          jobId: this.activeHubJobId,
-          reason:
-            sanitizeMoonrakerText(this.message, this.secretValues()) ??
-            "Moonraker print error",
-        };
-        clearActiveHubJob();
-      } else if (
-        this.activeHubJobId === null &&
-        !this.startingHubJob &&
-        (hadExternalPrint ||
-          (prevRawState !== null &&
-            (prevRawState === "standby" ||
-              prevRawState === "printing" ||
-              prevRawState === "paused")))
-      ) {
-        externalFilename = this.currentFilename ?? "external.gcode";
-      }
-    } else if (reportedRawState === "cancelled") {
-      const hadExternalPrint = this.externalPrintActive;
-      const wasCancelRequested = this.cancelRequested;
-      this.externalPrintActive = false;
-      const isSameStateResidualDuringStart =
-        this.startingHubJob &&
-        !this.hubJobConfirmedPrinting &&
-        prevRawState === "cancelled";
-      if (wasCancelRequested && !hasForeignExplicitFilename) {
-        // Hub-initiated cancel already updated the job state; avoid duplicate callback.
-        this.cancelRequested = false;
-        clearActiveHubJob();
-      } else if (
-        !wasCancelRequested &&
-        this.activeHubJobId !== null &&
-        canProcessTerminalDuringStart &&
-        !isResidualPreviousFileState &&
-        !isSameStateResidualDuringStart
-      ) {
-        if (
-          this.startingHubJob &&
-          (patchMatchesActiveFile || this.hubJobFilenameObserved)
-        ) {
-          this.hubJobTerminalObservedDuringStart = true;
-        }
-        if (this.callbacks.onJobCanceled) {
-          canceledJobId = this.activeHubJobId;
-        } else {
-          failedJob = {
-            jobId: this.activeHubJobId,
-            reason: "Print canceled on printer",
-          };
-        }
-        clearActiveHubJob();
-      } else if (
-        this.activeHubJobId === null &&
-        !this.startingHubJob &&
-        (hadExternalPrint ||
-          (prevRawState !== null &&
-            (prevRawState === "standby" ||
-              prevRawState === "printing" ||
-              prevRawState === "paused")))
-      ) {
-        externalFilename = this.currentFilename ?? "external.gcode";
-      }
-    } else if (reportedRawState === "standby") {
-      this.externalPrintActive = false;
-      this.cancelRequested = false;
-      if (
-        this.activeHubJobId !== null &&
-        canProcessTerminalDuringStart &&
-        this.hubJobConfirmedPrinting &&
-        !hasForeignExplicitFilename &&
-        prevRawState !== "standby"
-      ) {
-        if (
-          this.startingHubJob &&
-          (patchMatchesActiveFile || this.hubJobFilenameObserved)
-        ) {
-          this.hubJobTerminalObservedDuringStart = true;
-        }
-        failedJob = {
-          jobId: this.activeHubJobId,
-          reason: "Printer returned to standby unexpectedly",
-        };
-        clearActiveHubJob();
-      }
     }
+    if (transition.abortUpload) {
+      this.uploadAbortController?.abort();
+    }
+
+    const event = transition.event;
+    const failedReason =
+      event?.type === "failed"
+        ? event.cause === "printer_error"
+          ? (sanitizeMoonrakerText(this.message, this.secretValues()) ??
+            "Moonraker print error")
+          : "Printer returned to standby unexpectedly"
+        : null;
+    const cancelFallsBackToFailure =
+      event?.type === "canceled" && !this.callbacks.onJobCanceled;
 
     if (this.disposed) {
       return;
@@ -1772,31 +1523,44 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.emitStatus();
     }
 
-    if (externalFilename !== null) {
-      this.externalEventVersion += 1;
-      this.callbacks.onExternalPrintDetected?.(
-        this.printerId,
-        externalFilename,
-      );
+    if (!event) {
+      return;
     }
-    if (pausedJobId !== null) {
-      this.callbacks.onJobPaused?.(this.printerId, pausedJobId);
-    }
-    if (resumedJobId !== null) {
-      this.callbacks.onJobResumed?.(this.printerId, resumedJobId);
-    }
-    if (completedJobId !== null) {
-      this.callbacks.onJobCompleted?.(this.printerId, completedJobId);
-    }
-    if (canceledJobId !== null) {
-      this.callbacks.onJobCanceled?.(this.printerId, canceledJobId);
-    }
-    if (failedJob !== null) {
-      this.callbacks.onJobFailed?.(
-        this.printerId,
-        failedJob.jobId,
-        failedJob.reason,
-      );
+    switch (event.type) {
+      case "external":
+        this.externalEventVersion += 1;
+        this.callbacks.onExternalPrintDetected?.(
+          this.printerId,
+          event.filename,
+        );
+        break;
+      case "paused":
+        this.callbacks.onJobPaused?.(this.printerId, event.jobId);
+        break;
+      case "resumed":
+        this.callbacks.onJobResumed?.(this.printerId, event.jobId);
+        break;
+      case "completed":
+        this.callbacks.onJobCompleted?.(this.printerId, event.jobId);
+        break;
+      case "canceled":
+        if (cancelFallsBackToFailure) {
+          this.callbacks.onJobFailed?.(
+            this.printerId,
+            event.jobId,
+            "Print canceled on printer",
+          );
+        } else {
+          this.callbacks.onJobCanceled?.(this.printerId, event.jobId);
+        }
+        break;
+      case "failed":
+        this.callbacks.onJobFailed?.(
+          this.printerId,
+          event.jobId,
+          failedReason ?? "Moonraker print error",
+        );
+        break;
     }
   }
 
@@ -1813,7 +1577,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.wsSubscribed = false;
     this.pendingSubscribeId = null;
     this.resetPendingTempRefresh();
-    this.externalPrintActive = false;
+    this.printOwnership = clearExternalPrintOwnership(this.printOwnership);
     this.klippyShutdown = false;
 
     this.markOffline("Moonraker disconnected", true);
