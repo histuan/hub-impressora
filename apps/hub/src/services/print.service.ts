@@ -49,7 +49,6 @@ import { reportCleanupFailure } from "../storage/cleanup-failure.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
 import type { StagedUploadStore } from "../storage/staged-upload.store.js";
 import {
-  cancelJobEvent,
   cancelWithoutJobEvent,
   jobEndEvent,
   queueItemEvent,
@@ -1009,9 +1008,10 @@ export class PrintService {
           details: { jobId: capturedJob?.id ?? null },
         });
       if (capturedJob) {
-        this.printerEvents.saveAheadOrKeep(
+        this.printerEvents.saveJobCancelOrKeep(
           printerId,
-          cancelJobEvent(capturedJob.id, actor.id),
+          capturedJob.id,
+          actor.id,
           save,
         );
       } else {

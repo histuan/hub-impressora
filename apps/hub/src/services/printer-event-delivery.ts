@@ -16,6 +16,15 @@ export const cancelWithoutJobEvent = (userId: string): string => `cancel:${userI
 /** One for each job and person, keeping separate audits without duplicating retries by the same person. */
 export const cancelJobEvent = (jobId: string, userId: string): string => `cancel:${jobId}:${userId}`;
 
+const isCancelOfJob = (event: string, jobId: string): boolean =>
+  event.startsWith(`cancel:${jobId}:`);
+
+const belongsToJob = (event: string, jobId: string): boolean =>
+  event === jobEndEvent(jobId) ||
+  event === queueItemEvent(jobId) ||
+  event === startRefusedEvent(jobId) ||
+  isCancelOfJob(event, jobId);
+
 /**
  * Printer events that the database has not accepted yet. An adapter reports the end of a print
  * or a print started at the machine only once, so a failed write is kept in memory and tried
@@ -65,14 +74,35 @@ export class PrinterEventDelivery {
   }
 
   /**
-   * For a request that must take effect ahead of kept printer reports when SQLite accepts writes
-   * (such as canceling an active print): tries this event first and clears any older kept copy of
-   * the same key on success. If SQLite refuses, keeps it behind what was already kept and rethrows.
+   * For a manual cancel of an active job: while no cancel for this job is already kept, tries to
+   * save ahead of other kept reports so a manual cancel wins when SQLite accepts writes. Once a
+   * cancel for this job is kept, flushes kept events of this job in order first (stopping once an
+   * already-kept attempt by the same person succeeds) so the first effective end time and actor
+   * order stand without flushing unrelated printer events. On refusal, keeps the cancel in line
+   * without replacing an earlier attempt by the same person and rethrows.
    */
-  saveAheadOrKeep(printerId: string, event: string, save: Save): void {
+  saveJobCancelOrKeep(
+    printerId: string,
+    jobId: string,
+    userId: string,
+    save: Save,
+  ): void {
+    const event = cancelJobEvent(jobId, userId);
     try {
+      const events = this.kept.get(printerId);
+      const hasPendingJobCancel =
+        events !== undefined &&
+        Array.from(events.keys()).some((keptEvent) => isCancelOfJob(keptEvent, jobId));
+      if (hasPendingJobCancel) {
+        const alreadyKept = events.has(event);
+        this.flushMatching(
+          printerId,
+          (keptEvent) => belongsToJob(keptEvent, jobId),
+          alreadyKept ? event : undefined,
+        );
+        if (alreadyKept) return;
+      }
       save();
-      this.forget(printerId, event);
     } catch (err) {
       this.lastReason = reasonOf(err);
       this.keep(printerId, event, save);
@@ -96,14 +126,10 @@ export class PrinterEventDelivery {
 
   /** Saves the events kept for a printer, or only the one given. Throws at the first failure. */
   flush(printerId: string, only?: string): void {
-    const events = this.kept.get(printerId);
-    if (!events) return;
-    for (const [event, save] of events) {
-      if (only !== undefined && event !== only) continue;
-      save();
-      events.delete(event);
-    }
-    if (events.size === 0) this.kept.delete(printerId);
+    this.flushMatching(
+      printerId,
+      only === undefined ? () => true : (event) => event === only,
+    );
   }
 
   /** Stops retrying after one last try. Call it before the database closes. */
@@ -117,10 +143,19 @@ export class PrinterEventDelivery {
     this.kept.clear();
   }
 
-  private forget(printerId: string, event: string): void {
+  private flushMatching(
+    printerId: string,
+    predicate: (event: string) => boolean,
+    stopAfter?: string,
+  ): void {
     const events = this.kept.get(printerId);
     if (!events) return;
-    events.delete(event);
+    for (const [event, save] of events) {
+      if (!predicate(event)) continue;
+      save();
+      events.delete(event);
+      if (event === stopAfter) break;
+    }
     if (events.size === 0) this.kept.delete(printerId);
   }
 
