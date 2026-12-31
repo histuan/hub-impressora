@@ -1861,10 +1861,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       releaseResume = r;
     });
 
-    let signalCancelEntered!: () => void;
-    const cancelEntered = new Promise<void>((r) => {
-      signalCancelEntered = r;
-    });
+    let cancelEntered = false;
     let releaseCancel!: () => void;
     const cancelGate = new Promise<void>((r) => {
       releaseCancel = r;
@@ -1875,7 +1872,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       await resumeGate;
     });
     mr.setControlHook("cancel", async () => {
-      signalCancelEntered();
+      cancelEntered = true;
       await cancelGate;
     });
 
@@ -1910,7 +1907,8 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       url: `/api/printers/${printerId}/cancel`,
       headers: { cookie },
     });
-    await cancelEntered;
+    // Bounded, so a cancel that never leaves the Hub fails here instead of hanging the suite.
+    await waitFor(() => cancelEntered);
     // Simultaneous double-cancel MUST still serialize with 409
     const cancel2Res = await hub.app.inject({
       method: "POST",
