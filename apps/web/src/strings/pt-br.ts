@@ -989,6 +989,7 @@ export function createStrings(
       "printer.external_print_detected": "Impressão externa detectada (mesa marcada ocupada)",
       "bed.confirmed_clear": "Mesa confirmada livre",
       "bed.revoked_offline": "Confirmação da mesa revogada por desconexão",
+      "bed.revoked_cancel_failed": "Confirmação da mesa revogada por cancelamento não confirmado",
       "print.started": "Impressão iniciada",
       "print.start_failed": "Falha ao iniciar impressão",
       "print.paused": "Impressão pausada",

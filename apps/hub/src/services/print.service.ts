@@ -48,6 +48,7 @@ import { reportCleanupFailure } from "../storage/cleanup-failure.js";
 import type { GcodeStore } from "../storage/gcode-store.js";
 import type { StagedUploadStore } from "../storage/staged-upload.store.js";
 import {
+  cancelWithoutJobEvent,
   jobEndEvent,
   queueItemEvent,
   type PrinterEventDelivery,
@@ -1041,49 +1042,19 @@ export class PrintService {
       // Capture active job BEFORE awaiting hardware cancel so a concurrent start can never be clobbered.
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
       const adapter = this.registry.getOrCreate(profile);
-      await adapter.cancel();
-
-      const nowIso = new Date().toISOString();
-      const { updatedJob, updatedPrinter } = withImmediateTransaction(
-        this.db,
-        () => {
-          const nextJob = capturedJob
-            ? this.jobsRepo.updateStateIfActive(capturedJob.id, "canceled", {
-                finishedAt: nowIso,
-              })
-            : null;
-          const nextBed = transitionToOccupied();
-          const printerRow = this.printersRepo.updateBedState(
-            printerId,
-            nextBed.bedState,
-            nextBed.bedConfirmedBy,
-            nextBed.bedConfirmedAt,
-          );
-          this.auditRepo.record({
-            userId: actor.id,
-            printerId,
-            action: "print.canceled",
-            details: { jobId: capturedJob?.id ?? null },
-          });
-          return { updatedJob: nextJob, updatedPrinter: printerRow };
-        },
-      );
-
-      if (updatedJob) {
-        this.eventBus.emit({ type: "job.updated", job: toPublicJob(updatedJob) });
+      // The command goes first. SQLite can refuse a write or hold it for seconds.
+      try {
+        await adapter.cancel();
+      } catch (err) {
+        if (!capturedJob) this.printerService.revokeBedAfterFailedCancel(printerId, actor.id);
+        throw err;
       }
-      if (updatedPrinter) {
-        this.eventBus.emit({
-          type: "printer.bed_state",
-          printerId,
-          bedState: updatedPrinter.bedState,
-          bedConfirmedBy: updatedPrinter.bedConfirmedBy,
-          bedConfirmedAt: updatedPrinter.bedConfirmedAt,
-          bedConfirmExpiresAt: computeBedConfirmExpiresAt(
-            updatedPrinter,
-            this.config.bedConfirmTtlHours,
-          ),
-        });
+
+      const save = () => this.recordCancel(actor, printerId, capturedJob);
+      if (capturedJob) {
+        save();
+      } else {
+        this.printerEvents.saveOrKeep(printerId, cancelWithoutJobEvent(actor.id), save);
       }
       this.pruneStoredGcodeFilesInBackground();
     } finally {
@@ -1091,6 +1062,55 @@ export class PrintService {
       if (!this.pauseResumeLocks.has(printerId)) {
         this.printerLocks.delete(printerId);
       }
+    }
+  }
+
+  private recordCancel(
+    actor: SessionUser,
+    printerId: string,
+    capturedJob: PrintJob | null,
+  ): void {
+    const nowIso = new Date().toISOString();
+    const { updatedJob, updatedPrinter } = withImmediateTransaction(
+      this.db,
+      () => {
+        const nextJob = capturedJob
+          ? this.jobsRepo.updateStateIfActive(capturedJob.id, "canceled", {
+              finishedAt: nowIso,
+            })
+          : null;
+        const nextBed = transitionToOccupied();
+        const printerRow = this.printersRepo.updateBedState(
+          printerId,
+          nextBed.bedState,
+          nextBed.bedConfirmedBy,
+          nextBed.bedConfirmedAt,
+        );
+        this.auditRepo.record({
+          userId: actor.id,
+          printerId,
+          action: "print.canceled",
+          details: { jobId: capturedJob?.id ?? null },
+        });
+        return { updatedJob: nextJob, updatedPrinter: printerRow };
+      },
+    );
+
+    if (updatedJob) {
+      this.eventBus.emit({ type: "job.updated", job: toPublicJob(updatedJob) });
+    }
+    if (updatedPrinter) {
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: updatedPrinter.bedState,
+        bedConfirmedBy: updatedPrinter.bedConfirmedBy,
+        bedConfirmedAt: updatedPrinter.bedConfirmedAt,
+        bedConfirmExpiresAt: computeBedConfirmExpiresAt(
+          updatedPrinter,
+          this.config.bedConfirmTtlHours,
+        ),
+      });
     }
   }
 
