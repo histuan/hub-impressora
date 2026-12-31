@@ -26,5 +26,10 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.8.0"
+  },
+  "overrides": {
+    "@fastify/static": {
+      "glob": "^15.0.20"
+    }
   }
 }
