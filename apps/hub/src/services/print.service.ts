@@ -6,6 +6,7 @@ import {
   isAdminRole,
   type GcodeValidationResult,
   type PrintJob,
+  type PrinterProfile,
   type QueueItem,
   type SessionUser,
 } from "@lapin/shared";
@@ -34,7 +35,7 @@ import { isRefusedBeforeSending, markSentToPrinter } from "../core/sent-to-print
 import { toValidationProfile } from "../core/validation-profile.js";
 import type { AuditRepository } from "../db/audit.repo.js";
 import { withImmediateTransaction } from "../db/database.js";
-import { toPublicJob, type JobsRepository } from "../db/jobs.repo.js";
+import { toPublicJob, type JobsRepository, type StoredJob } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import {
   toPublicQueueItem,
@@ -51,6 +52,7 @@ import {
   cancelWithoutJobEvent,
   jobEndEvent,
   queueItemEvent,
+  startRefusedEvent,
   type PrinterEventDelivery,
 } from "./printer-event-delivery.js";
 import type { PrinterService } from "./printer.service.js";
@@ -59,6 +61,23 @@ const MAX_CONCURRENT_PERSIST_UPLOADS = 4;
 const MAX_CONCURRENT_VALIDATE_UPLOADS = 4;
 
 type JobOutcome = "completed" | "canceled" | "failed";
+
+/** A start that the adapter did not complete, kept as it was when it failed. */
+interface FailedStart {
+  actor: SessionUser;
+  printerId: string;
+  jobId: string;
+  queueItemId: string | undefined;
+  error: unknown;
+  failedAt: string;
+}
+
+/** What changed. Null where the job, the bed or the item was already past this start. */
+interface SavedFailedStart {
+  job: StoredJob | null;
+  printer: PrinterProfile | null;
+  queueItem: StoredQueueItem | null;
+}
 
 export interface StartPrintOptions {
   confirmWarnings: boolean;
@@ -749,98 +768,21 @@ export class PrintService {
         sentToPrinter = !isRefusedBeforeSending(adapterErr);
         // An end that the printer already reported says more about this job than the error does.
         this.printerEvents.flush(printerId, jobEndEvent(reserved.job.id));
-        if (isDeterministicPreStartError(adapterErr)) unsettledJobId = null;
-        const failedAt = new Date().toISOString();
-        const errorCode =
-          adapterErr instanceof AppError ? adapterErr.code : "ADAPTER_ERROR";
-
-        const markedFailed = this.jobsRepo.updateStateIfActive(
-          reserved.job.id,
-          "failed",
-          {
-            finishedAt: failedAt,
-            errorCode,
-          },
-        );
-        const jobAlreadyTerminal = markedFailed === null;
-        const deterministicPreStart =
-          !jobAlreadyTerminal && isDeterministicPreStartError(adapterErr);
-
-        // Adapter failures are ambiguous unless proven pre-start; always fail-closed on bed state.
-        // Preserve `occupied` when an early terminal event already finalized the job.
-        const existingPrinter = jobAlreadyTerminal
-          ? this.printersRepo.findById(printerId)
-          : null;
-        const updatedPrinter =
-          jobAlreadyTerminal && existingPrinter?.bedState === "occupied"
-            ? null
-            : (() => {
-                const unknownBed = transitionToUnknown();
-                return this.printersRepo.updateBedState(
-                  printerId,
-                  unknownBed.bedState,
-                  unknownBed.bedConfirmedBy,
-                  unknownBed.bedConfirmedAt,
-                );
-              })();
-
-        // R1: Revert dispatching -> queued ONLY on deterministic pre-start failures.
-        // Ambiguous timeouts / 5xx / ADAPTER_ERROR NEVER auto-requeue (fail-closed against
-        // double physical print); instead associate with the failed job for human inspection.
-        if (queueItemId && this.queueRepo) {
-          if (deterministicPreStart) {
-            this.queueRepo.revertDispatchToQueued(queueItemId, failedAt);
-          } else {
-            this.queueRepo.markDispatched(queueItemId, reserved.job.id, failedAt);
-          }
-        }
-
-        this.auditRepo.record({
-          userId: actor.id,
+        const failed: FailedStart = {
+          actor,
           printerId,
-          action: "print.start_failed",
-          details: {
-            jobId: reserved.job.id,
-            errorCode,
-            ...(adapterErr instanceof AppError &&
-            adapterErr.details?.["moonrakerPrintQueued"] === true
-              ? { moonrakerPrintQueued: true }
-              : {}),
-            ...(queueItemId
-              ? {
-                  queueItemId,
-                  requeuedPreStart: deterministicPreStart,
-                }
-              : {}),
-          },
-        });
-
-        if (markedFailed) {
-          this.eventBus.emit({
-            type: "job.updated",
-            job: toPublicJob(markedFailed),
-          });
-        }
-        if (updatedPrinter) {
-          this.eventBus.emit({
-            type: "printer.bed_state",
-            printerId,
-            bedState: updatedPrinter.bedState,
-            bedConfirmedBy: updatedPrinter.bedConfirmedBy,
-            bedConfirmedAt: updatedPrinter.bedConfirmedAt,
-            bedConfirmExpiresAt: null,
-          });
-        }
-        if (queueItemId) {
-          this.eventBus.emit({
-            type: "queue.updated",
-            action: deterministicPreStart ? "updated" : "dispatched",
-            itemId: queueItemId,
-            printerId,
-          });
+          jobId: reserved.job.id,
+          queueItemId,
+          error: adapterErr,
+          failedAt: new Date().toISOString(),
+        };
+        if (isDeterministicPreStartError(adapterErr)) {
+          unsettledJobId = null;
+          this.deliverRefusedStart(failed);
+        } else {
+          this.announceFailedStart(failed, this.writeFailedStart(failed, false));
           unsettledJobId = null;
         }
-        this.pruneStoredGcodeFilesInBackground();
         throw adapterErr;
       }
 
@@ -1218,6 +1160,104 @@ export class PrintService {
     this.printerEvents.deliver(printerId, jobEndEvent(jobId), () =>
       this.recordJobEnd(printerId, jobId, outcome, finishedAt, auditDetails),
     );
+  }
+
+  /**
+   * For a start with proof that nothing was printed. Everything about it is saved together, now
+   * or once SQLite accepts it, and only the write is repeated. The item goes back to the queue,
+   * where starting it again takes a new bed confirmation and a new request.
+   */
+  private deliverRefusedStart(failed: FailedStart): void {
+    const { printerId, jobId } = failed;
+    const cancelEpoch = this.cancelEpochs.get(printerId) ?? 0;
+    this.printerEvents.deliver(printerId, startRefusedEvent(jobId), () => {
+      // Before this is saved, the printer may still report an end and someone may still cancel.
+      this.printerEvents.flush(printerId, jobEndEvent(jobId));
+      const mayRequeue = (this.cancelEpochs.get(printerId) ?? 0) === cancelEpoch;
+      this.announceFailedStart(
+        failed,
+        withImmediateTransaction(this.db, () => this.writeFailedStart(failed, mayRequeue)),
+      );
+    });
+  }
+
+  private writeFailedStart(failed: FailedStart, mayRequeue: boolean): SavedFailedStart {
+    const { actor, printerId, jobId, queueItemId, error, failedAt } = failed;
+    const errorCode = error instanceof AppError ? error.code : "ADAPTER_ERROR";
+    const job = this.jobsRepo.updateStateIfActive(jobId, "failed", {
+      finishedAt: failedAt,
+      errorCode,
+    });
+
+    // Adapter failures are ambiguous unless proven pre-start; always fail-closed on bed state.
+    // Preserve `occupied` when an early terminal event already finalized the job.
+    const keepsBed =
+      job === null && this.printersRepo.findById(printerId)?.bedState === "occupied";
+    const unknownBed = transitionToUnknown();
+    const printer = keepsBed
+      ? null
+      : this.printersRepo.updateBedState(
+          printerId,
+          unknownBed.bedState,
+          unknownBed.bedConfirmedBy,
+          unknownBed.bedConfirmedAt,
+        );
+
+    // R1: Revert dispatching -> queued ONLY on deterministic pre-start failures.
+    // Ambiguous timeouts / 5xx / ADAPTER_ERROR NEVER auto-requeue (fail-closed against
+    // double physical print); instead associate with the failed job for human inspection.
+    let queueItem: StoredQueueItem | null = null;
+    if (queueItemId) {
+      queueItem =
+        mayRequeue && job
+          ? this.queueRepo.revertDispatchToQueued(queueItemId, jobId, failedAt)
+          : this.queueRepo.markDispatched(queueItemId, jobId, failedAt);
+    }
+
+    this.auditRepo.record({
+      userId: actor.id,
+      printerId,
+      action: "print.start_failed",
+      details: {
+        jobId,
+        errorCode,
+        ...(error instanceof AppError && error.details?.["moonrakerPrintQueued"] === true
+          ? { moonrakerPrintQueued: true }
+          : {}),
+        ...(queueItemId
+          ? { queueItemId, requeuedPreStart: queueItem?.status === "queued" }
+          : {}),
+      },
+    });
+    return { job, printer, queueItem };
+  }
+
+  private announceFailedStart(
+    { printerId }: FailedStart,
+    { job, printer, queueItem }: SavedFailedStart,
+  ): void {
+    if (job) {
+      this.eventBus.emit({ type: "job.updated", job: toPublicJob(job) });
+    }
+    if (printer) {
+      this.eventBus.emit({
+        type: "printer.bed_state",
+        printerId,
+        bedState: printer.bedState,
+        bedConfirmedBy: printer.bedConfirmedBy,
+        bedConfirmedAt: printer.bedConfirmedAt,
+        bedConfirmExpiresAt: null,
+      });
+    }
+    if (queueItem) {
+      this.eventBus.emit({
+        type: "queue.updated",
+        action: queueItem.status === "queued" ? "updated" : "dispatched",
+        itemId: queueItem.id,
+        printerId,
+      });
+    }
+    this.pruneStoredGcodeFilesInBackground();
   }
 
   /**

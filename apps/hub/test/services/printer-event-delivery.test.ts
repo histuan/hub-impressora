@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
-import { AppError, type HubEvent, type SessionUser } from "@lapin/shared";
+import { AppError, type ErrorCode, type HubEvent, type SessionUser } from "@lapin/shared";
 import { MockPrinterAdapter, type MockAdapterCallbacks } from "../../dist/adapters/mock.adapter.js";
 import { createHubServices } from "../../dist/composition.js";
 import { loadHubConfig } from "../../dist/config.js";
@@ -555,6 +555,218 @@ describe("The queue item of a print that was sent while the database refuses", (
     t.after(() => next.dispose());
     assert.deepEqual(rig.rows().map(({ status }) => status), ["dispatched", "queued"]);
     assert.equal(rig.starts.mock.callCount(), 1);
+  });
+
+  describe("when the start fails", () => {
+    const refusedBy = (code: ErrorCode, details = {}) => () =>
+      new AppError(code, 502, { preStartConfirmedNotStarted: true, ...details });
+    /** What proves that nothing started: said by the printer, or found by the Hub before sending. */
+    const proofs = {
+      "an offline printer": refusedBy("PRINTER_OFFLINE"),
+      "a busy printer": refusedBy("PRINTER_BUSY"),
+      "a printer that did not start it": refusedBy("ADAPTER_ERROR"),
+      "a full printer": () => new AppError("PRINTER_STORAGE_LOW", 409, { sentToPrinter: false }),
+    };
+    /** The answer is gone, the proof is denied or the printer holds the file: it may still print. */
+    const doubts = {
+      "a lost answer": () => new Error("connection lost"),
+      "an error with no proof": () => new AppError("ADAPTER_ERROR", 502),
+      "an explicit denial of the proof": refusedBy("PRINTER_BUSY", { preStartConfirmedNotStarted: false }),
+      "a file queued by Moonraker": () => new AppError("ADAPTER_ERROR", 502, { moonrakerPrintQueued: true }),
+      "a file queued by Moonraker, whatever else it says": refusedBy("PRINTER_OFFLINE", {
+        moonrakerPrintQueued: true,
+      }),
+      "only the word that the preview is free": () => new AppError("ADAPTER_ERROR", 502, { sentToPrinter: false }),
+    };
+    const everything = (rig: Rig) => rig.refuseEverything();
+    const only = (writes: string) => (rig: Rig) => rig.refuse(writes);
+    const refusals = {
+      "every write": everything,
+      "only the job": only("UPDATE ON main.jobs WHEN NEW.state = 'failed'"),
+      "only the bed": only("UPDATE ON main.printers WHEN NEW.bed_state = 'unknown'"),
+      "only the queue item": only("UPDATE ON main.print_queue WHEN OLD.status = 'dispatching'"),
+      "only the audit entry": only("INSERT ON main.audit_log WHEN NEW.action = 'print.start_failed'"),
+    };
+    /** A start that failed with this error while the database refuses, and what the person was told. */
+    async function failing(t: TestContext, error: () => Error, refuse: (rig: Rig) => void = everything) {
+      const rig = await queued(t);
+      rig.takeEvents();
+      rig.starts.mock.mockImplementationOnce(async () => {
+        refuse(rig);
+        throw error();
+      });
+      const answer = await rig.startItem().then(
+        () => null,
+        (err: unknown) => err,
+      );
+      return { ...rig, answer };
+    }
+    /** The audit entries of the failed start, with whether each one gave the item back. */
+    const failures = (rig: Rig) =>
+      rig
+        .audits()
+        .filter(({ action }) => action === "print.start_failed")
+        .map(({ details }) => details.requeuedPreStart);
+
+    for (const [proof, error] of Object.entries(proofs)) {
+      for (const [refused, refuse] of Object.entries(refusals)) {
+        it(`goes back to the queue, once and whole, after a refusal by ${proof}: ${refused} refused`, async (t) => {
+          const rig = await failing(t, error, refuse);
+          pass(t, 30_000);
+          const waiting = rig.db.prepare("SELECT status FROM print_queue ORDER BY sort_order").all();
+          assert.deepEqual(waiting.map(({ status }) => status), ["dispatching", "queued"]);
+          assert.deepEqual([rig.jobs(), rig.bed(), failures(rig)], [[["starting", null, null]], "printing", []]);
+          assert.deepEqual(rig.takeEvents(), [], "Nobody hears of a refusal that is not saved");
+          await assert.rejects(rig.startItem(rig.next));
+          await assert.rejects(rig.confirm());
+
+          rig.accept();
+          pass(t, 15_000);
+          assert.deepEqual(rig.rows(), [
+            { id: rig.item, status: "queued", job: null },
+            { id: rig.next, status: "queued", job: null },
+          ]);
+          const refusal = error();
+          assert.deepEqual(rig.jobs(), [["failed", new Date(START).toISOString(), refusal.code]]);
+          assert.deepEqual([rig.bed(), failures(rig)], ["unknown", [true]]);
+          assert.deepEqual([rig.takeEvents(), rig.dispatches], [["job failed", "bed unknown"], []]);
+          assert.deepEqual(rig.answer, refusal, "The person is told what the printer said");
+
+          // Only a new confirmation and a new request start it, and that is the second command.
+          pass(t, TEN_MINUTES);
+          await assert.rejects(rig.startItem(), { code: "BED_NOT_CONFIRMED" });
+          await rig.confirm();
+          pass(t, TEN_MINUTES);
+          assert.equal(rig.bed(), "clear_confirmed");
+          assert.equal(rig.starts.mock.callCount(), 1);
+          assert.equal((await rig.startItem()).item.status, "dispatched");
+          assert.equal(rig.starts.mock.callCount(), 2);
+          assert.equal(failures(rig).length, 1);
+        });
+      }
+    }
+
+    for (const [doubt, error] of Object.entries(doubts)) {
+      for (const [refused, refuse] of Object.entries({ ...refusals, nothing: () => {} })) {
+        it(`never goes back to the queue after ${doubt}: ${refused} refused`, async (t) => {
+          const rig = await failing(t, error, refuse);
+          assert.notEqual(rig.answer, null);
+          pass(t, 5_000);
+          rig.accept();
+          pass(t, TEN_MINUTES);
+          assert.equal(rig.rows()[0]!.status, "dispatched");
+          assert.deepEqual(rig.dispatches, [rig.item]);
+          assert.ok(!failures(rig).includes(true));
+          await assert.rejects(rig.startItem(rig.next), /BED_NOT|PRINTER_BUSY/);
+          assert.equal(rig.starts.mock.callCount(), 1);
+        });
+      }
+    }
+
+    it("does not take back a confirmation made before the next try", async (t) => {
+      const rig = await failing(t, proofs["an offline printer"]);
+      rig.accept();
+      await rig.confirm();
+      pass(t, TEN_MINUTES);
+      assert.equal(rig.bed(), "clear_confirmed");
+      assert.deepEqual(actions(rig).slice(-2), ["print.start_failed", "bed.confirmed_clear"]);
+      assert.equal((await rig.startItem()).item.status, "dispatched");
+    });
+
+    for (const when of ["before", "after"]) {
+      it(`never goes back to the queue if the printer reports an end ${when} the refusal`, async (t) => {
+        const rig = await queued(t);
+        rig.starts.mock.mockImplementationOnce(async ({ jobId }) => {
+          rig.refuseEverything();
+          if (when === "before") rig.report.onJobCompleted(K1, jobId);
+          throw proofs["a printer that did not start it"]();
+        });
+        await assert.rejects(rig.startItem());
+        const { id } = rig.db.prepare("SELECT id FROM jobs").get()!;
+        if (when === "after") rig.report.onJobCompleted(K1, String(id));
+        rig.accept();
+        pass(t, TEN_MINUTES);
+        assert.deepEqual(rig.rows()[0], { id: rig.item, status: "dispatched", job: "completed" });
+        assert.deepEqual([rig.dispatches, rig.bed()], [[rig.item], "occupied"]);
+        assert.ok(!failures(rig).includes(true));
+      });
+    }
+
+    const cancels = {
+      "and it is saved": { during: "", error: null, over: true, job: "canceled", bed: "occupied" },
+      "while the next try comes": { during: "try", error: null, over: true, job: "failed", bed: "occupied" },
+      "and the printer does not answer": { during: "", error: "no answer", over: true, job: "failed", bed: "unknown" },
+      "and the database refuses that too": { during: "", error: null, over: false, job: "failed", bed: "unknown" },
+    };
+    for (const [how, { during, error, over, job, bed }] of Object.entries(cancels)) {
+      it(`never goes back to the queue once someone cancels ${how}`, async (t) => {
+        const rig = await failing(t, proofs["an offline printer"]);
+        if (over) rig.accept();
+        const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel", async () => {
+          if (during === "try") pass(t, 250);
+          if (error) throw new Error(error);
+        });
+        const canceled = rig.hub.printService.cancelPrint(rig.user, K1);
+        await (over && !error ? canceled : assert.rejects(canceled));
+        rig.accept();
+        pass(t, TEN_MINUTES);
+        assert.deepEqual(rig.rows()[0], { id: rig.item, status: "dispatched", job });
+        assert.deepEqual([rig.bed(), rig.dispatches, failures(rig)], [bed, [rig.item], [false]]);
+        await rig.confirm();
+        pass(t, TEN_MINUTES);
+        assert.equal(rig.bed(), "clear_confirmed");
+        assert.deepEqual([sent.mock.callCount(), rig.starts.mock.callCount()], [1, 1]);
+      });
+    }
+
+    it("is left alone after a refusal once it belongs to another job", async (t) => {
+      const rig = await failing(t, proofs["an offline printer"]);
+      rig.accept();
+      const { id, ...copy } = rig.db.prepare("SELECT * FROM jobs").get()!;
+      const other = { ...copy, id: "another-job", state: "completed" };
+      rig.db
+        .prepare(`INSERT INTO jobs (${Object.keys(other)}) VALUES (${Object.keys(other).map(() => "?")})`)
+        .run(...Object.values(other));
+      rig.db.prepare("UPDATE print_queue SET dispatched_job_id = 'another-job' WHERE id = ?").run(rig.item);
+      pass(t, TEN_MINUTES);
+      assert.deepEqual(rig.rows()[0], { id: rig.item, status: "dispatching", job: "completed" });
+      assert.equal(rig.db.prepare("SELECT state FROM jobs WHERE id = ?").get(id!)!.state, "failed");
+      assert.deepEqual([rig.dispatches, failures(rig)], [[], [false]]);
+    });
+
+    for (const saved of [true, false]) {
+      it(`${saved ? "is back in" : "stays out of"} the queue at the next start of the Hub if the refusal was ${saved ? "" : "not "}saved`, async (t) => {
+        const rig = await failing(t, proofs["an offline printer"]);
+        if (saved) rig.accept();
+        await rig.hub.dispose();
+        rig.accept();
+        const next = await rig.startHub();
+        t.after(() => next.dispose());
+        // Not saved, it looks the same as a print cut short.
+        assert.deepEqual(rig.rows().map(({ status }) => status), [saved ? "queued" : "dispatched", "queued"]);
+        assert.deepEqual([jobStates(rig), rig.bed()], [["failed"], "unknown"]);
+        assert.equal(rig.starts.mock.callCount(), 1);
+      });
+    }
+
+    it("saves a refused direct print the same way", async (t) => {
+      const rig = await openRig(t);
+      rig.takeEvents();
+      const refusal = proofs["a full printer"]();
+      rig.starts.mock.mockImplementationOnce(async () => {
+        rig.refuseEverything();
+        throw refusal;
+      });
+      const answer = await rig.start().catch((err: unknown) => err);
+      await assert.rejects(rig.confirm());
+      rig.accept();
+      pass(t, TEN_MINUTES);
+      assert.deepEqual([jobStates(rig), rig.bed()], [["failed"], "unknown"]);
+      assert.deepEqual(rig.takeEvents(), ["job failed", "bed unknown"]);
+      assert.deepEqual(failures(rig), [undefined]);
+      assert.deepEqual(answer, refusal);
+      await assertNoStart(rig, { code: "BED_NOT_CONFIRMED" });
+    });
   });
 });
 

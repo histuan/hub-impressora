@@ -295,8 +295,10 @@ export class QueueRepository {
     return this.findById(id);
   }
 
+  /** Only for the job that claimed the item, so a late call cannot touch another one. */
   revertDispatchToQueued(
     id: string,
+    jobId: string,
     nowIso = new Date().toISOString(),
   ): StoredQueueItem | null {
     const res = this.db
@@ -306,9 +308,9 @@ export class QueueRepository {
              dispatched_printer_id = NULL,
              dispatched_job_id = NULL,
              updated_at = ?
-         WHERE id = ? AND status = 'dispatching'`,
+         WHERE id = ? AND dispatched_job_id = ? AND status = 'dispatching'`,
       )
-      .run(nowIso, id);
+      .run(nowIso, id, jobId);
     if (Number(res.changes) === 0) {
       return null;
     }

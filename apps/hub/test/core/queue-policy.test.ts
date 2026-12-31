@@ -1240,7 +1240,7 @@ describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
       assert.equal(claimed?.status, "dispatching");
       assert.equal(claimed?.dispatchedJobId, "job-claim-1");
       assert.equal(queueRepo.claimForDispatch(batch[1]!.id, printer.id, "job-crash-1"), null);
-      const reverted = queueRepo.revertDispatchToQueued(batch[1]!.id);
+      const reverted = queueRepo.revertDispatchToQueued(batch[1]!.id, "job-claim-1");
       assert.equal(reverted?.status, "queued");
       assert.equal(reverted?.dispatchedJobId, null);
 
