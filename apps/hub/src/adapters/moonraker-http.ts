@@ -48,6 +48,8 @@ export interface MoonrakerUploadStreamOptions {
   idleTimeoutMs: number;
   maxResponseBytes: number;
   signal?: AbortSignal;
+  /** Called once, before the first byte leaves. Until then an interrupted upload sent nothing. */
+  onConnected?: () => void;
   lookup?: UpstreamDnsLookup;
   pinnedTarget?: ValidatedUpstreamTarget;
 }
@@ -478,13 +480,15 @@ export async function uploadGcodeStreamToMoonraker(
       return;
     }
 
+    const markConnected = () => {
+      socketConnected = true;
+      options.onConnected?.();
+    };
     req.on("socket", (sock) => {
       if (!sock.connecting) {
-        socketConnected = true;
+        markConnected();
       } else {
-        sock.once("connect", () => {
-          socketConnected = true;
-        });
+        sock.once("connect", markConnected);
       }
     });
 

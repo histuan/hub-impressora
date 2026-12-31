@@ -8,6 +8,7 @@ type Save = () => void;
 
 export const jobEndEvent = (jobId: string): string => `job:${jobId}`;
 export const queueItemEvent = (jobId: string): string => `queue:${jobId}`;
+export const startRefusedEvent = (jobId: string): string => `refused:${jobId}`;
 export const externalPrintEvent = (filename: string): string => `external:${filename}`;
 export const failedCancelEvent = "cancel-failed";
 /** One for each person, so a second one keeps an audit entry and repeated clicks add nothing. */
@@ -17,7 +18,8 @@ export const cancelWithoutJobEvent = (userId: string): string => `cancel:${userI
  * Printer events that the database has not accepted yet. An adapter reports the end of a print
  * or a print started at the machine only once, so a failed write is kept in memory and tried
  * again. The error stops here: thrown into an adapter, it would end the Hub process. The queue
- * item of a print that was sent and the result of a cancel with no Hub job are kept the same way.
+ * item of a print that was sent, a start that was refused and the result of a cancel with no Hub
+ * job are kept the same way.
  *
  * A save must do its whole write in one transaction and throw only if nothing was written.
  */

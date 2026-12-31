@@ -56,6 +56,9 @@ interface WsClientLike {
   readyState: number;
 }
 
+type UploadResult = Record<string, unknown> | void;
+type UploadHook = (filename: string) => Promise<UploadResult> | UploadResult;
+
 interface AdversarialMoonrakerControls {
   baseUrl: string;
   close: () => Promise<void>;
@@ -63,9 +66,10 @@ interface AdversarialMoonrakerControls {
   setQueryHandler: (
     fn: ((req: unknown, reply: unknown) => Promise<unknown> | unknown) | null,
   ) => void;
-  setUploadHook: (
-    fn: ((filename: string) => Promise<void> | void) | null,
-  ) => void;
+  /** Runs while the Hub waits for the free space of the printer. */
+  setStorageHook: (fn: (() => Promise<void> | void) | null) => void;
+  /** Runs after the file arrived. What it returns replaces the result of the upload. */
+  setUploadHook: (fn: UploadHook | null) => void;
   setControlDelayMs: (action: "pause" | "resume" | "cancel", delayMs: number) => void;
   setControlHook: (
     action: "pause" | "resume" | "cancel",
@@ -110,7 +114,8 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
   let customQueryHandler:
     | ((req: unknown, reply: unknown) => Promise<unknown> | unknown)
     | null = null;
-  let uploadHook: ((filename: string) => Promise<void> | void) | null = null;
+  let storageHook: (() => Promise<void> | void) | null = null;
+  let uploadHook: UploadHook | null = null;
   const controlDelays = new Map<string, number>();
   const controlHooks = new Map<string, (reply: FastifyReply) => Promise<void> | void>();
   let serverInfo: Record<string, unknown> = {
@@ -128,17 +133,20 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
 
   app.get("/server/info", async () => ({ result: serverInfo }));
 
-  app.get("/server/files/directory", async () => ({
-    result: {
-      dirs: [],
-      files: [],
-      disk_usage: {
-        total: 8 * 1024 * 1024 * 1024,
-        used: 2 * 1024 * 1024 * 1024,
-        free: 6 * 1024 * 1024 * 1024,
+  app.get("/server/files/directory", async () => {
+    await storageHook?.();
+    return {
+      result: {
+        dirs: [],
+        files: [],
+        disk_usage: {
+          total: 8 * 1024 * 1024 * 1024,
+          used: 2 * 1024 * 1024 * 1024,
+          free: 6 * 1024 * 1024 * 1024,
+        },
       },
-    },
-  }));
+    };
+  });
 
   app.get("/printer/objects/query", async (req, reply) => {
     if (customQueryHandler) {
@@ -169,12 +177,10 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     }
 
     uploads.push(filename);
-    if (uploadHook) {
-      await uploadHook(filename);
-    }
+    const result = await uploadHook?.(filename);
 
     return reply.code(201).send({
-      result: {
+      result: result ?? {
         item: { path: `lapin/${filename}` },
         print_started: fields["print"] === "true",
       },
@@ -307,6 +313,9 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     },
     setQueryHandler: (fn) => {
       customQueryHandler = fn;
+    },
+    setStorageHook: (fn) => {
+      storageHook = fn;
     },
     setUploadHook: (fn) => {
       uploadHook = fn;
@@ -2419,6 +2428,96 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       "BED_NOT_CONFIRMED",
     );
   });
+
+  const interruptions = [
+    { when: "before the last storage check answers", sent: false },
+    { when: "after that check, before the Hub connects to send the file", sent: false },
+    { when: "while the Hub waits for the answer to the file", sent: true, kept: false },
+    { when: "while the Hub waits for the answer to a file that Moonraker queued", sent: true, kept: true },
+  ];
+  for (const { when, sent, kept } of interruptions) {
+    it(`${sent ? "keeps out of the queue" : "gives back to the queue"} an item interrupted by an external print ${when}`, async (t) => {
+      const mr = await startAdversarialMoonrakerServer();
+      disposables.push(() => mr.close());
+      const { hub, cookie } = await createTestHub();
+      const post = async (url: string, payload: object) => {
+        const res = await hub.app.inject({ method: "POST", url, headers: { cookie }, payload });
+        return { status: res.statusCode, body: res.json() };
+      };
+      const { body } = await post("/api/printers", {
+        name: "K1 Interrupted Upload",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: { type: "moonraker", baseUrl: mr.baseUrl, minFreeStorageMb: 500 },
+        cameraUrl: null,
+      });
+      const printerId = body.printer.id as string;
+      await hub.app.inject({ method: "GET", url: `/api/printers/${printerId}`, headers: { cookie } });
+      await waitFor(() => mr.getState().subscribeCount >= 1);
+      const confirm = () =>
+        post(`/api/printers/${printerId}/bed/confirm`, { mode: "local", confirmedTwice: true });
+      assert.equal((await confirm()).status, 200);
+
+      const mp = makeMultipart("queued.gcode", SAMPLE_K1_GCODE);
+      const queued = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue?targetScope=printer&targetPrinterId=${printerId}`,
+        headers: { cookie, "content-type": mp.contentType },
+        payload: mp.body,
+      });
+      const itemId = queued.json().items[0].id as string;
+      const start = () => post(`/api/queue/${itemId}/start`, { printerId });
+      const report = (state: string, filename: string) =>
+        mr.broadcastStatusUpdate({ print_stats: { state, filename } });
+      const externalPrint = async () => {
+        report("printing", "touchscreen_local.gcode");
+        await waitFor(() => hub.services.printers.requirePrinter(printerId).bedState === "occupied");
+      };
+
+      let checks = 0;
+      const stat = fs.promises.stat;
+      mr.setStorageHook(async () => {
+        checks += 1;
+        if (checks !== 2 || sent) return;
+        if (when.startsWith("before")) return externalPrint();
+        t.mock.method(fs.promises, "stat", async (file: string) => {
+          t.mock.restoreAll();
+          await externalPrint();
+          return stat(file);
+        });
+      });
+      mr.setUploadHook(async () => {
+        await externalPrint();
+        return { print_started: false, print_queued: kept };
+      });
+
+      const refused = await start();
+      const item = hub.db
+        .prepare("SELECT status, dispatched_job_id IS NULL AS free FROM print_queue")
+        .get()!;
+      assert.deepEqual({ ...item }, sent ? { status: "dispatched", free: 0 } : { status: "queued", free: 1 });
+      assert.deepEqual(mr.getState().uploads, sent ? ["queued.gcode"] : []);
+      assert.equal(refused.status, 409);
+      const { reason, ...proof } = refused.body.error.details;
+      assert.match(reason, /^External print activity detected (before|during) upload$/);
+      assert.deepEqual(proof, sent ? { preStartConfirmedNotStarted: false } : { sentToPrinter: false });
+
+      // The external print ends. A piece still in the queue needs a new confirmation and a new click.
+      mr.setStorageHook(null);
+      mr.setUploadHook(null);
+      report("complete", "touchscreen_local.gcode");
+      await waitFor(() => hub.services.printers.requirePrinter(printerId).bedState === "occupied");
+      assert.notEqual((await start()).status, 201);
+      assert.equal((await confirm()).status, 200);
+      const again = await start();
+      assert.equal(again.body.error?.code ?? "started", sent ? "QUEUE_ITEM_NOT_ACTIVE" : "started");
+      assert.equal(mr.getState().uploads.length, 1);
+    });
+  }
 
   it("T24-02: rejects PATCH /api/printers/:id connectionConfig edit during active print with 409 PRINTER_BUSY and preserves config", async () => {
     const mr = await startAdversarialMoonrakerServer();
