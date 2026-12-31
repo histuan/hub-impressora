@@ -19,11 +19,13 @@ export const cancelJobEvent = (jobId: string, userId: string): string => `cancel
 const isCancelOfJob = (event: string, jobId: string): boolean =>
   event.startsWith(`cancel:${jobId}:`);
 
-const belongsToJob = (event: string, jobId: string): boolean =>
+const isJobTerminalEvent = (event: string, jobId: string): boolean =>
   event === jobEndEvent(jobId) ||
-  event === queueItemEvent(jobId) ||
   event === startRefusedEvent(jobId) ||
   isCancelOfJob(event, jobId);
+
+const belongsToJob = (event: string, jobId: string): boolean =>
+  event === queueItemEvent(jobId) || isJobTerminalEvent(event, jobId);
 
 /**
  * Printer events that the database has not accepted yet. An adapter reports the end of a print
@@ -108,6 +110,23 @@ export class PrinterEventDelivery {
       this.keep(printerId, event, save);
       throw err;
     }
+  }
+
+  /**
+   * If this job already has an unsaved end (printer end, manual cancel, or refused start),
+   * flushes kept events of this job in order and returns true. Leaves unrelated printer events
+   * untouched and propagates any SQLite refusal.
+   */
+  flushPendingJobEnd(printerId: string, jobId: string): boolean {
+    const events = this.kept.get(printerId);
+    if (
+      !events ||
+      !Array.from(events.keys()).some((event) => isJobTerminalEvent(event, jobId))
+    ) {
+      return false;
+    }
+    this.flushMatching(printerId, (event) => belongsToJob(event, jobId));
+    return true;
   }
 
   /** For a pause or a resume. Repeated late, it could undo a newer one, so it is only reported. */

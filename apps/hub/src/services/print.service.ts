@@ -873,55 +873,30 @@ export class PrintService {
   }
 
   async pausePrint(actor: SessionUser, printerId: string): Promise<void> {
-    if (
-      this.cancelingPrinters.has(printerId) ||
-      this.pauseResumeLocks.has(printerId) ||
-      this.printerLocks.has(printerId)
-    ) {
-      throw new AppError("PRINTER_START_CONFLICT", 409, { printerId });
-    }
-    this.pauseResumeLocks.add(printerId);
-    this.printerLocks.add(printerId);
-    const cancelEpoch = this.cancelEpochs.get(printerId) ?? 0;
-    try {
-      const profile = this.printerService.requirePrinter(printerId);
-      const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
-      const adapter = this.registry.getOrCreate(profile);
-      await adapter.pause();
-      if (capturedJob) this.printerEvents.flush(printerId, jobEndEvent(capturedJob.id));
-
-      const updated = withImmediateTransaction(this.db, () => {
-        if (
-          this.cancelingPrinters.has(printerId) ||
-          (this.cancelEpochs.get(printerId) ?? 0) !== cancelEpoch
-        ) {
-          return null;
-        }
-        const nextJob = capturedJob
-          ? this.jobsRepo.updateStateIfActive(capturedJob.id, "paused")
-          : null;
-        if (!capturedJob || nextJob) {
-          this.auditRepo.record({
-            userId: actor.id,
-            printerId,
-            action: "print.paused",
-            details: { jobId: capturedJob?.id ?? null },
-          });
-        }
-        return nextJob;
-      });
-      if (updated) {
-        this.eventBus.emit({ type: "job.updated", job: toPublicJob(updated) });
-      }
-    } finally {
-      this.pauseResumeLocks.delete(printerId);
-      if (!this.cancelingPrinters.has(printerId)) {
-        this.printerLocks.delete(printerId);
-      }
-    }
+    await this.controlRunningPrint(actor, printerId, {
+      send: (adapter) => adapter.pause(),
+      nextState: "paused",
+      auditAction: "print.paused",
+    });
   }
 
   async resumePrint(actor: SessionUser, printerId: string): Promise<void> {
+    await this.controlRunningPrint(actor, printerId, {
+      send: (adapter) => adapter.resume(),
+      nextState: "printing",
+      auditAction: "print.resumed",
+    });
+  }
+
+  private async controlRunningPrint(
+    actor: SessionUser,
+    printerId: string,
+    control: {
+      send: (adapter: ReturnType<AdapterRegistry["getOrCreate"]>) => Promise<void>;
+      nextState: "paused" | "printing";
+      auditAction: "print.paused" | "print.resumed";
+    },
+  ): Promise<void> {
     if (
       this.cancelingPrinters.has(printerId) ||
       this.pauseResumeLocks.has(printerId) ||
@@ -935,9 +910,14 @@ export class PrintService {
     try {
       const profile = this.printerService.requirePrinter(printerId);
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
+      if (capturedJob && this.printerEvents.flushPendingJobEnd(printerId, capturedJob.id)) {
+        return;
+      }
       const adapter = this.registry.getOrCreate(profile);
-      await adapter.resume();
-      if (capturedJob) this.printerEvents.flush(printerId, jobEndEvent(capturedJob.id));
+      await control.send(adapter);
+      if (capturedJob && this.printerEvents.flushPendingJobEnd(printerId, capturedJob.id)) {
+        return;
+      }
 
       const updated = withImmediateTransaction(this.db, () => {
         if (
@@ -947,13 +927,13 @@ export class PrintService {
           return null;
         }
         const nextJob = capturedJob
-          ? this.jobsRepo.updateStateIfActive(capturedJob.id, "printing")
+          ? this.jobsRepo.updateStateIfActive(capturedJob.id, control.nextState)
           : null;
         if (!capturedJob || nextJob) {
           this.auditRepo.record({
             userId: actor.id,
             printerId,
-            action: "print.resumed",
+            action: control.auditAction,
             details: { jobId: capturedJob?.id ?? null },
           });
         }
@@ -1030,6 +1010,9 @@ export class PrintService {
   }
 
   handleAdapterJobPaused(printerId: string, jobId: string): void {
+    if (this.printerEvents.flushPendingJobEnd(printerId, jobId)) {
+      return;
+    }
     const updatedJob = withImmediateTransaction(this.db, () => {
       const existing = this.jobsRepo.findById(jobId);
       if (
@@ -1067,6 +1050,9 @@ export class PrintService {
   }
 
   handleAdapterJobResumed(printerId: string, jobId: string): void {
+    if (this.printerEvents.flushPendingJobEnd(printerId, jobId)) {
+      return;
+    }
     const updatedJob = withImmediateTransaction(this.db, () => {
       const existing = this.jobsRepo.findById(jobId);
       if (
