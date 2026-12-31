@@ -198,6 +198,11 @@ describe("moonraker-print-ownership (pure, no network)", () => {
       startingHubJob: true,
     });
 
+    const acceptedJob = makeState({
+      activeHubJobId: "job-1",
+      activeHubFilename: "part.gcode",
+    });
+
     const rows: ReadonlyArray<{
       name: string;
       state: MoonrakerPrintOwnershipState;
@@ -468,9 +473,11 @@ describe("moonraker-print-ownership (pure, no network)", () => {
         },
         releasedActiveJob: true,
       },
-      {
-        name: "unconfirmed Hub print seeing standby does not fail",
-        state: startingJob,
+      ...[startingJob, acceptedJob].map((state) => ({
+        name: state.startingHubJob
+          ? "standby during upload does not fail an unconfirmed job"
+          : "standby after acceptance does not fail an unconfirmed job",
+        state,
         notice: makeNotice({
           reportedRawState: "standby",
           prevRawState: "printing",
@@ -478,9 +485,9 @@ describe("moonraker-print-ownership (pure, no network)", () => {
           currentFilename: null,
           lastObservedFilename: null,
         }),
-        expectedState: startingJob,
+        expectedState: state,
         expectedEvent: null,
-      },
+      })),
       {
         name: "confirmed Hub print seeing standby from standby does not fail",
         state: activeConfirmed,

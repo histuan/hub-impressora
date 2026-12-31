@@ -3861,18 +3861,13 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     type HoldSlot<T extends unknown[]> = {
       hold: boolean;
       release: ((...args: T) => void) | null;
-      notify: (() => void) | null;
     };
     const makeSlot = <T extends unknown[]>(): HoldSlot<T> => ({
       hold: false,
       release: null,
-      notify: null,
     });
     const waitSlot = <T extends unknown[]>(slot: HoldSlot<T>) =>
-      new Promise<void>((resolve) => {
-        if (slot.release) resolve();
-        else slot.notify = resolve;
-      });
+      waitFor(() => slot.release !== null);
     const fireSlot = <T extends unknown[]>(slot: HoldSlot<T>, ...args: T) => {
       const fn = slot.release;
       slot.release = null;
@@ -3910,25 +3905,21 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
         req.on("end", () => {
           upload.release = (code, body) =>
             replyJson(res, code, code < 300 ? { result: body } : body);
-          upload.notify?.();
         });
         return;
       }
       req.resume();
       if (pathname === "/printer/print/pause" && pause.hold) {
         pause.release = (code = 200) => replyJson(res, code, { result: "ok" });
-        pause.notify?.();
         return;
       }
       if (pathname === "/printer/print/cancel" && cancel.hold) {
         cancel.release = (code = 200) => replyJson(res, code, { result: "ok" });
-        cancel.notify?.();
         return;
       }
       if (pathname === "/printer/objects/query") {
         if (query.hold) {
           query.release = (snap) => replyJson(res, 200, { result: { status: snap } });
-          query.notify?.();
           return;
         }
         replyJson(res, 200, { result: { status: queryStatus } });
@@ -4035,6 +4026,8 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       {
         autoConnect: options?.autoConnect ?? true,
         offlinePollCooldownMs: 0,
+        // Bound the wait if a regression prevents the expected upload abort.
+        uploadTimeoutMs: 2_000,
         createWebSocket: () => {
           created = true;
           return socket;
@@ -4211,6 +4204,13 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       sendPatch({ print_stats: { state: "printing", filename: "screen.gcode" } });
       await assert.rejects(startP, isExternalUploadAbort);
       assert.deepEqual(events, ["status:printing:screen.gcode", "external:screen.gcode"]);
+
+      // A failed start releases the Hub job and keeps the external print active.
+      events.length = 0;
+      sendPatch({ print_stats: { state: "printing", filename: "screen.gcode" } });
+      assert.deepEqual(events, ["status:printing:screen.gcode"]);
+      sendPatch({ print_stats: { state: "standby", filename: "" } });
+      await adapter.resetError();
       await adapter.dispose();
     }
 
