@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
-import type { PrinterStatus, SessionUser } from "@lapin/shared";
-import { createHubServices } from "../../dist/composition.js";
+import type { HubEvent, PrinterStatus, SessionUser } from "@lapin/shared";
+import { createHubServices, type HubServices } from "../../dist/composition.js";
 import { loadHubConfig } from "../../dist/config.js";
 import { openDatabase } from "../../dist/db/database.js";
 
@@ -66,7 +66,7 @@ class SimulatedMarlinDaemon {
   private readonly server: http.Server;
   private readonly printers = new Map<string, FakeDaemonPrinter>();
   private readonly sseClients = new Set<ServerResponse>();
-  public printStarts = 0;
+  private readonly startsByPrinter = new Map<string, number>();
 
   constructor() {
     this.server = http.createServer((req, res) => {
@@ -93,6 +93,10 @@ class SimulatedMarlinDaemon {
     });
   }
 
+  printStarts(printerId: string): number {
+    return this.startsByPrinter.get(printerId) ?? 0;
+  }
+
   finishOffline(printerId: string, outcome: "completed" | "canceled" | "failed"): void {
     const printer = this.printers.get(printerId);
     assert.ok(printer && printer.activeJobId, "Expected active daemon job");
@@ -113,7 +117,12 @@ class SimulatedMarlinDaemon {
     };
   }
 
-  /** Simulates daemon restart losing in-memory session and terminal proof. */
+  /** Simulates daemon losing in-memory session and terminal proof for one printer. */
+  forgetPrinter(printerId: string): void {
+    this.printers.delete(printerId);
+  }
+
+  /** Simulates daemon restart losing in-memory sessions and terminal proof. */
   forgetAll(): void {
     this.printers.clear();
   }
@@ -196,7 +205,7 @@ class SimulatedMarlinDaemon {
       }
 
       if (method === "POST" && action === "print") {
-        this.printStarts += 1;
+        this.startsByPrinter.set(printerId, this.printStarts(printerId) + 1);
         printer.activeJobId = String(body["jobId"]);
         printer.lastTerminalJob = null;
         printer.status = {
@@ -204,6 +213,17 @@ class SimulatedMarlinDaemon {
           state: "printing",
           progress: 0.1,
           currentFilename: String(body["filename"]),
+          updatedAt: new Date().toISOString(),
+        };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, snapshot: printer }));
+        return;
+      }
+
+      if (method === "POST" && (action === "pause" || action === "resume")) {
+        printer.status = {
+          ...printer.status,
+          state: action === "pause" ? "paused" : "printing",
           updatedAt: new Date().toISOString(),
         };
         res.writeHead(200, { "content-type": "application/json" });
@@ -240,7 +260,19 @@ class SimulatedMarlinDaemon {
   }
 }
 
-async function openEnderRestartRig(t: TestContext) {
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, `Condition not met within ${timeoutMs}ms`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+async function openEnderRestartRig(
+  t: TestContext,
+  options?: { secondPrinter?: "printing" | "idle" },
+) {
+  t.mock.method(console, "error", () => {});
   const dir = await mkdtemp(path.join(os.tmpdir(), "lapin-ender-boot-"));
   const daemon = new SimulatedMarlinDaemon();
   const daemonUrl = await daemon.start();
@@ -253,11 +285,16 @@ async function openEnderRestartRig(t: TestContext) {
     LAPIN_SERIAL_IPC_TOKEN: TEST_IPC_TOKEN,
   });
 
-  const openHubs: Array<Awaited<ReturnType<typeof createHubServices>>> = [];
+  const openHubs: HubServices[] = [];
   const startHub = async () => {
     const hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
     openHubs.push(hub);
     return hub;
+  };
+  const disposeHub = async (hub: HubServices) => {
+    await hub.dispose();
+    const idx = openHubs.indexOf(hub);
+    if (idx !== -1) openHubs.splice(idx, 1);
   };
 
   t.after(async () => {
@@ -276,37 +313,48 @@ async function openEnderRestartRig(t: TestContext) {
     passwordHash: "unused",
     role: "master_admin",
   });
-  const printer = await hub1.printerService.createPrinter(user, {
-    name: "Ender-3 V2 Boot Test",
-    model: "Creality Ender-3 V2",
-    bedX: 220,
-    bedY: 220,
-    bedZ: 250,
-    maxNozzleTemp: 250,
-    maxBedTemp: 100,
-    connectionConfig: {
-      type: "marlin-serial",
-      devicePath: "/dev/lapin-ender-1",
-      baudRate: 115200,
-    },
-    cameraUrl: null,
-    maintenanceMode: false,
-  });
-  await hub1.printerService.confirmBedClear(user, printer.id, {
-    mode: "local",
-    confirmedTwice: true,
-  });
-  const { job } = await hub1.printService.startUploadedPrint(
-    user,
-    printer.id,
-    "part.gcode",
-    upload(),
-    { confirmWarnings: false, allowDuplicate: true },
-  );
 
-  // Shut down Hub #1 cleanly while the daemon keeps the print active.
-  await hub1.dispose();
-  openHubs.pop();
+  const createEnder = (name: string, devicePath: string) =>
+    hub1.printerService.createPrinter(user, {
+      name,
+      model: "Creality Ender-3 V2",
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 250,
+      maxBedTemp: 100,
+      connectionConfig: { type: "marlin-serial", devicePath, baudRate: 115200 },
+      cameraUrl: null,
+      maintenanceMode: false,
+    });
+  const confirmBed = (hub: HubServices, printerId: string) =>
+    hub.printerService.confirmBedClear(user, printerId, {
+      mode: "local",
+      confirmedTwice: true,
+    });
+  const startPrint = (hub: HubServices, printerId: string, filename = "next.gcode") =>
+    hub.printService.startUploadedPrint(user, printerId, filename, upload(), {
+      confirmWarnings: false,
+      allowDuplicate: true,
+    });
+
+  const printer = await createEnder("Ender-3 V2 Boot Test", "/dev/lapin-ender-1");
+  await confirmBed(hub1, printer.id);
+  const { job } = await startPrint(hub1, printer.id, "part.gcode");
+
+  let secondPrinterId: string | null = null;
+  let secondJobId: string | null = null;
+  if (options?.secondPrinter) {
+    const printer2 = await createEnder("Ender-3 V2 Bench 2", "/dev/lapin-ender-2");
+    secondPrinterId = printer2.id;
+    if (options.secondPrinter === "printing") {
+      await confirmBed(hub1, printer2.id);
+      secondJobId = (await startPrint(hub1, printer2.id, "part-2.gcode")).job.id;
+    }
+  }
+
+  // Shut down Hub #1 cleanly while the daemon keeps active prints running.
+  await disposeHub(hub1);
 
   const refuse = (writes: string) =>
     db.exec(`CREATE TEMP TRIGGER refusal BEFORE ${writes}
@@ -314,35 +362,54 @@ async function openEnderRestartRig(t: TestContext) {
   const refuseEverything = () => db.exec("PRAGMA query_only = ON");
   const accept = () => db.exec("PRAGMA query_only = OFF; DROP TRIGGER IF EXISTS temp.refusal");
 
-  const jobRow = () => {
+  const watchOccupied = () => {
+    let attempts = 0;
+    db.function("count_occupied_attempt", () => {
+      attempts += 1;
+      return 1;
+    });
+    db.exec(`CREATE TEMP TRIGGER watch_occupied
+      BEFORE UPDATE ON main.printers WHEN NEW.bed_state = 'occupied'
+      BEGIN SELECT count_occupied_attempt(); END`);
+    return () => attempts;
+  };
+
+  const jobRow = (id = job.id) => {
     const row = db
       .prepare("SELECT state, finished_at, error_code FROM jobs WHERE id = ?")
-      .get(job.id) as { state: string; finished_at: string | null; error_code: string | null };
+      .get(id) as { state: string; finished_at: string | null; error_code: string | null };
     return { ...row };
   };
-  const bedState = () => {
+  const bedState = (printerId = printer.id) => {
     const row = db
       .prepare("SELECT bed_state, bed_confirmed_by, bed_confirmed_at FROM printers WHERE id = ?")
-      .get(printer.id) as {
+      .get(printerId) as {
       bed_state: string;
       bed_confirmed_by: string | null;
       bed_confirmed_at: string | null;
     };
     return { ...row };
   };
-  const terminalAudits = () =>
+  const terminalAudits = (printerId = printer.id) =>
     db
       .prepare(
         `SELECT action, user_id, details_json FROM audit_log
          WHERE printer_id = ? AND action IN ('print.completed', 'print.canceled', 'print.failed')
          ORDER BY rowid`,
       )
-      .all(printer.id)
+      .all(printerId)
       .map((row) => ({
         action: String(row.action),
         userId: row.user_id === null ? null : String(row.user_id),
         details: JSON.parse(String(row.details_json)) as Record<string, unknown>,
       }));
+
+  const assertPendingProtected = async (hub: HubServices, printerId = printer.id) => {
+    const startsBefore = daemon.printStarts(printerId);
+    await assert.rejects(startPrint(hub, printerId, "blocked.gcode"), /refused by test/);
+    await assert.rejects(confirmBed(hub, printerId), /refused by test/);
+    assert.equal(daemon.printStarts(printerId), startsBefore);
+  };
 
   return {
     db,
@@ -350,18 +417,20 @@ async function openEnderRestartRig(t: TestContext) {
     user,
     printerId: printer.id,
     jobId: job.id,
+    secondPrinterId,
+    secondJobId,
     startHub,
-    disposeHub: async (hub: Awaited<ReturnType<typeof createHubServices>>) => {
-      await hub.dispose();
-      const idx = openHubs.indexOf(hub);
-      if (idx !== -1) openHubs.splice(idx, 1);
-    },
+    disposeHub,
+    confirmBed,
+    startPrint,
     refuse,
     refuseEverything,
     accept,
+    watchOccupied,
     jobRow,
     bedState,
     terminalAudits,
+    assertPendingProtected,
   };
 }
 
@@ -375,13 +444,15 @@ describe("Ender restart reconciliation transactions", () => {
       ["bed occupied", BED_OCCUPIED],
       ["audit entry", TERMINAL_AUDIT],
     ] as const) {
-      it(`rolls back ${outcome} reconciliation when SQLite refuses the ${refusalLabel}, then recovers whole on next boot`, async (t) => {
+      it(`starts with pending protection when SQLite refuses ${outcome} ${refusalLabel}, then recovers whole`, async (t) => {
         const rig = await openEnderRestartRig(t);
         rig.daemon.finishOffline(rig.printerId, outcome);
 
-        // 1st boot: database refuses -> boot fails and leaves job, bed, and audit untouched.
+        // 1st boot: selective refusal keeps the Hub running while blocking this printer and rolling back partial writes.
         rig.refuse(refusalSql);
-        await assert.rejects(rig.startHub(), /refused by test/);
+        const hub1 = await rig.startHub();
+        await rig.assertPendingProtected(hub1);
+        await rig.disposeHub(hub1);
         assert.deepEqual(rig.jobRow(), {
           state: "printing",
           finished_at: null,
@@ -411,24 +482,12 @@ describe("Ender restart reconciliation transactions", () => {
         ]);
 
         // After recovery: starting a new print is refused until bed confirmation.
-        const startsBefore = rig.daemon.printStarts;
-        await assert.rejects(
-          hub2.printService.startUploadedPrint(
-            rig.user,
-            rig.printerId,
-            "next.gcode",
-            upload(),
-            { confirmWarnings: false, allowDuplicate: true },
-          ),
-          { code: "BED_NOT_CONFIRMED" },
-        );
-        assert.equal(rig.daemon.printStarts, startsBefore);
+        const startsBefore = rig.daemon.printStarts(rig.printerId);
+        await assert.rejects(rig.startPrint(hub2, rig.printerId), { code: "BED_NOT_CONFIRMED" });
+        assert.equal(rig.daemon.printStarts(rig.printerId), startsBefore);
 
         // Confirm bed, then run a 3rd boot: audit is not repeated and bed confirmation is revoked.
-        await hub2.printerService.confirmBedClear(rig.user, rig.printerId, {
-          mode: "local",
-          confirmedTwice: true,
-        });
+        await rig.confirmBed(hub2, rig.printerId);
         assert.equal(rig.bedState().bed_state, "clear_confirmed");
         await rig.disposeHub(hub2);
 
@@ -439,16 +498,9 @@ describe("Ender restart reconciliation transactions", () => {
           bed_confirmed_by: null,
           bed_confirmed_at: null,
         });
-        await assert.rejects(
-          hub3.printService.startUploadedPrint(
-            rig.user,
-            rig.printerId,
-            "after-3rd-boot.gcode",
-            upload(),
-            { confirmWarnings: false, allowDuplicate: true },
-          ),
-          { code: "BED_NOT_CONFIRMED" },
-        );
+        await assert.rejects(rig.startPrint(hub3, rig.printerId, "after-3rd-boot.gcode"), {
+          code: "BED_NOT_CONFIRMED",
+        });
       });
     }
   }
@@ -456,19 +508,13 @@ describe("Ender restart reconciliation transactions", () => {
   it("keeps the job open when restart without proof fails on audit, then reconciles failed + unknown + one audit", async (t) => {
     const rig = await openEnderRestartRig(t);
     rig.daemon.forgetAll();
+    const occupiedAttempts = rig.watchOccupied();
 
-    let occupiedAttempts = 0;
-    rig.db.function("count_occupied_attempt", () => {
-      occupiedAttempts += 1;
-      return 1;
-    });
-    rig.db.exec(`CREATE TEMP TRIGGER watch_occupied
-      BEFORE UPDATE ON main.printers WHEN NEW.bed_state = 'occupied'
-      BEGIN SELECT count_occupied_attempt(); END`);
-
-    // 1st boot: audit refused -> job stays open (active), bed never becomes occupied.
+    // 1st boot: selective audit refusal starts Hub with job open and protected, bed never occupied.
     rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.failed'");
-    await assert.rejects(rig.startHub(), /refused by test/);
+    const hub1 = await rig.startHub();
+    await rig.assertPendingProtected(hub1);
+    await rig.disposeHub(hub1);
     assert.deepEqual(rig.jobRow(), {
       state: "printing",
       finished_at: null,
@@ -476,7 +522,7 @@ describe("Ender restart reconciliation transactions", () => {
     });
     assert.equal(rig.bedState().bed_state, "printing");
     assert.deepEqual(rig.terminalAudits(), []);
-    assert.equal(occupiedAttempts, 0);
+    assert.equal(occupiedAttempts(), 0);
 
     // 2nd boot: recovers with failed job, unknown bed (never occupied), and one audit entry.
     rig.accept();
@@ -497,27 +543,15 @@ describe("Ender restart reconciliation transactions", () => {
         details: { jobId: rig.jobId, reason: "hub_restarted_reconciled" },
       },
     ]);
-    assert.equal(occupiedAttempts, 0);
+    assert.equal(occupiedAttempts(), 0);
 
     // Starting a new print stays refused until bed confirmation.
-    const startsBefore = rig.daemon.printStarts;
-    await assert.rejects(
-      hub2.printService.startUploadedPrint(
-        rig.user,
-        rig.printerId,
-        "next.gcode",
-        upload(),
-        { confirmWarnings: false, allowDuplicate: true },
-      ),
-      { code: "BED_NOT_CONFIRMED" },
-    );
-    assert.equal(rig.daemon.printStarts, startsBefore);
+    const startsBefore = rig.daemon.printStarts(rig.printerId);
+    await assert.rejects(rig.startPrint(hub2, rig.printerId), { code: "BED_NOT_CONFIRMED" });
+    assert.equal(rig.daemon.printStarts(rig.printerId), startsBefore);
 
     // Confirm bed, then 3rd boot: does not repeat audit and revokes bed confirmation to unknown.
-    await hub2.printerService.confirmBedClear(rig.user, rig.printerId, {
-      mode: "local",
-      confirmedTwice: true,
-    });
+    await rig.confirmBed(hub2, rig.printerId);
     assert.equal(rig.bedState().bed_state, "clear_confirmed");
     await rig.disposeHub(hub2);
 
@@ -528,45 +562,195 @@ describe("Ender restart reconciliation transactions", () => {
       bed_confirmed_by: null,
       bed_confirmed_at: null,
     });
-    assert.equal(occupiedAttempts, 0);
+    assert.equal(occupiedAttempts(), 0);
   });
 
+  for (const [label, outcome, bed] of [
+    ["with proof", "completed", "occupied"],
+    ["without proof", "failed", "unknown"],
+  ] as const) {
+    it(`recovers in-process after selective boot refusal ${label}, preserving boot time, event order, and next job`, async (t) => {
+      const rig = await openEnderRestartRig(t);
+      const occupiedAttempts = rig.watchOccupied();
+      if (outcome === "completed") rig.daemon.finishOffline(rig.printerId, outcome);
+      else rig.daemon.forgetAll();
+
+      rig.refuse(TERMINAL_AUDIT);
+      const bootStartedAt = Date.now();
+      const hub = await rig.startHub();
+      const bootFinishedAt = Date.now();
+
+      const announced: string[] = [];
+      hub.eventBus.subscribe((event: HubEvent) => {
+        if (event.type === "job.updated" && event.job.id === rig.jobId) {
+          announced.push(`job ${event.job.state}`);
+        } else if (event.type === "printer.bed_state" && event.printerId === rig.printerId) {
+          announced.push(`bed ${event.bedState}`);
+        }
+      });
+
+      await rig.assertPendingProtected(hub);
+      assert.deepEqual(announced, [], "Must not announce an end before SQLite commits it");
+
+      await new Promise((r) => setTimeout(r, 30));
+      rig.accept();
+      await waitUntil(() => rig.jobRow().state !== "printing");
+
+      const saved = rig.jobRow();
+      assert.equal(saved.state, outcome);
+      assert.notEqual(saved.finished_at, null);
+      const savedMs = Date.parse(saved.finished_at!);
+      assert.ok(
+        savedMs >= bootStartedAt && savedMs <= bootFinishedAt,
+        "Must keep the reconciliation timestamp captured at boot, not retry time",
+      );
+      assert.equal(rig.bedState().bed_state, bed);
+      assert.deepEqual(rig.terminalAudits(), [
+        {
+          action: `print.${outcome}`,
+          userId: null,
+          details: { jobId: rig.jobId, reason: "hub_restarted_reconciled" },
+        },
+      ]);
+      assert.deepEqual(announced, [`job ${outcome}`, `bed ${bed}`]);
+      if (outcome === "failed") assert.equal(occupiedAttempts(), 0);
+
+      const startsBefore = rig.daemon.printStarts(rig.printerId);
+      await assert.rejects(rig.startPrint(hub, rig.printerId), { code: "BED_NOT_CONFIRMED" });
+      assert.equal(rig.daemon.printStarts(rig.printerId), startsBefore);
+
+      // Confirm bed and start a second job on the same printer: the settled boot end must not touch it.
+      await rig.confirmBed(hub, rig.printerId);
+      const { job: nextJob } = await rig.startPrint(hub, rig.printerId, "second.gcode");
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(rig.jobRow(rig.jobId).state, outcome);
+      assert.equal(rig.jobRow(nextJob.id).state, "printing");
+      assert.equal(rig.bedState().bed_state, "printing");
+      assert.equal(rig.terminalAudits().length, 1);
+    });
+
+    it(`does not overwrite a bed confirmation made right after SQLite accepts (${label})`, async (t) => {
+      const rig = await openEnderRestartRig(t);
+      if (outcome === "completed") rig.daemon.finishOffline(rig.printerId, outcome);
+      else rig.daemon.forgetAll();
+
+      rig.refuse(TERMINAL_AUDIT);
+      const hub = await rig.startHub();
+      rig.accept();
+      await rig.confirmBed(hub, rig.printerId);
+      await new Promise((r) => setTimeout(r, 350));
+
+      assert.equal(rig.jobRow().state, outcome);
+      assert.equal(rig.bedState().bed_state, "clear_confirmed");
+      assert.equal(rig.terminalAudits().length, 1);
+      const { job: nextJob } = await rig.startPrint(hub, rig.printerId, "after-confirm.gcode");
+      assert.equal(rig.jobRow(nextJob.id).state, "printing");
+      assert.equal(rig.jobRow(rig.jobId).state, outcome);
+    });
+  }
+
+  it("keeps a second Ender controllable while the first Ender has a selective boot refusal", async (t) => {
+    const rig = await openEnderRestartRig(t, { secondPrinter: "printing" });
+    const ender2 = rig.secondPrinterId!;
+    const job2 = rig.secondJobId!;
+    rig.daemon.finishOffline(rig.printerId, "completed");
+
+    rig.refuse(TERMINAL_AUDIT);
+    const hub = await rig.startHub();
+
+    // Ender 1 is protected until SQLite accepts, while Ender 2 remains live and controllable.
+    await rig.assertPendingProtected(hub, rig.printerId);
+    assert.equal(rig.jobRow(job2).state, "printing");
+    await hub.printService.pausePrint(rig.user, ender2);
+    assert.equal(rig.jobRow(job2).state, "paused");
+    await hub.printService.resumePrint(rig.user, ender2);
+    assert.equal(rig.jobRow(job2).state, "printing");
+
+    // Once SQLite accepts, Ender 1 recovers whole and Ender 2 is unaffected.
+    rig.accept();
+    await waitUntil(() => rig.jobRow(rig.jobId).state === "completed");
+    assert.equal(rig.bedState(rig.printerId).bed_state, "occupied");
+    assert.equal(rig.terminalAudits(rig.printerId).length, 1);
+    assert.equal(rig.jobRow(job2).state, "printing");
+    assert.equal(rig.bedState(ender2).bed_state, "printing");
+  });
+
+  it("allows starting on an independent idle Ender while the first Ender has a pending without-proof refusal", async (t) => {
+    const rig = await openEnderRestartRig(t, { secondPrinter: "idle" });
+    const ender2 = rig.secondPrinterId!;
+    rig.daemon.forgetPrinter(rig.printerId);
+
+    rig.refuse(TERMINAL_AUDIT);
+    const hub = await rig.startHub();
+    await rig.assertPendingProtected(hub, rig.printerId);
+
+    await rig.confirmBed(hub, ender2);
+    const { job: job2 } = await rig.startPrint(hub, ender2, "ender2-part.gcode");
+    assert.equal(rig.jobRow(job2.id).state, "printing");
+    assert.equal(rig.daemon.printStarts(ender2), 1);
+
+    rig.accept();
+    await waitUntil(() => rig.jobRow(rig.jobId).state === "failed");
+    assert.equal(rig.bedState(rig.printerId).bed_state, "unknown");
+    assert.equal(rig.terminalAudits(rig.printerId).length, 1);
+    assert.equal(rig.jobRow(job2.id).state, "printing");
+    assert.equal(rig.bedState(ender2).bed_state, "printing");
+  });
+
+  for (const [label, refusalSql] of [
+    ["all job updates", "UPDATE ON main.jobs"],
+    ["active-state sync only", "UPDATE ON main.jobs WHEN NEW.state = 'printing'"],
+  ] as const) {
+    it(`does not mistake a SQLite error while syncing an active print for a missing proof (${label})`, async (t) => {
+      const rig = await openEnderRestartRig(t);
+      rig.db.exec("UPDATE jobs SET state = 'paused'");
+      rig.refuse(refusalSql);
+      await assert.rejects(rig.startHub(), /refused by test/);
+      assert.equal(rig.jobRow().state, "paused");
+      assert.deepEqual(rig.terminalAudits(), []);
+
+      rig.accept();
+      await rig.startHub();
+      assert.equal(rig.jobRow().state, "printing");
+      assert.equal(rig.bedState().bed_state, "printing");
+      assert.deepEqual(rig.terminalAudits(), []);
+    });
+  }
+
   const withoutProofRefusals = [
-    ["job update", (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
+    ["job update", false, (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
       rig.refuse("UPDATE ON main.jobs WHEN NEW.state = 'failed'")],
-    ["audit insert", (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
+    ["audit insert", false, (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
       rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.failed'")],
-    ["bed unknown update", (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
+    ["bed unknown update", false, (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
       rig.refuse("UPDATE ON main.printers WHEN NEW.bed_state = 'unknown'")],
-    ["all writes", (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
+    ["all writes", true, (rig: Awaited<ReturnType<typeof openEnderRestartRig>>) =>
       rig.refuseEverything()],
   ] as const;
 
-  for (const [label, applyRefusal] of withoutProofRefusals) {
+  for (const [label, failsBoot, applyRefusal] of withoutProofRefusals) {
     it(`never marks the bed occupied during restart without proof when SQLite refuses ${label}`, async (t) => {
       const rig = await openEnderRestartRig(t);
       rig.daemon.forgetAll();
-
-      let occupiedAttempts = 0;
-      rig.db.function("count_occupied_attempt", () => {
-        occupiedAttempts += 1;
-        return 1;
-      });
-      rig.db.exec(`CREATE TEMP TRIGGER watch_occupied
-        BEFORE UPDATE ON main.printers WHEN NEW.bed_state = 'occupied'
-        BEGIN SELECT count_occupied_attempt(); END`);
+      const occupiedAttempts = rig.watchOccupied();
 
       applyRefusal(rig);
-      await assert.rejects(rig.startHub());
+      if (failsBoot) {
+        await assert.rejects(rig.startHub());
+      } else {
+        const hub1 = await rig.startHub();
+        await rig.assertPendingProtected(hub1);
+        await rig.disposeHub(hub1);
+      }
       assert.notEqual(rig.bedState().bed_state, "occupied");
-      assert.equal(occupiedAttempts, 0);
+      assert.equal(occupiedAttempts(), 0);
 
       rig.accept();
       await rig.startHub();
       assert.equal(rig.jobRow().state, "failed");
       assert.equal(rig.bedState().bed_state, "unknown");
       assert.equal(rig.terminalAudits().length, 1);
-      assert.equal(occupiedAttempts, 0);
+      assert.equal(occupiedAttempts(), 0);
     });
   }
 });

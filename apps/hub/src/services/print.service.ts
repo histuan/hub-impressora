@@ -146,7 +146,6 @@ export class PrintService {
    */
   async reconcileInterruptedJobsOnStartup(): Promise<void> {
     const activeJobs = this.jobsRepo.listActiveJobs();
-    const reconciledPrinters = new Set<string>();
 
     for (const job of activeJobs) {
       const profile = this.printersRepo.findById(job.printerId);
@@ -270,7 +269,11 @@ export class PrintService {
               status.state === "heating" ||
               status.state === "paused";
           }
-        } catch {
+        } catch (err) {
+          // A refused SQLite write says nothing about the printer, so it must not be treated as missing proof.
+          if ((err as { code?: string } | null)?.code === "ERR_SQLITE_ERROR") {
+            throw err;
+          }
           if (adapter instanceof MoonrakerAdapter) {
             adapter.detachActiveJob(job.id);
           }
@@ -282,31 +285,31 @@ export class PrintService {
         continue;
       }
 
+      // Kept and retried if SQLite refuses it, so one printer's end does not block booting
+      // or controlling other printers. The job stays active until committed.
+      const finishedAt = new Date().toISOString();
+      const details = { jobId: job.id, reason: "hub_restarted_reconciled" };
       if (reconciledOutcome !== null) {
-        this.recordPrinterReportedEnd({
-          printerId: job.printerId,
-          jobId: job.id,
-          outcome: reconciledOutcome,
-          finishedAt: new Date().toISOString(),
-          actorId: null,
-          details: { jobId: job.id, reason: "hub_restarted_reconciled" },
+        const outcome = reconciledOutcome;
+        this.printerEvents.deliver(job.printerId, jobEndEvent(job.id), () => {
+          this.recordPrinterReportedEnd({
+            printerId: job.printerId,
+            jobId: job.id,
+            outcome,
+            finishedAt,
+            actorId: null,
+            details,
+          });
         });
       } else if (!adapterActive) {
-        const finishedAt = new Date().toISOString();
-        withImmediateTransaction(this.db, () => {
-          if (
-            !this.jobsRepo.updateStateIfActive(job.id, "failed", {
-              finishedAt,
-              errorCode: "ADAPTER_ERROR",
-            })
-          ) {
-            return;
-          }
-          this.auditRepo.record({
-            userId: null,
+        this.printerEvents.deliver(job.printerId, jobEndEvent(job.id), () => {
+          this.recordEndWithoutProof({
             printerId: job.printerId,
-            action: "print.failed",
-            details: { jobId: job.id, reason: "hub_restarted_reconciled" },
+            jobId: job.id,
+            outcome: "failed",
+            finishedAt,
+            actorId: null,
+            details,
           });
         });
         if (externalPrintFilenameOnBoot !== null) {
@@ -314,21 +317,17 @@ export class PrintService {
             job.printerId,
             externalPrintFilenameOnBoot,
           );
-        } else {
-          reconciledPrinters.add(job.printerId);
         }
       }
     }
 
-    // Fail-closed on Hub boot: any printer without an active job that was `printing`,
-    // `clear_confirmed`, or failed reconciliation moves to `unknown`.
+    // Fail-closed on Hub boot: any printer without an active job that was `printing` or
+    // `clear_confirmed` moves to `unknown`.
     for (const profile of this.printersRepo.listAll()) {
       const hasActive = this.jobsRepo.findActiveForPrinter(profile.id) !== null;
       if (
         !hasActive &&
-        (profile.bedState === "printing" ||
-          profile.bedState === "clear_confirmed" ||
-          reconciledPrinters.has(profile.id))
+        (profile.bedState === "printing" || profile.bedState === "clear_confirmed")
       ) {
         const unknown = transitionToUnknown();
         this.printersRepo.updateBedState(
@@ -1300,6 +1299,38 @@ export class PrintService {
     }
     this.announcePrintEnd(end.printerId, saved.updatedJob, saved.updatedPrinter);
     return true;
+  }
+
+  /**
+   * Records a job found active at start-up with no proof of how it ended. Marks the job failed,
+   * resets the bed to `unknown` (never `occupied`), and writes the audit entry in one transaction.
+   */
+  private recordEndWithoutProof(
+    end: PrintEnd & { jobId: string; outcome: "failed"; actorId: null },
+  ): void {
+    const saved = withImmediateTransaction(this.db, () => {
+      const updatedJob = this.closeActiveJob(end);
+      if (!updatedJob) {
+        return null;
+      }
+      const unknown = transitionToUnknown();
+      const updatedPrinter = this.printersRepo.updateBedState(
+        end.printerId,
+        unknown.bedState,
+        unknown.bedConfirmedBy,
+        unknown.bedConfirmedAt,
+      );
+      this.auditRepo.record({
+        userId: null,
+        printerId: end.printerId,
+        action: "print.failed",
+        details: end.details,
+      });
+      return { updatedJob, updatedPrinter };
+    });
+    if (saved) {
+      this.announcePrintEnd(end.printerId, saved.updatedJob, saved.updatedPrinter);
+    }
   }
 
   private closeActiveJob(end: PrintEnd): StoredJob | null {
