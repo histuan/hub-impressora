@@ -553,6 +553,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       once: true,
     });
     this.uploadAbortController = uploadController;
+    let connected = false;
 
     try {
       const response = await uploadGcodeStreamToMoonraker({
@@ -570,6 +571,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
         idleTimeoutMs: this.uploadIdleTimeoutMs,
         maxResponseBytes: this.maxResponseBytes,
         signal: uploadController.signal,
+        onConnected: () => {
+          connected = true;
+        },
       });
 
       if (response.statusCode === 422) {
@@ -683,6 +687,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
       if (uploadController.signal.aborted && !this.disposed) {
         throw new AppError("BED_NOT_CONFIRMED", 409, {
           reason: "External print activity detected during upload",
+          // Once connected, the answer is given up and Moonraker may keep the file in its own queue.
+          ...(connected ? { preStartConfirmedNotStarted: false } : { sentToPrinter: false }),
         });
       }
       throw err;
