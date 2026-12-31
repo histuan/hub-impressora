@@ -15,6 +15,7 @@ import {
 } from "./services/auth.service.js";
 import { CameraProxyService } from "./services/camera-proxy.service.js";
 import { PrintService } from "./services/print.service.js";
+import { PrinterEventDelivery } from "./services/printer-event-delivery.js";
 import { PrinterService } from "./services/printer.service.js";
 import { QueueService } from "./services/queue.service.js";
 import { GcodeStore } from "./storage/gcode-store.js";
@@ -38,7 +39,10 @@ export interface HubServices {
   queueService: QueueService;
   cameraService: CameraProxyService;
   bootstrappedAdmin: SessionUser | null;
-  /** Disposes the printer adapters. The database stays open for its owner to close. */
+  /**
+   * Disposes the printer adapters and tries once more to save what they reported. The
+   * database stays open for its owner to close.
+   */
   dispose: () => Promise<void>;
 }
 
@@ -62,6 +66,7 @@ export async function createHubServices(
 
   const eventBus = new HubEventBus();
   const printerLocks = new Set<string>();
+  const printerEvents = new PrinterEventDelivery();
   const gcodeStore = new GcodeStore(
     config.gcodeStorageDir,
     config.maxUploadBytes,
@@ -87,10 +92,10 @@ export async function createHubServices(
         eventBus.emit({ type: "printer.status", status });
       },
       onJobPaused: (printerId, jobId) => {
-        printService.handleAdapterJobPaused(printerId, jobId);
+        printerEvents.attempt(() => printService.handleAdapterJobPaused(printerId, jobId));
       },
       onJobResumed: (printerId, jobId) => {
-        printService.handleAdapterJobResumed(printerId, jobId);
+        printerEvents.attempt(() => printService.handleAdapterJobResumed(printerId, jobId));
       },
       onJobCompleted: (printerId, jobId) => {
         printService.handleAdapterJobCompleted(printerId, jobId);
@@ -142,6 +147,7 @@ export async function createHubServices(
     eventBus,
     printerLocks,
     usersRepo,
+    printerEvents,
     config.bedConfirmTtlHours,
     config.brand,
   );
@@ -160,6 +166,7 @@ export async function createHubServices(
     sessionsRepo,
     queueRepo,
     stagedUploadStore,
+    printerEvents,
   );
   const queueService = new QueueService(
     db,
@@ -178,6 +185,15 @@ export async function createHubServices(
   );
   const cameraService = new CameraProxyService(printerService, registry, config);
 
+  // The printers go first, so the last try covers what they report while disconnecting.
+  const dispose = async (): Promise<void> => {
+    try {
+      await registry.disposeAll();
+    } finally {
+      printerEvents.dispose();
+    }
+  };
+
   let bootstrappedAdmin: SessionUser | null;
   try {
     await gcodeStore.cleanupStaleTempFiles();
@@ -188,7 +204,7 @@ export async function createHubServices(
     await printService.reconcileInterruptedJobsOnStartup();
   } catch (err) {
     // Recovery connects printers, and the caller never gets a handle to disconnect them.
-    await registry.disposeAll().catch(() => undefined);
+    await dispose().catch(() => undefined);
     throw err;
   }
 
@@ -204,6 +220,6 @@ export async function createHubServices(
     queueService,
     cameraService,
     bootstrappedAdmin,
-    dispose: () => registry.disposeAll(),
+    dispose,
   };
 }

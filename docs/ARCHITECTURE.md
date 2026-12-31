@@ -91,6 +91,12 @@ stateDiagram-v2
 
 If an adapter observes a printer entering `printing` outside the Hub (e.g., started from the K1 touchscreen or SD card), the Hub transitions its bed state to `occupied` automatically.
 
+**Reports that SQLite refuses.** An adapter reports the end of a print or an external print only once. If the write fails, [PrinterEventDelivery](../apps/hub/src/services/printer-event-delivery.ts) keeps the report in memory, up to ten per printer, and tries again after 250 ms, 1 s and 5 s, then every 15 s. While a report is kept, later ones of the same printer join the line without a try of their own. A finished job keeps the time of the first report. Until everything a printer reported is saved, no start is accepted on it, and a saved `clear_confirmed` reads as `unknown` in the printer list and in the queue. Confirming the bed or changing the printer's address saves the reports first. A pause or a resume is only logged, because a late one could undo a newer one. Shutdown tries once more.
+
+An end can arrive before the printer answers the start. It is saved before that answer, so a finished print is never announced as running. While SQLite still refuses the end, the start returns an error even if the printer accepted it. The queue item of a print that was sent is kept like a report until it is saved as `dispatched`. It never goes back to `queued`, and only the job that claimed the item can change it.
+
+A report still in memory is lost if the Hub process ends. At the next start, the Hub asks the printer about each job that still looks active: Moonraker's current file and state, or the last job that the serial daemon finished. If the printer no longer knows, the job is recorded as `failed` and the bed as `unknown`. A queue item still linked to a job becomes `dispatched`. For an external print only the audit entry is lost, because no `clear_confirmed` bed survives a start and someone has to confirm it again.
+
 The default confirmation lifetime is 24 hours (`LAPIN_BED_CONFIRM_TTL_HOURS`). [Bed checks](../apps/hub/src/core/bed-state.ts) reject expired confirmations even if the stored state still reads `clear_confirmed`. The server supplies the expiration time to the UI.
 
 ### 3.3 Temperature freshness

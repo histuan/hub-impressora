@@ -83,29 +83,33 @@ export function incompleteWiringMustNotCompile(
   queueArgs: ConstructorParameters<typeof QueueService>,
 ): void {
   {
-    const [db, printers, jobs, audit, registry, bus, locks, users] = printerArgs;
+    const [db, printers, jobs, audit, registry, bus, locks, users, events] = printerArgs;
     const rest = [db, printers, jobs, audit, registry, bus, locks] as const;
-    new Printer(...rest, users);
+    new Printer(...rest, users, events);
     // @ts-expect-error usersRepo is required
-    new Printer(...rest, undefined);
+    new Printer(...rest, undefined, events);
+    // @ts-expect-error printerEvents is required
+    new Printer(...rest, users, undefined);
   }
   {
     const [
       db, printers, jobs, audit, printer, registry, files, bus, config, locks,
-      users, sessions, queue, staged,
+      users, sessions, queue, staged, events,
     ] = printArgs;
     const rest = [
       db, printers, jobs, audit, printer, registry, files, bus, config, locks,
     ] as const;
-    new Print(...rest, users, sessions, queue, staged);
+    new Print(...rest, users, sessions, queue, staged, events);
     // @ts-expect-error usersRepo is required
-    new Print(...rest, undefined, sessions, queue, staged);
+    new Print(...rest, undefined, sessions, queue, staged, events);
     // @ts-expect-error sessionsRepo is required
-    new Print(...rest, users, undefined, queue, staged);
+    new Print(...rest, users, undefined, queue, staged, events);
     // @ts-expect-error queueRepo is required
-    new Print(...rest, users, sessions, undefined, staged);
+    new Print(...rest, users, sessions, undefined, staged, events);
     // @ts-expect-error stagedUploadStore is required
-    new Print(...rest, users, sessions, queue, undefined);
+    new Print(...rest, users, sessions, queue, undefined, events);
+    // @ts-expect-error printerEvents is required
+    new Print(...rest, users, sessions, queue, staged, undefined);
   }
   {
     const [

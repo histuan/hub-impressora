@@ -1221,10 +1221,9 @@ export class QueueService {
 
     const snapshots: QueuePrinterSnapshot[] = [];
     for (const entry of printersWithStatus) {
-      // Flush any deferred offline bed revocation so queue availability NEVER lags behind an offline gap.
-      this.printerService.flushPendingOfflineBedRevocation(entry.profile.id);
-      const freshProfile = this.printersRepo.findById(entry.profile.id);
-      if (!freshProfile) continue;
+      const savedProfile = this.printersRepo.findById(entry.profile.id);
+      if (!savedProfile) continue;
+      const freshProfile = this.printerService.withTrustedBed(savedProfile);
       snapshots.push({
         profile: {
           ...entry.profile,

@@ -4,6 +4,7 @@ import http, { type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import {
   AppError,
@@ -1903,6 +1904,109 @@ describe("MarlinIpcAdapter security & Hub integration", () => {
       await new Promise<void>((resolve) => edgeServer.close(() => resolve()));
     }
   });
+
+  for (const [outcome, fromQueue] of [
+    ["completed", false],
+    ["failed", false],
+    ["canceled", false],
+    ["completed", true],
+  ] as const) {
+    const print = `${outcome} print${fromQueue ? " and the queue item" : ""}`;
+    it(`C02 in the Hub: saves the ${print} of an Ender once SQLite accepts it`, async (t) => {
+      const daemon = new FakeSerialDaemonServer(TEST_IPC_TOKEN);
+      servers.push(daemon);
+      const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "lapin-hub-marlin-events-"));
+      tempDirs.push(tempRoot);
+      const hub = await createHubApp(
+        loadHubConfig({
+          LAPIN_DB_PATH: ":memory:",
+          LAPIN_GCODE_DIR: tempRoot,
+          LAPIN_SEED_MOCK_PRINTERS: "false",
+          LAPIN_ADMIN_USERNAME: "admin",
+          LAPIN_ADMIN_PASSWORD: "AdminPassword123!",
+          LAPIN_SERIAL_DAEMON_URL: await daemon.start(),
+          LAPIN_SERIAL_IPC_TOKEN: TEST_IPC_TOKEN,
+        }),
+      );
+      hubs.push(hub);
+      const { printers, prints, queue, auth } = hub.services;
+      const { user } = await auth.login({ username: "admin", password: "AdminPassword123!" });
+      const { id } = await printers.createPrinter(user, {
+        name: "Ender-3 V2 Bench",
+        model: "Creality Ender-3 V2",
+        bedX: 220,
+        bedY: 220,
+        bedZ: 250,
+        maxNozzleTemp: 250,
+        maxBedTemp: 100,
+        connectionConfig: {
+          type: "marlin-serial",
+          devicePath: "/dev/lapin-ender-3",
+          baudRate: 115200,
+        },
+        cameraUrl: null,
+        maintenanceMode: false,
+      });
+      const confirm = () =>
+        printers.confirmBedClear(user, id, { mode: "local", confirmedTwice: true });
+      const start = () =>
+        prints.startUploadedPrint(
+          user,
+          id,
+          "part.gcode",
+          Readable.from([Buffer.from(SAMPLE_VALID_GCODE)]),
+          { confirmWarnings: false, allowDuplicate: true },
+        );
+      await confirm();
+      const logs = t.mock.method(console, "error", () => {});
+      if (fromQueue) {
+        const [item] = await queue.enqueueUploaded(
+          user,
+          "part.gcode",
+          Readable.from([Buffer.from(SAMPLE_VALID_GCODE)]),
+          { targetScope: "printer", targetPrinterId: id, copies: 1, confirmWarnings: false },
+        );
+        // The daemon accepts the print, and SQLite does not save that.
+        hub.db.exec(`CREATE TEMP TRIGGER refusal_item BEFORE UPDATE ON main.print_queue
+          WHEN NEW.status = 'dispatched' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+        await assert.rejects(
+          queue.startQueuedItem(user, item!.id, { printerId: id, confirmWarnings: false }),
+        );
+      } else {
+        await start();
+      }
+      await waitFor(() => daemon.getSseClientCount() >= 1);
+
+      logs.mock.resetCalls();
+      hub.db.exec(`CREATE TEMP TRIGGER refusal BEFORE UPDATE ON main.jobs
+        WHEN NEW.state = '${outcome}' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+      if (outcome === "completed") daemon.completeActiveJob(id);
+      else if (outcome === "failed") daemon.failActiveJob(id, "THERMAL_RUNAWAY");
+      else daemon.cancelActiveJob(id);
+      await waitFor(() => logs.mock.callCount() > 0);
+      await hub.registry.get(id)!.getStatus();
+      assert.equal(prints.listJobs()[0]!.finishedAt, null);
+      await assert.rejects(start());
+
+      hub.db.exec("DROP TRIGGER temp.refusal; DROP TRIGGER IF EXISTS temp.refusal_item");
+      await waitFor(() => printers.requirePrinter(id).bedState === "occupied", 6_000);
+      await hub.registry.get(id)!.getStatus();
+      assert.deepEqual(prints.listJobs().map((job) => job.state), [outcome]);
+      assert.deepEqual((await queue.getQueueSnapshot("admin")).items, []);
+      assert.deepEqual(
+        printers
+          .getAuditLog(id, 50, "admin")
+          .filter(({ action }) => action.startsWith("print."))
+          .map(({ action }) => action)
+          .sort(),
+        // The start was not saved either when it came from the queue.
+        [`print.${outcome}`, ...(fromQueue ? [] : ["print.started"])].sort(),
+      );
+      if (outcome === "failed") return; // The fake daemon stays offline after a failure.
+      await confirm();
+      assert.equal((await start()).job.state, "printing");
+    });
+  }
 
   it("D01: discards stale in-flight GET /status when SSE paused, SSE disconnect, or pause() updates lastStatus mid-flight", async () => {
     const sseSockets: ServerResponse[] = [];
