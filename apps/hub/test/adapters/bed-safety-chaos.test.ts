@@ -9,7 +9,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import {
   AppError,
   type HubEvent,
@@ -69,7 +69,8 @@ interface AdversarialMoonrakerControls {
   setControlDelayMs: (action: "pause" | "resume" | "cancel", delayMs: number) => void;
   setControlHook: (
     action: "pause" | "resume" | "cancel",
-    fn: (() => Promise<void> | void) | null,
+    /** Answers `ok` after the hook, unless the hook used `reply`. */
+    fn: ((reply: FastifyReply) => Promise<void> | void) | null,
   ) => void;
   setServerInfo: (info: Record<string, unknown>) => void;
   setSubscribeError: (err: { code: number; message: string } | null) => void;
@@ -82,6 +83,7 @@ interface AdversarialMoonrakerControls {
     firmwareRestarts: number;
     gcodeScripts: string[];
     controls: string[];
+    uploads: string[];
   };
 }
 
@@ -110,7 +112,7 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
     | null = null;
   let uploadHook: ((filename: string) => Promise<void> | void) | null = null;
   const controlDelays = new Map<string, number>();
-  const controlHooks = new Map<string, () => Promise<void> | void>();
+  const controlHooks = new Map<string, (reply: FastifyReply) => Promise<void> | void>();
   let serverInfo: Record<string, unknown> = {
     klippy_connected: true,
     klippy_state: "ready",
@@ -122,6 +124,7 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
   let firmwareRestarts = 0;
   const gcodeScripts: string[] = [];
   const controls: string[] = [];
+  const uploads: string[] = [];
 
   app.get("/server/info", async () => ({ result: serverInfo }));
 
@@ -165,6 +168,7 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
       }
     }
 
+    uploads.push(filename);
     if (uploadHook) {
       await uploadHook(filename);
     }
@@ -178,11 +182,12 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
   });
 
   for (const action of ["pause", "resume", "cancel"] as const) {
-    app.post(`/printer/print/${action}`, async () => {
+    app.post(`/printer/print/${action}`, async (_req, reply) => {
       controls.push(action);
       const hook = controlHooks.get(action);
       if (hook) {
-        await hook();
+        await hook(reply);
+        if (reply.sent) return reply;
       }
       const delayMs = controlDelays.get(action) ?? 0;
       if (delayMs > 0) {
@@ -368,6 +373,7 @@ async function startAdversarialMoonrakerServer(): Promise<AdversarialMoonrakerCo
       firmwareRestarts,
       gcodeScripts: [...gcodeScripts],
       controls: [...controls],
+      uploads: [...uploads],
     }),
   };
 }
@@ -1855,10 +1861,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       releaseResume = r;
     });
 
-    let signalCancelEntered!: () => void;
-    const cancelEntered = new Promise<void>((r) => {
-      signalCancelEntered = r;
-    });
+    let cancelEntered = false;
     let releaseCancel!: () => void;
     const cancelGate = new Promise<void>((r) => {
       releaseCancel = r;
@@ -1869,7 +1872,7 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       await resumeGate;
     });
     mr.setControlHook("cancel", async () => {
-      signalCancelEntered();
+      cancelEntered = true;
       await cancelGate;
     });
 
@@ -1904,7 +1907,8 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
       url: `/api/printers/${printerId}/cancel`,
       headers: { cookie },
     });
-    await cancelEntered;
+    // Bounded, so a cancel that never leaves the Hub fails here instead of hanging the suite.
+    await waitFor(() => cancelEntered);
     // Simultaneous double-cancel MUST still serialize with 409
     const cancel2Res = await hub.app.inject({
       method: "POST",
@@ -1953,6 +1957,87 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
     });
     assert.equal(reconfirm.statusCode, 200);
   });
+
+  // The Hub has no job and has not seen the print that was started on the K1's own screen.
+  const failedCancels = [
+    { answer: "is lost", status: 503, code: "PRINTER_OFFLINE", moonraker: null },
+    { answer: "is 504", status: 502, code: "ADAPTER_ERROR", moonraker: 504 },
+    { answer: "is 503", status: 503, code: "PRINTER_OFFLINE", moonraker: 503 },
+    { answer: "is a refusal (409)", status: 409, code: "ADAPTER_ERROR", moonraker: 409 },
+  ];
+  for (const { answer, status, code, moonraker } of failedCancels) {
+    for (const reported of [false, true]) {
+      const report = reported ? "after cancelled over WebSocket" : "with nothing over WebSocket";
+      it(`accepts no start until the bed is confirmed again when the cancel answer ${answer} ${report}`, async () => {
+        const mr = await startAdversarialMoonrakerServer();
+        disposables.push(() => mr.close());
+        const { hub, cookie } = await createTestHub();
+        const post = (url: string, payload?: object, headers = {}) =>
+          hub.app.inject({
+            method: "POST",
+            url: `/api/printers${url}`,
+            headers: { cookie, ...headers },
+            ...(payload ? { payload } : {}),
+          });
+        const created = await post("", {
+          name: "K1 Without Job",
+          model: "Creality K1 Max",
+          bedX: 300,
+          bedY: 300,
+          bedZ: 300,
+          maxNozzleTemp: 300,
+          maxBedTemp: 100,
+          connectionConfig: { type: "moonraker", baseUrl: mr.baseUrl, minFreeStorageMb: 500 },
+          cameraUrl: null,
+        });
+        const printerId = created.json().printer.id as string;
+        const confirm = () =>
+          post(`/${printerId}/bed/confirm`, { mode: "local", confirmedTwice: true });
+        const start = () => {
+          const mp = makeMultipart("next.gcode", SAMPLE_K1_GCODE);
+          return post(`/${printerId}/print`, mp.body, { "content-type": mp.contentType });
+        };
+        const bed = () => hub.services.printers.requirePrinter(printerId).bedState;
+        assert.equal((await confirm()).statusCode, 200);
+
+        let last: PrinterStatus | undefined;
+        hub.eventBus.subscribe((event) => {
+          if (event.type === "printer.status") last = event.status;
+        });
+        // Read after the answer to the subscription, so no older report is still on its way.
+        await waitFor(() => mr.getState().subscribeCount > 0);
+        mr.broadcastStatusUpdate({ extruder: { temperature: 31 } });
+        await waitFor(() => last?.temperatures.nozzleCurrent === 31);
+        mr.setControlHook("cancel", async (reply) => {
+          if (reported) {
+            mr.broadcastStatusUpdate({
+              print_stats: { state: "cancelled", filename: "local.gcode" },
+            });
+            await waitFor(() => last?.currentFilename === "local.gcode");
+          }
+          if (moonraker) {
+            await reply.code(moonraker).send({ error: { message: "synthetic" } });
+          } else {
+            reply.hijack();
+            reply.raw.destroy();
+          }
+        });
+
+        const canceled = await post(`/${printerId}/cancel`);
+        assert.deepEqual([canceled.statusCode, canceled.json().error.code], [status, code]);
+        assert.equal(bed(), "unknown");
+        const refused = await start();
+        assert.deepEqual([refused.statusCode, refused.json().error.code], [409, "BED_NOT_CONFIRMED"]);
+        assert.deepEqual(mr.getState().uploads, []);
+        assert.deepEqual(mr.getState().controls, ["cancel"]);
+
+        assert.equal((await confirm()).statusCode, 200);
+        assert.equal((await start()).statusCode, 201);
+        assert.equal(mr.getState().uploads.length, 1);
+        assert.deepEqual(mr.getState().controls, ["cancel"]);
+      });
+    }
+  }
 
   it("Lote 6B: aligns MarlinIpcAdapter default pause/resume timeouts with serial-daemon ipc-server (240s pause, 600s resume)", () => {
     assert.ok(

@@ -86,10 +86,12 @@ stateDiagram-v2
     clear_confirmed --> printing : Validated G-code + Start Print
     printing --> occupied : Print finished / canceled / failed during execution
     printing --> unknown : Adapter start failed
-    clear_confirmed --> unknown : Confirmation revoked or connection lost
+    clear_confirmed --> unknown : Confirmation revoked, connection lost or cancel failed with no Hub job
 ```
 
 If an adapter observes a printer entering `printing` outside the Hub (e.g., started from the K1 touchscreen or SD card), the Hub transitions its bed state to `occupied` automatically.
+
+**A cancel with no Hub job.** The command goes to the printer once, before any write. If the printer does not confirm it, the machine may have stopped a print that the Hub never saw. The Hub changes `clear_confirmed` to `unknown`, records `bed.revoked_cancel_failed` and returns the printer's error. An `occupied` bed or an active job stays as it was. If the printer confirms the cancel, the bed becomes `occupied`. A result that SQLite refuses is kept and repeated like the reports below. The command is not repeated.
 
 **Reports that SQLite refuses.** An adapter reports the end of a print or an external print only once. If the write fails, [PrinterEventDelivery](../apps/hub/src/services/printer-event-delivery.ts) keeps the report in memory, up to ten per printer, and tries again after 250 ms, 1 s and 5 s, then every 15 s. While a report is kept, later ones of the same printer join the line without a try of their own. A finished job keeps the time of the first report. Until everything a printer reported is saved, no start is accepted on it, and a saved `clear_confirmed` reads as `unknown` in the printer list and in the queue. Confirming the bed or changing the printer's address saves the reports first. A pause or a resume is only logged, because a late one could undo a newer one. Shutdown tries once more.
 

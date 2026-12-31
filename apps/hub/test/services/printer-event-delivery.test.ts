@@ -683,6 +683,168 @@ describe("An offline printer whose bed the database does not take back", () => {
   });
 });
 
+describe("A cancel while the Hub has no job on the printer", () => {
+  const failure = new AppError("ADAPTER_ERROR", 502, { reason: "no answer" });
+  /** What the printer answers to every cancel, and how often one was sent. */
+  const answer = (t: TestContext, error: Error | null) =>
+    t.mock.method(MockPrinterAdapter.prototype, "cancel", async () => {
+      if (error) throw error;
+    });
+  const cancel = ({ hub, user }: Rig, actor = user) => hub.printService.cancelPrint(actor, K1);
+  const isFailure = (err: unknown) => err === failure;
+  /** The audit entries after the two confirmations of the rig, with who caused them. */
+  const entries = ({ db }: Rig) =>
+    db
+      .prepare(
+        `SELECT action, user_id, details_json FROM audit_log
+         WHERE action IN ('print.canceled', 'bed.revoked_cancel_failed') ORDER BY rowid`,
+      )
+      .all()
+      .map((row) => [row.action, row.user_id, JSON.parse(String(row.details_json))]);
+
+  const outcomes = [
+    {
+      result: "fails",
+      error: failure,
+      rejection: isFailure,
+      bed: "unknown",
+      action: "bed.revoked_cancel_failed",
+      details: { reason: "cancel_not_confirmed" },
+    },
+    {
+      result: "succeeds",
+      error: null,
+      rejection: /no:/,
+      bed: "occupied",
+      action: "print.canceled",
+      details: { jobId: null },
+    },
+  ];
+
+  it("takes back the confirmation of that bed when it fails", async (t) => {
+    const rig = await openRig(t);
+    const sent = answer(t, failure);
+    rig.takeEvents();
+    await assert.rejects(cancel(rig), isFailure);
+    assert.deepEqual([rig.bed(), rig.bed(ENDER)], ["unknown", "clear_confirmed"]);
+    assert.deepEqual(rig.takeEvents(), ["bed unknown"]);
+    assert.deepEqual(entries(rig), [
+      ["bed.revoked_cancel_failed", rig.user.id, { reason: "cancel_not_confirmed" }],
+    ]);
+    await assertNoStart(rig, { code: "BED_NOT_CONFIRMED" });
+
+    await rig.confirm();
+    await rig.start();
+    assert.equal(rig.starts.mock.callCount(), 1);
+    assert.equal(sent.mock.callCount(), 1);
+  });
+
+  it("leaves an occupied bed occupied when it fails", async (t) => {
+    const rig = await openRig(t);
+    await rig.printAtTheMachine();
+    rig.takeEvents();
+    answer(t, failure);
+    await assert.rejects(cancel(rig), isFailure);
+    assert.equal(rig.bed(), "occupied");
+    assert.deepEqual(rig.takeEvents(), []);
+    assert.deepEqual(entries(rig), []);
+  });
+
+  it("changes neither job nor bed when it fails and the Hub does have a job", async (t) => {
+    const rig = await openRig(t);
+    await rig.printing();
+    answer(t, failure);
+    await assert.rejects(cancel(rig), isFailure);
+    pass(t, TEN_MINUTES);
+    assert.deepEqual(jobStates(rig), ["printing"]);
+    assert.equal(rig.bed(), "printing");
+    assert.deepEqual(rig.takeEvents(), []);
+    assert.deepEqual(entries(rig), []);
+  });
+
+  for (const { result, error, rejection, bed, action, details } of outcomes) {
+    it(`reaches the printer before any write, also when SQLite refuses them all: it ${result}`, async (t) => {
+      const rig = await openRig(t);
+      rig.refuseEverything();
+      const transactions = t.mock.method(rig.db, "exec");
+      const before: number[] = [];
+      t.mock.method(MockPrinterAdapter.prototype, "cancel", async () => {
+        before.push(transactions.mock.callCount());
+        if (error) throw error;
+      });
+      await assert.rejects(cancel(rig), error ? isFailure : /readonly/);
+      assert.deepEqual(before, [0]);
+      assert.notEqual(transactions.mock.callCount(), 0, "The write is tried after the command");
+    });
+
+    it(`blocks every start while SQLite refuses its result, and repeats only the write: it ${result}`, async (t) => {
+      const rig = await openRig(t);
+      const sent = answer(t, error);
+      rig.takeEvents();
+      rig.refuse(`INSERT ON main.audit_log WHEN NEW.action = '${action}'`);
+      await assert.rejects(cancel(rig), rejection);
+      assert.equal(rig.refusals(), 1, "A locked database may hold the Hub once, not twice");
+      assert.equal(rig.bed(), "clear_confirmed", "The refused write is the reason for the rest");
+      await assertNoStart(rig, /no:/);
+      assert.deepEqual(await seen(rig), {
+        beds: { [K1]: "unknown", [ENDER]: "clear_confirmed" },
+        ready: [],
+      });
+      await assert.rejects(rig.confirm(), /no:/);
+      const refusals = rig.refusals();
+      pass(t, 1_250);
+      assert.equal(rig.refusals(), refusals + 2);
+      assert.deepEqual(rig.takeEvents(), []);
+
+      rig.accept();
+      pass(t, 5_000);
+      assert.equal(rig.bed(), bed);
+      assert.deepEqual(rig.takeEvents(), [`bed ${bed}`]);
+      assert.deepEqual(entries(rig), [[action, rig.user.id, details]]);
+      await assertNoStart(rig, { code: "BED_NOT_CONFIRMED" });
+
+      await rig.confirm();
+      pass(t, TEN_MINUTES);
+      assert.equal(rig.bed(), "clear_confirmed");
+      await rig.start();
+      assert.equal(rig.starts.mock.callCount(), 1);
+      assert.equal(sent.mock.callCount(), 1);
+    });
+
+    it(`does not take back a confirmation made before the next try: it ${result}`, async (t) => {
+      const rig = await openRig(t);
+      answer(t, error);
+      rig.refuse(`INSERT ON main.audit_log WHEN NEW.action = '${action}'`);
+      await assert.rejects(cancel(rig), rejection);
+      rig.accept();
+      await rig.confirm();
+      pass(t, TEN_MINUTES);
+      assert.equal(rig.bed(), "clear_confirmed");
+      assert.deepEqual(actions(rig).slice(-2), [action, "bed.confirmed_clear"]);
+    });
+  }
+
+  it("keeps the name of each person, once, while SQLite refuses", async (t) => {
+    const rig = await openRig(t);
+    const john = rig.hub.usersRepo.create({
+      username: "john.doe",
+      displayName: "John Doe",
+      passwordHash: "unused",
+      role: "member",
+    });
+    const sent = answer(t, null);
+    rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.canceled'");
+    for (const person of [rig.user, john, john]) await assert.rejects(cancel(rig, person), /no:/);
+    rig.accept();
+    pass(t, 250);
+    assert.deepEqual(entries(rig), [
+      ["print.canceled", rig.user.id, { jobId: null }],
+      ["print.canceled", john.id, { jobId: null }],
+    ]);
+    assert.equal(sent.mock.callCount(), 3, "One command for each request");
+  });
+});
+
 describe("A pause that the database refuses", () => {
   it("is reported, never repeated, and corrected by the end of the print", async (t) => {
     const rig = await openRig(t);
@@ -795,6 +957,20 @@ describe("PrinterEventDelivery", () => {
     pass(t, 250);
     assert.deepEqual(order, ["first", "second"]);
     assert.deepEqual([delivery.has("a"), delivery.has("b")], [true, false]);
+  });
+
+  it("tries once for a request, gives the error back and keeps the event in its place", (t) => {
+    const { delivery, order } = open(t);
+    const [first, second] = ["first", "second"].map((name) => write(t, name, order));
+    delivery.deliver("a", "first", first!.save);
+    assert.throws(() => delivery.saveOrKeep("a", "second", second!.save), /first/);
+    assert.deepEqual([first!.tries, second!.tries], [2, 0], "The second event may not pass the first");
+    first!.works = true;
+    assert.throws(() => delivery.saveOrKeep("a", "third", write(t, "third", order).save), /second/);
+    second!.works = true;
+    pass(t, 250);
+    assert.deepEqual(order, ["first", "second"]);
+    assert.deepEqual([delivery.has("a", "second"), delivery.has("a", "third")], [false, true]);
   });
 
   it("gives up on a round once a failure is slow, also while stopping", (t) => {

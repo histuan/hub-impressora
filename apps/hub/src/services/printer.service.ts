@@ -35,7 +35,11 @@ import type { JobsRepository } from "../db/jobs.repo.js";
 import type { PrintersRepository } from "../db/printers.repo.js";
 import type { UsersRepository } from "../db/users.repo.js";
 import type { HubEventBus } from "../events/event-bus.js";
-import { externalPrintEvent, type PrinterEventDelivery } from "./printer-event-delivery.js";
+import {
+  externalPrintEvent,
+  failedCancelEvent,
+  type PrinterEventDelivery,
+} from "./printer-event-delivery.js";
 
 export interface PrinterWithStatus {
   profile: PrinterProfile;
@@ -680,6 +684,21 @@ export class PrinterService {
   }
 
   /**
+   * For a cancel that failed while the Hub had no job on the printer. The machine may have
+   * stopped a print that the Hub never saw, and the adapter can take the end of that print for
+   * the echo of the cancel and report nothing. A bed confirmed before it is no longer known clear.
+   */
+  revokeBedAfterFailedCancel(printerId: string, userId: string): void {
+    this.printerEvents.deliver(printerId, failedCancelEvent, () =>
+      this.revokeClearConfirmed(printerId, {
+        userId,
+        action: "bed.revoked_cancel_failed",
+        details: { reason: "cancel_not_confirmed" },
+      }),
+    );
+  }
+
+  /**
    * Fail-closed retry hook invoked before authorizing a new print: if SQLite refused the end
    * of a print, an external print or an offline transition (I04), saves it now and propagates
    * any persistent DB error so a print can never start on a bed that only looks clear.
@@ -771,7 +790,18 @@ export class PrinterService {
   private revokeClearConfirmedOnOffline(printerId: string): void {
     // Fail-closed on runtime disconnect: an unmonitored offline gap can hide a full
     // external/SD print, so any idle `clear_confirmed` bed lock must be revoked to `unknown`.
-    // Active jobs (`printing`) and `occupied` states are preserved untouched.
+    this.revokeClearConfirmed(printerId, {
+      userId: null,
+      action: "bed.revoked_offline",
+      details: { reason: "printer_went_offline" },
+    });
+  }
+
+  /** Active jobs (`printing`) and `occupied` states are preserved untouched. */
+  private revokeClearConfirmed(
+    printerId: string,
+    audit: { userId: string | null; action: string; details: Record<string, unknown> },
+  ): void {
     const revoked = withImmediateTransaction(this.db, () => {
       const fresh = this.printersRepo.findById(printerId);
       if (!fresh || fresh.bedState !== "clear_confirmed") {
@@ -790,12 +820,7 @@ export class PrinterService {
       if (!saved) {
         return null;
       }
-      this.auditRepo.record({
-        userId: null,
-        printerId,
-        action: "bed.revoked_offline",
-        details: { reason: "printer_went_offline" },
-      });
+      this.auditRepo.record({ printerId, ...audit });
       return saved;
     });
 

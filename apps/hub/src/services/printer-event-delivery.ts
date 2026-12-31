@@ -9,12 +9,15 @@ type Save = () => void;
 export const jobEndEvent = (jobId: string): string => `job:${jobId}`;
 export const queueItemEvent = (jobId: string): string => `queue:${jobId}`;
 export const externalPrintEvent = (filename: string): string => `external:${filename}`;
+export const failedCancelEvent = "cancel-failed";
+/** One for each person, so a second one keeps an audit entry and repeated clicks add nothing. */
+export const cancelWithoutJobEvent = (userId: string): string => `cancel:${userId}`;
 
 /**
  * Printer events that the database has not accepted yet. An adapter reports the end of a print
  * or a print started at the machine only once, so a failed write is kept in memory and tried
  * again. The error stops here: thrown into an adapter, it would end the Hub process. The queue
- * item of a print that was sent is kept the same way.
+ * item of a print that was sent and the result of a cancel with no Hub job are kept the same way.
  *
  * A save must do its whole write in one transaction and throw only if nothing was written.
  */
@@ -36,11 +39,25 @@ export class PrinterEventDelivery {
         save();
         return;
       } catch (err) {
-        // SQLite's own text for the error code. The message can carry names and paths.
-        this.lastReason = (err as { errstr?: string } | null)?.errstr ?? "unexpected error";
+        this.lastReason = reasonOf(err);
       }
     }
     this.keep(printerId, event, save);
+  }
+
+  /**
+   * For a request that waits for the answer: saves what is kept for the printer and then this
+   * event. If SQLite refuses, the event is kept and the error goes back to the request.
+   */
+  saveOrKeep(printerId: string, event: string, save: Save): void {
+    try {
+      this.flush(printerId);
+      save();
+    } catch (err) {
+      this.lastReason = reasonOf(err);
+      this.keep(printerId, event, save);
+      throw err;
+    }
   }
 
   /** For a pause or a resume. Repeated late, it could undo a newer one, so it is only reported. */
@@ -123,4 +140,9 @@ export class PrinterEventDelivery {
     }
     return saved;
   }
+}
+
+/** SQLite's own text for the error code. The message can carry names and paths. */
+function reasonOf(err: unknown): string {
+  return (err as { errstr?: string } | null)?.errstr ?? "unexpected error";
 }

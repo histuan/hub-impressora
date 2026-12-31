@@ -777,5 +777,27 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
       jobsRes.json() as { jobs: Array<{ id: string; state: string }> }
     ).jobs.find((j) => j.id === jobId);
     assert.equal(failedJob?.state, "failed");
+
+    // The Hub has no job left. A cancel that is still not confirmed takes back a new confirmation.
+    const confirmBed = async () => {
+      const res = await hub.app.inject({
+        method: "POST",
+        url: `/api/printers/${printerId}/bed/confirm`,
+        headers: { cookie },
+        payload: { mode: "local", confirmedTwice: true },
+      });
+      assert.equal(res.statusCode, 200);
+    };
+    const bed = () => hub.services.printers.requirePrinter(printerId).bedState;
+    await confirmBed();
+    assert.equal(bed(), "clear_confirmed");
+    const secondCancel = await hub.app.inject({
+      method: "POST",
+      url: `/api/printers/${printerId}/cancel`,
+      headers: { cookie },
+    });
+    assert.equal(secondCancel.statusCode, 502);
+    assert.equal(secondCancel.json().error.code, "ADAPTER_ERROR");
+    assert.equal(bed(), "unknown");
   });
 });
