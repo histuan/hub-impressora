@@ -166,6 +166,22 @@ export function sortActiveQueueItems<
   );
 }
 
+/**
+ * Single expiration rule for queued items: a `queued` item with a finite `expiresAt`
+ * deadline is expired once `expiresAt <= nowMs`. Items without a deadline (`null`)
+ * or outside `queued` do not expire.
+ */
+export function isQueueItemExpired(
+  item: Pick<QueueItem, "status" | "expiresAt">,
+  nowMs: number,
+): boolean {
+  if (item.status !== "queued" || item.expiresAt === null) {
+    return false;
+  }
+  const expiresAtMs = Date.parse(item.expiresAt);
+  return Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
+}
+
 export function findNextEligibleItemForPrinter<
   T extends Pick<
     QueueItem,
@@ -179,14 +195,26 @@ export function findNextEligibleItemForPrinter<
     | "targetModelLabel"
     | "targetPrinterId"
     | "modelUnknown"
-  > & { metadata?: GcodeMetadata | null | undefined },
+  > & {
+    expiresAt?: string | null | undefined;
+    metadata?: GcodeMetadata | null | undefined;
+  },
 >(
   items: readonly T[],
   printer: Pick<PrinterProfile, "id" | "model"> & Partial<PrinterPhysicalLimits>,
+  nowMs?: number,
 ): T | null {
   const ordered = sortActiveQueueItems(items);
   for (const item of ordered) {
-    if (item.status !== "queued" || item.skipped) {
+    if (
+      item.status !== "queued" ||
+      item.skipped ||
+      (nowMs !== undefined &&
+        isQueueItemExpired(
+          { status: item.status, expiresAt: item.expiresAt ?? null },
+          nowMs,
+        ))
+    ) {
       continue;
     }
     if (doesQueueItemMatchPrinter(item, printer)) {

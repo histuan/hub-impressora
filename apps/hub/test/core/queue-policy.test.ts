@@ -14,6 +14,7 @@ import {
   estimateQueueTimeline,
   evaluatePrinterQueueReadiness,
   findNextEligibleItemForPrinter,
+  isQueueItemExpired,
   rankPrintersForGcodeAnalysis,
   shouldBlockDirectPrintForQueue,
   sortActiveQueueItems,
@@ -1273,6 +1274,117 @@ describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
       assert.equal(afterDelete?.targetScope, "printer");
       assert.equal(afterDelete?.targetPrinterId, null);
       assert.equal(afterDelete?.modelUnknown, true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("applies the single <= expiration rule across isQueueItemExpired, findNextEligibleItemForPrinter, expireItems, and expireStaleItems", () => {
+    const deadlineMs = BASE_NOW_MS + 1_000;
+    const deadlineIso = new Date(deadlineMs).toISOString();
+    const k1 = makePrinter();
+
+    const expiring = makeQueueItem({ id: "q-exp", sortOrder: 10, expiresAt: deadlineIso });
+    const nextValid = makeQueueItem({
+      id: "q-next",
+      sortOrder: 20,
+      expiresAt: new Date(deadlineMs + 60_000).toISOString(),
+    });
+    const noDeadline = makeQueueItem({ id: "q-null", sortOrder: 30, expiresAt: null });
+
+    // Boundary <= on queued items, null never expires, non-queued statuses do not expire.
+    assert.equal(isQueueItemExpired(expiring, deadlineMs - 1), false);
+    assert.equal(isQueueItemExpired(expiring, deadlineMs), true);
+    assert.equal(isQueueItemExpired(expiring, deadlineMs + 1), true);
+    assert.equal(isQueueItemExpired(noDeadline, deadlineMs + 86_400_000), false);
+    assert.equal(
+      isQueueItemExpired({ status: "queued", expiresAt: "2026-12-13T12:00:01Z" }, deadlineMs),
+      true,
+    );
+    for (const status of ["dispatching", "dispatched", "expired", "canceled", "removed"] as const) {
+      assert.equal(
+        isQueueItemExpired({ status, expiresAt: deadlineIso }, deadlineMs + 1),
+        false,
+        status,
+      );
+    }
+
+    // findNextEligibleItemForPrinter ignores expired items at <= nowMs and keeps valid/null items.
+    assert.equal(
+      findNextEligibleItemForPrinter([expiring, nextValid, noDeadline], k1, deadlineMs - 1)?.id,
+      "q-exp",
+    );
+    assert.equal(
+      findNextEligibleItemForPrinter([expiring, nextValid, noDeadline], k1, deadlineMs)?.id,
+      "q-next",
+    );
+    assert.equal(findNextEligibleItemForPrinter([expiring], k1, deadlineMs), null);
+    assert.equal(
+      findNextEligibleItemForPrinter([expiring, noDeadline], k1, deadlineMs)?.id,
+      "q-null",
+    );
+
+    // QueueRepository.expireItems and expireStaleItems enforce the same <= boundary and stay idempotent.
+    const db = openDatabase(":memory:");
+    try {
+      const usersRepo = new UsersRepository(db);
+      const queueRepo = new QueueRepository(db);
+      const user = usersRepo.create({
+        username: "jane.doe",
+        displayName: "Jane Doe",
+        passwordHash: "scrypt:mock",
+        role: "member",
+      });
+      const [itemExp] = queueRepo.createBatch({
+        copies: 1,
+        targetScope: "model",
+        targetModel: "k1 max",
+        targetModelLabel: "Creality K1 Max",
+        targetPrinterId: null,
+        modelUnknown: false,
+        userId: user.id,
+        userDisplayName: user.displayName,
+        filename: "exp.gcode",
+        sha256: "f".repeat(64),
+        filePath: "/tmp/f.gcode",
+        metadata: makeMetadata(),
+        hasThumbnail: false,
+        confirmWarnings: false,
+        expiresAt: deadlineIso,
+        nowIso: BASE_NOW_ISO,
+      });
+      const [itemNull] = queueRepo.createBatch({
+        copies: 1,
+        targetScope: "model",
+        targetModel: "k1 max",
+        targetModelLabel: "Creality K1 Max",
+        targetPrinterId: null,
+        modelUnknown: false,
+        userId: user.id,
+        userDisplayName: user.displayName,
+        filename: "null.gcode",
+        sha256: "0".repeat(64),
+        filePath: "/tmp/0.gcode",
+        metadata: makeMetadata(),
+        hasThumbnail: false,
+        confirmWarnings: false,
+        expiresAt: null,
+        nowIso: BASE_NOW_ISO,
+      });
+
+      assert.deepEqual(
+        queueRepo.expireItems([itemExp!, itemNull!], new Date(deadlineMs - 1).toISOString()),
+        [],
+      );
+      const expired = queueRepo.expireItems([itemExp!, itemNull!], deadlineIso);
+      assert.deepEqual(
+        expired.map((row) => [row.id, row.status, row.resolvedReason, row.updatedAt]),
+        [[itemExp!.id, "expired", "expired", deadlineIso]],
+      );
+      // Idempotent once already expired, and null item stays queued.
+      assert.deepEqual(queueRepo.expireItems([itemExp!, itemNull!], deadlineIso), []);
+      assert.deepEqual(queueRepo.expireStaleItems(deadlineIso), []);
+      assert.equal(queueRepo.findById(itemNull!.id)?.status, "queued");
     } finally {
       db.close();
     }

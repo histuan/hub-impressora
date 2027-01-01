@@ -7,6 +7,7 @@ import type {
   QueuePriority,
   QueueTargetScope,
 } from "@lapin/shared";
+import { isQueueItemExpired } from "../core/queue-policy.js";
 
 interface QueueRow {
   id: string;
@@ -361,19 +362,17 @@ export class QueueRepository {
     return Number(settled.changes) + Number(requeued.changes);
   }
 
-  expireStaleItems(nowIso = new Date().toISOString()): StoredQueueItem[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM print_queue
-         WHERE status = 'queued'
-           AND expires_at IS NOT NULL
-           AND expires_at <= ?`,
-      )
-      .all(nowIso) as unknown as QueueRow[];
-    if (rows.length === 0) {
+  expireItems(
+    items: readonly StoredQueueItem[],
+    nowIso = new Date(Date.now()).toISOString(),
+  ): StoredQueueItem[] {
+    if (items.length === 0) {
       return [];
     }
-    const items = rows.map(mapQueueRow);
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) {
+      return [];
+    }
     const updateStmt = this.db.prepare(
       `UPDATE print_queue
        SET status = 'expired',
@@ -384,6 +383,9 @@ export class QueueRepository {
     );
     const expired: StoredQueueItem[] = [];
     for (const item of items) {
+      if (!isQueueItemExpired(item, nowMs)) {
+        continue;
+      }
       const res = updateStmt.run(nowIso, item.id);
       if (Number(res.changes) > 0) {
         expired.push({
@@ -396,6 +398,33 @@ export class QueueRepository {
       }
     }
     return expired;
+  }
+
+  expireStaleItems(nowIso = new Date(Date.now()).toISOString()): StoredQueueItem[] {
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) {
+      return [];
+    }
+    const candidates = this.db
+      .prepare(
+        `SELECT id, expires_at FROM print_queue
+         WHERE status = 'queued'
+           AND expires_at IS NOT NULL`,
+      )
+      .all() as Array<{ id: string; expires_at: string }>;
+    const expiredIds = candidates
+      .filter((row) =>
+        isQueueItemExpired({ status: "queued", expiresAt: row.expires_at }, nowMs),
+      )
+      .map((row) => row.id);
+    if (expiredIds.length === 0) {
+      return [];
+    }
+    const items: StoredQueueItem[] = [];
+    for (let i = 0; i < expiredIds.length; i += 500) {
+      items.push(...this.findByIds(expiredIds.slice(i, i + 500)));
+    }
+    return this.expireItems(items, nowIso);
   }
 
   updateNote(

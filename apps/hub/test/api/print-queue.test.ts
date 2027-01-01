@@ -3536,4 +3536,544 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       ]);
     });
   });
+
+  describe("queue item expiration during start and reservation", () => {
+    const PRINTER = "mock-k1-max";
+    const BASE_MS = Date.parse("2026-12-20T12:00:00.000Z");
+    const EXPIRES_MS = BASE_MS + 1_000;
+    const EXPIRES_ISO = new Date(EXPIRES_MS).toISOString();
+    const PNG =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const withThumb = (gcode: string) =>
+      `; thumbnail begin 1x1 ${PNG.length}\n; ${PNG}\n; thumbnail end\n${gcode}`;
+
+    async function openExpiryRig(t: TestContext) {
+      t.mock.timers.enable({ apis: ["Date"], now: BASE_MS });
+      const { hub, adminCookie } = await bootHub();
+      const ownerCookie = await createUserAndLogin(hub, adminCookie, "alice", "Alice");
+      await confirmBed(hub, adminCookie, PRINTER);
+
+      const printer = hub.registry.getMockAdapter(PRINTER)!;
+      const startPrintSpy = t.mock.method(printer, "startPrint");
+      const pruneSpy = t.mock.method(GcodeStore.prototype, "pruneOldGcodeFiles");
+      const removeFileSpy = t.mock.method(GcodeStore.prototype, "removeFile");
+
+      const enqueue = async (
+        name: string,
+        gcode: string,
+        expiresAt: string | null,
+      ): Promise<{ id: string; filePath: string }> => {
+        const mp = buildMultipart(name, gcode);
+        const res = await hub.app.inject({
+          method: "POST",
+          url: "/api/queue?targetScope=model",
+          headers: { cookie: ownerCookie, "content-type": mp.contentType },
+          payload: mp.body,
+        });
+        assert.equal(res.statusCode, 201, res.body);
+        const id = res.json().items[0].id as string;
+        hub.db
+          .prepare("UPDATE print_queue SET expires_at = ? WHERE id = ?")
+          .run(expiresAt, id);
+        const row = hub.db
+          .prepare("SELECT file_path FROM print_queue WHERE id = ?")
+          .get(id) as { file_path: string };
+        return { id, filePath: row.file_path };
+      };
+
+      const startItem = (itemId: string) =>
+        hub.app.inject({
+          method: "POST",
+          url: `/api/queue/${itemId}/start`,
+          headers: { cookie: ownerCookie },
+          payload: { printerId: PRINTER },
+        });
+
+      const readBed = () =>
+        hub.db
+          .prepare(
+            "SELECT bed_state, bed_confirmed_by, bed_confirmed_at FROM printers WHERE id = ?",
+          )
+          .get(PRINTER) as {
+          bed_state: string;
+          bed_confirmed_by: string | null;
+          bed_confirmed_at: string | null;
+        };
+
+      const readQueueRow = (id: string) =>
+        hub.db
+          .prepare(
+            `SELECT id, status, resolved_by, resolved_reason, updated_at, dispatched_job_id, expires_at
+             FROM print_queue WHERE id = ?`,
+          )
+          .get(id) as {
+          id: string;
+          status: string;
+          resolved_by: string | null;
+          resolved_reason: string | null;
+          updated_at: string;
+          dispatched_job_id: string | null;
+          expires_at: string | null;
+        };
+
+      const readJobs = () =>
+        hub.db
+          .prepare("SELECT id, filename, state FROM jobs ORDER BY rowid")
+          .all()
+          .map((row) => ({ ...row })) as Array<{
+          id: string;
+          filename: string;
+          state: string;
+        }>;
+
+      const startAuditCapture = () => {
+        const last = hub.db
+          .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_id FROM audit_log")
+          .get() as { max_id: number };
+        const events: Array<{ type: string; action?: string; itemId?: string }> = [];
+        const unsub = hub.eventBus.subscribe((ev) => {
+          if (ev.type === "queue.updated") {
+            events.push({
+              type: ev.type,
+              ...(ev.action !== undefined ? { action: ev.action } : {}),
+              ...(ev.itemId !== undefined ? { itemId: ev.itemId } : {}),
+            });
+          } else if (ev.type === "job.updated" || ev.type === "printer.bed_state") {
+            events.push({ type: ev.type });
+          }
+        });
+        t.after(unsub);
+
+        return {
+          events,
+          newAuditEntries: () =>
+            hub.db
+              .prepare(
+                "SELECT action, user_id, printer_id, details_json FROM audit_log WHERE rowid > ? ORDER BY rowid",
+              )
+              .all(last.max_id)
+              .map((row) => {
+                const record = row as {
+                  action: string;
+                  user_id: string | null;
+                  printer_id: string | null;
+                  details_json: string | null;
+                };
+                return {
+                  action: record.action,
+                  userId: record.user_id,
+                  printerId: record.printer_id,
+                  details: record.details_json
+                    ? (JSON.parse(record.details_json) as Record<string, unknown>)
+                    : null,
+                };
+              }),
+        };
+      };
+
+      const setNow = (ms: number) => {
+        t.mock.timers.setTime(ms);
+      };
+
+      return {
+        hub,
+        adminCookie,
+        ownerCookie,
+        printer,
+        startPrintSpy,
+        pruneSpy,
+        removeFileSpy,
+        enqueue,
+        startItem,
+        readBed,
+        readQueueRow,
+        readJobs,
+        startAuditCapture,
+        setNow,
+      };
+    }
+
+    for (const concurrentReader of [false, true]) {
+      it(`refuses with QUEUE_ITEM_NOT_ACTIVE and persists expiration when item expires during G-code analysis (${concurrentReader ? "with" : "without"} concurrent getQueueSnapshot)`, async (t) => {
+        const rig = await openExpiryRig(t);
+        const first = await rig.enqueue("expiring.gcode", withThumb(VALID_K1_GCODE), EXPIRES_ISO);
+        const second = await rig.enqueue(
+          "valid-next.gcode",
+          withThumb(VALID_K1_GCODE_B),
+          new Date(BASE_MS + 60_000).toISOString(),
+        );
+        const bedBefore = rig.readBed();
+        const capture = rig.startAuditCapture();
+
+        const saveThumbSpy = t.mock.method(GcodeStore.prototype, "saveThumbnail");
+        const expireGlobalSpy = t.mock.method(QueueRepository.prototype, "expireStaleItems");
+        const origDispatch = rig.hub.services.prints.dispatchPreparedGcode.bind(
+          rig.hub.services.prints,
+        );
+        let globalScansBeforeDispatch = 0;
+        let hookRan = false;
+        t.mock.method(
+          rig.hub.services.prints,
+          "dispatchPreparedGcode",
+          async (input: Parameters<typeof origDispatch>[0]) => {
+            hookRan = true;
+            // Item expires at +1000ms while analyzeGcodeFile runs; now at +1001ms.
+            rig.setNow(EXPIRES_MS + 1);
+            if (concurrentReader) {
+              await rig.hub.services.queue.getQueueSnapshot("member");
+            }
+            globalScansBeforeDispatch = expireGlobalSpy.mock.callCount();
+            return origDispatch(input);
+          },
+        );
+
+        rig.setNow(BASE_MS + 500);
+        const res = await rig.startItem(first.id);
+
+        assert.equal(hookRan, true);
+        assert.equal(res.statusCode, 409, res.body);
+        assert.equal(res.json().error.code, "QUEUE_ITEM_NOT_ACTIVE");
+        assert.equal(rig.startPrintSpy.mock.callCount(), 0);
+        assert.equal(saveThumbSpy.mock.callCount(), 0);
+        assert.equal(
+          expireGlobalSpy.mock.callCount() - globalScansBeforeDispatch,
+          0,
+          "dispatchPreparedGcode must not run an extra global expireStaleItems scan",
+        );
+
+        // Persisted expiration on first item; second item stays queued and is never auto-dispatched.
+        const row1 = rig.readQueueRow(first.id);
+        assert.equal(row1.status, "expired");
+        assert.equal(row1.resolved_by, null);
+        assert.equal(row1.resolved_reason, "expired");
+        assert.equal(row1.dispatched_job_id, null);
+        assert.equal(row1.updated_at, new Date(EXPIRES_MS + 1).toISOString());
+
+        const row2 = rig.readQueueRow(second.id);
+        assert.equal(row2.status, "queued");
+        assert.equal(row2.dispatched_job_id, null);
+
+        // No physical cleanup on refusal, no jobs created, bed confirmation intact.
+        assert.equal(rig.pruneSpy.mock.callCount(), 0);
+        assert.equal(rig.removeFileSpy.mock.callCount(), 0);
+        assert.equal(existsSync(first.filePath), true);
+        assert.deepEqual(rig.readJobs(), []);
+        assert.deepEqual(rig.readBed(), bedBefore);
+
+        // Exactly one queue.expired audit entry and one queue.updated(expired) event.
+        const audits = capture.newAuditEntries();
+        assert.equal(audits.length, 1);
+        assert.equal(audits[0]?.action, "queue.expired");
+        assert.equal(audits[0]?.userId, null);
+        assert.equal(audits[0]?.details?.["queueItemId"], first.id);
+        assert.deepEqual(capture.events, [{ type: "queue.updated", action: "expired" }]);
+      });
+    }
+
+    it("refuses at exact <= boundary during saveThumbnail wait, persists expiration, and skips adapter calls", async (t) => {
+      const rig = await openExpiryRig(t);
+      const first = await rig.enqueue("thumb-expiry.gcode", withThumb(VALID_K1_GCODE), EXPIRES_ISO);
+      const second = await rig.enqueue(
+        "next-piece.gcode",
+        withThumb(VALID_K1_GCODE_B),
+        new Date(BASE_MS + 60_000).toISOString(),
+      );
+      const bedBefore = rig.readBed();
+      const capture = rig.startAuditCapture();
+
+      const expireGlobalSpy = t.mock.method(QueueRepository.prototype, "expireStaleItems");
+      const origFindById = QueueRepository.prototype.findById;
+      let inReservation = false;
+      let reservationItemReads = 0;
+      t.mock.method(
+        QueueRepository.prototype,
+        "findById",
+        function (this: QueueRepository, id: string) {
+          if (inReservation) {
+            reservationItemReads += 1;
+          }
+          return origFindById.call(this, id);
+        },
+      );
+
+      let globalScansAtThumb = 0;
+      const origSaveThumb = GcodeStore.prototype.saveThumbnail;
+      const saveThumbSpy = t.mock.method(
+        GcodeStore.prototype,
+        "saveThumbnail",
+        async function (this: GcodeStore, sha: string, png: string) {
+          const saved = await origSaveThumb.call(this, sha, png);
+          // Cross exact <= deadline (1000 ms) during thumbnail wait.
+          rig.setNow(EXPIRES_MS);
+          globalScansAtThumb = expireGlobalSpy.mock.callCount();
+          inReservation = true;
+          return saved;
+        },
+      );
+
+      rig.setNow(EXPIRES_MS - 1);
+      const res = await rig.startItem(first.id);
+      inReservation = false;
+
+      assert.equal(saveThumbSpy.mock.callCount(), 1);
+      assert.equal(reservationItemReads, 1);
+      assert.equal(expireGlobalSpy.mock.callCount() - globalScansAtThumb, 0);
+      assert.equal(res.statusCode, 409, res.body);
+      assert.equal(res.json().error.code, "QUEUE_ITEM_NOT_ACTIVE");
+      assert.equal(rig.startPrintSpy.mock.callCount(), 0);
+      assert.equal(rig.pruneSpy.mock.callCount(), 0);
+      assert.equal(rig.removeFileSpy.mock.callCount(), 0);
+      assert.equal(existsSync(first.filePath), true);
+
+      const row1 = rig.readQueueRow(first.id);
+      assert.equal(row1.status, "expired");
+      assert.equal(row1.resolved_by, null);
+      assert.equal(row1.resolved_reason, "expired");
+      assert.equal(row1.dispatched_job_id, null);
+      assert.equal(row1.updated_at, EXPIRES_ISO);
+
+      assert.equal(rig.readQueueRow(second.id).status, "queued");
+      assert.deepEqual(rig.readJobs(), []);
+      assert.deepEqual(rig.readBed(), bedBefore);
+
+      const audits = capture.newAuditEntries();
+      assert.equal(audits.length, 1);
+      assert.equal(audits[0]?.action, "queue.expired");
+      assert.equal(audits[0]?.details?.["queueItemId"], first.id);
+      assert.deepEqual(capture.events, [{ type: "queue.updated", action: "expired" }]);
+    });
+
+    it("captures reservation time after BEGIN IMMEDIATE so 999 ms -> 1000 ms on lock acquisition refuses and persists expiration", async (t) => {
+      const rig = await openExpiryRig(t);
+      const first = await rig.enqueue("lock-boundary.gcode", withThumb(VALID_K1_GCODE), EXPIRES_ISO);
+      const bedBefore = rig.readBed();
+      const capture = rig.startAuditCapture();
+
+      let armedForBeginImmediate = false;
+      let jumpedAtBeginImmediate = false;
+      const origSaveThumb = GcodeStore.prototype.saveThumbnail;
+      t.mock.method(
+        GcodeStore.prototype,
+        "saveThumbnail",
+        async function (this: GcodeStore, sha: string, png: string) {
+          const saved = await origSaveThumb.call(this, sha, png);
+          // Still 999 ms when thumbnail write finishes.
+          armedForBeginImmediate = true;
+          return saved;
+        },
+      );
+
+      const origExec = rig.hub.db.exec.bind(rig.hub.db);
+      t.mock.method(rig.hub.db, "exec", (sql: string) => {
+        const out = origExec(sql);
+        if (armedForBeginImmediate && sql.trim().toUpperCase().startsWith("BEGIN IMMEDIATE")) {
+          armedForBeginImmediate = false;
+          jumpedAtBeginImmediate = true;
+          rig.setNow(EXPIRES_MS);
+        }
+        return out;
+      });
+
+      rig.setNow(EXPIRES_MS - 1);
+      const res = await rig.startItem(first.id);
+
+      assert.equal(jumpedAtBeginImmediate, true);
+      assert.equal(res.statusCode, 409, res.body);
+      assert.equal(res.json().error.code, "QUEUE_ITEM_NOT_ACTIVE");
+      assert.equal(rig.startPrintSpy.mock.callCount(), 0);
+      assert.equal(rig.pruneSpy.mock.callCount(), 0);
+      assert.equal(rig.removeFileSpy.mock.callCount(), 0);
+
+      const row = rig.readQueueRow(first.id);
+      assert.equal(row.status, "expired");
+      assert.equal(row.resolved_reason, "expired");
+      assert.equal(row.updated_at, EXPIRES_ISO);
+      assert.deepEqual(rig.readJobs(), []);
+      assert.deepEqual(rig.readBed(), bedBefore);
+
+      const audits = capture.newAuditEntries();
+      assert.equal(audits.length, 1);
+      assert.equal(audits[0]?.action, "queue.expired");
+      assert.deepEqual(capture.events, [{ type: "queue.updated", action: "expired" }]);
+    });
+
+    it("dispatches valid control 1 ms before expiry", async (t) => {
+      const rigValid = await openExpiryRig(t);
+      const validItem = await rigValid.enqueue(
+        "valid-999.gcode",
+        withThumb(VALID_K1_GCODE),
+        EXPIRES_ISO,
+      );
+      const validCapture = rigValid.startAuditCapture();
+
+      rigValid.setNow(EXPIRES_MS - 1);
+      const validRes = await rigValid.startItem(validItem.id);
+      assert.equal(validRes.statusCode, 201, validRes.body);
+      assert.equal(rigValid.startPrintSpy.mock.callCount(), 1);
+      assert.equal(rigValid.readQueueRow(validItem.id).status, "dispatched");
+      assert.equal(
+        validCapture.newAuditEntries().filter((a) => a.action === "queue.expired").length,
+        0,
+      );
+    });
+
+    it("dispatches item with null expires_at without expiring", async (t) => {
+      const rigNull = await openExpiryRig(t);
+      const nullItem = await rigNull.enqueue("no-expiry.gcode", withThumb(VALID_K1_GCODE_B), null);
+      const nullCapture = rigNull.startAuditCapture();
+
+      rigNull.setNow(BASE_MS + 10 * 3600 * 1000);
+      const nullRes = await rigNull.startItem(nullItem.id);
+      assert.equal(nullRes.statusCode, 201, nullRes.body);
+      assert.equal(rigNull.startPrintSpy.mock.callCount(), 1);
+      assert.equal(rigNull.readQueueRow(nullItem.id).status, "dispatched");
+      assert.equal(
+        nullCapture.newAuditEntries().filter((a) => a.action === "queue.expired").length,
+        0,
+      );
+    });
+
+    it("expires an earlier stale item during analysis and points a later non-head item to the real next eligible head", async (t) => {
+      const rigHead = await openExpiryRig(t);
+      const q1 = await rigHead.enqueue("first-stale.gcode", withThumb(VALID_K1_GCODE), EXPIRES_ISO);
+      const q2 = await rigHead.enqueue(
+        "second-eligible.gcode",
+        withThumb(VALID_K1_GCODE_B),
+        new Date(BASE_MS + 60_000).toISOString(),
+      );
+      const q3 = await rigHead.enqueue(
+        "third-behind.gcode",
+        withThumb(VALID_K1_GCODE_C),
+        new Date(BASE_MS + 60_000).toISOString(),
+      );
+      const bedBefore = rigHead.readBed();
+      const captureHead = rigHead.startAuditCapture();
+
+      const origDispatchHead = rigHead.hub.services.prints.dispatchPreparedGcode.bind(
+        rigHead.hub.services.prints,
+      );
+      t.mock.method(
+        rigHead.hub.services.prints,
+        "dispatchPreparedGcode",
+        async (input: Parameters<typeof origDispatchHead>[0]) => {
+          rigHead.setNow(EXPIRES_MS + 1);
+          return origDispatchHead(input);
+        },
+      );
+
+      rigHead.setNow(BASE_MS + 500);
+      const resQ3 = await rigHead.startItem(q3.id);
+      assert.equal(resQ3.statusCode, 409, resQ3.body);
+      assert.equal(resQ3.json().error.code, "QUEUE_NOT_HEAD");
+      assert.equal(resQ3.json().error.details?.["nextQueueItemId"], q2.id);
+      assert.equal(resQ3.json().error.details?.["nextFilename"], "second-eligible.gcode");
+      assert.equal(rigHead.startPrintSpy.mock.callCount(), 0);
+      assert.equal(rigHead.readQueueRow(q1.id).status, "expired");
+      assert.equal(rigHead.readQueueRow(q2.id).status, "queued");
+      assert.equal(rigHead.readQueueRow(q3.id).status, "queued");
+      assert.deepEqual(rigHead.readJobs(), []);
+      assert.deepEqual(rigHead.readBed(), bedBefore);
+      assert.deepEqual(
+        captureHead.newAuditEntries().map((a) => [a.action, a.details?.["queueItemId"]]),
+        [["queue.expired", q1.id]],
+      );
+      assert.deepEqual(captureHead.events, [{ type: "queue.updated", action: "expired" }]);
+    });
+
+    it("dispatches the next eligible item without false QUEUE_NOT_HEAD when the earlier item expires during analysis", async (t) => {
+      const rigNext = await openExpiryRig(t);
+      const staleHead = await rigNext.enqueue(
+        "stale-head.gcode",
+        withThumb(VALID_K1_GCODE),
+        EXPIRES_ISO,
+      );
+      const nextEligible = await rigNext.enqueue(
+        "next-becomes-head.gcode",
+        withThumb(VALID_K1_GCODE_B),
+        new Date(BASE_MS + 60_000).toISOString(),
+      );
+      const captureNext = rigNext.startAuditCapture();
+
+      const origDispatchNext = rigNext.hub.services.prints.dispatchPreparedGcode.bind(
+        rigNext.hub.services.prints,
+      );
+      t.mock.method(
+        rigNext.hub.services.prints,
+        "dispatchPreparedGcode",
+        async (input: Parameters<typeof origDispatchNext>[0]) => {
+          rigNext.setNow(EXPIRES_MS);
+          return origDispatchNext(input);
+        },
+      );
+
+      rigNext.setNow(BASE_MS + 500);
+      const resQ2 = await rigNext.startItem(nextEligible.id);
+      assert.equal(resQ2.statusCode, 201, resQ2.body);
+      assert.equal(rigNext.startPrintSpy.mock.callCount(), 1);
+      assert.equal(rigNext.readQueueRow(staleHead.id).status, "expired");
+      assert.equal(rigNext.readQueueRow(staleHead.id).resolved_reason, "expired");
+      assert.equal(rigNext.readQueueRow(nextEligible.id).status, "dispatched");
+      assert.deepEqual(
+        rigNext.readJobs().map(({ filename, state }) => ({ filename, state })),
+        [{ filename: "next-becomes-head.gcode", state: "printing" }],
+      );
+      assert.equal(
+        captureNext
+          .newAuditEntries()
+          .filter((a) => a.action === "queue.expired" && a.details?.["queueItemId"] === staleHead.id)
+          .length,
+        1,
+      );
+      assert.ok(
+        captureNext.events.some((e) => e.type === "queue.updated" && e.action === "expired"),
+      );
+      assert.ok(
+        captureNext.events.some(
+          (e) =>
+            e.type === "queue.updated" &&
+            e.action === "dispatched" &&
+            e.itemId === nextEligible.id,
+        ),
+      );
+    });
+
+    it("keeps direct print flow intact when queue is empty and when a valid item is queued", async (t) => {
+      const rig = await openExpiryRig(t);
+      const queued = await rig.enqueue(
+        "queued-active.gcode",
+        VALID_K1_GCODE,
+        new Date(BASE_MS + 60_000).toISOString(),
+      );
+
+      const mpBlocked = buildMultipart("direct.gcode", VALID_K1_GCODE_B);
+      const blockedRes = await rig.hub.app.inject({
+        method: "POST",
+        url: `/api/printers/${PRINTER}/print`,
+        headers: { cookie: rig.ownerCookie, "content-type": mpBlocked.contentType },
+        payload: mpBlocked.body,
+      });
+      assert.equal(blockedRes.statusCode, 409, blockedRes.body);
+      assert.equal(blockedRes.json().error.code, "QUEUE_NOT_HEAD");
+      assert.equal(blockedRes.json().error.details?.["nextQueueItemId"], queued.id);
+      assert.equal(rig.startPrintSpy.mock.callCount(), 0);
+
+      // Remove queued item and confirm direct print starts cleanly.
+      const delRes = await rig.hub.app.inject({
+        method: "DELETE",
+        url: `/api/queue/${queued.id}`,
+        headers: { cookie: rig.ownerCookie },
+      });
+      assert.equal(delRes.statusCode, 200, delRes.body);
+
+      const mpDirect = buildMultipart("direct-ok.gcode", VALID_K1_GCODE_B);
+      const okRes = await rig.hub.app.inject({
+        method: "POST",
+        url: `/api/printers/${PRINTER}/print`,
+        headers: { cookie: rig.ownerCookie, "content-type": mpDirect.contentType },
+        payload: mpDirect.body,
+      });
+      assert.equal(okRes.statusCode, 201, okRes.body);
+      assert.equal(rig.startPrintSpy.mock.callCount(), 1);
+    });
+  });
 });

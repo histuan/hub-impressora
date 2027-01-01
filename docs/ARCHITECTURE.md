@@ -86,7 +86,7 @@ For examples, see the [queue integration tests](../apps/hub/test/api/print-queue
 
 The tests fix these orders ([guards](../apps/hub/test/core/guards.test.ts), [queue policy](../apps/hub/test/core/queue-policy.test.ts)).
 
-`dispatchPreparedGcode` applies the start guard twice: once before it saves the thumbnail and again inside the transaction of step 4. The second time it reads again the person, the session, the queue item and its place, the printer, the active job and recent copies of the file. It does not ask the printer again. If the printer goes offline or reports an external print in between, the bed loses its confirmation, and that is what stops the start.
+`dispatchPreparedGcode` applies the start guard twice: once before it saves the thumbnail and again inside the transaction of step 4. Inside that transaction, it reads the clock once after `BEGIN IMMEDIATE` acquires the write lock and reuses that instant for the session, queue expiration (`isQueueItemExpired`, `expiresAt <= now`), bed confirmation TTL, duplicate window and dispatch claim. The second check reads again the person, the session, the queue item and its place, the printer, the active job and recent copies of the file, without asking the printer again. For a queue start, any queued item already past its deadline at check or reservation time is skipped when finding the eligible head and persisted as `expired` (with its audit entry and `queue.updated` event, and no file deletion) even when the start is refused. If the printer goes offline or reports an external print in between, the bed loses its confirmation, and that is what stops the start.
 
 #### Printer limits in the validator
 
