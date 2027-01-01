@@ -3843,6 +3843,72 @@ describe("Q2 Print Queue, Ephemeral Staging & Astra Validity/Telemetry", () => {
       assert.deepEqual(capture.events, [{ type: "queue.updated", action: "expired" }]);
     });
 
+    it("rolls back expiration when queue.expired audit insert aborts during reservation, then recovers once on the next read", async (t) => {
+      const rig = await openExpiryRig(t);
+      const first = await rig.enqueue("audit-rollback.gcode", withThumb(VALID_K1_GCODE), EXPIRES_ISO);
+      const bedBefore = rig.readBed();
+      const capture = rig.startAuditCapture();
+
+      rig.hub.db.exec(`
+        CREATE TRIGGER fail_queue_expired_audit
+        BEFORE INSERT ON audit_log
+        WHEN NEW.action = 'queue.expired'
+        BEGIN
+          SELECT RAISE(ABORT, 'injected audit failure');
+        END;
+      `);
+
+      const origSaveThumb = GcodeStore.prototype.saveThumbnail;
+      const saveThumbSpy = t.mock.method(
+        GcodeStore.prototype,
+        "saveThumbnail",
+        async function (this: GcodeStore, sha: string, png: string) {
+          const saved = await origSaveThumb.call(this, sha, png);
+          rig.setNow(EXPIRES_MS);
+          return saved;
+        },
+      );
+
+      rig.setNow(EXPIRES_MS - 1);
+      const res = await rig.startItem(first.id);
+
+      assert.equal(saveThumbSpy.mock.callCount(), 1);
+      assert.equal(res.statusCode, 500, res.body);
+      assert.equal(rig.startPrintSpy.mock.callCount(), 0);
+      assert.deepEqual(rig.readJobs(), []);
+      assert.deepEqual(rig.readBed(), bedBefore);
+      assert.equal(rig.readQueueRow(first.id).status, "queued");
+      assert.equal(rig.readQueueRow(first.id).resolved_reason, null);
+      assert.deepEqual(capture.newAuditEntries(), []);
+      assert.deepEqual(capture.events, []);
+
+      // Release the audit failure: the next queue read expires and audits the item once.
+      rig.hub.db.exec("DROP TRIGGER fail_queue_expired_audit;");
+      const firstRead = await rig.hub.app.inject({
+        method: "GET",
+        url: "/api/queue",
+        headers: { cookie: rig.ownerCookie },
+      });
+      assert.equal(firstRead.statusCode, 200, firstRead.body);
+      assert.deepEqual(firstRead.json().items, []);
+      assert.equal(rig.readQueueRow(first.id).status, "expired");
+      assert.equal(rig.readQueueRow(first.id).resolved_reason, "expired");
+
+      const secondRead = await rig.hub.app.inject({
+        method: "GET",
+        url: "/api/queue",
+        headers: { cookie: rig.ownerCookie },
+      });
+      assert.equal(secondRead.statusCode, 200, secondRead.body);
+      assert.deepEqual(secondRead.json().items, []);
+
+      const audits = capture.newAuditEntries();
+      assert.equal(audits.length, 1);
+      assert.equal(audits[0]?.action, "queue.expired");
+      assert.equal(audits[0]?.details?.["queueItemId"], first.id);
+      assert.deepEqual(capture.events, [{ type: "queue.updated", action: "expired" }]);
+    });
+
     it("captures reservation time after BEGIN IMMEDIATE so 999 ms -> 1000 ms on lock acquisition refuses and persists expiration", async (t) => {
       const rig = await openExpiryRig(t);
       const first = await rig.enqueue("lock-boundary.gcode", withThumb(VALID_K1_GCODE), EXPIRES_ISO);

@@ -29,6 +29,7 @@ import {
   doesQueueItemMatchPrinter,
   findNextEligibleItemForPrinter,
   isQueueItemExpired,
+  partitionExpiredQueueItems,
   shouldBlockDirectPrintForQueue,
   shouldRejectDuplicate,
 } from "../core/queue-policy.js";
@@ -1523,21 +1524,11 @@ export class PrintService {
           expiredQueueItems,
         };
       }
-      const activeItems = this.queueRepo.listActive();
-      let nonExpiredActiveItems: StoredQueueItem[] | null = null;
-      for (let i = 0; i < activeItems.length; i += 1) {
-        const activeItem = activeItems[i]!;
-        if (isQueueItemExpired(activeItem, nowMs)) {
-          if (nonExpiredActiveItems === null) {
-            nonExpiredActiveItems = activeItems.slice(0, i);
-          }
-          expiredQueueItems.push(activeItem);
-        } else if (nonExpiredActiveItems !== null) {
-          nonExpiredActiveItems.push(activeItem);
-        }
-      }
+      const { active: nonExpiredActiveItems, expired: staleActiveItems } =
+        partitionExpiredQueueItems(this.queueRepo.listActive(), nowMs);
+      expiredQueueItems.push(...staleActiveItems);
       const headItem = findNextEligibleItemForPrinter(
-        nonExpiredActiveItems ?? activeItems,
+        nonExpiredActiveItems,
         profile,
       );
       if (!headItem || headItem.id !== queueItemId) {

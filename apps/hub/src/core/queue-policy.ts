@@ -188,6 +188,32 @@ export function isQueueItemExpired(
   return Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
 }
 
+/**
+ * Separates expired queued items from remaining items in one pass without
+ * copying `items` when nothing has expired at `nowMs`.
+ */
+export function partitionExpiredQueueItems<
+  T extends Pick<QueueItem, "status" | "expiresAt">,
+>(
+  items: readonly T[],
+  nowMs: number,
+): { active: readonly T[]; expired: T[] } {
+  const expired: T[] = [];
+  let active: T[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (isQueueItemExpired(item, nowMs)) {
+      if (active === null) {
+        active = items.slice(0, i);
+      }
+      expired.push(item);
+    } else if (active !== null) {
+      active.push(item);
+    }
+  }
+  return { active: active ?? items, expired };
+}
+
 export function findNextEligibleItemForPrinter<
   T extends Pick<
     QueueItem,
@@ -201,26 +227,14 @@ export function findNextEligibleItemForPrinter<
     | "targetModelLabel"
     | "targetPrinterId"
     | "modelUnknown"
-  > & {
-    expiresAt?: string | null | undefined;
-    metadata?: GcodeMetadata | null | undefined;
-  },
+  > & { metadata?: GcodeMetadata | null | undefined },
 >(
   items: readonly T[],
   printer: Pick<PrinterProfile, "id" | "model"> & Partial<PrinterPhysicalLimits>,
-  nowMs?: number,
 ): T | null {
   let best: T | null = null;
   for (const item of items) {
-    if (
-      item.status !== "queued" ||
-      item.skipped ||
-      (nowMs !== undefined &&
-        isQueueItemExpired(
-          { status: item.status, expiresAt: item.expiresAt ?? null },
-          nowMs,
-        ))
-    ) {
+    if (item.status !== "queued" || item.skipped) {
       continue;
     }
     if (best !== null && compareActiveQueueItems(item, best) >= 0) {

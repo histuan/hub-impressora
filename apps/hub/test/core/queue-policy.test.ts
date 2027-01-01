@@ -15,6 +15,7 @@ import {
   evaluatePrinterQueueReadiness,
   findNextEligibleItemForPrinter,
   isQueueItemExpired,
+  partitionExpiredQueueItems,
   rankPrintersForGcodeAnalysis,
   shouldBlockDirectPrintForQueue,
   sortActiveQueueItems,
@@ -1279,7 +1280,7 @@ describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
     }
   });
 
-  it("applies the single <= expiration rule across isQueueItemExpired, findNextEligibleItemForPrinter, expireItems, and expireStaleItems", () => {
+  it("applies the single <= expiration rule across isQueueItemExpired, partitionExpiredQueueItems, findNextEligibleItemForPrinter, expireItems, and expireStaleItems", () => {
     const deadlineMs = BASE_NOW_MS + 1_000;
     const deadlineIso = new Date(deadlineMs).toISOString();
     const k1 = makePrinter();
@@ -1309,20 +1310,33 @@ describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
       );
     }
 
-    // findNextEligibleItemForPrinter ignores expired items at <= nowMs and keeps valid/null items.
-    assert.equal(
-      findNextEligibleItemForPrinter([expiring, nextValid, noDeadline], k1, deadlineMs - 1)?.id,
-      "q-exp",
-    );
-    assert.equal(
-      findNextEligibleItemForPrinter([expiring, nextValid, noDeadline], k1, deadlineMs)?.id,
-      "q-next",
-    );
-    assert.equal(findNextEligibleItemForPrinter([expiring], k1, deadlineMs), null);
-    assert.equal(
-      findNextEligibleItemForPrinter([expiring, noDeadline], k1, deadlineMs)?.id,
-      "q-null",
-    );
+    // Exercise the exact Hub selection path: partitionExpiredQueueItems -> findNextEligibleItemForPrinter.
+    const selectHead = (items: readonly QueueItem[], nowMs: number) => {
+      const { active, expired } = partitionExpiredQueueItems(items, nowMs);
+      return {
+        active,
+        expiredIds: expired.map((item) => item.id),
+        headId: findNextEligibleItemForPrinter(active, k1)?.id ?? null,
+      };
+    };
+
+    const allThree = [expiring, nextValid, noDeadline];
+    const beforeExpiry = selectHead(allThree, deadlineMs - 1);
+    assert.equal(beforeExpiry.active, allThree, "0 expired items must avoid copying the input array");
+    assert.deepEqual(beforeExpiry.expiredIds, []);
+    assert.equal(beforeExpiry.headId, "q-exp");
+
+    const atExpiry = selectHead(allThree, deadlineMs);
+    assert.deepEqual(atExpiry.expiredIds, ["q-exp"]);
+    assert.equal(atExpiry.headId, "q-next");
+
+    const onlyExpired = selectHead([expiring], deadlineMs);
+    assert.deepEqual(onlyExpired.expiredIds, ["q-exp"]);
+    assert.equal(onlyExpired.headId, null);
+
+    const expiredAndNull = selectHead([expiring, noDeadline], deadlineMs);
+    assert.deepEqual(expiredAndNull.expiredIds, ["q-exp"]);
+    assert.equal(expiredAndNull.headId, "q-null");
 
     // QueueRepository.expireItems and expireStaleItems enforce the same <= boundary and stay idempotent.
     const db = openDatabase(":memory:");
@@ -1432,8 +1446,17 @@ describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
       }),
     ];
 
-    assert.equal(findNextEligibleItemForPrinter(unsorted, k1, deadlineMs - 1)?.id, "q-expired");
-    assert.equal(findNextEligibleItemForPrinter(unsorted, k1, deadlineMs)?.id, "q-a1");
+    const beforeDeadline = partitionExpiredQueueItems(unsorted, deadlineMs - 1);
+    assert.equal(beforeDeadline.active, unsorted);
+    assert.deepEqual(beforeDeadline.expired, []);
+    assert.equal(findNextEligibleItemForPrinter(beforeDeadline.active, k1)?.id, "q-expired");
+
+    const atDeadline = partitionExpiredQueueItems(unsorted, deadlineMs);
+    assert.deepEqual(
+      atDeadline.expired.map((item) => item.id),
+      ["q-expired"],
+    );
+    assert.equal(findNextEligibleItemForPrinter(atDeadline.active, k1)?.id, "q-a1");
   });
 
   it("pre-selects stale rows strictly via bounded idx_print_queue_expires probes without materializing future items or calling findByIds", (t) => {
