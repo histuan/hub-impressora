@@ -37,7 +37,7 @@ const belongsToJob = (event: string, jobId: string): boolean =>
  * A save must do its whole write in one transaction and throw only if nothing was written.
  */
 export class PrinterEventDelivery {
-  /** By printer, in the order reported. */
+  /** Printers in the order the next round tries them, each with its events in the order reported. */
   private readonly kept = new Map<string, Map<string, Save>>();
   private timer: NodeJS.Timeout | null = null;
   private failedRounds = 0;
@@ -207,19 +207,35 @@ export class PrinterEventDelivery {
     this.timer.unref();
   }
 
-  /** Tries every printer, but gives up on the round once failing gets slow. */
+  /**
+   * Tries every printer, but gives up on the round once failing gets slow. Those that failed then
+   * go behind those not tried, so a printer that always fails slowly cannot hold back the others.
+   */
   private flushAll(): boolean {
     const startedAt = performance.now();
-    let saved = true;
+    const failed: string[] = [];
     for (const printerId of [...this.kept.keys()]) {
       try {
         this.flush(printerId);
       } catch {
-        saved = false;
-        if (performance.now() - startedAt >= SLOW_FAILURE_MS) break;
+        failed.push(printerId);
+        if (performance.now() - startedAt >= SLOW_FAILURE_MS) {
+          this.moveToEnd(failed);
+          break;
+        }
       }
     }
-    return saved;
+    return failed.length === 0;
+  }
+
+  /** Moves the printers that still have events, each with what it has left. */
+  private moveToEnd(printerIds: string[]): void {
+    for (const printerId of printerIds) {
+      const events = this.kept.get(printerId);
+      if (!events) continue;
+      this.kept.delete(printerId);
+      this.kept.set(printerId, events);
+    }
   }
 }
 
