@@ -4433,4 +4433,226 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       assert.deepEqual(events, []);
     }
   });
+
+  it("distinguishes fresh autoConnect:false state from observed offline, blocks mid-storage interruptions, and keeps valid upload/space/422 behavior", async () => {
+    const server = await startMockMoonrakerServer();
+    disposables.push(() => server.close());
+    const gcode = createTempGcodeFile(8 * 1024);
+    disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+
+    const req = (jobId: string) => ({
+      jobId,
+      filename: "window.gcode",
+      filePath: gcode.filePath,
+      sha256: gcode.sha256,
+      sizeBytes: gcode.byteLength,
+    });
+
+    // 1. Fresh autoConnect:false starts in initial "offline" without any observed interruption:
+    //    low storage, 422, and a single valid upload must all keep working normally.
+    const manualAdapter = new MoonrakerAdapter(
+      "k1-fresh-manual",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {},
+      { autoConnect: false, offlinePollCooldownMs: 0 },
+    );
+    disposables.push(() => manualAdapter.dispose());
+
+    server.setDiskUsage(100 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+    await assert.rejects(
+      () => manualAdapter.startPrint(req("j-low")),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "PRINTER_STORAGE_LOW" &&
+        err.details?.["sentToPrinter"] === false,
+    );
+    assert.equal(server.getState().uploads.length, 0);
+
+    server.setDiskUsage(4 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+    server.setUploadBehavior("force-422");
+    await assert.rejects(
+      () => manualAdapter.startPrint(req("j-422")),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "GCODE_CHECKSUM_MISMATCH" &&
+        err.statusCode === 422 &&
+        err.details?.["sentToPrinter"] === undefined,
+    );
+    assert.equal(server.getState().uploads.length, 1);
+
+    server.setUploadBehavior("checksum-check");
+    await manualAdapter.startPrint(req("j-valid"));
+    assert.equal(server.getState().uploads.length, 2);
+    await manualAdapter.cancel();
+
+    // 2. Once offline IS observed (failed status poll), startPrint refuses immediately with zero storage check and zero POST.
+    let directoryHits = 0;
+    let failPoll = true;
+    const flakyServer = http.createServer((reqHttp, res) => {
+      const pathname = new URL(reqHttp.url ?? "/", "http://127.0.0.1").pathname;
+      if (pathname === "/printer/objects/query") {
+        if (failPoll) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Offline" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ result: { status: { print_stats: { state: "standby", filename: "" } } } }));
+        return;
+      }
+      if (pathname === "/server/files/directory") {
+        directoryHits += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ result: { disk_usage: { free: 4e9, total: 8e9 } } }));
+        return;
+      }
+      if (pathname === "/server/files/upload") {
+        reqHttp.resume();
+        reqHttp.on("end", () => {
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(JSON.stringify({ result: { print_started: true, print_queued: false } }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => flakyServer.listen(0, "127.0.0.1", () => resolve()));
+    disposables.push(
+      () =>
+        new Promise<void>((resolve) => {
+          flakyServer.closeAllConnections?.();
+          flakyServer.close(() => resolve());
+        }),
+    );
+    const flakyAddr = flakyServer.address();
+    assert.ok(flakyAddr && typeof flakyAddr !== "string");
+
+    const observedAdapter = new MoonrakerAdapter(
+      "k1-observed-offline",
+      { type: "moonraker", baseUrl: `http://127.0.0.1:${flakyAddr.port}`, minFreeStorageMb: 500 },
+      {},
+      { autoConnect: false, offlinePollCooldownMs: 0 },
+    );
+    disposables.push(() => observedAdapter.dispose());
+
+    assert.equal((await observedAdapter.getStatus()).state, "offline");
+    await assert.rejects(
+      () => observedAdapter.startPrint(req("j-obs-offline")),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "PRINTER_OFFLINE" &&
+        err.statusCode === 503 &&
+        err.details?.["sentToPrinter"] === false,
+    );
+    assert.equal(directoryHits, 0, "Observed offline must refuse before storage check and upload");
+
+    // Recover via poll -> startPrint succeeds cleanly with one storage check and one upload.
+    failPoll = false;
+    assert.equal((await observedAdapter.getStatus({ bypassCooldown: true })).state, "idle");
+    await observedAdapter.startPrint(req("j-recovered"));
+    assert.equal(directoryHits, 1);
+
+    // 3. Mid-storage WS loss + fast reconnect back to idle AND transient error from `complete` -> `standby`
+    //    both block with sentToPrinter: false and zero uploads.
+    const wsAdapter = new MoonrakerAdapter(
+      "k1-ws-mid-storage",
+      { type: "moonraker", baseUrl: server.baseUrl, minFreeStorageMb: 500 },
+      {},
+      { autoConnect: true, reconnectDelaysMs: [15, 30] },
+    );
+    disposables.push(() => wsAdapter.dispose());
+    await waitFor(() => server.getState().subscribeMessages.length >= 1);
+
+    const cases: Array<{
+      label: string;
+      expectedCode: string;
+      setup?: () => Promise<void>;
+      duringStorage: () => Promise<void>;
+    }> = [
+      {
+        label: "WS drop and reconnect to idle during storage check",
+        expectedCode: "BED_NOT_CONFIRMED",
+        duringStorage: async () => {
+          const subsBefore = server.getState().subscribeMessages.length;
+          server.dropAllWsClients();
+          await waitFor(() => server.getState().subscribeMessages.length > subsBefore, 2000);
+          await waitFor(() => (wsAdapter as unknown as { state: string }).state === "idle", 1000);
+        },
+      },
+      {
+        label: "transient error -> standby starting from prevRawState=complete",
+        expectedCode: "BED_NOT_CONFIRMED",
+        setup: async () => {
+          server.broadcastStatusUpdate({
+            print_stats: { state: "complete", filename: "lapin/prev.gcode" },
+          });
+          await waitFor(
+            () => (wsAdapter as unknown as { rawPrintState: string | null }).rawPrintState === "complete",
+          );
+        },
+        duringStorage: async () => {
+          server.broadcastStatusUpdate({
+            print_stats: { state: "error", filename: "lapin/prev.gcode", message: "Glitch" },
+          });
+          await waitFor(() => (wsAdapter as unknown as { state: string }).state === "error");
+          server.broadcastStatusUpdate({
+            print_stats: { state: "standby", filename: "", message: "" },
+          });
+          await waitFor(() => (wsAdapter as unknown as { state: string }).state === "idle");
+        },
+      },
+      {
+        label: "klippy shutdown during storage check",
+        expectedCode: "PRINTER_BUSY",
+        duringStorage: async () => {
+          server.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_shutdown" }));
+          await waitFor(() => (wsAdapter as unknown as { state: string }).state === "error");
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      await tc.setup?.();
+      const uploadsBefore = server.getState().uploads.length;
+      server.setDirectoryHandler(async () => {
+        await tc.duringStorage();
+        return {
+          result: {
+            dirs: [],
+            files: [],
+            disk_usage: { total: 8e9, used: 1e9, free: 7e9 },
+          },
+        };
+      });
+      await assert.rejects(
+        () => wsAdapter.startPrint(req(`j-${tc.label}`)),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.code === tc.expectedCode &&
+          err.details?.["sentToPrinter"] === false,
+        tc.label,
+      );
+      assert.equal(server.getState().uploads.length, uploadsBefore, `${tc.label}: zero POST`);
+      server.setDirectoryHandler(null);
+    }
+
+    // Adapter is currently in klippyShutdown: entry check must also refuse immediately with zero storage check.
+    let entryStorageHits = 0;
+    server.setDirectoryHandler(() => {
+      entryStorageHits += 1;
+      return { result: { disk_usage: { total: 8e9, used: 1e9, free: 7e9 } } };
+    });
+    const uploadsBeforeShutdownEntry = server.getState().uploads.length;
+    await assert.rejects(
+      () => wsAdapter.startPrint(req("j-shutdown-entry")),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.code === "PRINTER_BUSY" &&
+        err.details?.["state"] === "error" &&
+        err.details?.["sentToPrinter"] === false,
+    );
+    assert.equal(entryStorageHits, 0);
+    assert.equal(server.getState().uploads.length, uploadsBeforeShutdownEntry);
+    server.setDirectoryHandler(null);
+  });
 });
