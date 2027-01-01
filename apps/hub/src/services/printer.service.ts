@@ -19,6 +19,7 @@ import {
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
 import { normalizeMoonrakerBaseUrl } from "../adapters/moonraker-protocol.js";
 import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
+import type { MoonrakerPrintReading } from "../adapters/moonraker-print-ownership.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   computeBedConfirmExpiresAt,
@@ -83,6 +84,8 @@ export class PrinterService {
   private readonly offlineTransitionVersions = new Map<string, number>();
   private readonly lastObservedStates = new Map<string, PrinterOperationalState>();
   private readonly pendingOfflineBedRevocations = new Set<string>();
+  /** What a K1 said about its last print when the bed was last confirmed, null if not asked. */
+  private readonly confirmedPrintReadings = new Map<string, MoonrakerPrintReading | null>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -280,7 +283,7 @@ export class PrinterService {
         this.printerEvents.flush(printerId);
       }
 
-      const { updated, bedResetToUnknown } = withImmediateTransaction(this.db, () => {
+      const { updated, bedResetToUnknown, sameMachine } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor, "admin");
         const existing = this.requirePrinter(printerId);
         if (
@@ -360,7 +363,11 @@ export class PrinterService {
           action: "printer.updated",
           details: { maintenanceMode: finalProfile.maintenanceMode },
         });
-        return { updated: finalProfile, bedResetToUnknown: resetBed };
+        return {
+          updated: finalProfile,
+          bedResetToUnknown: resetBed,
+          sameMachine: !destinationChanged,
+        };
       });
 
       const adapterNeedsReset =
@@ -385,7 +392,7 @@ export class PrinterService {
       }
 
       if (adapterNeedsReset) {
-        await this.registry.remove(printerId);
+        await this.registry.remove(printerId, { sameMachine });
       } else if (patch.cameraUrl !== undefined) {
         const existingAdapter = this.registry.get(printerId);
         if (existingAdapter instanceof MoonrakerAdapter) {
@@ -463,6 +470,7 @@ export class PrinterService {
       this.offlineTransitionVersions.delete(printerId);
       this.lastObservedStates.delete(printerId);
       this.pendingOfflineBedRevocations.delete(printerId);
+      this.confirmedPrintReadings.delete(printerId);
       this.eventBus.clearPrinterStatusRev(printerId);
       this.eventBus.emit({
         type: "printer.changed",
@@ -490,6 +498,9 @@ export class PrinterService {
       const externalVersionBefore = this.externalEventVersions.get(printerId) ?? 0;
       const activeVersionBefore = this.activeTransitionVersions.get(printerId) ?? 0;
       const offlineVersionBefore = this.offlineTransitionVersions.get(printerId) ?? 0;
+      const sawPrint = () =>
+        (this.externalEventVersions.get(printerId) ?? 0) !== externalVersionBefore ||
+        (this.activeTransitionVersions.get(printerId) ?? 0) !== activeVersionBefore;
 
       const status = await this.assertNotPrintingOrBusy(profile);
       if (input.mode === "remote_camera" && status.state === "offline") {
@@ -498,22 +509,23 @@ export class PrinterService {
           reason: "Cannot confirm bed remotely while printer is offline",
         });
       }
+      // A print seen by now refuses the confirmation below, so there is nothing left to ask.
+      const adapter = this.registry.getOrCreate(profile);
+      const printReading =
+        adapter instanceof MoonrakerAdapter && !sawPrint()
+          ? await adapter.checkNothingIsPrinting({ personAtPrinter: input.mode === "local" })
+          : null;
 
       const { updated, offlineTransitioned } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor);
         const fresh = this.requirePrinter(printerId);
-        const externalChanged =
-          (this.externalEventVersions.get(printerId) ?? 0) !== externalVersionBefore;
-        const activeTransitioned =
-          (this.activeTransitionVersions.get(printerId) ?? 0) !== activeVersionBefore;
         const sawOfflineTransition =
           (this.offlineTransitionVersions.get(printerId) ?? 0) !== offlineVersionBefore;
 
         if (
           fresh.bedState === "printing" ||
           this.jobsRepo.findActiveForPrinter(printerId) !== null ||
-          externalChanged ||
-          activeTransitioned
+          sawPrint()
         ) {
           throw new AppError("PRINTER_BUSY", 409, { printerId });
         }
@@ -545,6 +557,7 @@ export class PrinterService {
         return { updated: saved, offlineTransitioned: sawOfflineTransition };
       });
 
+      this.confirmedPrintReadings.set(printerId, printReading);
       this.pendingOfflineBedRevocations.delete(printerId);
       this.lastObservedStates.set(
         printerId,
@@ -564,6 +577,11 @@ export class PrinterService {
     } finally {
       this.printerLocks.delete(printerId);
     }
+  }
+
+  /** Null if the printer was not asked at the last confirmation, as when it is out of reach. */
+  getConfirmedPrintReading(printerId: string): MoonrakerPrintReading | null {
+    return this.confirmedPrintReadings.get(printerId) ?? null;
   }
 
   setQueuePaused(

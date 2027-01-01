@@ -13,6 +13,8 @@ export interface AdapterRegistryOptions {
 
 export class AdapterRegistry {
   private readonly adapters = new Map<string, PrinterAdapter>();
+  /** K1s whose adapter was removed for an edit while the answer to a start was still lost. */
+  private readonly unclearStarts = new Set<string>();
 
   constructor(
     private readonly callbacks: MockAdapterCallbacks,
@@ -40,7 +42,10 @@ export class AdapterRegistry {
       targetProfile = live;
     }
 
-    const adapter = this.instantiate(targetProfile);
+    const adapter = this.instantiate(
+      targetProfile,
+      this.unclearStarts.delete(targetProfile.id),
+    );
     this.adapters.set(targetProfile.id, adapter);
     return adapter;
   }
@@ -57,8 +62,14 @@ export class AdapterRegistry {
     return adapter;
   }
 
-  async remove(printerId: string): Promise<void> {
+  /** With `sameMachine`, the next adapter still knows that the answer to a start was lost. */
+  async remove(printerId: string, options: { sameMachine?: boolean } = {}): Promise<void> {
     const existing = this.adapters.get(printerId);
+    if (!options.sameMachine) {
+      this.unclearStarts.delete(printerId);
+    } else if (existing instanceof MoonrakerAdapter && existing.hasUnclearStart()) {
+      this.unclearStarts.add(printerId);
+    }
     if (existing) {
       this.adapters.delete(printerId);
       await existing.dispose();
@@ -83,7 +94,7 @@ export class AdapterRegistry {
     return this.instantiate(profile);
   }
 
-  private instantiate(profile: PrinterProfile): PrinterAdapter {
+  private instantiate(profile: PrinterProfile, unclearStart = false): PrinterAdapter {
     switch (profile.connectionConfig.type) {
       case "mock":
         return new MockPrinterAdapter(
@@ -100,6 +111,7 @@ export class AdapterRegistry {
           {
             fallbackCameraUrl: profile.cameraUrl,
             cameraCacheTtlMs: 60_000,
+            unclearStart,
           },
         );
       case "marlin-serial":

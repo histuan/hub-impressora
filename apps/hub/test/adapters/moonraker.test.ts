@@ -2396,6 +2396,8 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       "lapin/a.gcode",
       "cancel() MUST NOT clear lastObservedFilename because Klipper retains print_stats.filename",
     );
+    // What a K1 answers after the cancel, asked before the next upload.
+    server.setQueryStatus({ print_stats: { state: "cancelled", filename: "lapin/a.gcode" } });
 
     // 3. Hub starts uploading jobB (lapin/b.gcode); during upload, user hits Reprint on LCD
     // so Klipper emits { print_stats: { state: "printing" } } WITHOUT `filename`.
@@ -2906,6 +2908,12 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
             },
           }),
         );
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/printer/objects/query") {
+        // Asked before each upload. The WebSocket of this case already reported the same state.
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ result: { status: { print_stats: { state: "standby" } } } }));
         return;
       }
       if (req.method === "POST" && url.pathname === "/server/files/upload") {
@@ -4322,7 +4330,6 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     // (b) In-flight HTTP poll resolving after dispose() during startPrint emits zero callbacks.
     {
       ctrl.reset();
-      ctrl.holdQuery();
       const events: string[] = [];
       const { adapter } = await mountFakeWsAdapter(
         "k1-dispose-poll",
@@ -4337,6 +4344,7 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       const startP = adapter.startPrint(req("j-dispose-poll"));
       await uploadWait;
 
+      ctrl.holdQuery();
       const queryWait = ctrl.waitQuery();
       const pollP = adapter.getStatus({ bypassCooldown: true });
       await queryWait;

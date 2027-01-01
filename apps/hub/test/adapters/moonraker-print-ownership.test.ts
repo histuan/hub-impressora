@@ -5,14 +5,18 @@ import {
   attachHubJobOwnership,
   clearExternalPrintOwnership,
   completeHubJobStart,
+  endedSince,
   evaluatePrintOwnershipTransition,
+  readPrint,
   releaseHubJobOwnership,
   reserveHubJobStart,
   type MoonrakerPrintOwnershipEvent,
   type MoonrakerPrintOwnershipNotice,
   type MoonrakerPrintOwnershipState,
+  type MoonrakerPrintReading,
   type ReleaseHubJobOwnershipOptions,
 } from "../../dist/adapters/moonraker-print-ownership.js";
+import type { MoonrakerStatusPatch } from "../../dist/adapters/moonraker-protocol.js";
 
 function makeState(
   overrides: Partial<MoonrakerPrintOwnershipState> = {},
@@ -649,5 +653,50 @@ describe("moonraker-print-ownership (pure, no network)", () => {
         `${row.name}: abortUpload`,
       );
     }
+  });
+});
+
+describe("a print that ended since the bed was confirmed (pure, no network)", () => {
+  const nothingYet: MoonrakerPrintReading = {
+    rawPrintState: "standby",
+    filename: null,
+    printDurationSec: 0,
+    totalDurationSec: 0,
+  };
+  const ended: MoonrakerPrintReading = {
+    rawPrintState: "complete",
+    filename: "lapin/part.gcode",
+    printDurationSec: 590.5,
+    totalDurationSec: 612.25,
+  };
+
+  const cases: ReadonlyArray<{
+    name: string;
+    confirmed: MoonrakerPrintReading | null;
+    now: MoonrakerPrintReading | null;
+    expected: boolean;
+  }> = [
+    { name: "a first end", confirmed: nothingYet, now: ended, expected: true },
+    { name: "a canceled print", confirmed: nothingYet, now: { ...ended, rawPrintState: "cancelled" }, expected: true },
+    { name: "the same end read again", confirmed: ended, now: { ...ended }, expected: false },
+    { name: "the same file, longer in total", confirmed: ended, now: { ...ended, totalDurationSec: 612.5 }, expected: true },
+    { name: "the same file, longer while extruding", confirmed: ended, now: { ...ended, printDurationSec: 590.75 }, expected: true },
+    { name: "another file", confirmed: ended, now: { ...ended, filename: "other.gcode" }, expected: true },
+    { name: "the same file, now canceled", confirmed: ended, now: { ...ended, rawPrintState: "cancelled" }, expected: true },
+    { name: "an end cleared on the printer", confirmed: ended, now: nothingYet, expected: false },
+    { name: "a file picked and not started", confirmed: nothingYet, now: { ...nothingYet, filename: "other.gcode" }, expected: false },
+    { name: "a printer that was not asked at the confirmation", confirmed: null, now: ended, expected: false },
+    { name: "a printer that was not asked before the start", confirmed: ended, now: null, expected: false },
+  ];
+  for (const { name, confirmed, now, expected } of cases) {
+    it(`${expected ? "sees" : "does not see"} a new end: ${name}`, () => {
+      assert.equal(endedSince(confirmed, now), expected);
+    });
+  }
+
+  it("reads nothing from an answer without a known print state", () => {
+    assert.equal(readPrint(null), null);
+    assert.equal(readPrint({ filename: "lapin/part.gcode", totalDurationSec: 612.25 }), null);
+    assert.deepEqual(readPrint({ ...nothingYet, progress: 0, nozzleCurrent: 27 } as MoonrakerStatusPatch), nothingYet);
   });
 });

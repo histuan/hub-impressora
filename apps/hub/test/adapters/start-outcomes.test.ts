@@ -9,18 +9,20 @@ import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
 import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import {
   AppError,
   type BedState,
   type CreatePrinterInput,
   type HubEvent,
   type SessionUser,
+  type UpdatePrinterInput,
 } from "@lapin/shared";
 import {
   SerialDaemonConfigSchema,
   startSerialDaemon,
 } from "../../../serial-daemon/dist/index.js";
+import { MoonrakerAdapter } from "../../dist/adapters/moonraker.adapter.js";
 import { createHubServices, type HubServices } from "../../dist/composition.js";
 import { loadHubConfig } from "../../dist/config.js";
 import { openDatabase } from "../../dist/db/database.js";
@@ -114,6 +116,23 @@ function waitForEvent(
   });
 }
 
+/** What an action came to, so that a case can list every attempt before it compares them. */
+async function outcomeOf(action: () => Promise<unknown>): Promise<string> {
+  try {
+    await action();
+    return "accepted";
+  } catch (err) {
+    if (!(err instanceof AppError)) throw err;
+    return err.code;
+  }
+}
+
+interface HeldStatusQuery {
+  /** Settles once the request reached the printer and its answer was sampled. */
+  arrived: Promise<void>;
+  release: () => void;
+}
+
 interface FakeWsClient {
   readyState: number;
   send(data: string): void;
@@ -131,12 +150,24 @@ class FakeK1Server {
   private readonly unexpectedErrors: unknown[] = [];
 
   public baseUrl = "";
-  public mode: "accept" | "busy-proof" | "accept-then-drop" = "accept";
+  public mode: "accept" | "busy-proof" | "accept-then-drop" | "keep-then-drop" = "accept";
   public uploadRequests = 0;
+  public statusQueries = 0;
+  public cancelRequests = 0;
+  /** Replaces the answer to `GET /printer/objects/query`, as a K1 that fails to report. */
+  public statusAnswer: ((reply: FastifyReply) => unknown) | null = null;
+  /** Runs while the Hub waits for the free space of the printer. */
+  public onStorageCheck: (() => void) | null = null;
+  /** Runs once the file has arrived, before the machine does anything with it. */
+  public onFileReceived: (() => Promise<void>) | null = null;
+  private heldQuery: { arrived: Deferred<void>; released: Deferred<void> } | null = null;
+  private keptUpload: { remotePath: string; piece: string } | null = null;
   public readonly startedPieces: string[] = [];
-  public rawState: "standby" | "printing" | "complete" | "cancelled" = "standby";
+  public rawState: "standby" | "printing" | "paused" | "complete" | "cancelled" | "error" = "standby";
   public currentFilename = "";
   public activePiece: string | null = null;
+  /** How long the last print took. Like Klipper, kept as it is until the next print or a reset. */
+  public endedAfterSec = 0;
   public wsStatusBroadcasts = 0;
 
   constructor() {
@@ -156,29 +187,41 @@ class FakeK1Server {
       }
     });
 
-    this.app.get("/server/files/directory", async () => ({
-      result: {
-        dirs: [],
-        files: [],
-        disk_usage: {
-          total: 8 * 1024 * 1024 * 1024,
-          used: 1 * 1024 * 1024 * 1024,
-          free: 7 * 1024 * 1024 * 1024,
+    this.app.get("/server/files/directory", async () => {
+      this.onStorageCheck?.();
+      return {
+        result: {
+          dirs: [],
+          files: [],
+          disk_usage: {
+            total: 8 * 1024 * 1024 * 1024,
+            used: 1 * 1024 * 1024 * 1024,
+            free: 7 * 1024 * 1024 * 1024,
+          },
         },
-      },
-    }));
+      };
+    });
 
-    this.app.get("/printer/objects/query", async () => ({
-      result: { eventtime: 100, status: this.buildStatus(27) },
-    }));
+    this.app.get("/printer/objects/query", async (_request, reply) => {
+      this.statusQueries += 1;
+      if (this.statusAnswer) return this.statusAnswer(reply);
+      const sampled = { result: { eventtime: 100, status: this.buildStatus(27) } };
+      const held = this.heldQuery;
+      if (held) {
+        this.heldQuery = null;
+        held.arrived.resolve();
+        await held.released.promise;
+      }
+      return sampled;
+    });
 
     this.app.get("/server/webcams/list", async () => ({
       result: { webcams: [] },
     }));
 
     this.app.post("/printer/print/cancel", async () => {
-      this.rawState = "cancelled";
-      this.activePiece = null;
+      this.cancelRequests += 1;
+      this.finishSilently("cancelled");
       return { result: "ok" };
     });
 
@@ -209,6 +252,24 @@ class FakeK1Server {
 
       const piece = pieceFromGcode(fileBytes.toString("utf8"));
       const remotePath = `lapin/${filename}`;
+      const onFileReceived = this.onFileReceived;
+      this.onFileReceived = null;
+      await onFileReceived?.();
+
+      // A machine that is already printing refuses the file. The request still counts.
+      if (this.activePiece !== null && this.mode !== "busy-proof") {
+        return reply.code(201).send({
+          result: { item: { path: remotePath }, print_started: false, print_queued: false },
+        });
+      }
+
+      if (this.mode === "keep-then-drop") {
+        // The whole file arrived, but the machine has not started it when the connection drops.
+        this.keptUpload = { remotePath, piece };
+        reply.hijack();
+        request.raw.socket.destroy();
+        return;
+      }
 
       if (this.mode === "busy-proof") {
         // K1 becomes busy with another print after the Hub's initial check and proves
@@ -312,6 +373,57 @@ class FakeK1Server {
     }
   }
 
+  /** Samples the next status answer when the request arrives, but sends it only on `release`. */
+  holdNextStatusQuery(): HeldStatusQuery {
+    const held = { arrived: deferred<void>(), released: deferred<void>() };
+    this.heldQuery = held;
+    return { arrived: held.arrived.promise, release: () => held.released.resolve() };
+  }
+
+  /** Starts the file kept by `keep-then-drop`. No notice goes out until one is broadcast. */
+  startKeptUpload(): void {
+    const kept = this.keptUpload;
+    assert.ok(kept, "Expected a file kept by the fake K1");
+    this.keptUpload = null;
+    this.rawState = "printing";
+    this.currentFilename = kept.remotePath;
+    this.activePiece = kept.piece;
+    this.startedPieces.push(kept.piece);
+  }
+
+  /** The print ends and the Hub is not told. */
+  finishSilently(nextState: "complete" | "cancelled" | "error" = "complete"): void {
+    this.rawState = nextState;
+    this.activePiece = null;
+    this.endedAfterSec += 90.25;
+  }
+
+  /** The K1 forgets its last print, as when someone clears it on the screen. */
+  clearLastPrint(): void {
+    this.rawState = "standby";
+    this.currentFilename = "";
+    this.endedAfterSec = 0;
+  }
+
+  broadcastMethod(method: string): void {
+    for (const ws of this.wsClients) {
+      if (ws.readyState === 1) ws.send(JSON.stringify({ jsonrpc: "2.0", method }));
+    }
+  }
+
+  dropWebSockets(): void {
+    for (const ws of Array.from(this.wsClients)) ws.close(1011, "Simulated Wi-Fi drop");
+  }
+
+  /** Stops listening and cuts every connection, as a K1 that was switched off. */
+  async goDark(): Promise<void> {
+    this.closing = true;
+    const stopped = new Promise<void>((resolve) => this.app.server.close(() => resolve()));
+    for (const ws of Array.from(this.wsClients)) ws.terminate?.();
+    this.app.server.closeAllConnections();
+    await stopped;
+  }
+
   armBusyWithOtherJob(): void {
     this.mode = "busy-proof";
   }
@@ -329,11 +441,8 @@ class FakeK1Server {
   }
 
   finishPrint(nextState: "complete" | "standby" = "complete"): void {
-    this.rawState = nextState;
-    this.activePiece = null;
-    if (nextState === "standby") {
-      this.currentFilename = "";
-    }
+    this.finishSilently();
+    if (nextState === "standby") this.clearLastPrint();
     this.broadcastCurrentStatus();
   }
 
@@ -353,12 +462,13 @@ class FakeK1Server {
   }
 
   private buildStatus(nozzleTemp: number) {
+    const durationSec = this.rawState === "printing" ? 5 : this.endedAfterSec;
     return {
       print_stats: {
         state: this.rawState,
         filename: this.currentFilename,
-        print_duration: this.rawState === "printing" ? 5 : 0,
-        total_duration: this.rawState === "printing" ? 5 : 0,
+        print_duration: durationSec,
+        total_duration: durationSec,
         message: "",
       },
       display_status: { progress: this.rawState === "printing" ? 0.1 : 0 },
@@ -697,7 +807,14 @@ interface PathHarness {
   assertNoPrematureSuccessNotification: () => void;
   deliverDelayedNotification: () => Promise<void>;
   finishLostResponseMachine: () => Promise<void>;
-  confirmBed: () => Promise<void>;
+  confirmBed: (mode?: "local" | "remote_camera") => Promise<void>;
+  startQueued: (itemId: string) => Promise<unknown>;
+  /** Sends `piece-2` straight to the printer, ahead of the queue. */
+  startDirect: () => Promise<unknown>;
+  /** The simulated K1 Max, only on the `moonraker` path. */
+  k1: FakeK1Server | null;
+  /** Ends this Hub and builds another one over the same database. */
+  restartHub: () => Promise<void>;
   readQueueRow: (id: string) => {
     status: string;
     sort_order: number;
@@ -819,7 +936,7 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
         }
       : {}),
   });
-  const hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
+  let hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
   cleanups.push(() => hub.dispose());
 
   const user = hub.usersRepo.create({
@@ -924,13 +1041,28 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
   const piece2 = await enqueuePiece(PIECE_2_FILE, "piece-2", PIECE_2_MOVE);
   assert.ok(piece1.sortOrder < piece2.sortOrder);
 
-  const confirmBed = async () => {
+  const confirmBed = async (mode: "local" | "remote_camera" = "local") => {
     await hub.printerService.confirmBedClear(user, printerId, {
-      mode: "local",
+      mode,
       confirmedTwice: true,
     });
   };
   await confirmBed();
+
+  const startQueued = (itemId: string) =>
+    hub.queueService.startQueuedItem(user, itemId, { printerId, confirmWarnings: false });
+  const startDirect = () =>
+    hub.printService.startUploadedPrint(
+      user,
+      printerId,
+      PIECE_2_FILE,
+      Readable.from([Buffer.from(makeGcode("piece-2", model, PIECE_2_MOVE), "utf8")]),
+      { confirmWarnings: false, allowDuplicate: true, overrideQueue: true },
+    );
+  const restartHub = async () => {
+    await hub.dispose();
+    hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
+  };
 
   // Track status transitions observed by the Hub to prove no premature printing telemetry arrived.
   const hubObservedStates: string[] = [];
@@ -1060,7 +1192,9 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
 
   return {
     pathName,
-    hub,
+    get hub() {
+      return hub;
+    },
     user,
     printerId,
     piece1,
@@ -1257,6 +1391,10 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
       await waitDaemonIdle();
     },
     confirmBed,
+    startQueued,
+    startDirect,
+    k1: fakeK1,
+    restartHub,
     readQueueRow,
     readPrinterBed,
     readJobs,
@@ -1560,4 +1698,871 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
       });
     });
   }
+});
+
+/** Starts `piece-1` and loses the answer, leaving the machine as the fake decides. */
+async function loseAnswerToStart(h: PathHarness): Promise<void> {
+  assert.notEqual(await outcomeOf(() => h.startQueued(h.piece1.id)), "accepted");
+  h.assertNoHarnessErrors();
+  assert.equal(h.machineStartCommands(), 1);
+  assert.equal(h.readPrinterBed().bed_state, "unknown");
+}
+
+function startPiece2(h: PathHarness, send: "queued" | "direct"): Promise<unknown> {
+  return send === "queued" ? h.startQueued(h.piece2.id) : h.startDirect();
+}
+
+/** Waits until an action asks the K1 for its status. Fails if the action ends without asking. */
+async function waitQueryOf(held: HeldStatusQuery, action: Promise<unknown>): Promise<void> {
+  const first = await Promise.race([
+    held.arrived.then(() => "asked"),
+    action.then(
+      () => "ended without asking the printer",
+      () => "ended without asking the printer",
+    ),
+  ]);
+  assert.equal(first, "asked");
+}
+
+function waitForPrinterState(h: PathHarness, state: string): Promise<HubEvent> {
+  return waitForEvent(
+    h.hub,
+    (ev) =>
+      ev.type === "printer.status" &&
+      ev.status.printerId === h.printerId &&
+      ev.status.state === state,
+  );
+}
+
+/** Opens the panel on a new connection, until live telemetry shows the K1 idle. */
+async function showPrinterIdle(h: PathHarness): Promise<void> {
+  const live = waitForEvent(
+    h.hub,
+    (ev) =>
+      ev.type === "printer.status" &&
+      ev.status.state === "idle" &&
+      // Only the simulated subscription answers with 28 degrees.
+      ev.status.temperatures.nozzleCurrent === 28,
+  );
+  await h.hub.printerService.getPrinterWithStatus(h.printerId, h.user.role);
+  await live;
+}
+
+/** The K1 stops reporting: no live telemetry, and every status request fails. */
+async function goOutOfReach(h: PathHarness): Promise<void> {
+  const offline = waitForPrinterState(h, "offline");
+  h.k1!.statusAnswer = (reply) => reply.code(503).send({});
+  h.k1!.broadcastMethod("notify_klippy_disconnected");
+  await offline;
+}
+
+describe("A second start after the answer to the first one was lost", () => {
+  for (const pathName of PATHS) {
+    it(`path ${pathName}: no bed confirmation and no other start, queued or direct, while the first piece prints`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, pathName);
+      h.armLostResponseAfterStart();
+      await loseAnswerToStart(h);
+      h.assertNoPrematureSuccessNotification();
+
+      // Which of the two comes first depends on whether the Hub already saw the print.
+      const startOutcome = async (start: () => Promise<unknown>) => {
+        const outcome = await outcomeOf(start);
+        return outcome === "PRINTER_BUSY" || outcome === "BED_NOT_CONFIRMED" ? "blocked" : outcome;
+      };
+      const attempt = async () => ({
+        local: await outcomeOf(() => h.confirmBed("local")),
+        queued: await startOutcome(() => h.startQueued(h.piece2.id)),
+        remote: await outcomeOf(() => h.confirmBed("remote_camera")),
+        direct: await startOutcome(() => h.startDirect()),
+        // Requests that reached the machine, also the ones that it refused.
+        startCommands: h.machineStartCommands(),
+      });
+      const blocked = {
+        local: "PRINTER_BUSY",
+        queued: "blocked",
+        remote: "PRINTER_BUSY",
+        direct: "blocked",
+        startCommands: 1,
+      };
+
+      assert.deepEqual(await attempt(), blocked, "before the delayed notice");
+      await h.deliverDelayedNotification();
+      assert.deepEqual(await attempt(), blocked, "after the delayed notice");
+      assert.deepEqual(h.machineStartedPieces(), ["piece-1"]);
+      assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+
+      // Once the piece ends and a person looks at the bed, the next one starts.
+      await h.finishLostResponseMachine();
+      if (h.k1) h.k1.mode = "accept";
+      await h.confirmBed();
+      await h.startQueued(h.piece2.id);
+      h.assertNoHarnessErrors();
+      assert.equal(h.machineStartCommands(), 2);
+      assert.deepEqual(h.readJobs().map((job) => job.state), ["failed", "printing"]);
+      assert.equal(h.readQueueRow(h.piece1.id).status, "dispatched");
+    });
+  }
+
+  // A start asks the K1 for its free space twice, before and after the Hub reserves the printer.
+  const silentStarts = [
+    { when: "right after the bed was confirmed", storageCheck: 0 },
+    { when: "during the first storage check of the next start", storageCheck: 1 },
+    { when: "during the last storage check of the next start", storageCheck: 2 },
+  ];
+  for (const { when, storageCheck } of silentStarts) {
+    for (const send of ["queued", "direct"] as const) {
+      it(`K1: a first piece that starts with no notice ${when} stops a ${send} start before it is sent`, NO_HANG, async (t) => {
+        const h = await openPathHarness(t, "moonraker");
+        const k1 = h.k1!;
+        k1.mode = "keep-then-drop";
+        await loseAnswerToStart(h);
+
+        // Nothing is printing yet, so the person may free the bed. That does not end the first request.
+        await h.confirmBed();
+        k1.mode = "accept";
+        let checks = 0;
+        k1.onStorageCheck = () => {
+          checks += 1;
+          if (checks === storageCheck) k1.startKeptUpload();
+        };
+        if (storageCheck === 0) k1.startKeptUpload();
+
+        const start = () => startPiece2(h, send);
+        let refusal: unknown = null;
+        await start().catch((err: unknown) => {
+          refusal = err;
+        });
+        assert.equal(k1.uploadRequests, 1);
+        assert.deepEqual(k1.startedPieces, ["piece-1"]);
+        assert.equal(checks, 2);
+        assert.ok(refusal instanceof AppError);
+        assert.equal(refusal.code, "PRINTER_BUSY");
+        assert.equal(refusal.details?.["sentToPrinter"], false);
+        assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+        assert.equal(h.readPrinterBed().bed_state, "unknown");
+        assert.equal(await outcomeOf(() => h.confirmBed()), "PRINTER_BUSY");
+
+        k1.finishSilently();
+        await h.confirmBed();
+        await start();
+        h.assertNoHarnessErrors();
+        assert.equal(k1.uploadRequests, 2);
+        assert.deepEqual(k1.startedPieces, ["piece-1", "piece-2"]);
+      });
+    }
+  }
+
+  const unreadable: Record<string, (reply: FastifyReply) => unknown> = {
+    "HTTP 500": (reply) => reply.code(500).send({ error: { message: "Internal error" } }),
+    "no print state": () => ({
+      result: { status: { extruder: { temperature: 27, target: 0 }, print_stats: { filename: "" } } },
+    }),
+    "an unknown print state": () => ({ result: { status: { print_stats: { state: "busy" } } } }),
+    "text that is not JSON": (reply) => reply.type("application/json").send("{"),
+    "a dropped connection": (reply) => {
+      reply.hijack();
+      reply.raw.destroy();
+    },
+    "no answer in time": (reply) => {
+      reply.hijack();
+    },
+  };
+  for (const [name, answer] of Object.entries(unreadable)) {
+    it(`K1: ${name} never frees the bed or lets a start go, and both work again once the K1 answers`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "keep-then-drop";
+      await loseAnswerToStart(h);
+
+      k1.statusAnswer = answer;
+      assert.equal(await outcomeOf(() => h.confirmBed()), "ADAPTER_ERROR");
+      assert.equal(h.readPrinterBed().bed_state, "unknown");
+
+      k1.statusAnswer = null;
+      await h.confirmBed();
+      k1.mode = "accept";
+      k1.statusAnswer = answer;
+      assert.equal(await outcomeOf(() => h.startQueued(h.piece2.id)), "ADAPTER_ERROR");
+      assert.equal(k1.uploadRequests, 1);
+      assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+      assert.equal(h.readPrinterBed().bed_state, "unknown");
+
+      k1.statusAnswer = null;
+      await h.confirmBed();
+      await h.startQueued(h.piece2.id);
+      h.assertNoHarnessErrors();
+      assert.equal(k1.uploadRequests, 2);
+    });
+  }
+
+  for (const telemetry of ["still missing", "back with the K1 idle"]) {
+    it(`K1: a status asked before the answer was lost does not free the bed, with live telemetry ${telemetry}`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      // Without live telemetry every status is read over HTTP, and readers share one request.
+      const offline = waitForPrinterState(h, "offline");
+      k1.broadcastMethod("notify_klippy_disconnected");
+      await offline;
+      await h.confirmBed();
+
+      k1.mode = "keep-then-drop";
+      let releaseOld = (): void => assert.fail("Expected a status request during the upload");
+      let panel: Promise<unknown> = Promise.resolve();
+      k1.onFileReceived = async () => {
+        const held = k1.holdNextStatusQuery();
+        releaseOld = held.release;
+        panel = h.hub.printerService.getPrinterWithStatus(h.printerId, h.user.role);
+        await held.arrived;
+      };
+      await loseAnswerToStart(h);
+      if (telemetry !== "still missing") {
+        const idle = waitForPrinterState(h, "idle");
+        k1.broadcastMethod("notify_klippy_ready");
+        await idle;
+      }
+      k1.startKeptUpload();
+
+      const confirmed = outcomeOf(() => h.confirmBed());
+      releaseOld();
+      assert.equal(await confirmed, "PRINTER_BUSY");
+      await panel;
+      assert.notEqual(h.readPrinterBed().bed_state, "clear_confirmed");
+      assert.equal(k1.uploadRequests, 1);
+    });
+  }
+
+  it("K1: a notice that arrives while the status is being read wins over the answer", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+
+    const held = k1.holdNextStatusQuery();
+    const confirmed = outcomeOf(() => h.confirmBed());
+    await waitQueryOf(held, confirmed);
+    const printing = waitForPrinterState(h, "printing");
+    k1.startKeptUpload();
+    k1.broadcastCurrentStatus();
+    await printing;
+    held.release();
+
+    assert.equal(await confirmed, "PRINTER_BUSY");
+    assert.equal(h.readPrinterBed().bed_state, "occupied");
+    assert.equal(k1.uploadRequests, 1);
+  });
+
+  it("K1: a confirmation given while the piece still printed does not count once it ends", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+
+    const held = k1.holdNextStatusQuery();
+    const confirmed = outcomeOf(() => h.confirmBed());
+    await waitQueryOf(held, confirmed);
+    const ended = waitForPrinterState(h, "idle");
+    k1.finishPrint("complete");
+    await ended;
+    held.release();
+
+    assert.equal(await confirmed, "PRINTER_BUSY");
+    assert.equal(h.readPrinterBed().bed_state, "occupied");
+    assert.equal(await outcomeOf(() => h.confirmBed()), "accepted");
+  });
+
+  for (const { name, drop, back } of [
+    { name: "a connection lost and back with the piece printing", drop: "websocket", back: true },
+    { name: "a connection lost and not back", drop: "websocket", back: false },
+    { name: "a Klipper that disconnects", drop: "notify_klippy_disconnected", back: false },
+    { name: "a Klipper that shuts down", drop: "notify_klippy_shutdown", back: false },
+  ]) {
+    it(`K1: ${name} while the status is being read does not free the bed`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "keep-then-drop";
+      await loseAnswerToStart(h);
+
+      const held = k1.holdNextStatusQuery();
+      const confirmed = outcomeOf(() => h.confirmBed());
+      await waitQueryOf(held, confirmed);
+      const lost = waitForPrinterState(h, drop === "notify_klippy_shutdown" ? "error" : "offline");
+      if (drop === "websocket") k1.dropWebSockets();
+      else k1.broadcastMethod(drop);
+      await lost;
+      if (back) {
+        // The new connection begins with the full state, which is newer than the held answer.
+        const printing = waitForPrinterState(h, "printing");
+        k1.startKeptUpload();
+        await printing;
+      }
+      held.release();
+
+      assert.equal(await confirmed, back ? "PRINTER_BUSY" : "ADAPTER_ERROR");
+      assert.equal(h.readPrinterBed().bed_state, back ? "occupied" : "unknown");
+      assert.equal(k1.uploadRequests, 1);
+
+      // With the K1 out of reach, a person in front of it may confirm only if its print was seen.
+      if (back) {
+        const ended = waitForPrinterState(h, "idle");
+        k1.finishPrint("complete");
+        await ended;
+        await goOutOfReach(h);
+      } else {
+        k1.statusAnswer = (reply) => reply.code(503).send({});
+      }
+      assert.equal(await outcomeOf(() => h.confirmBed("local")), back ? "accepted" : "ADAPTER_ERROR");
+    });
+  }
+
+  for (const mode of ["local", "remote_camera"] as const) {
+    it(`K1: a Klipper that disconnects and is back on the same connection while the status is being read does not free the bed (${mode})`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "keep-then-drop";
+      await loseAnswerToStart(h);
+
+      const held = k1.holdNextStatusQuery();
+      const confirmed = outcomeOf(() => h.confirmBed(mode));
+      await waitQueryOf(held, confirmed);
+      const offline = waitForPrinterState(h, "offline");
+      k1.broadcastMethod("notify_klippy_disconnected");
+      await offline;
+      const idle = waitForPrinterState(h, "idle");
+      k1.broadcastMethod("notify_klippy_ready");
+      await idle;
+      held.release();
+
+      assert.notEqual(await confirmed, "accepted");
+      assert.equal(h.readPrinterBed().bed_state, "unknown");
+      assert.equal(await outcomeOf(() => h.confirmBed(mode)), "accepted");
+    });
+  }
+
+  it("K1: a remote confirmation asks even while the Hub shows Klipper shut down", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    const shutDown = waitForPrinterState(h, "error");
+    k1.broadcastMethod("notify_klippy_shutdown");
+    await shutDown;
+    k1.rawState = "printing";
+    assert.equal(await outcomeOf(() => h.confirmBed("remote_camera")), "PRINTER_BUSY");
+  });
+
+  it("K1: a start always asks first, even in an adapter that has never read a status", NO_HANG, async (t) => {
+    const k1 = new FakeK1Server();
+    const baseUrl = await k1.start();
+    t.after(() => k1.close());
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "lapin-start-adapter-"));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const filePath = path.join(dir, PIECE_2_FILE);
+    const gcode = makeGcode("piece-2", K1_MODEL, PIECE_2_MOVE);
+    await fsp.writeFile(filePath, gcode);
+    const sha256 = crypto.createHash("sha256").update(gcode).digest("hex");
+    const startOnNewAdapter = async () => {
+      const queriesBefore = k1.statusQueries;
+      const uploadsBefore = k1.uploadRequests;
+      const adapter = new MoonrakerAdapter(
+        "new-k1",
+        { type: "moonraker", baseUrl, minFreeStorageMb: 500 },
+        {},
+        { autoConnect: false },
+      );
+      t.after(() => adapter.dispose());
+      const outcome = await outcomeOf(() =>
+        adapter.startPrint({ jobId: "job-2", filename: PIECE_2_FILE, filePath, sha256 }),
+      );
+      return [outcome, k1.statusQueries - queriesBefore, k1.uploadRequests - uploadsBefore];
+    };
+
+    k1.rawState = "printing";
+    k1.activePiece = "other-job";
+    assert.deepEqual(await startOnNewAdapter(), ["PRINTER_BUSY", 1, 0]);
+    k1.clearLastPrint();
+    k1.activePiece = null;
+    k1.statusAnswer = (reply) => reply.code(503).send({});
+    const unreadable = await startOnNewAdapter();
+    assert.equal(unreadable[0], "ADAPTER_ERROR");
+    assert.equal(unreadable[2], 0);
+    k1.statusAnswer = null;
+    assert.deepEqual(await startOnNewAdapter(), ["accepted", 1, 1]);
+  });
+
+  /** Another machine, which no one can reach either. */
+  const otherK1 = { type: "moonraker", baseUrl: "http://127.0.0.1:9", minFreeStorageMb: 500 } as const;
+  const edits: Array<{
+    name: string;
+    patch: (k1: FakeK1Server) => UpdatePrinterInput;
+    lostAnswer: boolean;
+    confirmation: string;
+  }> = [
+    { name: "the name", patch: () => ({ name: "Renamed K1" }), lostAnswer: true, confirmation: "ADAPTER_ERROR" },
+    { name: "the bed size", patch: () => ({ bedX: 299 }), lostAnswer: true, confirmation: "ADAPTER_ERROR" },
+    {
+      name: "a limit of the same address",
+      patch: (k1) => ({
+        connectionConfig: { type: "moonraker", baseUrl: `${k1.baseUrl}/`, minFreeStorageMb: 600 },
+      }),
+      lostAnswer: true,
+      confirmation: "ADAPTER_ERROR",
+    },
+    { name: "the name, with no lost answer", patch: () => ({ name: "Renamed K1" }), lostAnswer: false, confirmation: "accepted" },
+    { name: "the address, to another machine", patch: () => ({ connectionConfig: otherK1 }), lostAnswer: true, confirmation: "accepted" },
+  ];
+  for (const { name, patch, lostAnswer, confirmation } of edits) {
+    it(`K1 out of reach: after an edit of ${name}, a local confirmation is ${confirmation}`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      const offline = waitForPrinterState(h, "offline");
+      if (lostAnswer) {
+        k1.mode = "accept-then-drop";
+        await loseAnswerToStart(h);
+      }
+      await k1.goDark();
+      await offline;
+      if (lostAnswer) assert.equal(await outcomeOf(() => h.confirmBed("local")), "ADAPTER_ERROR");
+
+      // Twice, because an edit can come before anything asks for the printer again.
+      await h.hub.printerService.updatePrinter(h.user, h.printerId, patch(k1));
+      await h.hub.printerService.updatePrinter(h.user, h.printerId, { bedY: 298 });
+      assert.equal(await outcomeOf(() => h.confirmBed("local")), confirmation);
+    });
+  }
+
+  it("K1: an edit does not bring back a lost answer that a print already settled", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+    await h.hub.printerService.updatePrinter(h.user, h.printerId, { name: "Renamed K1" });
+    const printing = waitForPrinterState(h, "printing");
+    await h.hub.printerService.getPrinterWithStatus(h.printerId, h.user.role);
+    await printing;
+    const idle = waitForPrinterState(h, "idle");
+    k1.finishPrint("complete");
+    await idle;
+
+    await h.hub.printerService.updatePrinter(h.user, h.printerId, { bedX: 299 });
+    await k1.goDark();
+    assert.equal(await outcomeOf(() => h.confirmBed("local")), "accepted");
+  });
+
+  for (const announced of [OTHER_FILE, `lapin/${PIECE_1_FILE}`]) {
+    it(`K1: a print of ${announced} announced while the file is being sent does not settle the lost answer`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "keep-then-drop";
+      k1.onFileReceived = async () => {
+        const printing = waitForPrinterState(h, "printing");
+        k1.rawState = "printing";
+        k1.currentFilename = announced;
+        k1.broadcastCurrentStatus();
+        await printing;
+      };
+      await outcomeOf(() => h.startQueued(h.piece1.id));
+      assert.equal(k1.uploadRequests, 1);
+      const idle = waitForPrinterState(h, "idle");
+      k1.finishPrint("complete");
+      await idle;
+
+      // Only the printer, or a print seen after the loss, can tell.
+      await goOutOfReach(h);
+      assert.equal(await outcomeOf(() => h.confirmBed("local")), "ADAPTER_ERROR");
+      k1.statusAnswer = null;
+      const back = waitForPrinterState(h, "idle");
+      k1.broadcastMethod("notify_klippy_ready");
+      await back;
+      assert.equal(await outcomeOf(() => h.confirmBed("local")), "accepted");
+    });
+  }
+
+  it("K1: a lost answer settled by a print seen before the next file leaves stays settled", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    await h.confirmBed();
+
+    // The last step before the Hub connects to send the next file.
+    const stat = fsp.stat;
+    t.mock.method(fsp, "stat", async (file: string) => {
+      t.mock.restoreAll();
+      const printing = waitForPrinterState(h, "printing");
+      k1.startKeptUpload();
+      k1.broadcastCurrentStatus();
+      await printing;
+      return stat(file);
+    });
+    assert.equal(await outcomeOf(() => h.startQueued(h.piece2.id)), "BED_NOT_CONFIRMED");
+    assert.equal(k1.uploadRequests, 1);
+
+    const idle = waitForPrinterState(h, "idle");
+    k1.finishPrint("complete");
+    await idle;
+    await goOutOfReach(h);
+    assert.equal(await outcomeOf(() => h.confirmBed("local")), "accepted");
+  });
+
+  it("K1: an error that the Hub has not seen stops the next start before it is sent", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+    k1.finishSilently("error");
+
+    await h.confirmBed();
+    k1.mode = "accept";
+    assert.equal(await outcomeOf(() => h.startQueued(h.piece2.id)), "PRINTER_BUSY");
+    assert.equal(k1.uploadRequests, 1);
+    assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+  });
+
+  it("K1: a file refused for certain, or a print seen since, leaves the offline confirmation as it was", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+
+    // The K1 said that it neither started nor kept the file.
+    await h.armBusyRace();
+    await assert.rejects(() => h.startQueued(h.piece1.id), { code: "ADAPTER_ERROR" });
+    await h.finishBusyCompetingJob();
+    await goOutOfReach(h);
+    await h.confirmBed("local");
+
+    // The answer was lost, and then the whole print was seen.
+    k1.statusAnswer = null;
+    const idle = waitForPrinterState(h, "idle");
+    k1.broadcastMethod("notify_klippy_ready");
+    await idle;
+    h.armLostResponseAfterStart();
+    await h.confirmBed();
+    assert.notEqual(await outcomeOf(() => h.startQueued(h.piece1.id)), "accepted");
+    await h.deliverDelayedNotification();
+    await h.finishLostResponseMachine();
+    await goOutOfReach(h);
+    await h.confirmBed("local");
+    assert.equal(h.readPrinterBed().bed_state, "clear_confirmed");
+  });
+
+  for (const { mode, send } of [
+    { mode: "local", send: "queued" },
+    { mode: "remote_camera", send: "queued" },
+    { mode: "local", send: "direct" },
+  ] as const) {
+    it(`K1: a piece that ended with no notice leaves the bed free to confirm (${mode}) and a ${send} start free to go`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "accept-then-drop";
+      await loseAnswerToStart(h);
+      k1.finishSilently();
+
+      await h.confirmBed(mode);
+      k1.mode = "accept";
+      await startPiece2(h, send);
+      h.assertNoHarnessErrors();
+      assert.deepEqual(k1.startedPieces, ["piece-1", "piece-2"]);
+      assert.equal(k1.uploadRequests, 2);
+      // The first attempt stays as it was recorded.
+      assert.deepEqual(h.readJobs().map((job) => job.state), ["failed", "printing"]);
+      assert.equal(h.readQueueRow(h.piece1.id).status, "dispatched");
+    });
+  }
+
+  it("K1: each confirmation and each start asks the printer once more, and the panel never does", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    const queriesOf = async (action: () => Promise<unknown>) => {
+      const before = k1.statusQueries;
+      await action();
+      return k1.statusQueries - before;
+    };
+    const showPanel = async () => {
+      for (let i = 0; i < 5; i += 1) {
+        await h.hub.printerService.listPrintersWithStatus(h.user.role);
+        await h.hub.printerService.getPrinterWithStatus(h.printerId, h.user.role);
+        await h.hub.queueService.getQueueSnapshot(h.user.role);
+      }
+    };
+
+    k1.mode = "accept-then-drop";
+    assert.equal(await queriesOf(showPanel), 0);
+    assert.equal(await queriesOf(() => h.confirmBed()), 1);
+    assert.equal(await queriesOf(() => loseAnswerToStart(h)), 1);
+    assert.equal(await queriesOf(showPanel), 0);
+    k1.finishSilently();
+    k1.mode = "accept";
+    assert.equal(await queriesOf(() => h.confirmBed()), 1);
+    assert.equal(await queriesOf(showPanel), 0);
+    assert.equal(await queriesOf(() => h.startQueued(h.piece2.id)), 1);
+    assert.equal(await queriesOf(showPanel), 0);
+  });
+
+  it("K1: a first piece that is paused with no notice also keeps the bed locked", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+    k1.rawState = "paused";
+    assert.equal(await outcomeOf(() => h.confirmBed()), "PRINTER_BUSY");
+    assert.equal(h.readPrinterBed().bed_state, "unknown");
+  });
+
+  it("K1: a file that never left the Hub leaves the offline confirmation as it was", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    // The last step before the Hub connects to send the file.
+    const stat = fsp.stat;
+    t.mock.method(fsp, "stat", async (file: string) => {
+      t.mock.restoreAll();
+      await k1.goDark();
+      return stat(file);
+    });
+    assert.equal(await outcomeOf(() => h.startQueued(h.piece1.id)), "PRINTER_OFFLINE");
+    assert.equal(k1.uploadRequests, 0);
+    assert.equal(h.readQueueRow(h.piece1.id).status, "queued");
+
+    // With the K1 off, a person in front of it may still confirm the bed.
+    await h.confirmBed("local");
+    assert.equal(h.readPrinterBed().bed_state, "clear_confirmed");
+  });
+
+  it("K1: cancel goes once and error reset still answers while the first piece prints with no notice", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+
+    await h.hub.printerService.resetPrinterError(h.user, h.printerId);
+    await h.hub.printService.cancelPrint(h.user, h.printerId);
+    assert.equal(k1.cancelRequests, 1);
+    assert.equal(h.readPrinterBed().bed_state, "occupied");
+
+    k1.mode = "accept";
+    await h.confirmBed();
+    await h.startQueued(h.piece2.id);
+    h.assertNoHarnessErrors();
+    assert.equal(k1.uploadRequests, 2);
+  });
+
+  // The state kept by the Hub is newer than the lost answer here, and still older than the print.
+  const newerStates: Record<string, (h: PathHarness, k1: FakeK1Server) => Promise<void>> = {
+    "the Hub restarted": async (h) => {
+      await h.restartHub();
+      await showPrinterIdle(h);
+    },
+    "the printer was renamed": async (h) => {
+      await h.hub.printerService.updatePrinter(h.user, h.printerId, { name: "Renamed K1" });
+      await showPrinterIdle(h);
+    },
+    "another print came and went": async (h, k1) => {
+      const printing = waitForPrinterState(h, "printing");
+      k1.rawState = "printing";
+      k1.currentFilename = OTHER_FILE;
+      k1.broadcastCurrentStatus();
+      await printing;
+      const idle = waitForPrinterState(h, "idle");
+      k1.finishPrint("complete");
+      await idle;
+    },
+  };
+  for (const [name, happen] of Object.entries(newerStates)) {
+    it(`K1: after ${name}, a first piece that starts with no notice still stops the confirmation and the next start`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "keep-then-drop";
+      await loseAnswerToStart(h);
+      await happen(h, k1);
+      await h.confirmBed();
+      k1.mode = "accept";
+      k1.startKeptUpload();
+
+      assert.equal(await outcomeOf(() => h.confirmBed()), "PRINTER_BUSY");
+      assert.equal(await outcomeOf(() => h.startQueued(h.piece2.id)), "PRINTER_BUSY");
+      assert.equal(k1.uploadRequests, 1);
+      assert.deepEqual(k1.startedPieces, ["piece-1"]);
+      assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+    });
+  }
+});
+
+describe("K1: a print that starts and ends with no notice after the bed was confirmed", () => {
+  /** Nothing was sent, the piece is not lost and the bed waits for a person. */
+  async function assertNewConfirmationNeeded(h: PathHarness, start: () => Promise<unknown>) {
+    const uploadsBefore = h.k1!.uploadRequests;
+    let refusal: unknown = null;
+    await start().catch((err: unknown) => {
+      refusal = err;
+    });
+    assert.equal(h.k1!.uploadRequests, uploadsBefore);
+    assert.ok(refusal instanceof AppError);
+    assert.equal(refusal.code, "BED_NOT_CONFIRMED");
+    assert.equal(refusal.statusCode, 409);
+    assert.equal(refusal.details?.["sentToPrinter"], false);
+    assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+    assert.deepEqual(h.readPrinterBed(), { bed_state: "unknown", bed_confirmed_at: null });
+
+    // Trying again does not replace the confirmation.
+    assert.equal(await outcomeOf(start), "BED_NOT_CONFIRMED");
+    assert.equal(h.k1!.uploadRequests, uploadsBefore);
+  }
+
+  const silentPrints = [
+    { when: "right after the confirmation", storageCheck: 0 },
+    { when: "during the first storage check of the next start", storageCheck: 1 },
+    { when: "during the last storage check of the next start", storageCheck: 2 },
+  ];
+  for (const { when, storageCheck } of silentPrints) {
+    for (const send of ["queued", "direct"] as const) {
+      it(`the whole first piece ${when} stops a ${send} start, until someone confirms the bed again`, NO_HANG, async (t) => {
+        const h = await openPathHarness(t, "moonraker");
+        const k1 = h.k1!;
+        k1.mode = "keep-then-drop";
+        await loseAnswerToStart(h);
+        await h.confirmBed();
+        k1.mode = "accept";
+
+        const printFirstPiece = () => {
+          k1.startKeptUpload();
+          k1.finishSilently();
+        };
+        let checks = 0;
+        k1.onStorageCheck = () => {
+          checks += 1;
+          if (checks === storageCheck) printFirstPiece();
+        };
+        if (storageCheck === 0) printFirstPiece();
+        const start = () => startPiece2(h, send);
+        await assertNewConfirmationNeeded(h, start);
+        assert.deepEqual(k1.startedPieces, ["piece-1"]);
+
+        // The K1 keeps reporting that same end, and now the person has seen the bed after it.
+        await h.confirmBed();
+        await h.confirmBed();
+        await start();
+        h.assertNoHarnessErrors();
+        assert.equal(k1.uploadRequests, 2);
+        assert.deepEqual(k1.startedPieces, ["piece-1", "piece-2"]);
+        // The first attempt stays as it was recorded.
+        assert.equal(h.readJobs()[0]!.state, "failed");
+        assert.equal(h.readQueueRow(h.piece1.id).status, "dispatched");
+      });
+    }
+  }
+
+  /** After a first print that the person saw end, the K1 runs something else by itself. */
+  const laterPrints: Record<string, (k1: FakeK1Server) => void> = {
+    "the same file printed again": (k1) => k1.finishSilently(),
+    "the same file canceled on the printer": (k1) => k1.finishSilently("cancelled"),
+    "another file": (k1) => {
+      k1.currentFilename = OTHER_FILE;
+      k1.finishSilently();
+    },
+  };
+  for (const [name, print] of Object.entries(laterPrints)) {
+    it(`${name}, after an end that was already checked, also needs a new confirmation`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "accept-then-drop";
+      await loseAnswerToStart(h);
+      k1.finishSilently();
+      await h.confirmBed();
+      k1.mode = "accept";
+
+      print(k1);
+      await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+      await h.confirmBed();
+      await h.startQueued(h.piece2.id);
+      assert.equal(k1.uploadRequests, 2);
+    });
+  }
+
+  it("the whole first piece while the confirmation is being read also needs a new one", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    const held = k1.holdNextStatusQuery();
+    const confirmed = h.confirmBed();
+    await waitQueryOf(held, confirmed);
+    k1.startKeptUpload();
+    k1.finishSilently();
+    held.release();
+    await confirmed;
+
+    k1.mode = "accept";
+    await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+  });
+
+  it("an end before a confirmation given with the K1 out of reach does not stop the next start", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    h.armLostResponseAfterStart();
+    await loseAnswerToStart(h);
+    await h.deliverDelayedNotification();
+    await h.finishLostResponseMachine();
+    await goOutOfReach(h);
+    await h.confirmBed("local");
+
+    // The Hub could not read that end when the person confirmed, so it has nothing to compare.
+    k1.statusAnswer = null;
+    const idle = waitForPrinterState(h, "idle");
+    k1.broadcastMethod("notify_klippy_ready");
+    await idle;
+    k1.mode = "accept";
+    await h.startQueued(h.piece2.id);
+    assert.equal(k1.uploadRequests, 2);
+  });
+
+  it("an end that was already checked stays checked after it is cleared on the printer", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+    k1.finishSilently();
+    await h.confirmBed();
+    k1.clearLastPrint();
+
+    k1.mode = "accept";
+    await h.startQueued(h.piece2.id);
+    assert.equal(k1.uploadRequests, 2);
+  });
+
+  it("renaming the printer does not forget what the person checked", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    await h.confirmBed();
+    await h.hub.printerService.updatePrinter(h.user, h.printerId, { name: "Renamed K1" });
+    await showPrinterIdle(h);
+    k1.mode = "accept";
+    k1.startKeptUpload();
+    k1.finishSilently();
+
+    await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+  });
+
+  it("a confirmation that was refused does not count as a look at the bed", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    await h.confirmBed();
+    k1.mode = "accept";
+    k1.startKeptUpload();
+    k1.finishSilently();
+
+    // The Hub reads the new end here, and then refuses a person that it does not know.
+    const queriesBefore = k1.statusQueries;
+    await assert.rejects(
+      () =>
+        h.hub.printerService.confirmBedClear({ ...h.user, id: "unknown-user" }, h.printerId, {
+          mode: "local",
+          confirmedTwice: true,
+        }),
+      AppError,
+    );
+    assert.equal(k1.statusQueries, queriesBefore + 1);
+    assert.equal(h.readPrinterBed().bed_state, "clear_confirmed");
+
+    await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+  });
 });
