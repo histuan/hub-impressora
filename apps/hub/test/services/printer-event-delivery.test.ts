@@ -12,11 +12,17 @@ import { openDatabase } from "../../dist/db/database.js";
 import { PrintersRepository } from "../../dist/db/printers.repo.js";
 import { PrinterEventDelivery } from "../../dist/services/printer-event-delivery.js";
 import { GcodeStore } from "../../dist/storage/gcode-store.js";
+import {
+  ENDER_GCODE,
+  SIMULATED_MARLIN_IPC_TOKEN,
+  SimulatedMarlinDaemon,
+} from "./simulated-marlin-daemon.js";
 
 const K1 = "mock-k1-max";
 const ENDER = "mock-ender-3-v2";
 const START = Date.parse("2026-12-20T12:00:00.000Z");
 const TEN_MINUTES = 600_000;
+const INACTIVE_JOB = { code: "PRINT_JOB_NOT_ACTIVE", statusCode: 409 };
 const GCODE = [
   "; printer_model = Creality K1 Max",
   "M140 S60",
@@ -370,7 +376,7 @@ describe("The end of a print that the database refuses", () => {
       rig.refuse(JOB_END);
       rig.report.onJobCanceled(K1, id);
       rig.accept();
-      await rig.hub.printService[action](rig.user, K1);
+      await assert.rejects(rig.hub.printService[action](rig.user, K1), INACTIVE_JOB);
       pass(t, TEN_MINUTES);
       assert.deepEqual(rig.takeEvents(), ["job canceled", "bed occupied"]);
       assert.deepEqual(actions(rig), [...before, "print.canceled"]);
@@ -696,7 +702,7 @@ describe("The queue item of a print that was sent while the database refuses", (
       "and it is saved": { during: "", error: null, over: true, job: "canceled", bed: "occupied" },
       "while the next try comes": { during: "try", error: null, over: true, job: "failed", bed: "occupied" },
       "and the printer does not answer": { during: "", error: "no answer", over: true, job: "failed", bed: "unknown" },
-      "and the database refuses that too": { during: "", error: null, over: false, job: "failed", bed: "unknown" },
+      "and the database refuses that too": { during: "", error: null, over: false, job: "failed", bed: "occupied" },
     };
     for (const [how, { during, error, over, job, bed }] of Object.entries(cancels)) {
       it(`never goes back to the queue once someone cancels ${how}`, async (t) => {
@@ -712,6 +718,11 @@ describe("The queue item of a print that was sent while the database refuses", (
         pass(t, TEN_MINUTES);
         assert.deepEqual(rig.rows()[0], { id: rig.item, status: "dispatched", job });
         assert.deepEqual([rig.bed(), rig.dispatches, failures(rig)], [bed, [rig.item], [false]]);
+        const cancelAudits = rig.db
+          .prepare("SELECT user_id FROM audit_log WHERE printer_id = ? AND action = 'print.canceled' ORDER BY rowid")
+          .all(K1)
+          .map((row) => row.user_id);
+        assert.deepEqual(cancelAudits, error ? [] : [rig.user.id]);
         await rig.confirm();
         pass(t, TEN_MINUTES);
         assert.equal(rig.bed(), "clear_confirmed");
@@ -1185,6 +1196,116 @@ describe("PrinterEventDelivery", () => {
     assert.deepEqual([delivery.has("a", "second"), delivery.has("a", "third")], [false, true]);
   });
 
+  it("saves a job cancel ahead of other reports while none is kept, then preserves job order without flushing unrelated events", (t) => {
+    const { delivery, order } = open(t);
+    const [external, otherJobEnd, otherJobCancel, jobEnd, firstA, secondA, firstB] = [
+      "external",
+      "other-job-end",
+      "other-job-cancel",
+      "job-end",
+      "cancel-a-t1",
+      "cancel-a-t2",
+      "cancel-b-t2",
+    ].map((name) => write(t, name, order));
+
+    // With no pending cancel for job-1, a healthy cancel writes ahead of job-1's kept report.
+    delivery.deliver("p", "job:job-1", jobEnd!.save);
+    const ahead = write(t, "ahead", order);
+    ahead.works = true;
+    delivery.saveJobCancelOrKeep("p", "job-1", "u0", ahead.save);
+    assert.deepEqual(order, ["ahead"]);
+    assert.equal(jobEnd!.tries, 1);
+
+    // Unrelated events (external + prefix-similar job-10) must not be touched by job-1 cancels.
+    delivery.deliver("p", "external:local.gcode", external!.save);
+    delivery.deliver("p", "job:job-10", otherJobEnd!.save);
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-10", "a", otherJobCancel!.save), /other-job-cancel/);
+
+    // First cancel for job-1 fails and queues behind job:job-1.
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-1", "a", firstA!.save), /cancel-a-t1/);
+    assert.equal(jobEnd!.tries, 1);
+
+    // While SQLite still refuses, retrying by A tries job-1 once and keeps original A (T1) intact.
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-1", "a", secondA!.save), /job-end/);
+    assert.deepEqual([jobEnd!.tries, firstA!.tries, secondA!.tries], [2, 1, 0]);
+    assert.equal(external!.tries, 0, "Unrelated events must not be retried");
+
+    // Once job-1 events succeed while unrelated events still fail, B flushes job:job-1 then A (T1) then B (T2).
+    jobEnd!.works = firstA!.works = firstB!.works = true;
+    delivery.saveJobCancelOrKeep("p", "job-1", "b", firstB!.save);
+    assert.deepEqual(order, ["ahead", "job-end", "cancel-a-t1", "cancel-b-t2"]);
+    assert.equal(secondA!.tries, 0, "Original T1 attempt must not be replaced by T2");
+    assert.deepEqual(
+      [
+        delivery.has("p", "external:local.gcode"),
+        delivery.has("p", "job:job-10"),
+        delivery.has("p", "cancel:job-10:a"),
+        delivery.has("p", "job:job-1"),
+        delivery.has("p", "cancel:job-1:a"),
+        delivery.has("p", "cancel:job-1:b"),
+      ],
+      [true, true, true, false, false, false],
+    );
+  });
+
+  it("stops after an already-kept actor succeeds without re-queuing it on a later actor failure", (t) => {
+    const { delivery, order } = open(t);
+    const [firstA, firstB, retryA] = ["a-t1", "b-t1", "a-t2"].map((name) => write(t, name, order));
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-1", "a", firstA!.save), /a-t1/);
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-1", "b", firstB!.save), /a-t1/);
+    assert.equal(firstB!.tries, 0, "Second actor waits behind pending first actor");
+
+    firstA!.works = true;
+    delivery.saveJobCancelOrKeep("p", "job-1", "a", retryA!.save);
+    assert.deepEqual(order, ["a-t1"]);
+    assert.deepEqual(
+      [retryA!.tries, delivery.has("p", "cancel:job-1:a"), delivery.has("p", "cancel:job-1:b")],
+      [0, false, true],
+    );
+
+    firstB!.works = true;
+    pass(t, 250);
+    assert.deepEqual(order, ["a-t1", "b-t1"]);
+    assert.equal(delivery.has("p"), false);
+  });
+
+  it("flushPendingJobEnd flushes only terminal jobs and ignores queue-only or unrelated printer events", (t) => {
+    const { delivery, order } = open(t);
+    const [external, otherCancel, queueOnly, jobEnd, cancelA, refused] = [
+      "external",
+      "other-cancel",
+      "queue-only",
+      "job-end",
+      "cancel-a",
+      "refused",
+    ].map((name) => write(t, name, order));
+
+    delivery.deliver("p", "external:local.gcode", external!.save);
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-10", "u", otherCancel!.save), /other-cancel/);
+    delivery.deliver("p", "queue:job-1", queueOnly!.save);
+
+    assert.equal(delivery.flushPendingJobEnd("p", "job-1"), false);
+    assert.equal(queueOnly!.tries, 0, "Queue-only settlement is not a job end");
+
+    delivery.deliver("p", "job:job-1", jobEnd!.save);
+    assert.throws(() => delivery.saveJobCancelOrKeep("p", "job-1", "a", cancelA!.save), /cancel-a/);
+    assert.throws(() => delivery.flushPendingJobEnd("p", "job-1"), /queue-only/);
+    assert.equal(external!.tries, 1, "Unrelated printer event must not be flushed");
+
+    queueOnly!.works = jobEnd!.works = cancelA!.works = true;
+    assert.equal(delivery.flushPendingJobEnd("p", "job-1"), true);
+    assert.deepEqual(order, ["queue-only", "job-end", "cancel-a"]);
+    assert.deepEqual(
+      [delivery.has("p", "external:local.gcode"), delivery.has("p", "cancel:job-10:u")],
+      [true, true],
+    );
+
+    delivery.deliver("p", "refused:job-2", refused!.save);
+    refused!.works = true;
+    assert.equal(delivery.flushPendingJobEnd("p", "job-2"), true);
+    assert.deepEqual(order, ["queue-only", "job-end", "cancel-a", "refused"]);
+  });
+
   it("gives up on a round once a failure is slow, also while stopping", (t) => {
     const { delivery, order } = open(t);
     const writes = ["a", "b", "c"].map((name) => write(t, name, order, 5_000));
@@ -1213,4 +1334,702 @@ describe("PrinterEventDelivery", () => {
     pass(t, 250);
     assert.deepEqual(order, ["outage", "next"]);
   });
+});
+
+describe("A manual cancel of an active print that the database refuses", () => {
+  const terminalAudits = ({ db }: Rig) =>
+    db
+      .prepare(
+        `SELECT action, user_id, details_json FROM audit_log
+         WHERE printer_id = ? AND action IN ('print.completed', 'print.canceled', 'print.failed')
+         ORDER BY rowid`,
+      )
+      .all(K1)
+      .map((row) => ({
+        action: String(row.action),
+        userId: row.user_id === null ? null : String(row.user_id),
+        details: JSON.parse(String(row.details_json)) as Record<string, unknown>,
+      }));
+
+  const refusals = [
+    ["audit entry", (rig: Rig) => rig.refuse(JOB_END), /no:/],
+    ["occupied bed", (rig: Rig) => rig.refuse(OCCUPIED_BED), /no:/],
+    ["every write", (rig: Rig) => rig.refuseEverything(), /readonly/],
+  ] as const;
+
+  for (const [label, applyRefusal, expectedError] of refusals) {
+    it(`returns the error, sends one physical command, and saves canceled + occupied + actor at machine response time (${label} refused)`, async (t) => {
+      const rig = await openRig(t);
+      const id = await rig.printing();
+      pass(t, TEN_MINUTES);
+
+      let respondedAt = "";
+      const originalCancel = MockPrinterAdapter.prototype.cancel;
+      const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel", async function (this: MockPrinterAdapter) {
+        await originalCancel.call(this);
+        t.mock.timers.tick(1_000);
+        respondedAt = new Date().toISOString();
+      });
+
+      const [queuedItem] = await rig.hub.queueService.enqueueUploaded(rig.user, "queued.gcode", upload(), {
+        targetScope: "printer",
+        targetPrinterId: K1,
+        copies: 1,
+        confirmWarnings: false,
+      });
+      const { stagedUploadId } = await rig.hub.queueService.analyzeMultiPrinterUpload(
+        rig.user,
+        "staged.gcode",
+        upload(),
+      );
+
+      applyRefusal(rig);
+      await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), expectedError);
+      assert.equal(sent.mock.callCount(), 1);
+      assert.deepEqual(rig.jobs(), [["printing", null, null]]);
+      assert.equal(rig.bed(), "printing");
+      assert.deepEqual(rig.takeEvents(), [], "Nobody hears of a cancel that was not saved");
+      const startsBefore = rig.starts.mock.callCount();
+      const startOpts = { confirmWarnings: false, allowDuplicate: true, overrideQueue: true };
+      await assert.rejects(
+        rig.hub.printService.startUploadedPrint(rig.user, K1, "direct.gcode", upload(), startOpts),
+        expectedError,
+      );
+      await assert.rejects(
+        rig.hub.printService.startStagedPrint(rig.user, K1, stagedUploadId!, startOpts),
+        expectedError,
+      );
+      await assert.rejects(
+        rig.hub.queueService.startQueuedItem(rig.user, queuedItem!.id, {
+          printerId: K1,
+          confirmWarnings: false,
+        }),
+        expectedError,
+      );
+      assert.equal(rig.starts.mock.callCount(), startsBefore, "Nothing may reach the printer");
+      await assert.rejects(rig.confirm(), expectedError);
+
+      pass(t, TEN_MINUTES);
+      rig.accept();
+      pass(t, 15_000);
+      rig.hub.queueService.deleteItem(rig.user, queuedItem!.id);
+
+      assert.deepEqual(rig.jobs(), [["canceled", respondedAt, null]]);
+      assert.equal(rig.bed(), "occupied");
+      assert.deepEqual(rig.takeEvents(), ["job canceled", "bed occupied"]);
+      assert.deepEqual(terminalAudits(rig), [
+        { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+      ]);
+      assert.equal(sent.mock.callCount(), 1, "Only the write is repeated, never the physical command");
+      await assertNoStart(rig, { code: "BED_NOT_CONFIRMED" });
+
+      await rig.confirm();
+      pass(t, TEN_MINUTES);
+      assert.equal(rig.bed(), "clear_confirmed");
+    });
+  }
+
+  it("keeps one audit entry for each person when two people cancel while SQLite refuses", async (t) => {
+    const rig = await openRig(t);
+    const john = rig.hub.usersRepo.create({
+      username: "john.doe",
+      displayName: "John Doe",
+      passwordHash: "unused",
+      role: "member",
+    });
+    const id = await rig.printing();
+    const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel");
+
+    rig.refuse(JOB_END);
+    pass(t, 60_000);
+    const firstCancelAt = new Date().toISOString();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+    pass(t, 60_000);
+    await assert.rejects(rig.hub.printService.cancelPrint(john, K1), /no:/);
+    pass(t, 60_000);
+    await assert.rejects(rig.hub.printService.cancelPrint(john, K1), /no:/);
+    assert.equal(sent.mock.callCount(), 3);
+
+    rig.accept();
+    pass(t, 15_000);
+
+    assert.deepEqual(rig.jobs(), [["canceled", firstCancelAt, null]]);
+    assert.equal(rig.bed(), "occupied");
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+      { action: "print.canceled", userId: john.id, details: { jobId: id } },
+    ]);
+  });
+
+  it("keeps completed from the printer and still records the person's cancel when SQLite refuses both", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    pass(t, 60_000);
+    const completedAt = new Date().toISOString();
+
+    rig.refuse(JOB_END);
+    rig.report.onJobCompleted(K1, id);
+    pass(t, 60_000);
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    rig.accept();
+    pass(t, 15_000);
+
+    assert.deepEqual(rig.jobs(), [["completed", completedAt, null]]);
+    assert.equal(rig.bed(), "occupied");
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.completed", userId: null, details: { jobId: id } },
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+    ]);
+  });
+
+  it("does not undo a bed confirmation made right after SQLite recovers, before the retry timer fires", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    rig.refuse(JOB_END);
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    rig.accept();
+    await rig.confirm();
+    pass(t, TEN_MINUTES);
+
+    assert.deepEqual(jobStates(rig), ["canceled"]);
+    assert.equal(rig.bed(), "clear_confirmed");
+    assert.deepEqual(actions(rig).slice(-2), ["print.canceled", "bed.confirmed_clear"]);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+    ]);
+    await rig.start();
+    assert.equal(rig.starts.mock.callCount(), 2);
+  });
+
+  it("keeps the first end time when the same person cancels again once SQLite accepts", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel");
+    rig.refuse(JOB_END);
+    const firstCancelAt = new Date().toISOString();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    pass(t, 60_000);
+    rig.accept();
+    await rig.hub.printService.cancelPrint(rig.user, K1);
+    pass(t, TEN_MINUTES);
+
+    assert.deepEqual(rig.jobs(), [["canceled", firstCancelAt, null]]);
+    assert.equal(rig.bed(), "occupied");
+    assert.equal(sent.mock.callCount(), 2);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+    ]);
+
+    await rig.confirm();
+    pass(t, TEN_MINUTES);
+    assert.equal(rig.bed(), "clear_confirmed");
+  });
+
+  it("preserves the first end time and actor order when another person cancels after SQLite recovers", async (t) => {
+    const rig = await openRig(t);
+    const john = rig.hub.usersRepo.create({
+      username: "john.doe",
+      displayName: "John Doe",
+      passwordHash: "unused",
+      role: "member",
+    });
+    const id = await rig.printing();
+    const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel");
+    rig.refuse(JOB_END);
+    const firstCancelAt = new Date().toISOString();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    pass(t, 60_000);
+    rig.accept();
+    await rig.hub.printService.cancelPrint(john, K1);
+    pass(t, TEN_MINUTES);
+
+    assert.deepEqual(rig.jobs(), [["canceled", firstCancelAt, null]]);
+    assert.equal(rig.bed(), "occupied");
+    assert.equal(sent.mock.callCount(), 2);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+      { action: "print.canceled", userId: john.id, details: { jobId: id } },
+    ]);
+
+    await rig.confirm();
+    pass(t, TEN_MINUTES);
+    assert.equal(rig.bed(), "clear_confirmed");
+  });
+
+  it("keeps the first end time and tries SQLite once when the same person retries while SQLite still refuses", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel");
+    rig.refuse(JOB_END);
+    const firstCancelAt = new Date().toISOString();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    pass(t, 60_000);
+    const refusalsBefore = rig.refusals();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+    assert.equal(rig.refusals(), refusalsBefore + 1);
+
+    rig.accept();
+    pass(t, TEN_MINUTES);
+
+    assert.deepEqual(rig.jobs(), [["canceled", firstCancelAt, null]]);
+    assert.equal(rig.bed(), "occupied");
+    assert.equal(sent.mock.callCount(), 2);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+    ]);
+  });
+
+  for (const until of ["auto", "same", "other", "confirm", "other-then-confirm"] as const) {
+    for (const order of ["early", "late", "none"] as const) {
+      it(`preserves outcome, end time, and actor order with ${order} printer end and recovery by ${until}`, async (t) => {
+        const rig = await openRig(t);
+        const john = rig.hub.usersRepo.create({
+          username: "john.doe",
+          displayName: "John Doe",
+          passwordHash: "unused",
+          role: "member",
+        });
+        const id = await rig.printing();
+        const sent = t.mock.method(MockPrinterAdapter.prototype, "cancel");
+        const baseMs = Date.now();
+
+        rig.refuse(JOB_END);
+        if (order === "early") rig.report.onJobCompleted(K1, id);
+        pass(t, 60_000);
+        await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+        pass(t, 60_000);
+        if (order === "late") rig.report.onJobCompleted(K1, id);
+        pass(t, 60_000);
+
+        rig.accept();
+        const repeat = until === "same" || until === "other" || until === "other-then-confirm";
+        const confirm = until === "confirm" || until === "other-then-confirm";
+        if (repeat) {
+          await rig.hub.printService.cancelPrint(until === "same" ? rig.user : john, K1);
+        }
+        if (confirm) await rig.confirm();
+        pass(t, TEN_MINUTES);
+
+        const expectedState = order === "early" ? "completed" : "canceled";
+        const expectedFinishedAt = new Date(baseMs + (order === "early" ? 0 : 60_000)).toISOString();
+        const expectedAudits = [
+          ...(order === "early"
+            ? [{ action: "print.completed", userId: null, details: { jobId: id } }]
+            : []),
+          { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+          ...(repeat && until !== "same"
+            ? [{ action: "print.canceled", userId: john.id, details: { jobId: id } }]
+            : []),
+        ];
+        assert.deepEqual(rig.jobs(), [[expectedState, expectedFinishedAt, null]]);
+        assert.deepEqual(terminalAudits(rig), expectedAudits);
+        assert.equal(rig.bed(), confirm ? "clear_confirmed" : "occupied");
+        assert.equal(sent.mock.callCount(), repeat ? 2 : 1);
+      });
+    }
+  }
+
+  for (const secondActor of ["same", "other"] as const) {
+    it(`preserves refused start order ahead of pending cancel when ${secondActor} person cancels after SQLite recovers`, async (t) => {
+      const rig = await openRig(t);
+      const john = rig.hub.usersRepo.create({
+        username: "john.doe",
+        displayName: "John Doe",
+        passwordHash: "unused",
+        role: "member",
+      });
+      const [item] = await rig.hub.queueService.enqueueUploaded(rig.user, "q.gcode", upload(), {
+        targetScope: "printer",
+        targetPrinterId: K1,
+        copies: 1,
+        confirmWarnings: false,
+      });
+      rig.starts.mock.mockImplementationOnce(async () => {
+        rig.refuseEverything();
+        throw new AppError("PRINTER_OFFLINE", 503, { preStartConfirmedNotStarted: true });
+      });
+      await assert.rejects(
+        rig.hub.queueService.startQueuedItem(rig.user, item!.id, {
+          printerId: K1,
+          confirmWarnings: false,
+        }),
+      );
+
+      pass(t, 60_000);
+      await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /readonly/);
+      pass(t, 60_000);
+      rig.accept();
+      await rig.hub.printService.cancelPrint(secondActor === "same" ? rig.user : john, K1);
+      pass(t, TEN_MINUTES);
+
+      const queueRow = rig.db.prepare("SELECT status FROM print_queue WHERE id = ?").get(item!.id)!;
+      assert.equal(queueRow.status, "dispatched");
+      assert.deepEqual(jobStates(rig), ["failed"]);
+      assert.equal(rig.bed(), "occupied");
+      const failedAudits = rig
+        .audits()
+        .filter(({ action }) => action === "print.start_failed")
+        .map(({ details }) => details.requeuedPreStart);
+      assert.deepEqual(failedAudits, [false]);
+      const expectedActors = secondActor === "same" ? [rig.user.id] : [rig.user.id, john.id];
+      assert.deepEqual(
+        terminalAudits(rig).map(({ userId }) => userId),
+        expectedActors,
+      );
+
+      await rig.confirm();
+      pass(t, TEN_MINUTES);
+      assert.equal(rig.bed(), "clear_confirmed");
+    });
+  }
+
+  for (const path of ["request", "event"] as const) {
+    for (const action of ["pause", "resume"] as const) {
+      for (const timing of ["still-refused", "recovered"] as const) {
+        it(`blocks stale ${path} ${action} while a manual cancel is pending (${timing})`, async (t) => {
+          const rig = await openRig(t);
+          const id = await rig.printing();
+          const adapter = rig.adapter();
+          if (action === "resume") await rig.hub.printService.pausePrint(rig.user, K1);
+          const sent = t.mock.method(adapter, action);
+
+          rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.canceled'");
+          const canceledAt = new Date().toISOString();
+          await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+          if (path === "request") {
+            adapter.simulateExternalPrint("external-after-cancel.gcode");
+            if (action === "resume") await adapter.pause();
+          }
+          rig.takeEvents();
+          const auditsBefore = rig.audits().length;
+
+          if (timing === "recovered") rig.accept();
+          if (path === "request") {
+            const call = rig.hub.printService[`${action}Print`](rig.user, K1);
+            await assert.rejects(call, timing === "recovered" ? INACTIVE_JOB : /no:/);
+          } else {
+            rig.report[action === "pause" ? "onJobPaused" : "onJobResumed"](K1, id);
+          }
+
+          const staleEvents = rig
+            .takeEvents()
+            .filter((entry) => entry === "job printing" || entry === "job paused");
+          const staleAudits = rig
+            .audits()
+            .slice(auditsBefore)
+            .filter(({ action: a }) => a === "print.paused" || a === "print.resumed");
+          assert.deepEqual([sent.mock.callCount(), staleEvents.length, staleAudits.length], [0, 0, 0]);
+
+          if (timing !== "recovered") rig.accept();
+          pass(t, TEN_MINUTES);
+          assert.deepEqual(rig.jobs(), [["canceled", canceledAt, null]]);
+          assert.deepEqual(terminalAudits(rig), [
+            { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+          ]);
+        });
+      }
+    }
+  }
+
+  for (const timing of ["still-refused", "recovered"] as const) {
+    it(`blocks stale pausePrint while a refused start is pending (${timing})`, async (t) => {
+      const rig = await openRig(t);
+      const [item] = await rig.hub.queueService.enqueueUploaded(rig.user, "q.gcode", upload(), {
+        targetScope: "printer",
+        targetPrinterId: K1,
+        copies: 1,
+        confirmWarnings: false,
+      });
+      rig.starts.mock.mockImplementationOnce(async () => {
+        rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.start_failed'");
+        throw new AppError("PRINTER_OFFLINE", 503, { preStartConfirmedNotStarted: true });
+      });
+      await assert.rejects(
+        rig.hub.queueService.startQueuedItem(rig.user, item!.id, {
+          printerId: K1,
+          confirmWarnings: false,
+        }),
+      );
+      const adapter = rig.adapter();
+      const sent = t.mock.method(adapter, "pause");
+      adapter.simulateExternalPrint("external-after-refusal.gcode");
+      rig.takeEvents();
+
+      if (timing === "recovered") rig.accept();
+      const call = rig.hub.printService.pausePrint(rig.user, K1);
+      await assert.rejects(call, timing === "recovered" ? INACTIVE_JOB : /no:/);
+      assert.equal(sent.mock.callCount(), 0);
+      assert.ok(!actions(rig).includes("print.paused"));
+
+      if (timing !== "recovered") rig.accept();
+      pass(t, TEN_MINUTES);
+      assert.deepEqual(jobStates(rig), ["failed"]);
+      assert.equal(rig.db.prepare("SELECT status FROM print_queue WHERE id = ?").get(item!.id)!.status, "queued");
+    });
+  }
+
+  it("preserves external pause/resume without a Hub job and controls on other printers", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    const enderAdapter = rig.adapter(ENDER);
+    const k1Adapter = rig.adapter(K1);
+    const enderPause = t.mock.method(enderAdapter, "pause");
+    const enderResume = t.mock.method(enderAdapter, "resume");
+    const k1Pause = t.mock.method(k1Adapter, "pause");
+
+    rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.canceled'");
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    // Independent printer with a legitimate external print (no Hub job) still accepts pause & resume.
+    enderAdapter.simulateExternalPrint("ender-local.gcode");
+    await rig.hub.printService.pausePrint(rig.user, ENDER);
+    await rig.hub.printService.resumePrint(rig.user, ENDER);
+    assert.deepEqual([enderPause.mock.callCount(), enderResume.mock.callCount()], [1, 1]);
+
+    // K1 still rejects stale pause while its cancel is pending.
+    await assert.rejects(rig.hub.printService.pausePrint(rig.user, K1), /no:/);
+    assert.equal(k1Pause.mock.callCount(), 0);
+
+    // Once K1's cancel settles and no Hub job is active, legitimate external pause on K1 works again.
+    rig.accept();
+    pass(t, TEN_MINUTES);
+    k1Adapter.simulateExternalPrint("k1-local.gcode");
+    await rig.hub.printService.pausePrint(rig.user, K1);
+    assert.equal(k1Pause.mock.callCount(), 1);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+    ]);
+  });
+
+  it("still allows pausePrint when only the queue item settlement is pending for an active print", async (t) => {
+    const rig = await openRig(t);
+    const [item] = await rig.hub.queueService.enqueueUploaded(rig.user, "q.gcode", upload(), {
+      targetScope: "printer",
+      targetPrinterId: K1,
+      copies: 1,
+      confirmWarnings: false,
+    });
+    const originalStart = MockPrinterAdapter.prototype.startPrint;
+    rig.starts.mock.mockImplementationOnce(async function (this: MockPrinterAdapter, req) {
+      await originalStart.call(this, req);
+      rig.refuse("UPDATE ON main.print_queue WHEN NEW.status = 'dispatched'");
+    });
+    await assert.rejects(
+      rig.hub.queueService.startQueuedItem(rig.user, item!.id, {
+        printerId: K1,
+        confirmWarnings: false,
+      }),
+    );
+    const sent = t.mock.method(rig.adapter(), "pause");
+    await rig.hub.printService.pausePrint(rig.user, K1);
+    assert.equal(sent.mock.callCount(), 1);
+    assert.deepEqual(jobStates(rig), ["paused"]);
+
+    rig.accept();
+    pass(t, TEN_MINUTES);
+    assert.equal(rig.db.prepare("SELECT status FROM print_queue WHERE id = ?").get(item!.id)!.status, "dispatched");
+  });
+
+  it("skips pause persistence when a preempting cancel fails in SQLite while pause is in flight", async (t) => {
+    const rig = await openRig(t);
+    const id = await rig.printing();
+    let releasePause!: () => void;
+    const pauseGate = new Promise<void>((resolve) => {
+      releasePause = resolve;
+    });
+    t.mock.method(rig.adapter(), "pause", async () => {
+      await pauseGate;
+    });
+
+    const pausePromise = rig.hub.printService.pausePrint(rig.user, K1);
+    rig.refuse("INSERT ON main.audit_log WHEN NEW.action = 'print.canceled'");
+    const canceledAt = new Date().toISOString();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+    rig.takeEvents();
+
+    releasePause();
+    await assert.rejects(pausePromise, /no:/);
+    assert.deepEqual(rig.takeEvents(), []);
+    assert.ok(!actions(rig).includes("print.paused"));
+
+    rig.accept();
+    pass(t, TEN_MINUTES);
+    assert.deepEqual(rig.jobs(), [["canceled", canceledAt, null]]);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: id } },
+    ]);
+  });
+
+  it("does not touch a later job started on the same printer", async (t) => {
+    const rig = await openRig(t);
+    const firstId = await rig.printing();
+    rig.refuse(JOB_END);
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, K1), /no:/);
+
+    rig.accept();
+    await rig.confirm();
+    const { job: second } = await rig.start();
+    rig.takeEvents();
+    pass(t, TEN_MINUTES);
+
+    assert.deepEqual(jobStates(rig), ["canceled", "printing"]);
+    assert.equal(rig.bed(), "printing");
+    assert.deepEqual(rig.takeEvents(), []);
+    assert.deepEqual(terminalAudits(rig), [
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: firstId } },
+    ]);
+    assert.notEqual(second.id, firstId);
+  });
+});
+
+describe("An Ender manual cancel preserves both machine and person audit entries", () => {
+  async function openEnderCancelRig(t: TestContext) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "lapin-ender-cancel-"));
+    const daemon = new SimulatedMarlinDaemon();
+    const daemonUrl = await daemon.start();
+
+    const db = openDatabase(":memory:");
+    const config = loadHubConfig({
+      LAPIN_DB_PATH: ":memory:",
+      LAPIN_GCODE_DIR: dir,
+      LAPIN_SEED_MOCK_PRINTERS: "false",
+      LAPIN_SERIAL_DAEMON_URL: daemonUrl,
+      LAPIN_SERIAL_IPC_TOKEN: SIMULATED_MARLIN_IPC_TOKEN,
+    });
+    const hub = await createHubServices(config, db, { onSessionsRevoked: () => {} });
+    t.after(async () => {
+      await hub.dispose();
+      db.close();
+      await daemon.stop();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const user: SessionUser = hub.usersRepo.create({
+      username: "jane.doe",
+      displayName: "Jane Doe",
+      passwordHash: "unused",
+      role: "master_admin",
+    });
+    const printer = await hub.printerService.createPrinter(user, {
+      name: "Ender-3 V2 Cancel Test",
+      model: "Creality Ender-3 V2",
+      bedX: 220,
+      bedY: 220,
+      bedZ: 250,
+      maxNozzleTemp: 250,
+      maxBedTemp: 100,
+      connectionConfig: { type: "marlin-serial", devicePath: "/dev/lapin-ender-1", baudRate: 115200 },
+      cameraUrl: null,
+      maintenanceMode: false,
+    });
+    await hub.printerService.confirmBedClear(user, printer.id, { mode: "local", confirmedTwice: true });
+    const { job } = await hub.printService.startUploadedPrint(
+      user,
+      printer.id,
+      "part.gcode",
+      Readable.from([Buffer.from(ENDER_GCODE)]),
+      { confirmWarnings: false, allowDuplicate: true },
+    );
+
+    const cancelAudits = () =>
+      db
+        .prepare(
+          `SELECT action, user_id, details_json FROM audit_log
+           WHERE printer_id = ? AND action = 'print.canceled' ORDER BY rowid`,
+        )
+        .all(printer.id)
+        .map((row) => ({
+          action: String(row.action),
+          userId: row.user_id === null ? null : String(row.user_id),
+          details: JSON.parse(String(row.details_json)) as Record<string, unknown>,
+        }));
+
+    return {
+      db,
+      hub,
+      user,
+      printerId: printer.id,
+      jobId: job.id,
+      cancelCalls: () => daemon.cancelCalls(printer.id),
+      cancelAudits,
+      refuse: () =>
+        db.exec(`CREATE TEMP TRIGGER refusal BEFORE ${JOB_END}
+          BEGIN SELECT RAISE(ABORT, 'refused by test'); END`),
+      accept: () => db.exec("DROP TRIGGER IF EXISTS temp.refusal"),
+    };
+  }
+
+  it("writes the daemon entry without actor and the person's entry when SQLite accepts", async (t) => {
+    const rig = await openEnderCancelRig(t);
+    await rig.hub.printService.cancelPrint(rig.user, rig.printerId);
+    assert.equal(rig.cancelCalls(), 1);
+    assert.equal(rig.hub.printerService.requirePrinter(rig.printerId).bedState, "occupied");
+    assert.deepEqual(rig.cancelAudits(), [
+      { action: "print.canceled", userId: null, details: { jobId: rig.jobId, source: "printer_or_daemon" } },
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: rig.jobId } },
+    ]);
+  });
+
+  it("keeps both the daemon entry and the person's entry when SQLite refuses and recovers", async (t) => {
+    const logs = t.mock.method(console, "error", () => {});
+    const rig = await openEnderCancelRig(t);
+    rig.refuse();
+    await assert.rejects(rig.hub.printService.cancelPrint(rig.user, rig.printerId), /refused by test/);
+    assert.equal(rig.cancelCalls(), 1);
+    assert.deepEqual(rig.cancelAudits(), []);
+
+    rig.accept();
+    await rig.hub.printerService.confirmBedClear(rig.user, rig.printerId, {
+      mode: "local",
+      confirmedTwice: true,
+    });
+    assert.equal(rig.cancelCalls(), 1);
+    assert.equal(rig.hub.printerService.requirePrinter(rig.printerId).bedState, "clear_confirmed");
+    assert.deepEqual(rig.cancelAudits(), [
+      { action: "print.canceled", userId: null, details: { jobId: rig.jobId, source: "printer_or_daemon" } },
+      { action: "print.canceled", userId: rig.user.id, details: { jobId: rig.jobId } },
+    ]);
+    assert.ok(logs.mock.callCount() >= 1);
+  });
+
+  for (const secondActor of ["same", "other"] as const) {
+    it(`preserves the daemon entry and actor order when ${secondActor} person retries after SQLite recovers`, async (t) => {
+      t.mock.method(console, "error", () => {});
+      const rig = await openEnderCancelRig(t);
+      const john = rig.hub.usersRepo.create({
+        username: "john.doe",
+        displayName: "John Doe",
+        passwordHash: "unused",
+        role: "member",
+      });
+      rig.refuse();
+      await assert.rejects(rig.hub.printService.cancelPrint(rig.user, rig.printerId), /refused by test/);
+      const afterFirstCancelMs = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      rig.accept();
+      await rig.hub.printService.cancelPrint(secondActor === "same" ? rig.user : john, rig.printerId);
+
+      const job = rig.db.prepare("SELECT state, finished_at FROM jobs WHERE id = ?").get(rig.jobId) as {
+        state: string;
+        finished_at: string;
+      };
+      assert.equal(job.state, "canceled");
+      assert.ok(Date.parse(job.finished_at) <= afterFirstCancelMs, "Must keep the first machine end time");
+      assert.equal(rig.cancelCalls(), 2);
+      assert.equal(rig.hub.printerService.requirePrinter(rig.printerId).bedState, "occupied");
+      assert.deepEqual(rig.cancelAudits(), [
+        { action: "print.canceled", userId: null, details: { jobId: rig.jobId, source: "printer_or_daemon" } },
+        { action: "print.canceled", userId: rig.user.id, details: { jobId: rig.jobId } },
+        ...(secondActor === "other"
+          ? [{ action: "print.canceled", userId: john.id, details: { jobId: rig.jobId } }]
+          : []),
+      ]);
+    });
+  }
 });
