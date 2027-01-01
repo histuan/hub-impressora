@@ -1,0 +1,8 @@
+{
+  "repository": "histuan/hub-impressora",
+  "event": "pull_request",
+  "sha": "0bd33a8750b27056234b960e4dd548b1ef780477",
+  "capturedSha": "a6cce3a02267f14fd7df0d41c4148ec6271960ee",
+  "ref": "refs/ui-screenshots/pr-46/0bd33a8750b27056234b960e4dd548b1ef780477/53112568228-1",
+  "run": "https://github.com/histuan/hub-impressora/actions/runs/53112568228/attempts/1"
+}
