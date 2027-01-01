@@ -7,6 +7,7 @@ import type {
   QueuePriority,
   QueueTargetScope,
 } from "@lapin/shared";
+import { isQueueItemExpired } from "../core/queue-policy.js";
 
 interface QueueRow {
   id: string;
@@ -361,19 +362,17 @@ export class QueueRepository {
     return Number(settled.changes) + Number(requeued.changes);
   }
 
-  expireStaleItems(nowIso = new Date().toISOString()): StoredQueueItem[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM print_queue
-         WHERE status = 'queued'
-           AND expires_at IS NOT NULL
-           AND expires_at <= ?`,
-      )
-      .all(nowIso) as unknown as QueueRow[];
-    if (rows.length === 0) {
+  expireItems(
+    items: readonly StoredQueueItem[],
+    nowIso = new Date(Date.now()).toISOString(),
+  ): StoredQueueItem[] {
+    if (items.length === 0) {
       return [];
     }
-    const items = rows.map(mapQueueRow);
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) {
+      return [];
+    }
     const updateStmt = this.db.prepare(
       `UPDATE print_queue
        SET status = 'expired',
@@ -384,6 +383,9 @@ export class QueueRepository {
     );
     const expired: StoredQueueItem[] = [];
     for (const item of items) {
+      if (!isQueueItemExpired(item, nowMs)) {
+        continue;
+      }
       const res = updateStmt.run(nowIso, item.id);
       if (Number(res.changes) > 0) {
         expired.push({
@@ -396,6 +398,34 @@ export class QueueRepository {
       }
     }
     return expired;
+  }
+
+  expireStaleItems(nowIso = new Date(Date.now()).toISOString()): StoredQueueItem[] {
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) {
+      return [];
+    }
+    // Pre-select strictly through idx_print_queue_expires without materializing future deadlines.
+    // Canonical toISOString() timestamps (`.sssZ`) sort before whole-second UTC strings (`Z`) for
+    // the same second, so the second disjoint indexed lookup covers `YYYY-MM-DDTHH:mm:ssZ` rows.
+    const normalizedNowIso = new Date(nowMs).toISOString();
+    const wholeSecondIso = normalizedNowIso.replace(/\.\d{3}Z$/, "Z");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM print_queue
+         WHERE status = 'queued'
+           AND expires_at IS NOT NULL
+           AND expires_at <= ?
+         UNION ALL
+         SELECT * FROM print_queue
+         WHERE status = 'queued'
+           AND expires_at = ?`,
+      )
+      .all(normalizedNowIso, wholeSecondIso) as unknown as QueueRow[];
+    if (rows.length === 0) {
+      return [];
+    }
+    return this.expireItems(rows.map(mapQueueRow), nowIso);
   }
 
   updateNote(

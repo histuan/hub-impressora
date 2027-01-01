@@ -150,6 +150,18 @@ export function doesQueueItemMatchPrinter(
   return true;
 }
 
+function compareActiveQueueItems(
+  a: Pick<QueueItem, "id" | "skipped" | "sortOrder" | "createdAt">,
+  b: Pick<QueueItem, "id" | "skipped" | "sortOrder" | "createdAt">,
+): number {
+  return (
+    Number(a.skipped) - Number(b.skipped) ||
+    a.sortOrder - b.sortOrder ||
+    a.createdAt.localeCompare(b.createdAt) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
 /**
  * Sovereign execution ordering: `skipped ASC, sortOrder ASC, createdAt ASC, id ASC`.
  * `priority = "urgent"` is visual emphasis + optional promote shortcut so admins can drag freely.
@@ -157,13 +169,49 @@ export function doesQueueItemMatchPrinter(
 export function sortActiveQueueItems<
   T extends Pick<QueueItem, "id" | "skipped" | "sortOrder" | "createdAt">,
 >(items: readonly T[]): T[] {
-  return [...items].sort(
-    (a, b) =>
-      Number(a.skipped) - Number(b.skipped) ||
-      a.sortOrder - b.sortOrder ||
-      a.createdAt.localeCompare(b.createdAt) ||
-      a.id.localeCompare(b.id),
-  );
+  return [...items].sort(compareActiveQueueItems);
+}
+
+/**
+ * Single expiration rule for queued items: a `queued` item with a finite `expiresAt`
+ * deadline is expired once `expiresAt <= nowMs`. Items without a deadline (`null`)
+ * or outside `queued` do not expire.
+ */
+export function isQueueItemExpired(
+  item: Pick<QueueItem, "status" | "expiresAt">,
+  nowMs: number,
+): boolean {
+  if (item.status !== "queued" || item.expiresAt === null) {
+    return false;
+  }
+  const expiresAtMs = Date.parse(item.expiresAt);
+  return Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
+}
+
+/**
+ * Separates expired queued items from remaining items in one pass without
+ * copying `items` when nothing has expired at `nowMs`.
+ */
+export function partitionExpiredQueueItems<
+  T extends Pick<QueueItem, "status" | "expiresAt">,
+>(
+  items: readonly T[],
+  nowMs: number,
+): { active: readonly T[]; expired: T[] } {
+  const expired: T[] = [];
+  let active: T[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (isQueueItemExpired(item, nowMs)) {
+      if (active === null) {
+        active = items.slice(0, i);
+      }
+      expired.push(item);
+    } else if (active !== null) {
+      active.push(item);
+    }
+  }
+  return { active: active ?? items, expired };
 }
 
 export function findNextEligibleItemForPrinter<
@@ -184,16 +232,19 @@ export function findNextEligibleItemForPrinter<
   items: readonly T[],
   printer: Pick<PrinterProfile, "id" | "model"> & Partial<PrinterPhysicalLimits>,
 ): T | null {
-  const ordered = sortActiveQueueItems(items);
-  for (const item of ordered) {
+  let best: T | null = null;
+  for (const item of items) {
     if (item.status !== "queued" || item.skipped) {
       continue;
     }
+    if (best !== null && compareActiveQueueItems(item, best) >= 0) {
+      continue;
+    }
     if (doesQueueItemMatchPrinter(item, printer)) {
-      return item;
+      best = item;
     }
   }
-  return null;
+  return best;
 }
 
 export function evaluatePrinterQueueReadiness(

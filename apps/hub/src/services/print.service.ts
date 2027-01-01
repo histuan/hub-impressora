@@ -28,6 +28,8 @@ import {
   computeDedupCutoffIso,
   doesQueueItemMatchPrinter,
   findNextEligibleItemForPrinter,
+  isQueueItemExpired,
+  partitionExpiredQueueItems,
   shouldBlockDirectPrintForQueue,
   shouldRejectDuplicate,
 } from "../core/queue-policy.js";
@@ -349,26 +351,58 @@ export class PrintService {
     await this.pruneStoredGcodeFiles();
   }
 
-  expireStaleQueueItems(nowIso = new Date().toISOString()): StoredQueueItem[] {
+  expireStaleQueueItems(nowIso = new Date(Date.now()).toISOString()): StoredQueueItem[] {
     if (!this.queueRepo) {
       return [];
     }
     const expired = withImmediateTransaction(this.db, () => {
-      const rows = this.queueRepo!.expireStaleItems(nowIso);
-      for (const item of rows) {
-        this.auditRepo.record({
-          userId: null,
-          printerId: item.targetPrinterId,
-          action: "queue.expired",
-          details: {
-            queueItemId: item.id,
-            filename: item.filename,
-            targetModel: item.targetModel,
-          },
-        });
-      }
+      const rows = this.queueRepo.expireStaleItems(nowIso);
+      this.recordExpiredQueueAudit(rows);
       return rows;
     });
+    if (expired.length > 0) {
+      this.eventBus.emit({ type: "queue.updated", action: "expired" });
+    }
+    return expired;
+  }
+
+  private recordExpiredQueueAudit(items: readonly StoredQueueItem[]): void {
+    for (const item of items) {
+      this.auditRepo.record({
+        userId: null,
+        printerId: item.targetPrinterId,
+        action: "queue.expired",
+        details: {
+          queueItemId: item.id,
+          filename: item.filename,
+          targetModel: item.targetModel,
+        },
+      });
+    }
+  }
+
+  private expireItemsInTx(
+    items: readonly StoredQueueItem[],
+    nowIso: string,
+  ): StoredQueueItem[] {
+    if (!this.queueRepo || items.length === 0) {
+      return [];
+    }
+    const expired = this.queueRepo.expireItems(items, nowIso);
+    this.recordExpiredQueueAudit(expired);
+    return expired;
+  }
+
+  private persistExpiredQueueItems(
+    items: readonly StoredQueueItem[],
+    nowIso: string,
+  ): StoredQueueItem[] {
+    if (!this.queueRepo || items.length === 0) {
+      return [];
+    }
+    const expired = withImmediateTransaction(this.db, () =>
+      this.expireItemsInTx(items, nowIso),
+    );
     if (expired.length > 0) {
       this.eventBus.emit({ type: "queue.updated", action: "expired" });
     }
@@ -682,7 +716,7 @@ export class PrintService {
       this.printerService.flushUnsavedReports(printerId);
       const latestAfterStatus = this.printerService.requirePrinter(printerId);
       const preCheckNowMs = Date.now();
-      this.assertStartGuardsOrThrow(
+      const preGuard = this.checkStartGuards(
         actor,
         latestAfterStatus,
         status.state,
@@ -691,6 +725,15 @@ export class PrintService {
         preCheckNowMs,
         queueItemId,
       );
+      if (!preGuard.ok) {
+        if (preGuard.expiredQueueItems.length > 0) {
+          this.persistExpiredQueueItems(
+            preGuard.expiredQueueItems,
+            new Date(preCheckNowMs).toISOString(),
+          );
+        }
+        throw preGuard.error;
+      }
 
       const candidateThumbnailBase64 =
         analysis.metadata.thumbnail?.dataBase64 ?? null;
@@ -702,12 +745,15 @@ export class PrintService {
       // Flush again right before entering the SQLite write transaction in case a printer
       // event arrived during thumbnail persistence.
       this.printerService.flushUnsavedReports(printerId);
-      const nowMs = Date.now();
-      const reserved = withImmediateTransaction(this.db, () => {
+      const reservation = withImmediateTransaction(this.db, () => {
+        // Sample one single instant AFTER BEGIN IMMEDIATE acquires the write lock so every
+        // expiration, session, bed TTL, and claim check decides against the reservation instant.
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
         const profile = this.printerService.requirePrinter(printerId);
         // Re-validate against the FRESH printer profile & actor inside the transaction so
         // concurrent admin limit/model/user/queue changes can never be bypassed.
-        const { validation, queueItemHasThumbnail } = this.assertStartGuardsOrThrow(
+        const guard = this.checkStartGuards(
           actor,
           profile,
           status.state,
@@ -716,6 +762,14 @@ export class PrintService {
           nowMs,
           queueItemId,
         );
+        const expired = this.expireItemsInTx(guard.expiredQueueItems, nowIso);
+        if (!guard.ok) {
+          if (expired.length > 0) {
+            return { ok: false as const, error: guard.error, expired };
+          }
+          throw guard.error;
+        }
+        const { validation, queueItemHasThumbnail } = guard;
 
         const previousBed = {
           bedState: profile.bedState,
@@ -748,15 +802,23 @@ export class PrintService {
             queueItemId,
             printerId,
             job.id,
-            new Date(nowMs).toISOString(),
+            nowIso,
           );
           if (!claimedQueueItem) {
             throw new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId });
           }
         }
 
-        return { job, previousBed, validation };
+        return { ok: true as const, job, previousBed, validation, expired };
       });
+
+      if (reservation.expired.length > 0) {
+        this.eventBus.emit({ type: "queue.updated", action: "expired" });
+      }
+      if (!reservation.ok) {
+        throw reservation.error;
+      }
+      const reserved = reservation;
 
       sentToPrinter = true;
       unsettledJobId = reserved.job.id;
@@ -1370,7 +1432,7 @@ export class PrintService {
     }
   }
 
-  private assertStartGuardsOrThrow(
+  private checkStartGuards(
     actor: SessionUser,
     profile: ReturnType<PrinterService["requirePrinter"]>,
     operationalState: Parameters<typeof evaluatePrintStartGuard>[0]["operationalState"],
@@ -1378,12 +1440,28 @@ export class PrintService {
     options: StartPrintOptions,
     nowMs: number,
     queueItemId?: string | undefined,
-  ): { validation: GcodeValidationResult; queueItemHasThumbnail: boolean } {
+  ):
+    | {
+        ok: true;
+        validation: GcodeValidationResult;
+        queueItemHasThumbnail: boolean;
+        expiredQueueItems: StoredQueueItem[];
+      }
+    | {
+        ok: false;
+        error: AppError;
+        expiredQueueItems: StoredQueueItem[];
+      } {
+    const nowIso = new Date(nowMs).toISOString();
     let actorRole = actor.role;
     if (this.usersRepo) {
       const freshActor = this.usersRepo.findById(actor.id);
       if (!freshActor || !freshActor.active) {
-        throw new AppError("UNAUTHORIZED", 401);
+        return {
+          ok: false,
+          error: new AppError("UNAUTHORIZED", 401),
+          expiredQueueItems: [],
+        };
       }
       actorRole = freshActor.role;
     }
@@ -1392,41 +1470,77 @@ export class PrintService {
     if (this.sessionsRepo && options.sessionTokenHash) {
       const validSession = this.sessionsRepo.findValidSession(
         options.sessionTokenHash,
-        new Date(nowMs).toISOString(),
+        nowIso,
       );
       if (!validSession || validSession.user.id !== actor.id) {
-        throw new AppError("UNAUTHORIZED", 401);
+        return {
+          ok: false,
+          error: new AppError("UNAUTHORIZED", 401),
+          expiredQueueItems: [],
+        };
       }
     }
 
     let queueItemHasThumbnail = false;
+    const expiredQueueItems: StoredQueueItem[] = [];
     if (queueItemId) {
       if (profile.queuePaused) {
-        throw new AppError("QUEUE_PAUSED", 409, { printerId: profile.id });
+        return {
+          ok: false,
+          error: new AppError("QUEUE_PAUSED", 409, { printerId: profile.id }),
+          expiredQueueItems,
+        };
       }
       const item = this.queueRepo.findById(queueItemId);
       if (!item) {
-        throw new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId });
+        return {
+          ok: false,
+          error: new AppError("QUEUE_ITEM_NOT_FOUND", 404, { queueItemId }),
+          expiredQueueItems,
+        };
+      }
+      if (isQueueItemExpired(item, nowMs)) {
+        expiredQueueItems.push(item);
+        return {
+          ok: false,
+          error: new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId }),
+          expiredQueueItems,
+        };
       }
       if (item.status !== "queued" || item.skipped) {
-        throw new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId });
+        return {
+          ok: false,
+          error: new AppError("QUEUE_ITEM_NOT_ACTIVE", 409, { queueItemId }),
+          expiredQueueItems,
+        };
       }
       if (!doesQueueItemMatchPrinter(item, profile)) {
-        throw new AppError("QUEUE_PRINTER_INCOMPATIBLE", 422, {
-          queueItemId,
-          printerId: profile.id,
-        });
+        return {
+          ok: false,
+          error: new AppError("QUEUE_PRINTER_INCOMPATIBLE", 422, {
+            queueItemId,
+            printerId: profile.id,
+          }),
+          expiredQueueItems,
+        };
       }
+      const { active: nonExpiredActiveItems, expired: staleActiveItems } =
+        partitionExpiredQueueItems(this.queueRepo.listActive(), nowMs);
+      expiredQueueItems.push(...staleActiveItems);
       const headItem = findNextEligibleItemForPrinter(
-        this.queueRepo.listActive(),
+        nonExpiredActiveItems,
         profile,
       );
       if (!headItem || headItem.id !== queueItemId) {
-        throw new AppError("QUEUE_NOT_HEAD", 409, {
-          nextQueueItemId: headItem?.id ?? null,
-          nextFilename: headItem?.filename ?? null,
-          requestedQueueItemId: queueItemId,
-        });
+        return {
+          ok: false,
+          error: new AppError("QUEUE_NOT_HEAD", 409, {
+            nextQueueItemId: headItem?.id ?? null,
+            nextFilename: headItem?.filename ?? null,
+            requestedQueueItemId: queueItemId,
+          }),
+          expiredQueueItems,
+        };
       }
       queueItemHasThumbnail = item.hasThumbnail;
     } else if (this.queueRepo) {
@@ -1437,11 +1551,15 @@ export class PrintService {
         actorIsAdmin: isAdminRole(actorRole),
       });
       if (queueDecision.blocked) {
-        throw new AppError(
-          queueDecision.code ?? "QUEUE_NOT_HEAD",
-          queueDecision.statusCode ?? 409,
-          queueDecision.details,
-        );
+        return {
+          ok: false,
+          error: new AppError(
+            queueDecision.code ?? "QUEUE_NOT_HEAD",
+            queueDecision.statusCode ?? 409,
+            queueDecision.details,
+          ),
+          expiredQueueItems,
+        };
       }
     }
 
@@ -1459,7 +1577,11 @@ export class PrintService {
     });
 
     if (!decision.allowed) {
-      throw new AppError(decision.code, decision.statusCode, decision.details);
+      return {
+        ok: false,
+        error: new AppError(decision.code, decision.statusCode, decision.details),
+        expiredQueueItems,
+      };
     }
 
     const cutoffIso = computeDedupCutoffIso(nowMs, this.config.dedupWindowSec);
@@ -1475,12 +1597,16 @@ export class PrintService {
         this.config.dedupWindowSec,
       )
     ) {
-      throw new AppError("GCODE_DUPLICATE_RECENT", 409, {
-        previousJobId: recentMatch?.id,
-      });
+      return {
+        ok: false,
+        error: new AppError("GCODE_DUPLICATE_RECENT", 409, {
+          previousJobId: recentMatch?.id,
+        }),
+        expiredQueueItems,
+      };
     }
 
-    return { validation, queueItemHasThumbnail };
+    return { ok: true, validation, queueItemHasThumbnail, expiredQueueItems };
   }
 
   private checkFastPreconditions(
