@@ -1031,6 +1031,7 @@ export function createStrings(
     PRINTER_BUSY: "A impressora já está executando outra impressão.",
     PRINTER_MAINTENANCE: "A impressora está em modo manutenção.",
     PRINTER_START_CONFLICT: "Outra partida já está em andamento nesta impressora. Tente novamente.",
+    PRINT_JOB_NOT_ACTIVE: "O trabalho não está mais ativo. Nenhum comando foi enviado.",
     BED_NOT_CONFIRMED: "A mesa não foi confirmada como livre. Confirme antes de imprimir.",
     BED_CONFIRMATION_EXPIRED:
       "A confirmação de mesa livre expirou. Realize uma nova conferência antes de imprimir.",

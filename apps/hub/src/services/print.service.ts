@@ -911,7 +911,8 @@ export class PrintService {
       const profile = this.printerService.requirePrinter(printerId);
       const capturedJob = this.jobsRepo.findActiveForPrinter(printerId);
       if (capturedJob && this.printerEvents.flushPendingJobEnd(printerId, capturedJob.id)) {
-        return;
+        // The job ended before we sent anything. A new print may already be on the machine.
+        throw new AppError("PRINT_JOB_NOT_ACTIVE", 409, { printerId });
       }
       const adapter = this.registry.getOrCreate(profile);
       await control.send(adapter);

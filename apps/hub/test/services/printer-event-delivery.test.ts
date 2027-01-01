@@ -22,6 +22,7 @@ const K1 = "mock-k1-max";
 const ENDER = "mock-ender-3-v2";
 const START = Date.parse("2026-12-20T12:00:00.000Z");
 const TEN_MINUTES = 600_000;
+const INACTIVE_JOB = { code: "PRINT_JOB_NOT_ACTIVE", statusCode: 409 };
 const GCODE = [
   "; printer_model = Creality K1 Max",
   "M140 S60",
@@ -375,7 +376,7 @@ describe("The end of a print that the database refuses", () => {
       rig.refuse(JOB_END);
       rig.report.onJobCanceled(K1, id);
       rig.accept();
-      await rig.hub.printService[action](rig.user, K1);
+      await assert.rejects(rig.hub.printService[action](rig.user, K1), INACTIVE_JOB);
       pass(t, TEN_MINUTES);
       assert.deepEqual(rig.takeEvents(), ["job canceled", "bed occupied"]);
       assert.deepEqual(actions(rig), [...before, "print.canceled"]);
@@ -1710,7 +1711,7 @@ describe("A manual cancel of an active print that the database refuses", () => {
           if (timing === "recovered") rig.accept();
           if (path === "request") {
             const call = rig.hub.printService[`${action}Print`](rig.user, K1);
-            await (timing === "recovered" ? call : assert.rejects(call, /no:/));
+            await assert.rejects(call, timing === "recovered" ? INACTIVE_JOB : /no:/);
           } else {
             rig.report[action === "pause" ? "onJobPaused" : "onJobResumed"](K1, id);
           }
@@ -1761,7 +1762,7 @@ describe("A manual cancel of an active print that the database refuses", () => {
 
       if (timing === "recovered") rig.accept();
       const call = rig.hub.printService.pausePrint(rig.user, K1);
-      await (timing === "recovered" ? call : assert.rejects(call, /no:/));
+      await assert.rejects(call, timing === "recovered" ? INACTIVE_JOB : /no:/);
       assert.equal(sent.mock.callCount(), 0);
       assert.ok(!actions(rig).includes("print.paused"));
 
