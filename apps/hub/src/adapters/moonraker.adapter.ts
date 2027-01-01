@@ -139,6 +139,14 @@ const SUBSCRIBE_OBJECTS = {
   heater_bed: ["temperature", "target"],
 } as const;
 
+type PreUploadInvalidationKind = "external" | "offline" | "error";
+
+interface PendingUploadControl {
+  readonly controller: AbortController;
+  connected: boolean;
+  abortKind: PreUploadInvalidationKind | null;
+}
+
 export class MoonrakerAdapter implements PrinterAdapter {
   public readonly printerId: string;
   private readonly config: MoonrakerConnectionConfig;
@@ -201,8 +209,10 @@ export class MoonrakerAdapter implements PrinterAdapter {
   // Active Hub job tracking & external print guards
   private printOwnership: MoonrakerPrintOwnershipState =
     EMPTY_PRINT_OWNERSHIP_STATE;
-  private externalEventVersion = 0;
-  private uploadAbortController: AbortController | null = null;
+  private startInvalidationVersion = 0;
+  private lastStartInvalidationKind: PreUploadInvalidationKind | null = null;
+  private offlineObserved = false;
+  private pendingUpload: PendingUploadControl | null = null;
   private klippyShutdown = false;
   private controlGeneration = 0;
 
@@ -488,15 +498,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
   async startPrint(request: AdapterStartPrintRequest): Promise<void> {
     this.assertNotDisposed();
 
-    if (
-      this.printOwnership.externalPrintActive ||
-      this.state === "printing" ||
-      this.state === "paused" ||
-      this.state === "heating"
-    ) {
-      throw new AppError("PRINTER_BUSY", 409, { state: this.state, sentToPrinter: false });
+    const entryBlocker = this.getPreUploadBlocker(null, "entry");
+    if (entryBlocker) {
+      throw entryBlocker;
     }
-    const externalVersionBefore = this.externalEventVersion;
+    const startInvalidationBefore = this.startInvalidationVersion;
 
     const safeSha256 = assertValidSha256(request.sha256);
     const safeFilename = sanitizeUploadFilename(request.filename);
@@ -511,18 +517,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
       throw markSentToPrinter(markPreStartConfirmedNotStarted(err), false);
     }
     this.assertNotDisposed();
-    const stateAfterStorageCheck = this.snapshotStatus().state;
-    if (
-      this.printOwnership.externalPrintActive ||
-      this.externalEventVersion !== externalVersionBefore ||
-      stateAfterStorageCheck === "printing" ||
-      stateAfterStorageCheck === "paused" ||
-      stateAfterStorageCheck === "heating"
-    ) {
-      throw new AppError("BED_NOT_CONFIRMED", 409, {
-        reason: "External print activity detected before upload",
-        sentToPrinter: false,
-      });
+    const postStorageBlocker = this.getPreUploadBlocker(
+      startInvalidationBefore,
+      "before",
+    );
+    if (postStorageBlocker) {
+      throw postStorageBlocker;
     }
     const minRequiredBytes =
       this.config.minFreeStorageMb * 1024 * 1024 + (request.sizeBytes ?? 0);
@@ -552,8 +552,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.disposeController.signal.addEventListener("abort", onDisposeAbort, {
       once: true,
     });
-    this.uploadAbortController = uploadController;
-    let connected = false;
+    const upload: PendingUploadControl = {
+      controller: uploadController,
+      connected: false,
+      abortKind: null,
+    };
+    this.pendingUpload = upload;
 
     try {
       const response = await uploadGcodeStreamToMoonraker({
@@ -572,7 +576,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         maxResponseBytes: this.maxResponseBytes,
         signal: uploadController.signal,
         onConnected: () => {
-          connected = true;
+          upload.connected = true;
         },
       });
 
@@ -684,12 +688,25 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
         clearStart: true,
       });
-      if (uploadController.signal.aborted && !this.disposed) {
-        throw new AppError("BED_NOT_CONFIRMED", 409, {
-          reason: "External print activity detected during upload",
-          // Once connected, the answer is given up and Moonraker may keep the file in its own queue.
-          ...(connected ? { preStartConfirmedNotStarted: false } : { sentToPrinter: false }),
-        });
+      if (upload.controller.signal.aborted && !this.disposed) {
+        if (upload.connected) {
+          throw new AppError("BED_NOT_CONFIRMED", 409, {
+            reason: "External print activity detected during upload",
+            // Once connected, the answer is given up and Moonraker may keep the file in its own queue.
+            preStartConfirmedNotStarted: false,
+          });
+        }
+        throw (
+          this.getPreUploadBlocker(
+            startInvalidationBefore,
+            "during",
+            upload.abortKind,
+          ) ??
+          new AppError("BED_NOT_CONFIRMED", 409, {
+            reason: "Printer connection or state interrupted before upload",
+            sentToPrinter: false,
+          })
+        );
       }
       throw err;
     } finally {
@@ -700,8 +717,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
         };
       }
       this.disposeController.signal.removeEventListener("abort", onDisposeAbort);
-      if (this.uploadAbortController === uploadController) {
-        this.uploadAbortController = null;
+      if (this.pendingUpload === upload) {
+        this.pendingUpload = null;
       }
     }
   }
@@ -1354,6 +1371,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.printOwnership = clearExternalPrintOwnership(this.printOwnership);
       if (!this.klippyShutdown) {
         this.markOffline("Klippy disconnected", true);
+      } else {
+        this.invalidatePendingStart("offline");
       }
       return;
     }
@@ -1362,6 +1381,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.wsSubscribed = false;
       this.klippyShutdown = false;
       this.resetPendingTempRefresh();
+      this.invalidatePendingStart("offline");
       if (
         this.ws &&
         this.ws.readyState === WS_OPEN_READY_STATE &&
@@ -1382,7 +1402,10 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.wsSubscribed = false;
     this.resetPendingTempRefresh();
     this.klippyShutdown = true;
-    const failedJobId = this.printOwnership.activeHubJobId;
+    const wasPreConnectUpload = this.hasPreConnectUpload();
+    const failedJobId = wasPreConnectUpload
+      ? null
+      : this.printOwnership.activeHubJobId;
     this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
       clearStart: true,
       clearExternalPrint: true,
@@ -1391,6 +1414,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.state = "error";
     this.message = "Klippy shutdown";
     this.recordStatusObservation();
+    this.invalidatePendingStart("error");
     if (emitChange) {
       this.emitStatus();
     }
@@ -1494,6 +1518,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
     this.recordStatusObservation();
 
+    const wasPreConnectUpload = this.hasPreConnectUpload();
     const transition = evaluatePrintOwnershipTransition(this.printOwnership, {
       reportedRawState,
       prevRawState,
@@ -1507,7 +1532,19 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.controlGeneration += 1;
     }
     if (transition.abortUpload) {
-      this.uploadAbortController?.abort();
+      this.invalidatePendingStart("external", { abortConnectedUpload: true });
+    } else if (transition.event?.type === "external") {
+      this.invalidatePendingStart("external");
+    } else if (this.state === "error" || reportedRawState === "error") {
+      this.invalidatePendingStart("error");
+    } else if (
+      !this.printOwnership.startingHubJob &&
+      this.printOwnership.activeHubJobId === null &&
+      (this.state === "printing" ||
+        this.state === "paused" ||
+        this.state === "heating")
+    ) {
+      this.invalidatePendingStart("external");
     }
 
     const event = transition.event;
@@ -1529,12 +1566,17 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.emitStatus();
     }
 
-    if (!event) {
+    if (
+      !event ||
+      (wasPreConnectUpload &&
+        this.pendingUpload?.controller.signal.aborted === true &&
+        !this.pendingUpload.connected &&
+        event.type === "failed")
+    ) {
       return;
     }
     switch (event.type) {
       case "external":
-        this.externalEventVersion += 1;
         this.callbacks.onExternalPrintDetected?.(
           this.printerId,
           event.filename,
@@ -1612,13 +1654,92 @@ export class MoonrakerAdapter implements PrinterAdapter {
     this.reconnectTimer.unref();
   }
 
+  private hasPreConnectUpload(): boolean {
+    return this.pendingUpload !== null && !this.pendingUpload.connected;
+  }
+
+  private invalidatePendingStart(
+    kind: PreUploadInvalidationKind,
+    options?: { abortConnectedUpload?: boolean },
+  ): void {
+    this.startInvalidationVersion += 1;
+    this.lastStartInvalidationKind = kind;
+    const upload = this.pendingUpload;
+    if (!upload) {
+      return;
+    }
+    if (!upload.connected || options?.abortConnectedUpload) {
+      if (upload.abortKind === null) {
+        upload.abortKind = kind;
+      }
+      upload.controller.abort();
+    }
+  }
+
+  private getPreUploadBlocker(
+    invalidationVersionBefore: number | null,
+    phase: "entry" | "before" | "during",
+    forcedKind: PreUploadInvalidationKind | null = null,
+  ): AppError | null {
+    const invalidatedSinceStart =
+      invalidationVersionBefore !== null &&
+      this.startInvalidationVersion !== invalidationVersionBefore;
+    const isBusyState =
+      this.state === "printing" ||
+      this.state === "paused" ||
+      this.state === "heating";
+    const isExternal =
+      forcedKind === "external" ||
+      this.printOwnership.externalPrintActive ||
+      isBusyState ||
+      (invalidatedSinceStart && this.lastStartInvalidationKind === "external");
+
+    if (isExternal) {
+      if (phase === "entry") {
+        return new AppError("PRINTER_BUSY", 409, {
+          state: this.state,
+          sentToPrinter: false,
+        });
+      }
+      return new AppError("BED_NOT_CONFIRMED", 409, {
+        reason: `External print activity detected ${phase} upload`,
+        sentToPrinter: false,
+      });
+    }
+
+    if (this.state === "offline" && this.offlineObserved) {
+      return new AppError("PRINTER_OFFLINE", 503, {
+        reason: "Moonraker printer unavailable",
+        sentToPrinter: false,
+      });
+    }
+
+    if (this.klippyShutdown || this.state === "error") {
+      return new AppError("PRINTER_BUSY", 409, {
+        state: "error",
+        sentToPrinter: false,
+      });
+    }
+
+    if (invalidatedSinceStart || forcedKind !== null) {
+      return new AppError("BED_NOT_CONFIRMED", 409, {
+        reason: "Printer connection or state interrupted before upload",
+        sentToPrinter: false,
+      });
+    }
+
+    return null;
+  }
+
   private markOffline(reason: string, emitChange = false): void {
     const changed = this.state !== "offline" || this.message !== reason;
+    this.offlineObserved = true;
     this.state = "offline";
     this.message = reason;
     if (changed) {
       this.recordStatusObservation();
     }
+    this.invalidatePendingStart("offline");
     if (emitChange && changed) {
       this.emitStatus();
     }
@@ -1678,6 +1799,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
   }
 
   private recordStatusObservation(): void {
+    if (this.state !== "offline") {
+      this.offlineObserved = false;
+    }
     this.updatedAt = new Date().toISOString();
     this.cachedStatus = this.stampObserved(this.buildRawStatus());
   }

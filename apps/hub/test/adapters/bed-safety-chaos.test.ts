@@ -2519,6 +2519,408 @@ describe("Lote 3 regression & multi-step chaos scenarios", () => {
     });
   }
 
+  const preUploadInterruptions: Array<{
+    name: string;
+    phase: "second-storage" | "pre-connect";
+    expectedStatus: number;
+    expectedCode: string;
+    inject: (ctx: {
+      mr: AdversarialMoonrakerControls;
+      waitState: (state: PrinterOperationalState) => Promise<void>;
+      waitIdleAfterOffline: () => Promise<void>;
+    }) => Promise<void>;
+    recover: (ctx: {
+      mr: AdversarialMoonrakerControls;
+      waitState: (state: PrinterOperationalState) => Promise<void>;
+      reset: () => Promise<void>;
+    }) => Promise<void>;
+  }> = [
+    {
+      name: "klippy disconnect during 2nd storage check",
+      phase: "second-storage",
+      expectedStatus: 503,
+      expectedCode: "PRINTER_OFFLINE",
+      inject: async ({ mr, waitState }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_disconnected" }));
+        await waitState("offline");
+      },
+      recover: async ({ mr, waitState }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_ready" }));
+        await waitState("idle");
+      },
+    },
+    {
+      name: "klippy disconnect and return to idle during 2nd storage check",
+      phase: "second-storage",
+      expectedStatus: 409,
+      expectedCode: "BED_NOT_CONFIRMED",
+      inject: async ({ mr, waitIdleAfterOffline }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_disconnected" }));
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_ready" }));
+        mr.broadcastStatusUpdate({ print_stats: { state: "standby", filename: "" } });
+        await waitIdleAfterOffline();
+      },
+      recover: async () => {},
+    },
+    {
+      name: "WebSocket loss during 2nd storage check",
+      phase: "second-storage",
+      expectedStatus: 503,
+      expectedCode: "PRINTER_OFFLINE",
+      inject: async ({ mr, waitState }) => {
+        mr.dropAllWsClients();
+        await waitState("offline");
+      },
+      recover: async ({ mr, waitState }) => {
+        await waitFor(() => mr.getState().activeWsCount >= 1, 3000);
+        await waitState("idle");
+      },
+    },
+    {
+      name: "klippy shutdown during 2nd storage check",
+      phase: "second-storage",
+      expectedStatus: 409,
+      expectedCode: "PRINTER_BUSY",
+      inject: async ({ mr, waitState }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_shutdown" }));
+        await waitState("error");
+      },
+      recover: async ({ reset, waitState }) => {
+        await reset();
+        await waitState("idle");
+      },
+    },
+    {
+      name: "transient print error returning to idle during 2nd storage check",
+      phase: "second-storage",
+      expectedStatus: 409,
+      expectedCode: "BED_NOT_CONFIRMED",
+      inject: async ({ mr, waitState }) => {
+        mr.broadcastStatusUpdate({ print_stats: { state: "error", filename: "", message: "Transient fault" } });
+        await waitState("error");
+        mr.broadcastStatusUpdate({ print_stats: { state: "standby", filename: "", message: "" } });
+        await waitState("idle");
+      },
+      recover: async () => {},
+    },
+    {
+      name: "klippy disconnect before TCP connect after 2nd storage check",
+      phase: "pre-connect",
+      expectedStatus: 503,
+      expectedCode: "PRINTER_OFFLINE",
+      inject: async ({ mr, waitState }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_disconnected" }));
+        await waitState("offline");
+      },
+      recover: async ({ mr, waitState }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_ready" }));
+        await waitState("idle");
+      },
+    },
+    {
+      name: "klippy shutdown before TCP connect after 2nd storage check",
+      phase: "pre-connect",
+      expectedStatus: 409,
+      expectedCode: "PRINTER_BUSY",
+      inject: async ({ mr, waitState }) => {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_shutdown" }));
+        await waitState("error");
+      },
+      recover: async ({ reset, waitState }) => {
+        await reset();
+        await waitState("idle");
+      },
+    },
+  ];
+
+  for (const scenario of preUploadInterruptions) {
+    it(`blocks upload with zero POST and preserves queue + preview on ${scenario.name}`, async (t) => {
+      const mr = await startAdversarialMoonrakerServer();
+      disposables.push(() => mr.close());
+      const { hub, cookie } = await createTestHub();
+      const post = async (url: string, payload?: object) => {
+        const res = await hub.app.inject({
+          method: "POST",
+          url,
+          headers: { cookie },
+          ...(payload ? { payload } : {}),
+        });
+        return { status: res.statusCode, body: res.body ? res.json() : {} };
+      };
+
+      const { body: created } = await post("/api/printers", {
+        name: "K1 Last Window",
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: { type: "moonraker", baseUrl: mr.baseUrl, minFreeStorageMb: 500 },
+        cameraUrl: null,
+      });
+      const printerId = created.printer.id as string;
+
+      const observedStates: PrinterOperationalState[] = [];
+      hub.eventBus.subscribe((ev) => {
+        if (ev.type === "printer.status" && ev.status.printerId === printerId) {
+          observedStates.push(ev.status.state);
+        }
+      });
+      const waitState = (state: PrinterOperationalState) =>
+        waitFor(() => observedStates.at(-1) === state, 3000);
+      const waitIdleAfterOffline = () =>
+        waitFor(() => {
+          const offlineIdx = observedStates.lastIndexOf("offline");
+          return offlineIdx >= 0 && observedStates.indexOf("idle", offlineIdx + 1) >= 0;
+        }, 3000);
+
+      await hub.app.inject({ method: "GET", url: `/api/printers/${printerId}`, headers: { cookie } });
+      await waitFor(() => mr.getState().subscribeCount >= 1);
+      await waitState("idle");
+
+      const confirm = () =>
+        post(`/api/printers/${printerId}/bed/confirm`, { mode: "local", confirmedTwice: true });
+      const reset = async () => {
+        const res = await post(`/api/printers/${printerId}/reset`);
+        assert.equal(res.status, 200);
+      };
+
+      // --- Part 1: Queued print ---
+      assert.equal((await confirm()).status, 200);
+      const mpQueued = makeMultipart("queued-window.gcode", SAMPLE_K1_GCODE);
+      const queuedRes = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue?targetScope=printer&targetPrinterId=${printerId}`,
+        headers: { cookie, "content-type": mpQueued.contentType },
+        payload: mpQueued.body,
+      });
+      assert.equal(queuedRes.statusCode, 201);
+      const itemId = queuedRes.json().items[0].id as string;
+
+      let storageChecks = 0;
+      const origStat = fs.promises.stat;
+      mr.setStorageHook(async () => {
+        storageChecks += 1;
+        if (storageChecks !== 2) return;
+        if (scenario.phase === "second-storage") {
+          await scenario.inject({ mr, waitState, waitIdleAfterOffline });
+          return;
+        }
+        t.mock.method(fs.promises, "stat", async (file: string) => {
+          t.mock.restoreAll();
+          await scenario.inject({ mr, waitState, waitIdleAfterOffline });
+          return origStat(file);
+        });
+      });
+
+      const startQueued = () => post(`/api/queue/${itemId}/start`, { printerId });
+      const refusedQueued = await startQueued();
+      assert.equal(storageChecks, 2, "2nd storage check must remain active");
+      assert.deepEqual(mr.getState().uploads, [], "Zero POST /server/files/upload must be sent");
+      assert.equal(refusedQueued.status, scenario.expectedStatus);
+      assert.equal(refusedQueued.body.error.code, scenario.expectedCode);
+      assert.equal(refusedQueued.body.error.details?.sentToPrinter, false);
+
+      const queueRow = hub.db
+        .prepare("SELECT status, dispatched_job_id IS NULL AS free FROM print_queue WHERE id = ?")
+        .get(itemId)!;
+      assert.deepEqual({ ...queueRow }, { status: "queued", free: 1 });
+      assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "unknown");
+      assert.equal(hub.services.printers.requirePrinter(printerId).bedConfirmedAt, null);
+
+      mr.setStorageHook(null);
+      await scenario.recover({ mr, waitState, reset });
+
+      // Without a new bed confirmation, starting MUST stay blocked with zero uploads.
+      const retryWithoutConfirm = await startQueued();
+      assert.equal(retryWithoutConfirm.status, 409);
+      assert.equal(retryWithoutConfirm.body.error.code, "BED_NOT_CONFIRMED");
+      assert.deepEqual(mr.getState().uploads, []);
+
+      // After new bed confirmation, queued print dispatches once and legitimate controls work.
+      assert.equal((await confirm()).status, 200);
+      const startedQueued = await startQueued();
+      assert.equal(startedQueued.status, 201);
+      assert.equal(mr.getState().uploads.length, 1);
+
+      assert.equal((await post(`/api/printers/${printerId}/pause`)).status, 200);
+      assert.equal((await post(`/api/printers/${printerId}/resume`)).status, 200);
+      assert.equal((await post(`/api/printers/${printerId}/cancel`)).status, 200);
+      assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "occupied");
+
+      // --- Part 2: Staged preview (direct print) ---
+      assert.equal((await confirm()).status, 200);
+      const mpPreview = makeMultipart("preview-window.gcode", `${SAMPLE_K1_GCODE}; preview\n`);
+      const analyzed = await hub.app.inject({
+        method: "POST",
+        url: "/api/gcode/analyze",
+        headers: { cookie, "content-type": mpPreview.contentType },
+        payload: mpPreview.body,
+      });
+      assert.equal(analyzed.statusCode, 200);
+      const stagedUploadId = analyzed.json().stagedUploadId as string;
+      assert.ok(stagedUploadId);
+
+      const uploadsBeforePreview = mr.getState().uploads.length;
+      storageChecks = 0;
+      mr.setStorageHook(async () => {
+        storageChecks += 1;
+        if (storageChecks !== 2) return;
+        if (scenario.phase === "second-storage") {
+          await scenario.inject({ mr, waitState, waitIdleAfterOffline });
+          return;
+        }
+        t.mock.method(fs.promises, "stat", async (file: string) => {
+          t.mock.restoreAll();
+          await scenario.inject({ mr, waitState, waitIdleAfterOffline });
+          return origStat(file);
+        });
+      });
+
+      const startStaged = () =>
+        post(`/api/printers/${printerId}/print`, { stagedUploadId, allowDuplicate: true });
+      const refusedStaged = await startStaged();
+      assert.equal(storageChecks, 2);
+      assert.equal(mr.getState().uploads.length, uploadsBeforePreview);
+      assert.equal(refusedStaged.status, scenario.expectedStatus);
+      assert.equal(refusedStaged.body.error.code, scenario.expectedCode);
+      assert.equal(refusedStaged.body.error.details?.sentToPrinter, false);
+      assert.equal(hub.services.printers.requirePrinter(printerId).bedState, "unknown");
+
+      mr.setStorageHook(null);
+      await scenario.recover({ mr, waitState, reset });
+
+      // Staged preview stays reusable after re-confirming the bed because nothing was sent.
+      const stagedWithoutConfirm = await startStaged();
+      assert.equal(stagedWithoutConfirm.status, 409);
+      assert.equal(stagedWithoutConfirm.body.error.code, "BED_NOT_CONFIRMED");
+      assert.equal(mr.getState().uploads.length, uploadsBeforePreview);
+
+      assert.equal((await confirm()).status, 200);
+      const startedStaged = await startStaged();
+      assert.equal(startedStaged.status, 201);
+      assert.equal(mr.getState().uploads.length, uploadsBeforePreview + 1);
+    });
+  }
+
+  it("preserves uncertain post-send policy (burns preview and keeps queue item dispatched) when disconnect or shutdown occurs after upload connects", async () => {
+    for (const kind of ["disconnect", "shutdown"] as const) {
+      const mr = await startAdversarialMoonrakerServer();
+      disposables.push(() => mr.close());
+      const { hub, cookie } = await createTestHub();
+      const post = async (url: string, payload?: object) => {
+        const res = await hub.app.inject({
+          method: "POST",
+          url,
+          headers: { cookie },
+          ...(payload ? { payload } : {}),
+        });
+        return { status: res.statusCode, body: res.body ? res.json() : {} };
+      };
+
+      const { body: created } = await post("/api/printers", {
+        name: `K1 Post-Send ${kind}`,
+        model: "Creality K1 Max",
+        bedX: 300,
+        bedY: 300,
+        bedZ: 300,
+        maxNozzleTemp: 300,
+        maxBedTemp: 100,
+        connectionConfig: { type: "moonraker", baseUrl: mr.baseUrl, minFreeStorageMb: 500 },
+        cameraUrl: null,
+      });
+      const printerId = created.printer.id as string;
+      await hub.app.inject({ method: "GET", url: `/api/printers/${printerId}`, headers: { cookie } });
+      await waitFor(() => mr.getState().subscribeCount >= 1);
+
+      const confirm = () =>
+        post(`/api/printers/${printerId}/bed/confirm`, { mode: "local", confirmedTwice: true });
+      const triggerDuringUpload = async () => {
+        mr.broadcastRawWs(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: kind === "shutdown" ? "notify_klippy_shutdown" : "notify_klippy_disconnected",
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        // Unconfirmed 201 {} after bytes already arrived on Moonraker -> ambiguous post-send outcome.
+        return {};
+      };
+
+      // 1. Queued item stays dispatched (never auto-requeued)
+      assert.equal((await confirm()).status, 200);
+      const mpQueued = makeMultipart(`post-send-${kind}.gcode`, SAMPLE_K1_GCODE);
+      const queuedRes = await hub.app.inject({
+        method: "POST",
+        url: `/api/queue?targetScope=printer&targetPrinterId=${printerId}`,
+        headers: { cookie, "content-type": mpQueued.contentType },
+        payload: mpQueued.body,
+      });
+      const itemId = queuedRes.json().items[0].id as string;
+      mr.setUploadHook(triggerDuringUpload);
+
+      const failedQueued = await post(`/api/queue/${itemId}/start`, { printerId });
+      assert.equal(failedQueued.status, 502);
+      assert.equal(failedQueued.body.error.code, "ADAPTER_ERROR");
+      assert.equal(failedQueued.body.error.details?.reason, "MOONRAKER_START_UNCONFIRMED");
+      assert.equal(mr.getState().uploads.length, 1);
+      const row = hub.db
+        .prepare("SELECT status, dispatched_job_id IS NULL AS free FROM print_queue WHERE id = ?")
+        .get(itemId)!;
+      assert.deepEqual({ ...row }, { status: "dispatched", free: 0 });
+
+      // Recover printer before testing staged preview post-send burn
+      mr.setUploadHook(null);
+      if (kind === "shutdown") {
+        assert.equal((await post(`/api/printers/${printerId}/reset`)).status, 200);
+      } else {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_ready" }));
+        await waitFor(
+          () => (hub.registry.get(printerId) as unknown as { state: string }).state === "idle",
+        );
+      }
+
+      // 2. Staged preview IS burned after upload connects
+      assert.equal((await confirm()).status, 200);
+      const mpPreview = makeMultipart(`post-send-preview-${kind}.gcode`, `${SAMPLE_K1_GCODE}; ${kind}\n`);
+      const analyzed = await hub.app.inject({
+        method: "POST",
+        url: "/api/gcode/analyze",
+        headers: { cookie, "content-type": mpPreview.contentType },
+        payload: mpPreview.body,
+      });
+      const stagedUploadId = analyzed.json().stagedUploadId as string;
+      mr.setUploadHook(triggerDuringUpload);
+
+      const failedStaged = await post(`/api/printers/${printerId}/print`, {
+        stagedUploadId,
+        allowDuplicate: true,
+      });
+      assert.equal(failedStaged.status, 502);
+      assert.equal(failedStaged.body.error.details?.sentToPrinter, true);
+      assert.equal(mr.getState().uploads.length, 2);
+
+      // Recover and re-confirm -> reusing the burned stagedUploadId MUST fail with STAGED_UPLOAD_USED
+      mr.setUploadHook(null);
+      if (kind === "shutdown") {
+        assert.equal((await post(`/api/printers/${printerId}/reset`)).status, 200);
+      } else {
+        mr.broadcastRawWs(JSON.stringify({ jsonrpc: "2.0", method: "notify_klippy_ready" }));
+        await waitFor(
+          () => (hub.registry.get(printerId) as unknown as { state: string }).state === "idle",
+        );
+      }
+      assert.equal((await confirm()).status, 200);
+      const reused = await post(`/api/printers/${printerId}/print`, {
+        stagedUploadId,
+        allowDuplicate: true,
+      });
+      assert.equal(reused.status, 409);
+      assert.equal(reused.body.error.code, "STAGED_UPLOAD_USED");
+    }
+  });
+
   it("T24-02: rejects PATCH /api/printers/:id connectionConfig edit during active print with 409 PRINTER_BUSY and preserves config", async () => {
     const mr = await startAdversarialMoonrakerServer();
     disposables.push(() => mr.close());
