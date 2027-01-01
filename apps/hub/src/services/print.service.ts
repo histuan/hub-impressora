@@ -1524,15 +1524,21 @@ export class PrintService {
         };
       }
       const activeItems = this.queueRepo.listActive();
-      for (const activeItem of activeItems) {
+      let nonExpiredActiveItems: StoredQueueItem[] | null = null;
+      for (let i = 0; i < activeItems.length; i += 1) {
+        const activeItem = activeItems[i]!;
         if (isQueueItemExpired(activeItem, nowMs)) {
+          if (nonExpiredActiveItems === null) {
+            nonExpiredActiveItems = activeItems.slice(0, i);
+          }
           expiredQueueItems.push(activeItem);
+        } else if (nonExpiredActiveItems !== null) {
+          nonExpiredActiveItems.push(activeItem);
         }
       }
       const headItem = findNextEligibleItemForPrinter(
-        activeItems,
+        nonExpiredActiveItems ?? activeItems,
         profile,
-        nowMs,
       );
       if (!headItem || headItem.id !== queueItemId) {
         return {

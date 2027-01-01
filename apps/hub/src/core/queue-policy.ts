@@ -150,6 +150,18 @@ export function doesQueueItemMatchPrinter(
   return true;
 }
 
+function compareActiveQueueItems(
+  a: Pick<QueueItem, "id" | "skipped" | "sortOrder" | "createdAt">,
+  b: Pick<QueueItem, "id" | "skipped" | "sortOrder" | "createdAt">,
+): number {
+  return (
+    Number(a.skipped) - Number(b.skipped) ||
+    a.sortOrder - b.sortOrder ||
+    a.createdAt.localeCompare(b.createdAt) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
 /**
  * Sovereign execution ordering: `skipped ASC, sortOrder ASC, createdAt ASC, id ASC`.
  * `priority = "urgent"` is visual emphasis + optional promote shortcut so admins can drag freely.
@@ -157,13 +169,7 @@ export function doesQueueItemMatchPrinter(
 export function sortActiveQueueItems<
   T extends Pick<QueueItem, "id" | "skipped" | "sortOrder" | "createdAt">,
 >(items: readonly T[]): T[] {
-  return [...items].sort(
-    (a, b) =>
-      Number(a.skipped) - Number(b.skipped) ||
-      a.sortOrder - b.sortOrder ||
-      a.createdAt.localeCompare(b.createdAt) ||
-      a.id.localeCompare(b.id),
-  );
+  return [...items].sort(compareActiveQueueItems);
 }
 
 /**
@@ -204,8 +210,8 @@ export function findNextEligibleItemForPrinter<
   printer: Pick<PrinterProfile, "id" | "model"> & Partial<PrinterPhysicalLimits>,
   nowMs?: number,
 ): T | null {
-  const ordered = sortActiveQueueItems(items);
-  for (const item of ordered) {
+  let best: T | null = null;
+  for (const item of items) {
     if (
       item.status !== "queued" ||
       item.skipped ||
@@ -217,11 +223,14 @@ export function findNextEligibleItemForPrinter<
     ) {
       continue;
     }
+    if (best !== null && compareActiveQueueItems(item, best) >= 0) {
+      continue;
+    }
     if (doesQueueItemMatchPrinter(item, printer)) {
-      return item;
+      best = item;
     }
   }
-  return null;
+  return best;
 }
 
 export function evaluatePrinterQueueReadiness(

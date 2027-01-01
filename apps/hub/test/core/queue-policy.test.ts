@@ -1389,4 +1389,232 @@ describe("Q1 Migration 005 & QueueRepository SQLite invariants", () => {
       db.close();
     }
   });
+
+  it("picks the same head from unsorted items without sorting the full list", () => {
+    const deadlineMs = BASE_NOW_MS + 1_000;
+    const deadlineIso = new Date(deadlineMs).toISOString();
+    const k1 = makePrinter();
+    const unsorted = [
+      makeQueueItem({
+        id: "q-b",
+        sortOrder: 20,
+        createdAt: "2026-12-13T12:00:00.000Z",
+        expiresAt: new Date(deadlineMs + 10_000).toISOString(),
+      }),
+      makeQueueItem({
+        id: "q-other-model",
+        sortOrder: 1,
+        targetModel: "ender 3 v2",
+        targetModelLabel: "Creality Ender-3 V2",
+        metadata: makeMetadata({ printerModel: "Creality Ender-3 V2" }),
+      }),
+      makeQueueItem({
+        id: "q-expired",
+        sortOrder: 5,
+        expiresAt: deadlineIso,
+      }),
+      makeQueueItem({
+        id: "q-a2",
+        sortOrder: 10,
+        createdAt: "2026-12-13T12:00:00.000Z",
+        expiresAt: null,
+      }),
+      makeQueueItem({
+        id: "q-a1",
+        sortOrder: 10,
+        createdAt: "2026-12-13T12:00:00.000Z",
+        expiresAt: new Date(deadlineMs + 1).toISOString(),
+      }),
+      makeQueueItem({
+        id: "q-skipped",
+        sortOrder: 2,
+        skipped: true,
+      }),
+    ];
+
+    assert.equal(findNextEligibleItemForPrinter(unsorted, k1, deadlineMs - 1)?.id, "q-expired");
+    assert.equal(findNextEligibleItemForPrinter(unsorted, k1, deadlineMs)?.id, "q-a1");
+  });
+
+  it("pre-selects stale rows strictly via bounded idx_print_queue_expires probes without materializing future items or calling findByIds", (t) => {
+    const deadlineMs = BASE_NOW_MS + 1_000;
+    const deadlineIso = new Date(deadlineMs).toISOString(); // 2026-12-13T12:00:01.000Z
+    const db = openDatabase(":memory:");
+    try {
+      const usersRepo = new UsersRepository(db);
+      const queueRepo = new QueueRepository(db);
+      const user = usersRepo.create({
+        username: "jane.doe",
+        displayName: "Jane Doe",
+        passwordHash: "scrypt:mock",
+        role: "member",
+      });
+
+      const insertRow = db.prepare(
+        `INSERT INTO print_queue (
+          id, copy_index, copy_total, target_scope, target_model, target_model_label,
+          target_printer_id, model_unknown, user_id, user_display_name, filename, sha256,
+          file_path, has_thumbnail, confirm_warnings, priority, sort_order, skipped, status,
+          expires_at, created_at, updated_at
+        ) VALUES (
+          ?, 1, 1, 'model', 'k1 max', 'Creality K1 Max',
+          NULL, 0, ?, ?, ?, ?,
+          '/tmp/future.gcode', 0, 0, 'normal', ?, 0, 'queued',
+          ?, ?, ?
+        )`,
+      );
+
+      db.exec("BEGIN IMMEDIATE;");
+      try {
+        // 500 future rows including +1 ms and +14 days, plus one NULL deadline.
+        for (let i = 0; i < 500; i += 1) {
+          const futureIso =
+            i === 0
+              ? new Date(deadlineMs + 1).toISOString()
+              : new Date(deadlineMs + (i + 1) * 1_000).toISOString();
+          insertRow.run(
+            `future-${i}`,
+            user.id,
+            user.displayName,
+            `future-${i}.gcode`,
+            "a".repeat(64),
+            (i + 1) * 10,
+            futureIso,
+            BASE_NOW_ISO,
+            BASE_NOW_ISO,
+          );
+        }
+        insertRow.run(
+          "no-deadline",
+          user.id,
+          user.displayName,
+          "no-deadline.gcode",
+          "b".repeat(64),
+          6000,
+          null,
+          BASE_NOW_ISO,
+          BASE_NOW_ISO,
+        );
+        db.exec("COMMIT;");
+      } catch (err) {
+        db.exec("ROLLBACK;");
+        throw err;
+      }
+
+      const findByIdsSpy = t.mock.method(queueRepo, "findByIds");
+      const origPrepare = db.prepare.bind(db);
+      const capturedSelects: Array<{ sql: string; args: unknown[]; rowCount: number }> = [];
+      const prepareSpy = t.mock.method(db, "prepare", (sql: string) => {
+        const stmt = origPrepare(sql);
+        if (/^\s*SELECT\b/i.test(sql)) {
+          const rawStmt = stmt as unknown as {
+            all: (...args: unknown[]) => unknown[];
+          };
+          const origAll = rawStmt.all.bind(stmt);
+          rawStmt.all = (...args: unknown[]) => {
+            const rows = origAll(...args);
+            capturedSelects.push({ sql, args, rowCount: rows.length });
+            return rows;
+          };
+        }
+        return stmt;
+      });
+
+      const noneExpired = queueRepo.expireStaleItems(deadlineIso);
+      prepareSpy.mock.restore();
+
+      assert.deepEqual(noneExpired, []);
+      assert.equal(findByIdsSpy.mock.callCount(), 0);
+      assert.equal(capturedSelects.length, 1);
+      assert.equal(
+        capturedSelects[0]!.rowCount,
+        0,
+        "Future deadlines (even +1 ms) must materialize 0 rows",
+      );
+
+      const planRows = db
+        .prepare(`EXPLAIN QUERY PLAN ${capturedSelects[0]!.sql}`)
+        .all(...(capturedSelects[0]!.args as string[])) as Array<{ detail: string }>;
+      const accessLines = planRows
+        .map((row) => row.detail)
+        .filter((detail) => /\b(SCAN|SEARCH)\b/.test(detail));
+      assert.ok(accessLines.length >= 1, `Expected SEARCH lines in plan: ${JSON.stringify(planRows)}`);
+      for (const line of accessLines) {
+        assert.match(
+          line,
+          /SEARCH print_queue USING INDEX idx_print_queue_expires \(status=\? AND (?:expires_at>\? AND expires_at<\?|expires_at=\?)\)/,
+          `Unexpected unindexed or unbounded query plan step: ${line}`,
+        );
+      }
+
+      // Now add expired and boundary rows in both canonical `.sssZ` and whole-second `Z` formats.
+      insertRow.run(
+        "exp-earlier-whole",
+        user.id,
+        user.displayName,
+        "exp-earlier-whole.gcode",
+        "c".repeat(64),
+        7000,
+        "2026-12-13T12:00:00Z",
+        BASE_NOW_ISO,
+        BASE_NOW_ISO,
+      );
+      insertRow.run(
+        "exp-exact-ms",
+        user.id,
+        user.displayName,
+        "exp-exact-ms.gcode",
+        "d".repeat(64),
+        7010,
+        "2026-12-13T12:00:01.000Z",
+        BASE_NOW_ISO,
+        BASE_NOW_ISO,
+      );
+      insertRow.run(
+        "exp-exact-whole",
+        user.id,
+        user.displayName,
+        "exp-exact-whole.gcode",
+        "e".repeat(64),
+        7020,
+        "2026-12-13T12:00:01Z",
+        BASE_NOW_ISO,
+        BASE_NOW_ISO,
+      );
+      insertRow.run(
+        "future-whole",
+        user.id,
+        user.displayName,
+        "future-whole.gcode",
+        "f".repeat(64),
+        7030,
+        "2026-12-13T12:00:02Z",
+        BASE_NOW_ISO,
+        BASE_NOW_ISO,
+      );
+
+      // 1 ms before 12:00:01.000Z: only 12:00:00Z expires.
+      const beforeBoundary = queueRepo.expireStaleItems(new Date(deadlineMs - 1).toISOString());
+      assert.deepEqual(
+        beforeBoundary.map((item) => item.id),
+        ["exp-earlier-whole"],
+      );
+
+      // Exact <= boundary: both canonical `.000Z` and whole-second `Z` expire without findByIds.
+      const atBoundary = queueRepo.expireStaleItems(deadlineIso);
+      assert.deepEqual(
+        atBoundary.map((item) => item.id).sort(),
+        ["exp-exact-ms", "exp-exact-whole"],
+      );
+      assert.equal(findByIdsSpy.mock.callCount(), 0);
+
+      // Repeat call is idempotent; future rows (+1 ms, +1 s whole, NULL) stay queued.
+      assert.deepEqual(queueRepo.expireStaleItems(deadlineIso), []);
+      assert.equal(queueRepo.findById("future-0")?.status, "queued");
+      assert.equal(queueRepo.findById("future-whole")?.status, "queued");
+      assert.equal(queueRepo.findById("no-deadline")?.status, "queued");
+    } finally {
+      db.close();
+    }
+  });
 });

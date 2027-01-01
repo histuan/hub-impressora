@@ -405,26 +405,27 @@ export class QueueRepository {
     if (!Number.isFinite(nowMs)) {
       return [];
     }
-    const candidates = this.db
+    // Pre-select strictly through idx_print_queue_expires without materializing future deadlines.
+    // Canonical toISOString() timestamps (`.sssZ`) sort before whole-second UTC strings (`Z`) for
+    // the same second, so the second disjoint indexed lookup covers `YYYY-MM-DDTHH:mm:ssZ` rows.
+    const normalizedNowIso = new Date(nowMs).toISOString();
+    const wholeSecondIso = normalizedNowIso.replace(/\.\d{3}Z$/, "Z");
+    const rows = this.db
       .prepare(
-        `SELECT id, expires_at FROM print_queue
+        `SELECT * FROM print_queue
          WHERE status = 'queued'
-           AND expires_at IS NOT NULL`,
+           AND expires_at IS NOT NULL
+           AND expires_at <= ?
+         UNION ALL
+         SELECT * FROM print_queue
+         WHERE status = 'queued'
+           AND expires_at = ?`,
       )
-      .all() as Array<{ id: string; expires_at: string }>;
-    const expiredIds = candidates
-      .filter((row) =>
-        isQueueItemExpired({ status: "queued", expiresAt: row.expires_at }, nowMs),
-      )
-      .map((row) => row.id);
-    if (expiredIds.length === 0) {
+      .all(normalizedNowIso, wholeSecondIso) as unknown as QueueRow[];
+    if (rows.length === 0) {
       return [];
     }
-    const items: StoredQueueItem[] = [];
-    for (let i = 0; i < expiredIds.length; i += 500) {
-      items.push(...this.findByIds(expiredIds.slice(i, i + 500)));
-    }
-    return this.expireItems(items, nowIso);
+    return this.expireItems(rows.map(mapQueueRow), nowIso);
   }
 
   updateNote(
