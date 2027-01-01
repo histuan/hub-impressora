@@ -5,14 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
-  computeMarlinChecksum,
   SerialDaemonConfigSchema,
   startSerialDaemon,
   type RunningSerialDaemon,
-  type SerialTransport,
 } from "../../../serial-daemon/dist/index.js";
 import { createHubApp, type HubAppContext } from "../../dist/app.js";
 import { loadHubConfig } from "../../dist/config.js";
+import { SimulatedMarlinTransport } from "./simulated-marlin-transport.js";
 
 const E2E_IPC_TOKEN = "real-e2e-hub-daemon-token-0123456789";
 
@@ -32,112 +31,6 @@ const ENDER_GCODE = [
   "M140 S0",
   "M84",
 ].join("\n");
-
-class E2eMarlinMcuTransport implements SerialTransport {
-  public openCount = 0;
-  public readonly commands: string[] = [];
-  private openFlag = false;
-  private readonly lineListeners = new Set<(line: string) => void>();
-  private readonly errorListeners = new Set<(err: Error) => void>();
-  private readonly closeListeners = new Set<() => void>();
-  public holdOnCommand: string | null = null;
-  public thermalRunawayOnCommand: string | null = null;
-  private heldAck: (() => void) | null = null;
-
-  constructor(
-    public readonly devicePath: string,
-    public readonly baudRate: number,
-  ) {}
-
-  isOpen(): boolean {
-    return this.openFlag;
-  }
-
-  async open(): Promise<void> {
-    this.openCount += 1;
-    this.openFlag = true;
-    queueMicrotask(() => {
-      if (this.openFlag) {
-        this.emitLine("start");
-        this.emitLine("echo:Marlin 2.1.2 (E2E)");
-      }
-    });
-  }
-
-  async write(data: string): Promise<void> {
-    if (!this.openFlag) throw new Error("EIO");
-    const trimmed = data.replace(/\r?\n$/, "");
-    const starIdx = trimmed.lastIndexOf("*");
-    let cmd = trimmed;
-    if (starIdx > 0 && trimmed.startsWith("N")) {
-      const payload = trimmed.slice(0, starIdx);
-      const cs = Number.parseInt(trimmed.slice(starIdx + 1), 10);
-      assert.equal(cs, computeMarlinChecksum(payload), `Invalid checksum in '${trimmed}'`);
-      cmd = payload.slice(payload.indexOf(" ") + 1);
-    }
-    this.commands.push(cmd);
-
-    if (this.thermalRunawayOnCommand && cmd === this.thermalRunawayOnCommand) {
-      queueMicrotask(() => {
-        if (this.openFlag) {
-          this.emitLine("Error:Thermal Runaway, system stopped! Heater_ID: 0");
-        }
-      });
-      return;
-    }
-
-    if (this.holdOnCommand && cmd === this.holdOnCommand) {
-      this.heldAck = () => {
-        if (this.openFlag) {
-          this.emitLine("T:205.25 /205.00 B:60.10 /60.00 @:100 B@:0");
-          this.emitLine("ok");
-        }
-      };
-      return;
-    }
-
-    queueMicrotask(() => {
-      if (!this.openFlag) return;
-      if (cmd === "M115") {
-        this.emitLine("FIRMWARE_NAME:Marlin 2.1.2 (Ender-3 V2 E2E)");
-      }
-      this.emitLine("ok");
-    });
-  }
-
-  isHolding(): boolean {
-    return this.heldAck !== null;
-  }
-
-  releaseHeld(): void {
-    const fn = this.heldAck;
-    this.heldAck = null;
-    fn?.();
-  }
-
-  async close(): Promise<void> {
-    if (!this.openFlag) return;
-    this.openFlag = false;
-    for (const l of this.closeListeners) l();
-  }
-
-  emitLine(line: string): void {
-    for (const l of this.lineListeners) l(line);
-  }
-
-  onLine(listener: (line: string) => void): () => void {
-    this.lineListeners.add(listener);
-    return () => this.lineListeners.delete(listener);
-  }
-  onError(listener: (err: Error) => void): () => void {
-    this.errorListeners.add(listener);
-    return () => this.errorListeners.delete(listener);
-  }
-  onClose(listener: () => void): () => void {
-    this.closeListeners.add(listener);
-    return () => this.closeListeners.delete(listener);
-  }
-}
 
 function buildMultipartUpload(filename: string, gcode: string): {
   body: Buffer;
@@ -226,7 +119,7 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
     const gcodeDir = path.join(tempRoot, "gcodes");
     await fsp.mkdir(gcodeDir, { recursive: true });
 
-    let mcu!: E2eMarlinMcuTransport;
+    let mcu!: SimulatedMarlinTransport;
     const daemonCfg = SerialDaemonConfigSchema.parse({
       ipcHost: "127.0.0.1",
       ipcPort: 0,
@@ -241,7 +134,10 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
     const daemon = await startSerialDaemon(
       daemonCfg,
       (dev, baud) => {
-        mcu = new E2eMarlinMcuTransport(dev, baud);
+        mcu = new SimulatedMarlinTransport(dev, baud, {
+          banner: "echo:Marlin 2.1.2 (E2E)",
+          firmwareName: "Marlin 2.1.2 (Ender-3 V2 E2E)",
+        });
         mcu.holdOnCommand = "G1 X40 Y40 E1.2 F1200";
         return mcu;
       },
@@ -456,7 +352,7 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
     const gcodeDir = path.join(tempRoot, "gcodes");
     await fsp.mkdir(gcodeDir, { recursive: true });
 
-    let mcu!: E2eMarlinMcuTransport;
+    let mcu!: SimulatedMarlinTransport;
     let triggerThermal = true;
 
     const startDaemonOnPort = async (port: number): Promise<RunningSerialDaemon> => {
@@ -473,10 +369,20 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
       const d = await startSerialDaemon(
         cfg,
         (dev, baud) => {
-          mcu = new E2eMarlinMcuTransport(dev, baud);
-          if (triggerThermal) {
-            mcu.thermalRunawayOnCommand = "G1 X40 Y40 E1.2 F1200";
-          }
+          mcu = new SimulatedMarlinTransport(dev, baud, {
+            banner: "echo:Marlin 2.1.2 (E2E)",
+            firmwareName: "Marlin 2.1.2 (Ender-3 V2 E2E)",
+            onCommand: (cmd, transport) => {
+              if (triggerThermal && cmd === "G1 X40 Y40 E1.2 F1200") {
+                queueMicrotask(() => {
+                  if (transport.isOpen()) {
+                    transport.emitLine("Error:Thermal Runaway, system stopped! Heater_ID: 0");
+                  }
+                });
+                return true;
+              }
+            },
+          });
           return mcu;
         },
         { log: () => {} },
@@ -662,7 +568,7 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
     const gcodeDir = path.join(tempRoot, "gcodes");
     await fsp.mkdir(gcodeDir, { recursive: true });
 
-    let mcu!: E2eMarlinMcuTransport;
+    let mcu!: SimulatedMarlinTransport;
     let freezeMcu = false;
 
     const cfg = SerialDaemonConfigSchema.parse({
@@ -679,7 +585,10 @@ describe("Real Hub <-> Real Serial Daemon E2E integration", () => {
     const daemon = await startSerialDaemon(
       cfg,
       (dev, baud) => {
-        mcu = new E2eMarlinMcuTransport(dev, baud);
+        mcu = new SimulatedMarlinTransport(dev, baud, {
+          banner: "echo:Marlin 2.1.2 (E2E)",
+          firmwareName: "Marlin 2.1.2 (Ender-3 V2 E2E)",
+        });
         mcu.holdOnCommand = "G1 X40 Y40 E1.2 F1200";
         const origWrite = mcu.write.bind(mcu);
         mcu.write = async (data: string) => {
