@@ -223,8 +223,6 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private controlGeneration = 0;
   /** An upload may have reached the printer, and no later observation has shown a print since. */
   private unclearStart: boolean;
-  /** Grows each time an upload loses its answer on this adapter. */
-  private unclearStartGeneration = 0;
   /** Grows whenever the printer goes out of reach, even if it is back right away. */
   private connectionLosses = 0;
   /** Grows whenever the adapter observes newer printer state or check results. */
@@ -423,7 +421,6 @@ export class MoonrakerAdapter implements PrinterAdapter {
     const wsGenerationBefore = this.wsGeneration;
     const connectionLossesBefore = this.connectionLosses;
     const statusEvidenceBefore = this.statusEvidenceVersion;
-    const unclearStartGenerationBefore = this.unclearStartGeneration;
     const startedAfterLoss =
       this.unclearStart &&
       this.pendingUpload === null &&
@@ -474,10 +471,6 @@ export class MoonrakerAdapter implements PrinterAdapter {
       }
       if (
         startedAfterLoss &&
-        this.unclearStart &&
-        this.unclearStartGeneration === unclearStartGenerationBefore &&
-        this.pendingUpload === null &&
-        !this.printOwnership.startingHubJob &&
         (patch.rawPrintState === "printing" || patch.rawPrintState === "paused")
       ) {
         this.unclearStart = false;
@@ -791,7 +784,6 @@ export class MoonrakerAdapter implements PrinterAdapter {
       // A print announced while the file was on its way does not say what became of the file.
       if (upload.connected && !provesNothingStarted(err)) {
         this.unclearStart = true;
-        this.unclearStartGeneration += 1;
       }
       this.controlGeneration += 1;
       this.printOwnership = releaseHubJobOwnership(this.printOwnership, {

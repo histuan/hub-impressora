@@ -490,10 +490,15 @@ export async function uploadGcodeStreamToMoonraker(
       options.onConnected?.();
     };
     req.on("socket", (sock) => {
-      if (!sock.connecting) {
-        markConnected();
-      } else {
+      // A synchronous pre-connect failure (e.g. lookup error) destroys the socket before
+      // the `socket` event fires, leaving `connecting === false` with `destroyed`/`errored`.
+      if (sock.destroyed || sock.errored) {
+        return;
+      }
+      if (sock.connecting) {
         sock.once("connect", markConnected);
+      } else {
+        markConnected();
       }
     });
 
