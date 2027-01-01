@@ -4330,7 +4330,6 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     // (b) In-flight HTTP poll resolving after dispose() during startPrint emits zero callbacks.
     {
       ctrl.reset();
-      ctrl.holdQuery();
       const events: string[] = [];
       const { adapter } = await mountFakeWsAdapter(
         "k1-dispose-poll",
@@ -4345,6 +4344,7 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       const startP = adapter.startPrint(req("j-dispose-poll"));
       await uploadWait;
 
+      ctrl.holdQuery();
       const queryWait = ctrl.waitQuery();
       const pollP = adapter.getStatus({ bypassCooldown: true });
       await queryWait;

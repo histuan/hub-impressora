@@ -107,6 +107,8 @@ export interface MoonrakerAdapterOptions {
   ) => MoonrakerWebSocketLike;
   dnsLookup?: UpstreamDnsLookup;
   fallbackCameraUrl?: string | null;
+  /** The adapter that this one replaces, for the same machine, lost the answer to a start. */
+  unclearStart?: boolean;
 }
 
 const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [
@@ -220,7 +222,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private klippyShutdown = false;
   private controlGeneration = 0;
   /** An upload may have reached the printer, and the WebSocket has shown no print since. */
-  private unclearStart = false;
+  private unclearStart: boolean;
+  /** Grows whenever the printer goes out of reach, even if it is back right away. */
+  private connectionLosses = 0;
 
   // WebSocket lifecycle state
   private ws: MoonrakerWebSocketLike | null = null;
@@ -309,6 +313,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       options.fallbackCameraUrl !== undefined
         ? options.fallbackCameraUrl
         : null;
+    this.unclearStart = options.unclearStart ?? false;
     this.cachedStatus = this.stampObserved(this.buildRawStatus());
 
     if (options.autoConnect !== false) {
@@ -351,15 +356,20 @@ export class MoonrakerAdapter implements PrinterAdapter {
    * counts more. An idle answer holds only for this moment and changes nothing here. What it says
    * about the last print is returned, so that a later answer can be compared with it.
    *
-   * A printer already known to be offline or shut down is not asked, and this returns null, unless
-   * the answer to a start was lost: then only the printer can tell.
+   * With `personAtPrinter`, a printer already known to be offline or shut down is not asked, and
+   * this returns null, unless the answer to a start was lost: then only the printer can tell.
    */
-  async checkNothingIsPrinting(): Promise<MoonrakerPrintReading | null> {
-    if (!this.unclearStart && (this.state === "offline" || this.klippyShutdown)) {
+  async checkNothingIsPrinting(
+    options: { personAtPrinter?: boolean } = {},
+  ): Promise<MoonrakerPrintReading | null> {
+    if (
+      options.personAtPrinter &&
+      !this.unclearStart &&
+      (this.state === "offline" || this.klippyShutdown)
+    ) {
       return null;
     }
-    const wsGenerationBefore = this.wsGeneration;
-    const wsSubscribedBefore = this.wsSubscribed;
+    const connectionLossesBefore = this.connectionLosses;
     const reported = await this.requestStatus().then(
       (response) => readPrint(this.parseStatusResponse(response)),
       () => null,
@@ -371,11 +381,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     if (busy) {
       throw new AppError("PRINTER_BUSY", 409, { state: busy });
     }
-    if (
-      reported === null ||
-      this.wsGeneration !== wsGenerationBefore ||
-      (wsSubscribedBefore && !this.wsSubscribed)
-    ) {
+    if (reported === null || this.connectionLosses !== connectionLossesBefore) {
       throw new AppError("ADAPTER_ERROR", 502, {
         reason: "Moonraker did not confirm that nothing is printing",
       });
@@ -468,6 +474,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.lastPollFailureMs = Date.now();
       this.markOffline("Moonraker unavailable", this.state !== "offline");
     }
+  }
+
+  /** For the adapter that takes over after an edit of the same machine. */
+  hasUnclearStart(): boolean {
+    return this.unclearStart;
   }
 
   /**
@@ -630,8 +641,6 @@ export class MoonrakerAdapter implements PrinterAdapter {
       abortKind: null,
     };
     this.pendingUpload = upload;
-    const unclearStartBefore = this.unclearStart;
-    this.unclearStart = true;
 
     try {
       const response = await uploadGcodeStreamToMoonraker({
@@ -760,8 +769,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.emitStatus();
       }
     } catch (err) {
-      if (!upload.connected || provesNothingStarted(err)) {
-        this.unclearStart = unclearStartBefore;
+      // A print announced while the file was on its way does not say what became of the file.
+      if (upload.connected && !provesNothingStarted(err)) {
+        this.unclearStart = true;
       }
       this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
         clearStart: true,
@@ -1753,6 +1763,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
   ): void {
     this.startInvalidationVersion += 1;
     this.lastStartInvalidationKind = kind;
+    if (kind === "offline" || this.klippyShutdown) {
+      this.connectionLosses += 1;
+    }
     const upload = this.pendingUpload;
     if (!upload) {
       return;

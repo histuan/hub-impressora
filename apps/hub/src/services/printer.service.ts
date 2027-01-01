@@ -283,7 +283,7 @@ export class PrinterService {
         this.printerEvents.flush(printerId);
       }
 
-      const { updated, bedResetToUnknown } = withImmediateTransaction(this.db, () => {
+      const { updated, bedResetToUnknown, sameMachine } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor, "admin");
         const existing = this.requirePrinter(printerId);
         if (
@@ -363,7 +363,11 @@ export class PrinterService {
           action: "printer.updated",
           details: { maintenanceMode: finalProfile.maintenanceMode },
         });
-        return { updated: finalProfile, bedResetToUnknown: resetBed };
+        return {
+          updated: finalProfile,
+          bedResetToUnknown: resetBed,
+          sameMachine: !destinationChanged,
+        };
       });
 
       const adapterNeedsReset =
@@ -388,7 +392,7 @@ export class PrinterService {
       }
 
       if (adapterNeedsReset) {
-        await this.registry.remove(printerId);
+        await this.registry.remove(printerId, { sameMachine });
       } else if (patch.cameraUrl !== undefined) {
         const existingAdapter = this.registry.get(printerId);
         if (existingAdapter instanceof MoonrakerAdapter) {
@@ -509,7 +513,7 @@ export class PrinterService {
       const adapter = this.registry.getOrCreate(profile);
       const printReading =
         adapter instanceof MoonrakerAdapter && !sawPrint()
-          ? await adapter.checkNothingIsPrinting()
+          ? await adapter.checkNothingIsPrinting({ personAtPrinter: input.mode === "local" })
           : null;
 
       const { updated, offlineTransitioned } = withImmediateTransaction(this.db, () => {
