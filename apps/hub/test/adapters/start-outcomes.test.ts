@@ -7,8 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
-import Fastify, { type FastifyInstance } from "fastify";
+import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
+import Fastify, { type FastifyInstance } from "fastify";
 import {
   AppError,
   type BedState,
@@ -17,14 +18,13 @@ import {
   type SessionUser,
 } from "@lapin/shared";
 import {
-  computeMarlinChecksum,
   SerialDaemonConfigSchema,
   startSerialDaemon,
-  type SerialTransport,
 } from "../../../serial-daemon/dist/index.js";
 import { createHubServices, type HubServices } from "../../dist/composition.js";
 import { loadHubConfig } from "../../dist/config.js";
 import { openDatabase } from "../../dist/db/database.js";
+import { SimulatedMarlinTransport } from "./simulated-marlin-transport.js";
 
 const NO_HANG = { timeout: 15_000 };
 const IPC_TOKEN = "start-outcomes-ipc-token-0123456789abcdef";
@@ -114,50 +114,6 @@ function waitForEvent(
   });
 }
 
-function parseMultipartUpload(
-  contentType: string,
-  body: Buffer,
-): { fields: Record<string, string>; filename: string; fileBytes: Buffer } {
-  const boundaryMatch = /boundary=([^\s;]+)/i.exec(contentType);
-  assert.ok(boundaryMatch?.[1], `Missing multipart boundary in '${contentType}'`);
-  const boundary = boundaryMatch[1].replace(/^"|"$/g, "");
-  const delimiter = Buffer.from(`--${boundary}`);
-  const headerSep = Buffer.from("\r\n\r\n");
-
-  const fields: Record<string, string> = {};
-  let filename = "";
-  let fileBytes: Buffer | null = null;
-
-  let cursor = body.indexOf(delimiter);
-  while (cursor !== -1) {
-    const partStart = cursor + delimiter.length;
-    if (body.subarray(partStart, partStart + 2).toString("latin1") === "--") {
-      break;
-    }
-    const nextCursor = body.indexOf(delimiter, partStart);
-    if (nextCursor === -1) break;
-
-    // Strip leading CRLF after boundary and trailing CRLF before next boundary.
-    const rawPart = body.subarray(partStart + 2, nextCursor - 2);
-    const sepIdx = rawPart.indexOf(headerSep);
-    assert.ok(sepIdx !== -1, "Malformed multipart part headers");
-    const headersText = rawPart.subarray(0, sepIdx).toString("utf8");
-    const payload = rawPart.subarray(sepIdx + headerSep.length);
-    const nameMatch = /name="([^"]+)"/.exec(headersText);
-    const fileMatch = /filename="([^"]+)"/.exec(headersText);
-    if (fileMatch?.[1]) {
-      filename = fileMatch[1];
-      fileBytes = payload;
-    } else if (nameMatch?.[1]) {
-      fields[nameMatch[1]] = payload.toString("utf8");
-    }
-    cursor = nextCursor;
-  }
-
-  assert.ok(fileBytes !== null, "Missing multipart file payload");
-  return { fields, filename, fileBytes };
-}
-
 interface FakeWsClient {
   readyState: number;
   send(data: string): void;
@@ -169,7 +125,10 @@ interface FakeWsClient {
 class FakeK1Server {
   private readonly app: FastifyInstance;
   private readonly wsClients = new Set<FakeWsClient>();
-  private readonly subscribed = deferred<void>();
+  private readonly subscribedWaiters = new Set<Deferred<void>>();
+  private subscribed = false;
+  private closing = false;
+  private readonly unexpectedErrors: unknown[] = [];
 
   public baseUrl = "";
   public mode: "accept" | "busy-proof" | "accept-then-drop" = "accept";
@@ -178,19 +137,24 @@ class FakeK1Server {
   public rawState: "standby" | "printing" | "complete" | "cancelled" = "standby";
   public currentFilename = "";
   public activePiece: string | null = null;
-  public wsUpdatesSentDuringDrop = 0;
+  public wsStatusBroadcasts = 0;
 
   constructor() {
     this.app = Fastify({ logger: false });
   }
 
   async start(): Promise<string> {
+    await this.app.register(fastifyMultipart, { limits: { fileSize: 10 * 1024 * 1024 } });
     await this.app.register(fastifyWebsocket);
-    this.app.addContentTypeParser(
-      "multipart/form-data",
-      { parseAs: "buffer" },
-      (_req, body, done) => done(null, body),
-    );
+
+    this.app.setErrorHandler((err, _req, reply) => {
+      if (!this.closing || err instanceof assert.AssertionError) {
+        this.unexpectedErrors.push(err);
+      }
+      if (!reply.sent && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        void reply.code(500).send({ error: { message: "Fake K1 internal error" } });
+      }
+    });
 
     this.app.get("/server/files/directory", async () => ({
       result: {
@@ -220,16 +184,31 @@ class FakeK1Server {
 
     this.app.post("/server/files/upload", async (request, reply) => {
       this.uploadRequests += 1;
-      const body = request.body as Buffer;
-      const parsed = parseMultipartUpload(String(request.headers["content-type"] ?? ""), body);
-      const actualSha = crypto.createHash("sha256").update(parsed.fileBytes).digest("hex");
-      assert.equal(parsed.fields["root"], "gcodes");
-      assert.equal(parsed.fields["path"], "lapin");
-      assert.equal(parsed.fields["print"], "true");
-      assert.equal(parsed.fields["checksum"], actualSha);
+      const fields: Record<string, string> = {};
+      let filename = "";
+      const fileChunks: Buffer[] = [];
 
-      const piece = pieceFromGcode(parsed.fileBytes.toString("utf8"));
-      const remotePath = `lapin/${parsed.filename}`;
+      for await (const part of request.parts()) {
+        if (part.type === "file") {
+          filename = part.filename;
+          for await (const chunk of part.file) {
+            fileChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+        } else {
+          fields[part.fieldname] = String(part.value);
+        }
+      }
+
+      assert.ok(filename.length > 0, "Missing multipart filename");
+      const fileBytes = Buffer.concat(fileChunks);
+      const actualSha = crypto.createHash("sha256").update(fileBytes).digest("hex");
+      assert.equal(fields["root"], "gcodes");
+      assert.equal(fields["path"], "lapin");
+      assert.equal(fields["print"], "true");
+      assert.equal(fields["checksum"], actualSha);
+
+      const piece = pieceFromGcode(fileBytes.toString("utf8"));
+      const remotePath = `lapin/${filename}`;
 
       if (this.mode === "busy-proof") {
         // K1 becomes busy with another print after the Hub's initial check and proves
@@ -257,7 +236,6 @@ class FakeK1Server {
 
       if (this.mode === "accept-then-drop") {
         // Cut transport BEFORE replying and WITHOUT broadcasting WS success telemetry.
-        this.wsUpdatesSentDuringDrop = 0;
         reply.hijack();
         request.raw.socket.destroy();
         return;
@@ -277,19 +255,25 @@ class FakeK1Server {
       this.wsClients.add(ws);
       ws.on("close", () => this.wsClients.delete(ws));
       ws.on("message", (raw: unknown) => {
-        const msg = JSON.parse(String(raw ?? "{}")) as { id?: number; method?: string };
-        if (msg.method === "printer.objects.subscribe") {
-          ws.send(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: {
-                eventtime: 100,
-                status: this.buildStatus(28),
-              },
-            }),
-          );
-          this.subscribed.resolve();
+        try {
+          const msg = JSON.parse(String(raw ?? "{}")) as { id?: number; method?: string };
+          if (msg.method === "printer.objects.subscribe") {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  eventtime: 100,
+                  status: this.buildStatus(28),
+                },
+              }),
+            );
+            this.subscribed = true;
+            for (const waiter of this.subscribedWaiters) waiter.resolve();
+            this.subscribedWaiters.clear();
+          }
+        } catch (err) {
+          if (!this.closing) this.unexpectedErrors.push(err);
         }
       });
     });
@@ -298,8 +282,34 @@ class FakeK1Server {
     return this.baseUrl;
   }
 
-  waitSubscribed(): Promise<void> {
-    return this.subscribed.promise;
+  waitSubscribed(timeoutMs = 5_000): Promise<void> {
+    if (this.subscribed) return Promise.resolve();
+    if (this.closing) return Promise.reject(new Error("Fake K1 server closed"));
+    const waiter = deferred<void>();
+    this.subscribedWaiters.add(waiter);
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.subscribedWaiters.delete(waiter);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for K1 WS subscribe`));
+      }, timeoutMs);
+      timer.unref();
+      waiter.promise.then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  assertNoErrors(): void {
+    if (this.unexpectedErrors.length > 0) {
+      throw this.unexpectedErrors[0];
+    }
   }
 
   armBusyWithOtherJob(): void {
@@ -307,6 +317,7 @@ class FakeK1Server {
   }
 
   broadcastCurrentStatus(): void {
+    this.wsStatusBroadcasts += 1;
     const payload = JSON.stringify({
       jsonrpc: "2.0",
       method: "notify_status_update",
@@ -327,6 +338,11 @@ class FakeK1Server {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    for (const waiter of this.subscribedWaiters) {
+      waiter.reject(new Error("Fake K1 server closed"));
+    }
+    this.subscribedWaiters.clear();
     for (const ws of Array.from(this.wsClients)) {
       if (ws.terminate) ws.terminate();
       else ws.close();
@@ -352,169 +368,6 @@ class FakeK1Server {
   }
 }
 
-class SimulatedMarlinBoardTransport implements SerialTransport {
-  public readonly commands: string[] = [];
-  public readonly startedPieces: string[] = [];
-  public nozzleTarget = 0;
-  public bedTarget = 0;
-  public activePiece: string | null = null;
-  public holdOnMove: string | null = null;
-
-  private openFlag = false;
-  private heldAck: (() => void) | null = null;
-  private heldWaiters = new Map<string, Deferred<void>>();
-  private readonly lineListeners = new Set<(line: string) => void>();
-  private readonly errorListeners = new Set<(err: Error) => void>();
-  private readonly closeListeners = new Set<() => void>();
-
-  constructor(
-    public readonly devicePath: string,
-    public readonly baudRate: number,
-  ) {}
-
-  isOpen(): boolean {
-    return this.openFlag;
-  }
-
-  async open(): Promise<void> {
-    this.openFlag = true;
-    queueMicrotask(() => {
-      if (this.openFlag) {
-        this.emitLine("start");
-        this.emitLine("echo:Marlin 2.1.2 (SimulatedBoard)");
-      }
-    });
-  }
-
-  waitHeld(move: string, timeoutMs = 5_000): Promise<void> {
-    if (this.heldAck !== null && this.commands.at(-1) === move) {
-      return Promise.resolve();
-    }
-    let waiter = this.heldWaiters.get(move);
-    if (!waiter) {
-      waiter = deferred<void>();
-      this.heldWaiters.set(move, waiter);
-    }
-    return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for board move '${move}'`));
-      }, timeoutMs);
-      timer.unref();
-      waiter.promise.then(
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      );
-    });
-  }
-
-  releaseHeld(): void {
-    const fn = this.heldAck;
-    this.heldAck = null;
-    fn?.();
-  }
-
-  async write(data: string): Promise<void> {
-    if (!this.openFlag) throw new Error("EIO");
-    const trimmed = data.replace(/\r?\n$/, "");
-    let cmd = trimmed;
-    const starIdx = trimmed.lastIndexOf("*");
-    if (starIdx > 0 && trimmed.startsWith("N")) {
-      const payload = trimmed.slice(0, starIdx);
-      const cs = Number.parseInt(trimmed.slice(starIdx + 1), 10);
-      assert.equal(cs, computeMarlinChecksum(payload), `Invalid Marlin checksum: '${trimmed}'`);
-      cmd = payload.slice(payload.indexOf(" ") + 1);
-    }
-    this.commands.push(cmd);
-
-    const heater = /^(M104|M140)\s+S(\d+)$/.exec(cmd);
-    if (heater) {
-      if (heater[1] === "M104") this.nozzleTarget = Number(heater[2]);
-      else this.bedTarget = Number(heater[2]);
-    }
-    if (cmd === PIECE_1_MOVE) {
-      this.activePiece = "piece-1";
-      this.startedPieces.push("piece-1");
-    } else if (cmd === PIECE_2_MOVE) {
-      this.activePiece = "piece-2";
-      this.startedPieces.push("piece-2");
-    } else if (cmd === OTHER_MOVE) {
-      this.activePiece = "other-job";
-      this.startedPieces.push("other-job");
-    } else if (cmd === "M84") {
-      this.activePiece = null;
-    }
-
-    if (this.holdOnMove !== null && cmd === this.holdOnMove) {
-      this.heldAck = () => {
-        if (this.openFlag) {
-          this.emitLine(
-            `T:${this.nozzleTarget}.00 /${this.nozzleTarget}.00 B:${this.bedTarget}.00 /${this.bedTarget}.00`,
-          );
-          this.emitLine("ok");
-        }
-      };
-      const waiter = this.heldWaiters.get(cmd);
-      if (waiter) {
-        this.heldWaiters.delete(cmd);
-        waiter.resolve();
-      }
-      return;
-    }
-
-    queueMicrotask(() => {
-      if (!this.openFlag) return;
-      if (cmd === "M115") {
-        this.emitLine("FIRMWARE_NAME:Marlin 2.1.2 (Ender-3 V2 Sim)");
-        this.emitLine("ok");
-        return;
-      }
-      if (cmd === "M105") {
-        this.emitLine(
-          `ok T:25.00 /${this.nozzleTarget}.00 B:24.00 /${this.bedTarget}.00`,
-        );
-        return;
-      }
-      this.emitLine("ok");
-    });
-  }
-
-  async close(): Promise<void> {
-    if (!this.openFlag) return;
-    this.openFlag = false;
-    this.heldAck = null;
-    for (const waiter of this.heldWaiters.values()) {
-      waiter.reject(new Error("Transport closed"));
-    }
-    this.heldWaiters.clear();
-    for (const listener of this.closeListeners) listener();
-  }
-
-  emitLine(line: string): void {
-    for (const listener of this.lineListeners) listener(line);
-  }
-
-  onLine(listener: (line: string) => void): () => void {
-    this.lineListeners.add(listener);
-    return () => this.lineListeners.delete(listener);
-  }
-
-  onError(listener: (err: Error) => void): () => void {
-    this.errorListeners.add(listener);
-    return () => this.errorListeners.delete(listener);
-  }
-
-  onClose(listener: () => void): () => void {
-    this.closeListeners.add(listener);
-    return () => this.closeListeners.delete(listener);
-  }
-}
-
 /**
  * Transparent loopback forwarder placed between the real MarlinIpcAdapter and the real
  * lapin-serial-daemon so tests can count real IPC /print commands, inject a competing job
@@ -526,10 +379,13 @@ class MarlinIpcProxy {
   private readonly targetUrl: URL;
   private readonly clientSockets = new Set<Socket>();
   private readonly upstreamRequests = new Set<http.ClientRequest>();
-  private readonly sseReady = deferred<void>();
+  private readonly sseWaiters = new Set<Deferred<void>>();
+  private sseConnected = false;
   private sseClientRes: http.ServerResponse | null = null;
   private holdSse = false;
   private readonly heldSseChunks: Buffer[] = [];
+  private closing = false;
+  private readonly unexpectedErrors: unknown[] = [];
 
   public url = "";
   public printRequests = 0;
@@ -539,7 +395,16 @@ class MarlinIpcProxy {
   constructor(daemonUrl: string) {
     this.targetUrl = new URL(daemonUrl);
     this.server = http.createServer((req, res) => {
-      void this.forward(req, res).catch(() => {
+      let clientAborted = false;
+      req.on("aborted", () => {
+        clientAborted = true;
+      });
+      void this.forward(req, res).catch((err: unknown) => {
+        const isNormalTeardownAbort =
+          (this.closing || clientAborted) && !(err instanceof assert.AssertionError);
+        if (!isNormalTeardownAbort) {
+          this.unexpectedErrors.push(err);
+        }
         if (!res.destroyed && !res.writableEnded) {
           res.destroy();
         }
@@ -560,8 +425,34 @@ class MarlinIpcProxy {
     return this.url;
   }
 
-  waitSseConnected(): Promise<void> {
-    return this.sseReady.promise;
+  waitSseConnected(timeoutMs = 5_000): Promise<void> {
+    if (this.sseConnected) return Promise.resolve();
+    if (this.closing) return Promise.reject(new Error("Marlin IPC proxy closed"));
+    const waiter = deferred<void>();
+    this.sseWaiters.add(waiter);
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.sseWaiters.delete(waiter);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for Marlin SSE connection`));
+      }, timeoutMs);
+      timer.unref();
+      waiter.promise.then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  assertNoErrors(): void {
+    if (this.unexpectedErrors.length > 0) {
+      throw this.unexpectedErrors[0];
+    }
   }
 
   heldSseCount(): number {
@@ -580,6 +471,11 @@ class MarlinIpcProxy {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    for (const waiter of this.sseWaiters) {
+      waiter.reject(new Error("Marlin IPC proxy closed"));
+    }
+    this.sseWaiters.clear();
     this.heldSseChunks.length = 0;
     if (this.sseClientRes && !this.sseClientRes.destroyed) {
       this.sseClientRes.destroy();
@@ -657,6 +553,7 @@ class MarlinIpcProxy {
     clientReq: http.IncomingMessage,
     clientRes: http.ServerResponse,
   ): void {
+    let clientClosed = false;
     const upstreamReq = http.request(
       {
         hostname: this.targetUrl.hostname,
@@ -688,22 +585,35 @@ class MarlinIpcProxy {
             return;
           }
           clientRes.write(chunk);
-          this.sseReady.resolve();
+          if (!this.sseConnected) {
+            this.sseConnected = true;
+            for (const waiter of this.sseWaiters) waiter.resolve();
+            this.sseWaiters.clear();
+          }
         });
         upstreamRes.on("end", () => {
           if (!clientRes.destroyed && !clientRes.writableEnded) clientRes.end();
         });
-        upstreamRes.on("error", () => {
+        upstreamRes.on("error", (err) => {
+          if (!this.closing && !clientClosed) {
+            this.unexpectedErrors.push(err);
+          }
           if (!clientRes.destroyed) clientRes.destroy();
         });
       },
     );
     this.upstreamRequests.add(upstreamReq);
     upstreamReq.on("close", () => this.upstreamRequests.delete(upstreamReq));
-    upstreamReq.on("error", () => {
+    upstreamReq.on("error", (err) => {
+      if (!this.closing && !clientClosed) {
+        this.unexpectedErrors.push(err);
+      }
       if (!clientRes.destroyed) clientRes.destroy();
     });
-    clientReq.on("close", () => upstreamReq.destroy());
+    clientReq.on("close", () => {
+      clientClosed = true;
+      upstreamReq.destroy();
+    });
     upstreamReq.end();
   }
 
@@ -775,6 +685,7 @@ interface PathHarness {
     code: string;
     statusCode: number;
   };
+  assertNoHarnessErrors: () => void;
   machineStartCommands: () => number;
   machineStartedPieces: () => string[];
   machineCurrentPiece: () => Promise<string | null>;
@@ -784,7 +695,8 @@ interface PathHarness {
   finishBusyCompetingJob: () => Promise<void>;
   armLostResponseAfterStart: () => void;
   assertNoPrematureSuccessNotification: () => void;
-  releaseDelayedNotificationAndFinishMachine: () => Promise<void>;
+  deliverDelayedNotification: () => Promise<void>;
+  finishLostResponseMachine: () => Promise<void>;
   confirmBed: () => Promise<void>;
   readQueueRow: (id: string) => {
     status: string;
@@ -806,11 +718,19 @@ interface PathHarness {
 
 async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<PathHarness> {
   const cleanups: Array<() => Promise<void> | void> = [];
+  const harnessErrorChecks: Array<() => void> = [];
   t.after(async () => {
     const errors: unknown[] = [];
     while (cleanups.length > 0) {
       try {
         await cleanups.pop()!();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    for (const check of harnessErrorChecks) {
+      try {
+        check();
       } catch (err) {
         errors.push(err);
       }
@@ -824,7 +744,9 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
   let fakeK1: FakeK1Server | null = null;
   let daemon: Awaited<ReturnType<typeof startSerialDaemon>> | null = null;
   let proxy: MarlinIpcProxy | null = null;
-  const boardRef: { current: SimulatedMarlinBoardTransport | null } = { current: null };
+  const boardRef: { current: SimulatedMarlinTransport | null } = { current: null };
+  const marlinStartedPieces: string[] = [];
+  let marlinActivePiece: string | null = null;
   let otherMarlinFilePath = "";
   let otherMarlinSha = "";
 
@@ -832,6 +754,7 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
     fakeK1 = new FakeK1Server();
     await fakeK1.start();
     cleanups.push(() => fakeK1!.close());
+    harnessErrorChecks.push(() => fakeK1!.assertNoErrors());
   } else if (pathName === "marlin-serial") {
     const daemonCfg = SerialDaemonConfigSchema.parse({
       ipcHost: "127.0.0.1",
@@ -846,7 +769,23 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
     daemon = await startSerialDaemon(
       daemonCfg,
       (dev, baud) => {
-        const transport = new SimulatedMarlinBoardTransport(dev, baud);
+        const transport = new SimulatedMarlinTransport(dev, baud, {
+          banner: "echo:Marlin 2.1.2 (SimulatedBoard)",
+          onCommand: (cmd) => {
+            if (cmd === PIECE_1_MOVE) {
+              marlinActivePiece = "piece-1";
+              marlinStartedPieces.push("piece-1");
+            } else if (cmd === PIECE_2_MOVE) {
+              marlinActivePiece = "piece-2";
+              marlinStartedPieces.push("piece-2");
+            } else if (cmd === OTHER_MOVE) {
+              marlinActivePiece = "other-job";
+              marlinStartedPieces.push("other-job");
+            } else if (cmd === "M84") {
+              marlinActivePiece = null;
+            }
+          },
+        });
         boardRef.current = transport;
         return transport;
       },
@@ -858,6 +797,7 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
     proxy = new MarlinIpcProxy(daemon.ipc.address.url);
     await proxy.start();
     cleanups.push(() => proxy!.close());
+    harnessErrorChecks.push(() => proxy!.assertNoErrors());
 
     const otherGcode = makeGcode("other-job", ENDER_MODEL, OTHER_MOVE);
     otherMarlinFilePath = path.join(gcodeDir, "competing-other.gcode");
@@ -1039,7 +979,7 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
 
   // Hold piece-1 on the simulated Marlin board so active printing stays deterministic.
   if (boardRef.current) {
-    boardRef.current.holdOnMove = PIECE_1_MOVE;
+    boardRef.current.holdOnCommand = PIECE_1_MOVE;
   }
 
   const readQueueRow = (id: string) => {
@@ -1116,6 +1056,8 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
     );
   };
 
+  let wsBroadcastsBeforeDrop = 0;
+
   return {
     pathName,
     hub,
@@ -1133,6 +1075,11 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
       pathName === "marlin-serial"
         ? { code: "SERIAL_DAEMON_UNAVAILABLE", statusCode: 503 }
         : { code: "ADAPTER_ERROR", statusCode: 502 },
+    assertNoHarnessErrors: () => {
+      for (const check of harnessErrorChecks) {
+        check();
+      }
+    },
     machineStartCommands: () =>
       pathName === "mock"
         ? mockStartCommands
@@ -1144,13 +1091,13 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
         ? [...mockStartedPieces]
         : pathName === "moonraker"
           ? [...fakeK1!.startedPieces]
-          : [...boardRef.current!.startedPieces],
+          : [...marlinStartedPieces],
     machineCurrentPiece: async () => {
       if (pathName === "mock") {
         const live = await hub.registry.getMockAdapter(printerId)!.getStatus();
         return live.state === "idle" ? null : pieceFromFilename(live.currentFilename);
       }
-      return pathName === "moonraker" ? fakeK1!.activePiece : boardRef.current!.activePiece;
+      return pathName === "moonraker" ? fakeK1!.activePiece : marlinActivePiece;
     },
     waitAcceptedStartEffect: async () => {
       if (pathName === "mock") {
@@ -1195,7 +1142,7 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
       }
       proxy!.onBeforePrint = async () => {
         const board = boardRef.current!;
-        board.holdOnMove = OTHER_MOVE;
+        board.holdOnCommand = OTHER_MOVE;
         await daemon!.manager.startPrint(printerId, {
           jobId: "competing-usb-job",
           filename: OTHER_FILE,
@@ -1233,7 +1180,7 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
       boardRef.current!.releaseHeld();
       await idle;
       await waitDaemonIdle();
-      boardRef.current!.holdOnMove = PIECE_1_MOVE;
+      boardRef.current!.holdOnCommand = PIECE_1_MOVE;
     },
     armLostResponseAfterStart: () => {
       hubObservedStates.length = 0;
@@ -1242,11 +1189,12 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
         return;
       }
       if (pathName === "moonraker") {
+        wsBroadcastsBeforeDrop = fakeK1!.wsStatusBroadcasts;
         fakeK1!.mode = "accept-then-drop";
         return;
       }
       const board = boardRef.current!;
-      board.holdOnMove = PIECE_1_MOVE;
+      board.holdOnCommand = PIECE_1_MOVE;
       proxy!.onDropPrintResponse = async () => {
         await board.waitHeld(PIECE_1_MOVE);
         assert.equal(board.nozzleTarget, 205);
@@ -1255,46 +1203,22 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
     },
     assertNoPrematureSuccessNotification: () => {
       if (pathName === "moonraker") {
-        assert.equal(fakeK1!.wsUpdatesSentDuringDrop, 0);
+        assert.equal(fakeK1!.wsStatusBroadcasts, wsBroadcastsBeforeDrop);
         assert.equal(hubObservedStates.includes("printing"), false);
+        assert.equal(hubObservedStates.includes("heating"), false);
       } else if (pathName === "marlin-serial") {
         assert.ok(
           proxy!.heldSseCount() > 0,
           "Expected daemon SSE printing status to be held behind the transport cut",
         );
         assert.equal(hubObservedStates.includes("printing"), false);
+        assert.equal(hubObservedStates.includes("heating"), false);
       }
     },
-    releaseDelayedNotificationAndFinishMachine: async () => {
+    deliverDelayedNotification: async () => {
       if (pathName === "mock") {
-        await hub.printService.cancelPrint(user, printerId);
         return;
       }
-      if (pathName === "moonraker") {
-        // Delayed notification of the print already running on K1 arrives only now.
-        const observedExternal = waitForEvent(
-          hub,
-          (ev) =>
-            ev.type === "printer.bed_state" &&
-            ev.printerId === printerId &&
-            ev.bedState === "occupied",
-        );
-        fakeK1!.broadcastCurrentStatus();
-        await observedExternal;
-
-        // K1 finishes the print and becomes idle again.
-        const idle = waitForEvent(
-          hub,
-          (ev) =>
-            ev.type === "printer.status" &&
-            ev.status.printerId === printerId &&
-            ev.status.state === "idle",
-        );
-        fakeK1!.finishPrint("complete");
-        await idle;
-        return;
-      }
-      // First flush delayed SSE notifications, confirming acceptance and notification are separate.
       const observedDelayedPrinting = waitForEvent(
         hub,
         (ev) =>
@@ -1302,10 +1226,20 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
           ev.status.printerId === printerId &&
           ev.status.state === "printing",
       );
+      if (pathName === "moonraker") {
+        fakeK1!.broadcastCurrentStatus();
+        await observedDelayedPrinting;
+        assert.equal(fakeK1!.wsStatusBroadcasts, wsBroadcastsBeforeDrop + 1);
+        return;
+      }
       proxy!.releaseSse();
       await observedDelayedPrinting;
-
-      // Then release the held move so the real daemon finishes the print and returns to idle.
+    },
+    finishLostResponseMachine: async () => {
+      if (pathName === "mock") {
+        await hub.printService.cancelPrint(user, printerId);
+        return;
+      }
       const idle = waitForEvent(
         hub,
         (ev) =>
@@ -1313,6 +1247,11 @@ async function openPathHarness(t: TestContext, pathName: AdapterPath): Promise<P
           ev.status.printerId === printerId &&
           ev.status.state === "idle",
       );
+      if (pathName === "moonraker") {
+        fakeK1!.finishPrint("complete");
+        await idle;
+        return;
+      }
       boardRef.current!.releaseHeld();
       await idle;
       await waitDaemonIdle();
@@ -1333,10 +1272,15 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
       it("accepted: starts the requested piece once, marks bed printing, consumes queue item, and blocks replay", NO_HANG, async (t) => {
         const h = await openPathHarness(t, pathName);
 
-        const started = await h.hub.queueService.startQueuedItem(h.user, h.piece1.id, {
-          printerId: h.printerId,
-          confirmWarnings: false,
-        });
+        let started: Awaited<ReturnType<typeof h.hub.queueService.startQueuedItem>>;
+        try {
+          started = await h.hub.queueService.startQueuedItem(h.user, h.piece1.id, {
+            printerId: h.printerId,
+            confirmWarnings: false,
+          });
+        } finally {
+          h.assertNoHarnessErrors();
+        }
         await h.waitAcceptedStartEffect();
 
         // Machine effect: exactly one start command and one accepted start of piece-1.
@@ -1395,6 +1339,7 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
           { code: "QUEUE_ITEM_NOT_ACTIVE", statusCode: 409 },
         );
 
+        h.assertNoHarnessErrors();
         assert.equal(h.machineStartCommands(), 1);
         assert.deepEqual(h.machineStartedPieces(), ["piece-1"]);
       });
@@ -1410,6 +1355,7 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
               confirmWarnings: false,
             }),
           (err: unknown) => {
+            h.assertNoHarnessErrors();
             assert.ok(err instanceof AppError);
             assert.equal(err.code, h.expectedBusyError.code);
             assert.equal(err.statusCode, h.expectedBusyError.statusCode);
@@ -1479,10 +1425,15 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
 
         // With valid bed reconfirmation, piece-1 starts once cleanly.
         await h.confirmBed();
-        const resumed = await h.hub.queueService.startQueuedItem(h.user, h.piece1.id, {
-          printerId: h.printerId,
-          confirmWarnings: false,
-        });
+        let resumed: Awaited<ReturnType<typeof h.hub.queueService.startQueuedItem>>;
+        try {
+          resumed = await h.hub.queueService.startQueuedItem(h.user, h.piece1.id, {
+            printerId: h.printerId,
+            confirmWarnings: false,
+          });
+        } finally {
+          h.assertNoHarnessErrors();
+        }
         await h.waitAcceptedStartEffect();
 
         assert.equal(h.machineStartCommands(), 2);
@@ -1512,6 +1463,7 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
               confirmWarnings: false,
             }),
           (err: unknown) => {
+            h.assertNoHarnessErrors();
             assert.ok(err instanceof AppError);
             assert.equal(err.code, h.expectedLostError.code);
             assert.equal(err.statusCode, h.expectedLostError.statusCode);
@@ -1572,8 +1524,20 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
         assert.equal(h.machineStartCommands(), 1);
         assert.deepEqual(h.machineStartedPieces(), ["piece-1"]);
 
-        // Deliver delayed notification, free machine, and reconfirm bed: piece-1 STILL cannot restart.
-        await h.releaseDelayedNotificationAndFinishMachine();
+        // Deliver delayed printing telemetry: before the machine finishes, the bed stays unconfirmed,
+        // the item stays consumed, and nothing is resent.
+        await h.deliverDelayedNotification();
+        h.assertNoHarnessErrors();
+        assert.notEqual(h.readPrinterBed().bed_state, "clear_confirmed");
+        assert.equal(h.readPrinterBed().bed_confirmed_at, null);
+        assert.equal(h.readQueueRow(h.piece1.id).status, "dispatched");
+        assert.equal(h.machineStartCommands(), 1);
+        assert.deepEqual(h.machineStartedPieces(), ["piece-1"]);
+        assert.equal(await h.machineCurrentPiece(), "piece-1");
+
+        // Free machine and reconfirm bed: piece-1 STILL cannot restart.
+        await h.finishLostResponseMachine();
+        h.assertNoHarnessErrors();
         assert.notEqual(h.readPrinterBed().bed_state, "clear_confirmed");
         assert.equal(h.readQueueRow(h.piece1.id).status, "dispatched");
         assert.equal(h.readJobs().length, 1);
@@ -1590,6 +1554,7 @@ describe("Queue start outcomes across Mock, Moonraker, and real Marlin serial da
           { code: "QUEUE_ITEM_NOT_ACTIVE", statusCode: 409 },
         );
 
+        h.assertNoHarnessErrors();
         assert.equal(h.machineStartCommands(), 1);
         assert.deepEqual(h.machineStartedPieces(), ["piece-1"]);
       });
