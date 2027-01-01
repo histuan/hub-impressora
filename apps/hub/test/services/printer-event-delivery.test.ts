@@ -1321,6 +1321,82 @@ describe("PrinterEventDelivery", () => {
     assert.deepEqual([tries(), late.tries], [2, 1], "Nothing is retried after the stop");
   });
 
+  it("saves one printer in the next round when another fails slowly", (t) => {
+    const { delivery, order } = open(t);
+    const slow = write(t, "slow", order, 1_100);
+    const ready = write(t, "ready", order);
+    delivery.deliver("a", "slow", slow.save);
+    delivery.deliver("b", "ready", ready.save);
+    ready.works = true;
+    pass(t, 250);
+    assert.deepEqual([slow.tries, ready.tries], [2, 1], "The slow failure ends the first round");
+    pass(t, 750);
+    assert.deepEqual([slow.tries, ready.tries], [2, 1], "The next round is not early");
+    pass(t, 250);
+    assert.deepEqual(order, ["ready"]);
+    assert.deepEqual([delivery.has("a"), delivery.has("b")], [true, false]);
+  });
+
+  it("goes first to the printers that a round did not reach, then to those that failed", (t) => {
+    const { delivery, order } = open(t);
+    const failing = Object.entries({ a: 900, b: 100, c: 100, d: 100 }).map(([name, takesMs]) =>
+      write(t, name, order, takesMs),
+    );
+    for (const [i, { save }] of failing.entries()) delivery.deliver("abcd"[i]!, "event", save);
+    const [first, second] = ["first", "second"].map((name) => write(t, name, order));
+    delivery.deliver("e", "first", first!.save);
+    delivery.deliver("e", "second", second!.save);
+    first!.works = second!.works = true;
+    const tries = () => failing.map(({ tries }) => tries);
+
+    pass(t, 250);
+    assert.deepEqual(tries(), [2, 2, 1, 1], "Quick failures count toward the limit of a round");
+    pass(t, 1_000);
+    assert.deepEqual(order, ["first", "second"]);
+    assert.deepEqual(tries(), [3, 2, 2, 2]);
+    for (const write of failing) write.works = true;
+    pass(t, 5_000);
+    assert.deepEqual(order, ["first", "second", "b", "c", "d", "a"]);
+  });
+
+  it("keeps what is left of a printer that saved a part before it failed slowly", (t) => {
+    const { delivery, order } = open(t);
+    const [saved, stuck, behind, later] = ["saved", "stuck", "behind", "later"].map((name) =>
+      write(t, name, order, 1_100),
+    );
+    const other = write(t, "other", order);
+    delivery.deliver("a", "saved", saved!.save);
+    delivery.deliver("a", "stuck", stuck!.save);
+    delivery.deliver("a", "behind", behind!.save);
+    delivery.deliver("b", "other", other.save);
+    saved!.works = other.works = true;
+    pass(t, 250);
+    assert.deepEqual(order, ["saved"]);
+    delivery.deliver("a", "later", later!.save);
+    pass(t, 1_000);
+    assert.deepEqual(order, ["saved", "other"]);
+    assert.deepEqual([stuck!.tries, behind!.tries, later!.tries], [2, 0, 0]);
+
+    stuck!.works = behind!.works = later!.works = true;
+    pass(t, 5_000);
+    assert.deepEqual(order, ["saved", "other", "stuck", "behind", "later"]);
+    pass(t, TEN_MINUTES);
+    assert.deepEqual([saved!.tries, other.tries], [2, 2], "A saved event may not come back");
+  });
+
+  it("stops after one more round, which starts with the printers that the last one did not reach", (t) => {
+    const { delivery, order } = open(t);
+    const writes = ["a", "b", "c", "d"].map((name) => write(t, name, order, 1_100));
+    const [a, b, c, d] = writes;
+    for (const [i, { save }] of writes.entries()) delivery.deliver("abcd"[i]!, "event", save);
+    b!.works = d!.works = true;
+    pass(t, 250);
+    delivery.dispose();
+    assert.deepEqual(order, ["b"]);
+    pass(t, TEN_MINUTES);
+    assert.deepEqual([a!.tries, b!.tries, c!.tries, d!.tries], [2, 2, 2, 1]);
+  });
+
   it("tries sooner again after everything was saved", (t) => {
     const { delivery, order } = open(t);
     const outage = write(t, "outage", order);
