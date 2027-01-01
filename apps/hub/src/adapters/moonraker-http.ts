@@ -413,6 +413,10 @@ export async function uploadGcodeStreamToMoonraker(
         pinnedTarget.url,
         {
           method: "POST",
+          // Always open a fresh connection for uploads so a stale keep-alive socket
+          // from an earlier status or storage request cannot fire `connect` synchronously
+          // and turn a pre-connect outage into an ambiguous post-connect error.
+          agent: false,
           headers,
           timeout: options.idleTimeoutMs,
           lookup: createPinnedLookup(pinnedTarget),
@@ -481,6 +485,7 @@ export async function uploadGcodeStreamToMoonraker(
     }
 
     const markConnected = () => {
+      if (settled) return;
       socketConnected = true;
       options.onConnected?.();
     };
