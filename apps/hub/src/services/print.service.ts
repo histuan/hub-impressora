@@ -823,13 +823,19 @@ export class PrintService {
       sentToPrinter = true;
       unsettledJobId = reserved.job.id;
       try {
-        await adapter.startPrint({
+        const request = {
           jobId: reserved.job.id,
           filename,
           filePath: reserved.job.filePath,
           sha256: reserved.job.sha256,
           sizeBytes: analysis.sizeBytes,
-        });
+        };
+        if (adapter instanceof MoonrakerAdapter) {
+          const confirmed = this.printerService.getConfirmedPrintReading(printerId);
+          await adapter.startPrint(request, confirmed);
+        } else {
+          await adapter.startPrint(request);
+        }
       } catch (adapterErr) {
         sentToPrinter = !isRefusedBeforeSending(adapterErr);
         // An end that the printer already reported says more about this job than the error does.

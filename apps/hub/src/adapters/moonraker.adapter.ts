@@ -33,10 +33,13 @@ import {
   attachHubJobOwnership,
   clearExternalPrintOwnership,
   completeHubJobStart,
+  endedSince,
   evaluatePrintOwnershipTransition,
+  readPrint,
   releaseHubJobOwnership,
   reserveHubJobStart,
   type MoonrakerPrintOwnershipState,
+  type MoonrakerPrintReading,
 } from "./moonraker-print-ownership.js";
 import {
   asPlainRecord,
@@ -345,23 +348,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
    * The last word of the printer before the bed is freed or a file is sent. The state kept here
    * can be older than a print, so this asks again, in a request of its own, and throws unless the
    * answer says that nothing is printing. A notice or a lost connection meanwhile is newer and
-   * counts more. An idle answer holds only for this moment and changes nothing here.
+   * counts more. An idle answer holds only for this moment and changes nothing here. What it says
+   * about the last print is returned, so that a later answer can be compared with it.
    *
    * A printer already known to be offline or shut down is not asked, and this returns null, unless
    * the answer to a start was lost: then only the printer can tell.
    */
-  async checkNothingIsPrinting(): Promise<MoonrakerRawPrintState | null> {
+  async checkNothingIsPrinting(): Promise<MoonrakerPrintReading | null> {
     if (!this.unclearStart && (this.state === "offline" || this.klippyShutdown)) {
       return null;
     }
     const wsGenerationBefore = this.wsGeneration;
     const wsSubscribedBefore = this.wsSubscribed;
     const reported = await this.requestStatus().then(
-      (response) => this.parseStatusResponse(response)?.rawPrintState ?? null,
+      (response) => readPrint(this.parseStatusResponse(response)),
       () => null,
     );
     this.assertNotDisposed();
-    const busy = [reported, this.state].find(
+    const busy = [reported?.rawPrintState, this.state].find(
       (state) => state === "printing" || state === "paused" || state === "heating",
     );
     if (busy) {
@@ -538,7 +542,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
     return parseDiskUsageResponse(response.body);
   }
 
-  async startPrint(request: AdapterStartPrintRequest): Promise<void> {
+  /** `confirmed` is what the printer said when a person last confirmed the bed, if it was asked. */
+  async startPrint(
+    request: AdapterStartPrintRequest,
+    confirmed: MoonrakerPrintReading | null = null,
+  ): Promise<void> {
     this.assertNotDisposed();
 
     const entryBlocker = this.getPreUploadBlocker(null, "entry");
@@ -578,18 +586,24 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     // Last, so that as little time as possible passes between this answer and the upload.
-    let reportedState: MoonrakerRawPrintState | null;
+    let reported: MoonrakerPrintReading | null;
     try {
-      reportedState = await this.checkNothingIsPrinting();
+      reported = await this.checkNothingIsPrinting();
     } catch (err) {
       throw markSentToPrinter(markPreStartConfirmedNotStarted(err), false);
     }
-    const lastBlocker =
-      reportedState === "error"
-        ? new AppError("PRINTER_BUSY", 409, { state: "error", sentToPrinter: false })
-        : this.getPreUploadBlocker(startInvalidationBefore, "before");
+    if (reported?.rawPrintState === "error") {
+      throw new AppError("PRINTER_BUSY", 409, { state: "error", sentToPrinter: false });
+    }
+    const lastBlocker = this.getPreUploadBlocker(startInvalidationBefore, "before");
     if (lastBlocker) {
       throw lastBlocker;
+    }
+    if (endedSince(confirmed, reported)) {
+      throw new AppError("BED_NOT_CONFIRMED", 409, {
+        reason: "A print ended after the bed was confirmed",
+        sentToPrinter: false,
+      });
     }
 
     // Reserve active Hub job BEFORE uploading so a rapid WebSocket `printing` event

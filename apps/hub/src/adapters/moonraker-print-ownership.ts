@@ -1,6 +1,7 @@
 import {
   matchesMoonrakerLapinFilename,
   type MoonrakerRawPrintState,
+  type MoonrakerStatusPatch,
 } from "./moonraker-protocol.js";
 
 export interface MoonrakerPrintOwnershipState {
@@ -53,6 +54,14 @@ export interface ReleaseHubJobOwnershipOptions {
   readonly clearExternalPrint?: boolean;
 }
 
+/** What the printer says about its current or last print in one complete answer. */
+export interface MoonrakerPrintReading {
+  readonly rawPrintState: MoonrakerRawPrintState;
+  readonly filename: string | null | undefined;
+  readonly printDurationSec: number | undefined;
+  readonly totalDurationSec: number | undefined;
+}
+
 export const EMPTY_PRINT_OWNERSHIP_STATE: MoonrakerPrintOwnershipState =
   Object.freeze({
     activeHubJobId: null,
@@ -65,6 +74,33 @@ export const EMPTY_PRINT_OWNERSHIP_STATE: MoonrakerPrintOwnershipState =
     cancelRequested: false,
     externalPrintActive: false,
   });
+
+/** Null when the answer does not say what the printer is doing. */
+export function readPrint(patch: MoonrakerStatusPatch | null): MoonrakerPrintReading | null {
+  if (patch?.rawPrintState === undefined) return null;
+  const { rawPrintState, filename, printDurationSec, totalDurationSec } = patch;
+  return { rawPrintState, filename, printDurationSec, totalDurationSec };
+}
+
+/**
+ * Whether a print ended between two answers that both show nothing printing. Klipper keeps the
+ * state, the name and the durations of an end until the next print or a reset, so the same end
+ * reads the same however often it is asked, and any difference is another end. It does not tell
+ * which request that print came from. With no answer at the confirmation, or with the last print
+ * cleared since, there is nothing to compare.
+ */
+export function endedSince(
+  confirmed: MoonrakerPrintReading | null,
+  now: MoonrakerPrintReading | null,
+): boolean {
+  if (confirmed === null || now === null || now.rawPrintState === "standby") return false;
+  return (
+    now.rawPrintState !== confirmed.rawPrintState ||
+    now.filename !== confirmed.filename ||
+    now.printDurationSec !== confirmed.printDurationSec ||
+    now.totalDurationSec !== confirmed.totalDurationSec
+  );
+}
 
 export function releaseHubJobOwnership(
   state: MoonrakerPrintOwnershipState,

@@ -19,6 +19,7 @@ import {
 import { MarlinIpcAdapter } from "../adapters/marlin-ipc.adapter.js";
 import { normalizeMoonrakerBaseUrl } from "../adapters/moonraker-protocol.js";
 import { MoonrakerAdapter } from "../adapters/moonraker.adapter.js";
+import type { MoonrakerPrintReading } from "../adapters/moonraker-print-ownership.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   computeBedConfirmExpiresAt,
@@ -83,6 +84,8 @@ export class PrinterService {
   private readonly offlineTransitionVersions = new Map<string, number>();
   private readonly lastObservedStates = new Map<string, PrinterOperationalState>();
   private readonly pendingOfflineBedRevocations = new Set<string>();
+  /** What a K1 said about its last print when the bed was last confirmed, null if not asked. */
+  private readonly confirmedPrintReadings = new Map<string, MoonrakerPrintReading | null>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -463,6 +466,7 @@ export class PrinterService {
       this.offlineTransitionVersions.delete(printerId);
       this.lastObservedStates.delete(printerId);
       this.pendingOfflineBedRevocations.delete(printerId);
+      this.confirmedPrintReadings.delete(printerId);
       this.eventBus.clearPrinterStatusRev(printerId);
       this.eventBus.emit({
         type: "printer.changed",
@@ -503,9 +507,10 @@ export class PrinterService {
       }
       // A print seen by now refuses the confirmation below, so there is nothing left to ask.
       const adapter = this.registry.getOrCreate(profile);
-      if (adapter instanceof MoonrakerAdapter && !sawPrint()) {
-        await adapter.checkNothingIsPrinting();
-      }
+      const printReading =
+        adapter instanceof MoonrakerAdapter && !sawPrint()
+          ? await adapter.checkNothingIsPrinting()
+          : null;
 
       const { updated, offlineTransitioned } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor);
@@ -548,6 +553,7 @@ export class PrinterService {
         return { updated: saved, offlineTransitioned: sawOfflineTransition };
       });
 
+      this.confirmedPrintReadings.set(printerId, printReading);
       this.pendingOfflineBedRevocations.delete(printerId);
       this.lastObservedStates.set(
         printerId,
@@ -567,6 +573,11 @@ export class PrinterService {
     } finally {
       this.printerLocks.delete(printerId);
     }
+  }
+
+  /** Null if the printer was not asked at the last confirmation, as when it is out of reach. */
+  getConfirmedPrintReading(printerId: string): MoonrakerPrintReading | null {
+    return this.confirmedPrintReadings.get(printerId) ?? null;
   }
 
   setQueuePaused(

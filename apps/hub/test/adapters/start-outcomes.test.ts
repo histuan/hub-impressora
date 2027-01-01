@@ -164,6 +164,8 @@ class FakeK1Server {
   public rawState: "standby" | "printing" | "paused" | "complete" | "cancelled" | "error" = "standby";
   public currentFilename = "";
   public activePiece: string | null = null;
+  /** How long the last print took. Like Klipper, kept as it is until the next print or a reset. */
+  public endedAfterSec = 0;
   public wsStatusBroadcasts = 0;
 
   constructor() {
@@ -217,8 +219,7 @@ class FakeK1Server {
 
     this.app.post("/printer/print/cancel", async () => {
       this.cancelRequests += 1;
-      this.rawState = "cancelled";
-      this.activePiece = null;
+      this.finishSilently("cancelled");
       return { result: "ok" };
     });
 
@@ -389,9 +390,17 @@ class FakeK1Server {
   }
 
   /** The print ends and the Hub is not told. */
-  finishSilently(nextState: "complete" | "error" = "complete"): void {
+  finishSilently(nextState: "complete" | "cancelled" | "error" = "complete"): void {
     this.rawState = nextState;
     this.activePiece = null;
+    this.endedAfterSec += 90.25;
+  }
+
+  /** The K1 forgets its last print, as when someone clears it on the screen. */
+  clearLastPrint(): void {
+    this.rawState = "standby";
+    this.currentFilename = "";
+    this.endedAfterSec = 0;
   }
 
   broadcastMethod(method: string): void {
@@ -430,11 +439,8 @@ class FakeK1Server {
   }
 
   finishPrint(nextState: "complete" | "standby" = "complete"): void {
-    this.rawState = nextState;
-    this.activePiece = null;
-    if (nextState === "standby") {
-      this.currentFilename = "";
-    }
+    this.finishSilently();
+    if (nextState === "standby") this.clearLastPrint();
     this.broadcastCurrentStatus();
   }
 
@@ -454,12 +460,13 @@ class FakeK1Server {
   }
 
   private buildStatus(nozzleTemp: number) {
+    const durationSec = this.rawState === "printing" ? 5 : this.endedAfterSec;
     return {
       print_stats: {
         state: this.rawState,
         filename: this.currentFilename,
-        print_duration: this.rawState === "printing" ? 5 : 0,
-        total_duration: this.rawState === "printing" ? 5 : 0,
+        print_duration: durationSec,
+        total_duration: durationSec,
         message: "",
       },
       display_status: { progress: this.rawState === "printing" ? 0.1 : 0 },
@@ -1699,6 +1706,10 @@ async function loseAnswerToStart(h: PathHarness): Promise<void> {
   assert.equal(h.readPrinterBed().bed_state, "unknown");
 }
 
+function startPiece2(h: PathHarness, send: "queued" | "direct"): Promise<unknown> {
+  return send === "queued" ? h.startQueued(h.piece2.id) : h.startDirect();
+}
+
 /** Waits until an action asks the K1 for its status. Fails if the action ends without asking. */
 async function waitQueryOf(held: HeldStatusQuery, action: Promise<unknown>): Promise<void> {
   const first = await Promise.race([
@@ -1814,7 +1825,7 @@ describe("A second start after the answer to the first one was lost", () => {
         };
         if (storageCheck === 0) k1.startKeptUpload();
 
-        const start = () => (send === "queued" ? h.startQueued(h.piece2.id) : h.startDirect());
+        const start = () => startPiece2(h, send);
         let refusal: unknown = null;
         await start().catch((err: unknown) => {
           refusal = err;
@@ -2040,8 +2051,12 @@ describe("A second start after the answer to the first one was lost", () => {
     assert.equal(h.readPrinterBed().bed_state, "clear_confirmed");
   });
 
-  for (const mode of ["local", "remote_camera"] as const) {
-    it(`K1: a piece that ended with no notice leaves the bed free to confirm (${mode})`, NO_HANG, async (t) => {
+  for (const { mode, send } of [
+    { mode: "local", send: "queued" },
+    { mode: "remote_camera", send: "queued" },
+    { mode: "local", send: "direct" },
+  ] as const) {
+    it(`K1: a piece that ended with no notice leaves the bed free to confirm (${mode}) and a ${send} start free to go`, NO_HANG, async (t) => {
       const h = await openPathHarness(t, "moonraker");
       const k1 = h.k1!;
       k1.mode = "accept-then-drop";
@@ -2050,7 +2065,7 @@ describe("A second start after the answer to the first one was lost", () => {
 
       await h.confirmBed(mode);
       k1.mode = "accept";
-      await h.startQueued(h.piece2.id);
+      await startPiece2(h, send);
       h.assertNoHarnessErrors();
       assert.deepEqual(k1.startedPieces, ["piece-1", "piece-2"]);
       assert.equal(k1.uploadRequests, 2);
@@ -2175,4 +2190,188 @@ describe("A second start after the answer to the first one was lost", () => {
       assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
     });
   }
+});
+
+describe("K1: a print that starts and ends with no notice after the bed was confirmed", () => {
+  /** Nothing was sent, the piece is not lost and the bed waits for a person. */
+  async function assertNewConfirmationNeeded(h: PathHarness, start: () => Promise<unknown>) {
+    const uploadsBefore = h.k1!.uploadRequests;
+    let refusal: unknown = null;
+    await start().catch((err: unknown) => {
+      refusal = err;
+    });
+    assert.equal(h.k1!.uploadRequests, uploadsBefore);
+    assert.ok(refusal instanceof AppError);
+    assert.equal(refusal.code, "BED_NOT_CONFIRMED");
+    assert.equal(refusal.statusCode, 409);
+    assert.equal(refusal.details?.["sentToPrinter"], false);
+    assert.equal(h.readQueueRow(h.piece2.id).status, "queued");
+    assert.deepEqual(h.readPrinterBed(), { bed_state: "unknown", bed_confirmed_at: null });
+
+    // Trying again does not replace the confirmation.
+    assert.equal(await outcomeOf(start), "BED_NOT_CONFIRMED");
+    assert.equal(h.k1!.uploadRequests, uploadsBefore);
+  }
+
+  const silentPrints = [
+    { when: "right after the confirmation", storageCheck: 0 },
+    { when: "during the first storage check of the next start", storageCheck: 1 },
+    { when: "during the last storage check of the next start", storageCheck: 2 },
+  ];
+  for (const { when, storageCheck } of silentPrints) {
+    for (const send of ["queued", "direct"] as const) {
+      it(`the whole first piece ${when} stops a ${send} start, until someone confirms the bed again`, NO_HANG, async (t) => {
+        const h = await openPathHarness(t, "moonraker");
+        const k1 = h.k1!;
+        k1.mode = "keep-then-drop";
+        await loseAnswerToStart(h);
+        await h.confirmBed();
+        k1.mode = "accept";
+
+        const printFirstPiece = () => {
+          k1.startKeptUpload();
+          k1.finishSilently();
+        };
+        let checks = 0;
+        k1.onStorageCheck = () => {
+          checks += 1;
+          if (checks === storageCheck) printFirstPiece();
+        };
+        if (storageCheck === 0) printFirstPiece();
+        const start = () => startPiece2(h, send);
+        await assertNewConfirmationNeeded(h, start);
+        assert.deepEqual(k1.startedPieces, ["piece-1"]);
+
+        // The K1 keeps reporting that same end, and now the person has seen the bed after it.
+        await h.confirmBed();
+        await h.confirmBed();
+        await start();
+        h.assertNoHarnessErrors();
+        assert.equal(k1.uploadRequests, 2);
+        assert.deepEqual(k1.startedPieces, ["piece-1", "piece-2"]);
+        // The first attempt stays as it was recorded.
+        assert.equal(h.readJobs()[0]!.state, "failed");
+        assert.equal(h.readQueueRow(h.piece1.id).status, "dispatched");
+      });
+    }
+  }
+
+  /** After a first print that the person saw end, the K1 runs something else by itself. */
+  const laterPrints: Record<string, (k1: FakeK1Server) => void> = {
+    "the same file printed again": (k1) => k1.finishSilently(),
+    "the same file canceled on the printer": (k1) => k1.finishSilently("cancelled"),
+    "another file": (k1) => {
+      k1.currentFilename = OTHER_FILE;
+      k1.finishSilently();
+    },
+  };
+  for (const [name, print] of Object.entries(laterPrints)) {
+    it(`${name}, after an end that was already checked, also needs a new confirmation`, NO_HANG, async (t) => {
+      const h = await openPathHarness(t, "moonraker");
+      const k1 = h.k1!;
+      k1.mode = "accept-then-drop";
+      await loseAnswerToStart(h);
+      k1.finishSilently();
+      await h.confirmBed();
+      k1.mode = "accept";
+
+      print(k1);
+      await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+      await h.confirmBed();
+      await h.startQueued(h.piece2.id);
+      assert.equal(k1.uploadRequests, 2);
+    });
+  }
+
+  it("the whole first piece while the confirmation is being read also needs a new one", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    const held = k1.holdNextStatusQuery();
+    const confirmed = h.confirmBed();
+    await waitQueryOf(held, confirmed);
+    k1.startKeptUpload();
+    k1.finishSilently();
+    held.release();
+    await confirmed;
+
+    k1.mode = "accept";
+    await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+  });
+
+  it("an end before a confirmation given with the K1 out of reach does not stop the next start", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    h.armLostResponseAfterStart();
+    await loseAnswerToStart(h);
+    await h.deliverDelayedNotification();
+    await h.finishLostResponseMachine();
+    await goOutOfReach(h);
+    await h.confirmBed("local");
+
+    // The Hub could not read that end when the person confirmed, so it has nothing to compare.
+    k1.statusAnswer = null;
+    const idle = waitForPrinterState(h, "idle");
+    k1.broadcastMethod("notify_klippy_ready");
+    await idle;
+    k1.mode = "accept";
+    await h.startQueued(h.piece2.id);
+    assert.equal(k1.uploadRequests, 2);
+  });
+
+  it("an end that was already checked stays checked after it is cleared on the printer", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "accept-then-drop";
+    await loseAnswerToStart(h);
+    k1.finishSilently();
+    await h.confirmBed();
+    k1.clearLastPrint();
+
+    k1.mode = "accept";
+    await h.startQueued(h.piece2.id);
+    assert.equal(k1.uploadRequests, 2);
+  });
+
+  it("renaming the printer does not forget what the person checked", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    await h.confirmBed();
+    await h.hub.printerService.updatePrinter(h.user, h.printerId, { name: "Renamed K1" });
+    await showPrinterIdle(h);
+    k1.mode = "accept";
+    k1.startKeptUpload();
+    k1.finishSilently();
+
+    await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+  });
+
+  it("a confirmation that was refused does not count as a look at the bed", NO_HANG, async (t) => {
+    const h = await openPathHarness(t, "moonraker");
+    const k1 = h.k1!;
+    k1.mode = "keep-then-drop";
+    await loseAnswerToStart(h);
+    await h.confirmBed();
+    k1.mode = "accept";
+    k1.startKeptUpload();
+    k1.finishSilently();
+
+    // The Hub reads the new end here, and then refuses a person that it does not know.
+    const queriesBefore = k1.statusQueries;
+    await assert.rejects(
+      () =>
+        h.hub.printerService.confirmBedClear({ ...h.user, id: "unknown-user" }, h.printerId, {
+          mode: "local",
+          confirmedTwice: true,
+        }),
+      AppError,
+    );
+    assert.equal(k1.statusQueries, queriesBefore + 1);
+    assert.equal(h.readPrinterBed().bed_state, "clear_confirmed");
+
+    await assertNewConfirmationNeeded(h, () => h.startQueued(h.piece2.id));
+  });
 });

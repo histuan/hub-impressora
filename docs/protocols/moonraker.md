@@ -49,6 +49,7 @@ Subscribe right after connecting (and after every reconnect):
 
 - Updates arrive as `notify_status_update`.
 - `print_stats.state` values: `standby`, `printing`, `paused`, `complete`, `cancelled`, `error`.
+- After an end, `print_stats` keeps the state, `filename`, `print_duration` and `total_duration` as they are. The next file or `SDCARD_RESET_FILE` sets them back to `standby`, an empty name and 0. The Hub compares them to notice [a print that ended after the bed was confirmed](../ARCHITECTURE.md#34-k1-max-whose-print-is-it).
 - **External print detection:** if `print_stats.state` enters `printing` when no Hub job is active on that printer, transition the Hub's bed state to `occupied`.
 - **Status over HTTP:** `GET /printer/objects/query?print_stats&display_status&extruder&heater_bed`. The Hub uses it while the WebSocket is not subscribed, and once [before it frees the bed or sends a file](../ARCHITECTURE.md#34-k1-max-whose-print-is-it). An answer without a known `print_stats.state` does not count as an idle printer.
 - **Reconnect policy:** exponential backoff (`1s → 2s → 5s → 15s` cap), re-run subscribe and state sync on open.
