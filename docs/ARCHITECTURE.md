@@ -55,10 +55,10 @@ apps/web            ← React + Vite SPA, pt-BR strings (depends only on shared)
   - `composition.ts` → the only place that wires repositories, event bus, adapter registry and services. Loads no Fastify or routes. Hands the services over once interrupted jobs are reconciled, or disposes the adapters if that fails, and reports revoked sessions through a required callback.
   - `routes/` → HTTP parsing, Zod validation, delegate to `services/`, return HTTP response.
   - `services/` → use-case orchestration, SQLite transactions, adapter calls, audit logging.
-  - `core/` → pure deterministic logic (bed-state transitions, print start guards, queue/dedup rules). Zero I/O imports.
+  - `core/` → pure deterministic logic (bed-state transitions, printer readiness, print start guards, queue/dedup rules). Zero I/O imports.
   - `net/` → outbound network guard for `adapters/` and `services/`: host resolution, address blocking and IP pinning. Loads no other Hub module at runtime and is never loaded by `core/`.
-  - `db/` → isolated SQLite repositories and numbered SQL migrations (`001_init.sql`, ...).
-  - `adapters/` → implementations of `PrinterAdapter` (`mock`, `moonraker`, `marlin-ipc`).
+  - `db/` → isolated SQLite repositories and numbered migrations. Each migration is a TypeScript module that holds its SQL (`001_init.ts`, ...) and runs only if it is in `MIGRATIONS`, in [`database.ts`](../apps/hub/src/db/database.ts).
+  - `adapters/` → implementations of `PrinterAdapter` (`mock`, `moonraker`, `marlin-ipc`), and the pure rule that tells [whose print the K1 Max is running](#34-k1-max-whose-print-is-it).
   - `storage/` → streaming G-code storage with atomic temp-file writes and SHA-256 hashing.
 
 ---
@@ -75,6 +75,22 @@ apps/web            ← React + Vite SPA, pt-BR strings (depends only on shared)
 6. **Reconcile.** A proven pre-start rejection can return the item to `queued`. Success, an ambiguous response or a remote queue acknowledgement consumes the local attempt. The latter two require operator attention. `dispatched` means the local queue must not automatically retry this item. It does not establish that the machine started. An external print that interrupts the upload makes the Hub give up the answer. Once the Hub has connected to send the file, that outcome is ambiguous. Before that nothing was sent, and the item returns to `queued`. At boot, a pending claim with a job ID becomes `dispatched`. A claim without an ID returns to `queued`.
 
 For examples, see the [queue integration tests](../apps/hub/test/api/print-queue.test.ts), [Moonraker tests](../apps/hub/test/adapters/moonraker.test.ts) and [web model tests](../apps/web/test/web-core.test.ts).
+
+#### Readiness and the last check
+
+[`collectPrinterReadinessFacts`](../apps/hub/src/core/printer-readiness.ts) collects four facts about a printer: maintenance, queue pause, operation (`offline`, `error`, `busy` or `idle`) and bed. It does not decide. Each caller applies its own order:
+
+- [`evaluatePrintStartGuard`](../apps/hub/src/core/print-guard.ts) looks at maintenance, operation and bed, then at the G-code. It ignores the queue pause, which does not stop a direct print. A queue start checks the pause before calling it.
+- `evaluatePrinterQueueReadiness`, in the [queue policy](../apps/hub/src/core/queue-policy.ts), looks at maintenance, queue pause, operation and bed.
+- `rankPrintersForGcodeAnalysis`, in the same file, looks at maintenance, `offline` or `error`, queue pause, `busy`, pieces ahead in the queue and bed.
+
+The tests fix these orders ([guards](../apps/hub/test/core/guards.test.ts), [queue policy](../apps/hub/test/core/queue-policy.test.ts)).
+
+`dispatchPreparedGcode` applies the start guard twice: once before it saves the thumbnail and again inside the transaction of step 4. The second time it reads again the person, the session, the queue item and its place, the printer, the active job and recent copies of the file. It does not ask the printer again. If the printer goes offline or reports an external print in between, the bed loses its confirmation, and that is what stops the start.
+
+#### Printer limits in the validator
+
+The validators in `packages/gcode` receive a printer through [`toValidationProfile`](../apps/hub/src/core/validation-profile.ts), which copies the model, the three bed dimensions and the two maximum temperatures and leaves out connection, bed and queue data. A new limit goes there and also in `hasPhysicalLimits`, in the queue policy. TypeScript reports the first if you forget it, but not the second.
 
 ### 3.2 Bed-State Safety Machine
 
@@ -93,7 +109,7 @@ If an adapter observes a printer entering `printing` outside the Hub (e.g., star
 
 **A cancel with no Hub job.** The command goes to the printer once, before any write. If the printer does not confirm it, the machine may have stopped a print that the Hub never saw. The Hub changes `clear_confirmed` to `unknown`, records `bed.revoked_cancel_failed` and returns the printer's error. An `occupied` bed or an active job stays as it was. If the printer confirms the cancel, the bed becomes `occupied`. A result that SQLite refuses is kept and repeated like the reports below. The command is not repeated.
 
-**Reports that SQLite refuses.** An adapter reports the end of a print or an external print only once. If the write fails, [PrinterEventDelivery](../apps/hub/src/services/printer-event-delivery.ts) keeps the report in memory, up to ten per printer, and tries again after 250 ms, 1 s and 5 s, then every 15 s. While a report is kept, later ones of the same printer join the line without a try of their own. A finished job keeps the time of the first report. Until everything a printer reported is saved, no start is accepted on it, and a saved `clear_confirmed` reads as `unknown` in the printer list and in the queue. Confirming the bed or changing the printer's address saves the reports first. A pause or a resume is only logged, because a late one could undo a newer one. Shutdown tries once more.
+**Reports that SQLite refuses.** An adapter reports the end of a print or an external print only once. If the write fails, [PrinterEventDelivery](../apps/hub/src/services/printer-event-delivery.ts) keeps the report in memory, up to ten per printer, and tries again after 250 ms, 1 s and 5 s, then every 15 s. Past ten, new reports of that printer are lost, and the log warns when the tenth is kept. While a report is kept, later ones of the same printer join the line without a try of their own. A finished job keeps the time of the first report. Until everything a printer reported is saved, no start is accepted on it, and a saved `clear_confirmed` reads as `unknown` in the printer list and in the queue. Confirming the bed or changing the printer's address saves the reports first. A pause or a resume is only logged, because a late one could undo a newer one. Shutdown tries once more.
 
 An end can arrive before the printer answers the start. It is saved before that answer, so a finished print is never announced as running. While SQLite still refuses the end, the start returns an error even if the printer accepted it. The queue item of a print that was sent is kept like a report until it is saved as `dispatched`. It never goes back to `queued`, and only the job that claimed the item can change it.
 
@@ -101,11 +117,17 @@ An end can arrive before the printer answers the start. It is saved before that 
 
 A report or a refusal still in memory is lost if the Hub process ends. At the next start, the Hub asks the printer about each job that still looks active: Moonraker's current file and state, or the last job that the serial daemon finished. If the printer no longer knows, the job is recorded as `failed` and the bed as `unknown`. A queue item still linked to a job becomes `dispatched`. For an external print only the audit entry is lost, because no `clear_confirmed` bed survives a start and someone has to confirm it again.
 
-The default confirmation lifetime is 24 hours (`LAPIN_BED_CONFIRM_TTL_HOURS`). [Bed checks](../apps/hub/src/core/bed-state.ts) reject expired confirmations even if the stored state still reads `clear_confirmed`. The server supplies the expiration time to the UI.
+The default confirmation lifetime is 24 hours (`LAPIN_BED_CONFIRM_TTL_HOURS`). [Bed checks](../apps/hub/src/core/bed-state.ts) reject expired confirmations, and those dated more than 60 s in the future, even if the stored state still reads `clear_confirmed`. They only refuse the start and write nothing. The server supplies the expiration time to the UI.
 
 ### 3.3 Temperature freshness
 
 [Marlin](../apps/serial-daemon/src/state-machine.ts) and [Moonraker](../apps/hub/src/adapters/moonraker.adapter.ts) report availability and sample time per sensor. Polling the status does not make an old sample new. The web [printer model](../apps/web/src/core/printer-view-model.ts) distinguishes an absent sample, a measured zero and an old reading. The camera modal and printer strip use the same classification. For reconnect coverage see [daemon tests](../apps/serial-daemon/test/state-machine.test.ts) and [IPC tests](../apps/hub/test/adapters/marlin-ipc.test.ts).
+
+### 3.4 K1 Max: whose print is it
+
+Moonraker reports a state and a file name, not who started the print. [`moonraker-print-ownership.ts`](../apps/hub/src/adapters/moonraker-print-ownership.ts) holds that rule with no network. `evaluatePrintOwnershipTransition` receives what the Hub knows and one notice from the printer, and returns the new state with at most one event: an external print, or a Hub job that paused, resumed, completed, was canceled or failed. [`moonraker.adapter.ts`](../apps/hub/src/adapters/moonraker.adapter.ts) does the uploads, commands and telemetry, applies the result and tells the services.
+
+Change a decision in the first file and in its [table of transitions](../apps/hub/test/adapters/moonraker-print-ownership.test.ts). Change a request or a connection in the second and in the [tests with a simulated Moonraker](../apps/hub/test/adapters/moonraker.test.ts).
 
 ---
 
@@ -113,16 +135,25 @@ The default confirmation lifetime is 24 hours (`LAPIN_BED_CONFIRM_TTL_HOURS`). [
 
 - `users`: `id`, `username` (unique), `display_name`, `password_hash` (`scrypt`), `role` (`admin` | `member`), `active`, `created_at`.
 - `sessions`: `token_hash` (SHA-256), `user_id`, `expires_at`, `created_at`.
-- `printers`: `id`, `name`, `adapter_type` (`mock` | `moonraker` | `marlin-serial`), `connection_config` (JSON), `bed_x`, `bed_y`, `bed_z`, `max_nozzle_temp`, `max_bed_temp`, `camera_url`, `bed_state`, `bed_confirmed_by`, `bed_confirmed_at`, `maintenance_mode`, `created_at`.
-- `jobs`: `id`, `printer_id`, `user_id`, `filename`, `sha256`, `file_path`, `state`, `metadata_json`, `thumbnail_base64`, `started_at`, `finished_at`, `error_code`, `created_at`.
+- `printers`: `id`, `name`, `model`, `adapter_type` (`mock` | `moonraker` | `marlin-serial`), `connection_config_json`, `bed_x`, `bed_y`, `bed_z`, `max_nozzle_temp`, `max_bed_temp`, `camera_url`, `bed_state`, `bed_confirmed_by`, `bed_confirmed_at`, `maintenance_mode`, `created_at`.
+- `jobs`: `id`, `printer_id`, `user_id`, `user_display_name`, `filename`, `sha256`, `file_path`, `state`, `metadata_json`, `started_at`, `finished_at`, `error_code`, `created_at`.
 - `audit_log`: `id`, `user_id`, `printer_id`, `action`, `details_json`, `created_at`.
 
-The list above describes the initial layout. See [migrations](../apps/hub/src/db/migrations/) for the current schema. Later migrations added the `master_admin` role and [migration 005](../apps/hub/src/db/migrations/005_print_queue.ts) added `printers.queue_paused` and `print_queue`. Queue items represent requests. A job records a specific attempt on a printer. A history record can outlive its stored G-code file.
+The list above describes the initial layout, from [migration 001](../apps/hub/src/db/migrations/001_init.ts). See [migrations](../apps/hub/src/db/migrations/) for the current schema. Later migrations kept the history of a deleted printer or user, added the `master_admin` role and the profile photos, and [migration 005](../apps/hub/src/db/migrations/005_print_queue.ts) added `printers.queue_paused` and `print_queue`. Queue items represent requests. A job records a specific attempt on a printer. A history record can outlive its stored G-code file.
 
 ---
 
 ## 5. Extending the Hub
 
-- **Adding printers (3rd, 4th, 5th+):** zero code changes — register through the Admin UI with `adapter_type`, physical bounds, connection target, and camera URL.
-- **Adding a new protocol (e.g., Bambu LAN):** add one adapter file implementing `PrinterAdapter` and register it in `apps/hub/src/adapters/registry.ts`.
-- **Adding notifications (e.g., Telegram):** subscribe a new listener module to the Hub's internal event bus (`job.finished`, `job.failed`, `printer.offline`) without coupling core print logic to external services.
+- **Adding printers (3rd, 4th, 5th+):** zero code changes for the types the Hub already knows. Register through the Admin UI with the type, physical bounds, connection target, and camera URL.
+- **Adding a new protocol (e.g., Bambu LAN):** the adapter file is only one part, because the list of types is closed. In the Hub, TypeScript points only at the missing case of step 3.
+  1. Add the type and its connection settings to [`printer.ts`](../packages/shared/src/types/printer.ts) (`AdapterTypeSchema`, `PrinterConnectionConfigSchema`).
+  2. Write a migration that rebuilds `printers`, because a `CHECK` limits `adapter_type` to the known types. Set `disableForeignKeys`, as [migration 003](../apps/hub/src/db/migrations/003_master_admin_and_user_delete.ts) does, because `print_queue` refers to that table.
+  3. Implement [`PrinterAdapter`](../packages/shared/src/adapter.ts) and add its case to `instantiate` in [`registry.ts`](../apps/hub/src/adapters/registry.ts).
+  4. Cover the rules that depend on the type: recovery after a restart (`reconcileInterruptedJobsOnStartup` in [`print.service.ts`](../apps/hub/src/services/print.service.ts)), and hidden secrets and change of address (`sanitizePrinterProfile` and `hasPhysicalDestinationChanged` in [`printer.service.ts`](../apps/hub/src/services/printer.service.ts)).
+  5. Add it to the [printer form](../apps/web/src/pages/admin/PrinterFormModal.tsx), its [model](../apps/web/src/pages/admin/printer-form-model.ts) and the labels in `pt-br.ts`.
+  6. Add it to the [contract tests](../apps/hub/test/adapters/adapter-contract.test.ts) that every adapter runs.
+- **Adding notifications (e.g., Telegram):** subscribe a new listener module to the internal event bus that `createHubServices` returns, without coupling core print logic to external services. [`events.ts`](../packages/shared/src/types/events.ts) lists every event.
+  - There is no event for "print finished" or "printer offline". The end of a print is a `job.updated` whose `job.state` is `completed`, `failed` or `canceled`. A printer that drops is a `printer.status` whose `status.state` is `offline`. Compare with the previous state, because both events also announce other changes.
+  - `job.completed`, `job.failed` and `job.canceled` exist only between the serial daemon and its adapter.
+  - The bus calls each listener in turn, ignores its errors and keeps no history. Do slow work outside the callback and handle its errors there.
