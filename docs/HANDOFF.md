@@ -1,5 +1,7 @@
 # Handoff: Pre-Pi Readiness Roadmap (LAPIN Print Hub)
 
+> **Registro histórico de 07/12/2026.** Não descreve a `main` de hoje, e os próximos passos abaixo são daquela data. Para o estado atual, veja o [STATUS](./STATUS.md).
+
 Updated: 2026-12-07
 Branch: `main`
 

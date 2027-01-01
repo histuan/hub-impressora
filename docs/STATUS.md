@@ -1,122 +1,110 @@
 # Status: Seal Print Hub / LAPIN Print Hub
 
+Start here to maintain the project. This page says what is ready, what still needs the laboratory, and where to find the code and the tests of a change. [Architecture](./ARCHITECTURE.md) explains the flows.
+
 ## Current Snapshot
 
-- **Reference commit:** `main` at `e347257` (`package.json` `0.4.0`), with Phases 0 to 4, print queue Q1 to Q4, installation profiles, and pre-bench PC hardening integrated. Earlier dated plans in `docs/plans/` are historical snapshots; treat Git history and live code as authoritative.
-- **Current phase:** [PC work before Phase 5](./PHASES.md#pc-work-before-phase-5). Physical Raspberry Pi 4 and laboratory printer phases (5, 6 physical, 7, and 8) remain open.
-- **Installation identity:** `PRINT_HUB_BRAND` defaults to `seal` (**Seal Print Hub**) when unset and selects **LAPIN Print Hub** with `PRINT_HUB_BRAND=lapin`. Process environment overrides `.env`; empty or unknown values fail closed ([installation profiles](./ops/perfis-de-instalacao.md)).
-- **Verification boundary:** `npm run check` runs Node-based unit, integration, architecture, and audit checks against mocks and local IPC. It does not launch Chrome or run live browser layout checks across both profiles. End-to-end application bench validation on the Raspberry Pi 4, live `systemd` units, printers, USB cable, webcam, and lab Tailscale has not run yet (only historical hardware observations exist). See [How to Test](#how-to-test) and [Not Yet Verified Physically](#not-yet-verified-physically).
+- **Version:** checked against `main` at `e83c3f1` on 31 December 2026 (`package.json` `0.4.0`). `git log e83c3f1..` lists what came later. If a document and the code disagree, trust the code.
+- **In `main`:** Phases 0 to 4, the print queue (Q1 to Q4) and the [installation profiles](./ops/perfis-de-instalacao.md). The product is **Seal Print Hub**, and `PRINT_HUB_BRAND=lapin` builds **LAPIN Print Hub** for the laboratory.
+- **Current phase:** [PC work before Phase 5](./PHASES.md#pc-work-before-phase-5). Phases 5, 6 (physical), 7 and 8 are open.
+- **Not proven yet:** the Hub has not run on the Raspberry Pi or printed on a real machine. See [what a PC proves and what waits for the bench](#not-yet-verified-physically).
+- **Rules that hold in every change:** [safety rules](../AGENTS.md#rules-that-must-never-be-broken), [failure prevention](./ops/prevencao-de-falhas.md) and [deploy and recovery on the Pi](./ops/deploy.md).
+- **Plans and reviews:** the files in [`docs/plans/`](./plans/README.md) and the dated reviews are records of their day. They explain why something was decided, not what is in the code now.
 
 ---
 
-## Behavior to Code and Tests
+## Find the Code and the Tests
 
-The web UI only previews state, tracks expiry timers, and blocks stale clicks. Final authorization, database state changes, and hardware safety enforcement live in `apps/hub`, `packages/gcode`, and `apps/serial-daemon`.
+The Hub decides and the web app previews. A check in `apps/web` only stops a stale click, so change the rule in `apps/hub`, `packages/gcode` or `apps/serial-daemon` first.
 
-- **Direct and staged print start:**
-  - *UI pre-check:* `canStartNewPrint` in [`printer-view-model.ts`](../apps/web/src/core/printer-view-model.ts).
-  - *Final authority:* `startUploadedPrint` (streaming via [`gcode-store.ts`](../apps/hub/src/storage/gcode-store.ts)) and `startStagedPrint` (re-reading the stored file via `analyzeGcodeFile`) prepare and hash the G-code before dispatch. Both converge in `dispatchPreparedGcode` ([`print.service.ts`](../apps/hub/src/services/print.service.ts)), which checks adapter state and repeats `assertStartGuardsOrThrow` (`evaluatePrintStartGuard` in [`print-guard.ts`](../apps/hub/src/core/print-guard.ts) and `validateGcodeForPrinter` in [`validator.ts`](../packages/gcode/src/validator.ts)) inside SQLite `BEGIN IMMEDIATE` under the per-printer lock.
-  - *Single-use preview and target switching:* [`staged-upload.store.ts`](../apps/hub/src/storage/staged-upload.store.ts) and [`sent-to-printer.ts`](../apps/hub/src/core/sent-to-printer.ts) enforce single-use previews (`STAGED_UPLOAD_USED` unless failure is proven pre-send); in the UI, [`picked-file-sender.ts`](../apps/web/src/pages/upload/picked-file-sender.ts) keeps a doubtful send on hold until the file is picked again, and [`use-upload-target.ts`](../apps/web/src/pages/upload/use-upload-target.ts) clears per-printer confirmations on target change ([`single-use-preview.test.ts`](../apps/hub/test/api/single-use-preview.test.ts), [`picked-file-sender.test.ts`](../apps/web/test/picked-file-sender.test.ts), [`use-upload-target.test.ts`](../apps/web/test/use-upload-target.test.ts)).
-  - *Regression tests:* [`validator.test.ts`](../packages/gcode/test/validator.test.ts) and [`hub-integration.test.ts`](../apps/hub/test/api/hub-integration.test.ts).
+| To change | Start in | Tests to read first |
+| :--- | :--- | :--- |
+| Start of a print, by any path ([flow](./ARCHITECTURE.md#31-print-start-guard-flow)) | `dispatchPreparedGcode` in [`print.service.ts`](../apps/hub/src/services/print.service.ts), [`print-guard.ts`](../apps/hub/src/core/print-guard.ts) | [`print-fast-refusal.test.ts`](../apps/hub/test/services/print-fast-refusal.test.ts), [`printer-lock.test.ts`](../apps/hub/test/services/printer-lock.test.ts) |
+| Printer readiness and the [last check of a start](./ARCHITECTURE.md#readiness-and-the-last-check) | [`printer-readiness.ts`](../apps/hub/src/core/printer-readiness.ts) | [`guards.test.ts`](../apps/hub/test/core/guards.test.ts), and "a change after the first check of a start and before its reservation" in [`print-queue.test.ts`](../apps/hub/test/api/print-queue.test.ts) |
+| Queue order, eligibility and estimates | [`queue-policy.ts`](../apps/hub/src/core/queue-policy.ts), [`queue.service.ts`](../apps/hub/src/services/queue.service.ts). Web: [`queue-view-model.ts`](../apps/web/src/core/queue-view-model.ts), [`queue-start.ts`](../apps/web/src/context/queue-start.ts) | [`queue-policy.test.ts`](../apps/hub/test/core/queue-policy.test.ts), [`print-queue.test.ts`](../apps/hub/test/api/print-queue.test.ts), [`web-core.test.ts`](../apps/web/test/web-core.test.ts) |
+| Fields of the queue response | [Example below](#example-a-new-field-in-the-queue) | [`queue-response.test.ts`](../apps/hub/test/api/queue-response.test.ts) |
+| Upload, preview and disk space | [`gcode-store.ts`](../apps/hub/src/storage/gcode-store.ts), [`staged-upload.store.ts`](../apps/hub/src/storage/staged-upload.store.ts), [`sent-to-printer.ts`](../apps/hub/src/core/sent-to-printer.ts). Web: [`picked-file-sender.ts`](../apps/web/src/pages/upload/picked-file-sender.ts) | [`single-use-preview.test.ts`](../apps/hub/test/api/single-use-preview.test.ts), [`disk-reserve.test.ts`](../apps/hub/test/api/disk-reserve.test.ts), [`picked-file-sender.test.ts`](../apps/web/test/picked-file-sender.test.ts) |
+| G-code validation and the [limits of a printer](./ARCHITECTURE.md#printer-limits-in-the-validator) | [`validator.ts`](../packages/gcode/src/validator.ts), [`validation-profile.ts`](../apps/hub/src/core/validation-profile.ts) | [`validator.test.ts`](../packages/gcode/test/validator.test.ts), [`validation-profile.test.ts`](../apps/hub/test/core/validation-profile.test.ts) |
+| Bed confirmation ([states](./ARCHITECTURE.md#32-bed-state-safety-machine)) | [`bed-state.ts`](../apps/hub/src/core/bed-state.ts) refuses and never writes. [`printer.service.ts`](../apps/hub/src/services/printer.service.ts) and `print.service.ts` save the new state. Web: [`printer-view-model.ts`](../apps/web/src/core/printer-view-model.ts) | [`guards.test.ts`](../apps/hub/test/core/guards.test.ts), [`bed-safety-chaos.test.ts`](../apps/hub/test/adapters/bed-safety-chaos.test.ts) |
+| K1 Max ([whose print is it](./ARCHITECTURE.md#34-k1-max-whose-print-is-it), [protocol](./protocols/moonraker.md)) | [`moonraker-print-ownership.ts`](../apps/hub/src/adapters/moonraker-print-ownership.ts) for the rule, [`moonraker.adapter.ts`](../apps/hub/src/adapters/moonraker.adapter.ts) for the network | [`moonraker-print-ownership.test.ts`](../apps/hub/test/adapters/moonraker-print-ownership.test.ts), [`moonraker.test.ts`](../apps/hub/test/adapters/moonraker.test.ts) |
+| Ender-3 V2 over USB ([protocol](./protocols/marlin-serial.md)) | [`state-machine.ts`](../apps/serial-daemon/src/state-machine.ts) and [`safety-macros.ts`](../apps/serial-daemon/src/safety-macros.ts) in the daemon, [`marlin-ipc.adapter.ts`](../apps/hub/src/adapters/marlin-ipc.adapter.ts) in the Hub | [`state-machine.test.ts`](../apps/serial-daemon/test/state-machine.test.ts), [`marlin-ipc.test.ts`](../apps/hub/test/adapters/marlin-ipc.test.ts), [`marlin-real-daemon.e2e.test.ts`](../apps/hub/test/adapters/marlin-real-daemon.e2e.test.ts) |
+| Behavior that all printers share, or a [new protocol](./ARCHITECTURE.md#5-extending-the-hub) | [`adapter.ts`](../packages/shared/src/adapter.ts), [`registry.ts`](../apps/hub/src/adapters/registry.ts) | [`adapter-contract.test.ts`](../apps/hub/test/adapters/adapter-contract.test.ts) |
+| Pending printer reports, cancel and restart ([delivery limits](./ARCHITECTURE.md#32-bed-state-safety-machine)) | [`printer-event-delivery.ts`](../apps/hub/src/services/printer-event-delivery.ts), called from `print.service.ts` and `printer.service.ts` | [`printer-event-delivery.test.ts`](../apps/hub/test/services/printer-event-delivery.test.ts), [`startup-reconciliation.test.ts`](../apps/hub/test/services/startup-reconciliation.test.ts) |
+| Start-up, shutdown and wiring | [`composition.ts`](../apps/hub/src/composition.ts), [`app.ts`](../apps/hub/src/app.ts) | [`composition.test.ts`](../apps/hub/test/services/composition.test.ts), [`app-lifecycle.test.ts`](../apps/hub/test/api/app-lifecycle.test.ts) |
+| Login, sessions, CSRF and outbound requests | [`auth.service.ts`](../apps/hub/src/services/auth.service.ts), [`security-guards.ts`](../apps/hub/src/auth/security-guards.ts), [`upstream.ts`](../apps/hub/src/net/upstream.ts). Web: [`auth-sync.ts`](../apps/web/src/core/auth-sync.ts) | [`security-hardening.test.ts`](../apps/hub/test/api/security-hardening.test.ts), [`proxy-csrf-storage-hardening.test.ts`](../apps/hub/test/api/proxy-csrf-storage-hardening.test.ts) |
+| Installation profile and deploy | [`brand.ts`](../packages/shared/src/brand.ts), [`brand-profile.plugin.ts`](../apps/web/brand-profile.plugin.ts), [`deploy-pi.sh`](../scripts/deploy-pi.sh) | [`brand-profile.test.ts`](../apps/web/test/brand-profile.test.ts), [`installation-brand.test.ts`](../apps/hub/test/api/installation-brand.test.ts), [`deploy-artifacts.test.ts`](../apps/hub/test/ops/deploy-artifacts.test.ts) |
 
-- **Queue, preview staging, and requeue:**
-  - *UI pre-check:* `isPrinterReadyForQueueStart` and `queueStartRecheckError` in [`queue-view-model.ts`](../apps/web/src/core/queue-view-model.ts), with session-bound rechecks in [`queue-start.ts`](../apps/web/src/context/queue-start.ts).
-  - *Final authority:* [`queue-policy.ts`](../apps/hub/src/core/queue-policy.ts), [`queue.service.ts`](../apps/hub/src/services/queue.service.ts), and [`staged-upload.store.ts`](../apps/hub/src/storage/staged-upload.store.ts). `startQueuedItem` re-reads and verifies SHA-256 on disk before calling `dispatchPreparedGcode`, where `assertStartGuardsOrThrow` enforces the eligible queue head inside `BEGIN IMMEDIATE` for every role (admin direct-print override is a separate path).
-  - *Regression tests:* [`print-queue.test.ts`](../apps/hub/test/api/print-queue.test.ts) and [`fleet-rehearsal.test.ts`](../apps/hub/test/services/fleet-rehearsal.test.ts).
+For the other tests of a change, or anything not listed, search for the function or the error code:
 
-- **Bed lock refusal vs persistent DB revocation:**
-  - *UI pre-check:* `isBedConfirmationValid` in [`printer-view-model.ts`](../apps/web/src/core/printer-view-model.ts) tracks server-computed `bedConfirmExpiresAt`.
-  - *Final authority:* `evaluateBedForPrint` in [`bed-state.ts`](../apps/hub/src/core/bed-state.ts) is pure; it refuses print start (`BED_NOT_CONFIRMED` or `BED_CONFIRMATION_EXPIRED`, including when `bedConfirmedAt` is more than 60 s in the future) without updating SQLite. Persistent DB revocation (`unknown` or `occupied`) is written by [`printer.service.ts`](../apps/hub/src/services/printer.service.ts) (offline transitions, connection-config edits, external prints) and [`print.service.ts`](../apps/hub/src/services/print.service.ts) (startup without an active job, adapter start failures, and terminal print outcomes).
-  - *Regression tests:* [`guards.test.ts`](../apps/hub/test/core/guards.test.ts) and [`bed-safety-chaos.test.ts`](../apps/hub/test/adapters/bed-safety-chaos.test.ts).
+```bash
+git grep -l QUEUE_NOT_HEAD -- "*.test.ts"
+```
 
-- **Adapters, USB serial isolation, and simulated hardware:**
-  - *UI pre-check:* `classifyThermalSensor` in [`printer-view-model.ts`](../apps/web/src/core/printer-view-model.ts) separates missing, stale, and current sensor readings.
-  - *Final authority:* [`composition.ts`](../apps/hub/src/composition.ts) wires `MockPrinterAdapter`, `MoonrakerAdapter`, and `MarlinIpcAdapter` without HTTP coupling. USB serial I/O stays isolated in [`state-machine.ts`](../apps/serial-daemon/src/state-machine.ts) and [`safety-macros.ts`](../apps/serial-daemon/src/safety-macros.ts) behind local IPC.
-  - *Regression tests:* [`adapter-contract.test.ts`](../apps/hub/test/adapters/adapter-contract.test.ts) and [`state-machine.test.ts`](../apps/serial-daemon/test/state-machine.test.ts) (with [`simulated-marlin-board.ts`](../apps/serial-daemon/test/simulated-marlin-board.ts)).
+In `apps/hub/test`, `core/` tests pure rules, `services/` runs the services with no HTTP server, `api/` runs the whole Hub, `adapters/` covers the printer protocols and `ops/` the deploy files.
 
-- **Auth, CSRF/CSP, and SSRF protection:**
-  - *UI pre-check:* [`auth-sync.ts`](../apps/web/src/core/auth-sync.ts) synchronizes cross-tab sessions and [`zod-csp.ts`](../apps/web/src/zod-csp.ts) disables Zod JIT under `script-src 'self'`.
-  - *Final authority:* [`security-guards.ts`](../apps/hub/src/auth/security-guards.ts), [`auth.service.ts`](../apps/hub/src/services/auth.service.ts), and [`net/upstream.ts`](../apps/hub/src/net/upstream.ts).
-  - *Regression tests:* [`security-hardening.test.ts`](../apps/hub/test/api/security-hardening.test.ts) and [`proxy-csrf-storage-hardening.test.ts`](../apps/hub/test/api/proxy-csrf-storage-hardening.test.ts).
+### Example: a new field in the queue
 
-- **Installation profiles and Pi deploy recovery:**
-  - *Build and startup authority:* [`brand.ts`](../packages/shared/src/brand.ts), [`brand-profile.plugin.ts`](../apps/web/brand-profile.plugin.ts) (`publicDir: false` virtual module isolation), and [`deploy-pi.sh`](../scripts/deploy-pi.sh) (USB active-job guard, `.print-hub-brand.env` staging, `MainPID` listener health check, `apps/web/dist`-only automatic recovery, and `--rollback`).
-  - *Regression tests:* [`brand-profile.test.ts`](../apps/web/test/brand-profile.test.ts) and [`deploy-artifacts.test.ts`](../apps/hub/test/ops/deploy-artifacts.test.ts).
+The queue already sends a `note` for each item. To save and send one more field like it:
+
+1. **Inputs.** Add the public field to `QueueItemSchema` in [`queue.ts`](../packages/shared/src/types/queue.ts). For a value supplied at creation, check `EnqueueStagedSchema` and `EnqueueFromJobSchema` there. Multipart uploads use a separate parser in [`queue.routes.ts`](../apps/hub/src/routes/queue.routes.ts) and `EnqueueUploadedInput` in the service.
+2. **Database.** Write the next migration in [`migrations/`](../apps/hub/src/db/migrations/) as a TypeScript module, like [`005_print_queue.ts`](../apps/hub/src/db/migrations/005_print_queue.ts), and add it to `MIGRATIONS` in [`database.ts`](../apps/hub/src/db/database.ts). Never edit a migration that is already in `main`.
+3. **Creation.** In [`queue.service.ts`](../apps/hub/src/services/queue.service.ts), follow `enqueueUploaded`, `enqueueStaged` and `enqueueFromJob` (via `enqueueHeldJobFile`) into `persistValidatedQueueBatch`. Extend its input and pass the value to `queueRepo.createBatch`. Check other callers with `git grep -n 'createBatch('`.
+4. **Storage.** In [`queue.repo.ts`](../apps/hub/src/db/queue.repo.ts), add the field to `CreateQueueBatchInput` and `QueueRow`. In `createBatch`, update the SQL columns, placeholders, bound values and returned item. Read it back in `mapQueueRow` and expose it in `toPublicQueueItem`.
+5. **Consumers.** Check the request builders in [`client.ts`](../apps/web/src/api/client.ts) and the item in [`QueueDrawer.tsx`](../apps/web/src/components/QueueDrawer.tsx). If the next item summary also needs the field, update `QueueNextForPrinterSchema` and `estimateQueueTimeline`.
+6. **Tests.** In [`print-queue.test.ts`](../apps/hub/test/api/print-queue.test.ts), supply a distinct value through each supported path and check it again in a fresh `GET /api/queue`. The creation response alone can hide a missing SQL binding. [`queue-response.test.ts`](../apps/hub/test/api/queue-response.test.ts) checks the public fields against the schema and stored values.
+
+Two variations. A value calculated on each read goes in `QueueTimelineItemSchema` and `estimateQueueTimeline`, with no migration. A value that must not leave the Hub, like `filePath`, goes in `StoredQueueItem` and stays out of `toPublicQueueItem`.
 
 ---
 
 ## How to Test
 
-Run commands from the repository root with Node.js 24 LTS. Automated suites use in-memory or temporary SQLite databases, simulated printer transports, and local IPC, without touching physical hardware.
+Use Node.js 24 LTS at the repository root, after `npm install`. The tests use temporary databases and simulated machines and never touch a real printer.
 
-- **Standard Node verification gate** (runs `check:architecture`, `typecheck`, `build`, workspace Node test suites, `scripts/bench-queue.test.mjs`, and `npm audit --audit-level=moderate`; does **not** run Chrome or full browser captures for both profiles):
+- **Full check**, which CI also runs. `package.json` lists its steps. It does not open a browser:
   ```bash
   npm run check
   ```
-- **Architecture boundary check only** ([`check-architecture.mjs`](../scripts/check-architecture.mjs)):
+- **One Hub test file.** The tests run compiled code, so build first. Change the last path for another file:
   ```bash
-  npm run check:architecture
+  npm run build
+  npx tsc -p apps/hub/tsconfig.test.json
+  node --test apps/hub/dist-test/services/fleet-rehearsal.test.js
   ```
-- **Local Hub + compiled SPA (`http://localhost:3000`, uses `.env` and local `./data/`):**
-  1. Copy `.env.example` to `.env` and set `LAPIN_ADMIN_PASSWORD` (at least 8 characters; keep `LAPIN_COOKIE_SECURE=false` for local HTTP).
-  2. Run `npm run dev` (builds all workspaces and starts the Hub reading `.env` and persisting SQLite/G-code files under `./data/`), or `npm start` if already built.
-  3. Select the installation profile by omitting `PRINT_HUB_BRAND` or setting `PRINT_HUB_BRAND=seal` (Seal Print Hub) vs `PRINT_HUB_BRAND=lapin` (LAPIN Print Hub; process env overrides `.env`; no inline `#` comments on that line), then run `npm run build` and `npm start`. Existing SQLite rows remain intact.
-- **Isolated upload-fixture dev workflow (`http://127.0.0.1:5173`, leaves `./data/` untouched):**
-  - Run `npm run dev:upload`. It reads `PRINT_HUB_BRAND` and `LAPIN_ADMIN_PASSWORD` from `.env` or process env, starts an isolated `:memory:` SQLite Hub with mock printers and a temporary G-code directory in `os.tmpdir()`, and serves Vite with `LAPIN_DEV_FIXTURES=1`. Keep `npm run dev` / `npm start` (`:3000`) for compiled production UI, viewport, and CSP checks.
-- **Queue rehearsal and snapshot benchmark:**
-  - The multi-printer fault and Hub-restart rehearsal runs inside `npm test` via [`fleet-rehearsal.test.ts`](../apps/hub/test/services/fleet-rehearsal.test.ts) (standalone after `npm run build` and `npx tsc -p apps/hub/tsconfig.test.json`: `node --test apps/hub/dist-test/services/fleet-rehearsal.test.js`).
-  - Run the queue snapshot benchmark after `npm run build` (synthetic config, no `.env` or sockets; options and caveats in [`docs/ops/bench-queue.md`](./ops/bench-queue.md)):
-    ```bash
-    node scripts/bench-queue.mjs
-    node --test scripts/bench-queue.test.mjs
-    ```
-- **Live Chrome screenshot capture and report comparison (separate from `npm run check`):**
-  - Local capture requires Node.js 24, installed dependencies, a fresh build (`npm run build`), Google Chrome, and `playwright-core@1.66.0` installed without modifying `package.json`. Set `PRINT_HUB_BRAND` to the same value for the build and the capture, and run separately for `seal` and `lapin` ([`docs/ops/ui-screenshots.md`](./ops/ui-screenshots.md)):
-    ```bash
-    npm run build
-    npm install --no-save --ignore-scripts playwright-core@1.66.0
-    node scripts/ui-screenshots.mjs
-    ```
-  - Compare two JSON reports with `node scripts/compare-ui-reports.mjs <base.json> <candidate.json>`. Offline script tests: `node --test scripts/ui-screenshots.test.mjs`, `node --test scripts/compare-ui-reports.test.mjs`, and `python3 -I scripts/ui-screenshots-workflow.test.py`.
+- **Dependency rules only** ([`check-architecture.mjs`](../scripts/check-architecture.mjs)): `npm run check:architecture`.
+- **Local Hub with simulated printers** (`http://localhost:3000`, data in `./data/`):
+  1. Copy `.env.example` to `.env` and set `LAPIN_ADMIN_PASSWORD` (at least 8 characters). Keep `LAPIN_COOKIE_SECURE=false` for local HTTP.
+  2. Run `npm run dev`, or `npm start` if it is already built.
+  3. To see the LAPIN profile, set `PRINT_HUB_BRAND=lapin` with no `#` comment on that line, then run `npm run build` and `npm start`. Saved data stays as it is.
+- **Upload page with ready-made G-code files** (`http://127.0.0.1:5173`, leaves `./data/` alone): `npm run dev:upload`. It needs the same password. Check layout and CSP on port 3000 instead.
+- **Queue speed:** [queue benchmark](./ops/bench-queue.md).
+- **Screens in Chrome:** [UI screenshots](./ops/ui-screenshots.md), once for each profile. Compare two reports with `node scripts/compare-ui-reports.mjs <base.json> <candidate.json>`. Its own test is `node --test scripts/compare-ui-reports.test.mjs`.
 
 ---
-
-## Safety & Recovery Constraints
-
-Detailed topology and failure-prevention design live in [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) and [`docs/ops/prevencao-de-falhas.md`](./ops/prevencao-de-falhas.md). Key invariants and reference limits:
-
-- **Physical and access limits:** remote print starts require a valid `clear_confirmed` bed state (24 h default TTL) and streaming G-code validation (files are never loaded whole into memory). Every API, WebSocket, and camera proxy endpoint except `/api/auth/login` and `/api/health` requires an authenticated session; v1.0 user provisioning is admin-only (`master_admin` / `admin` / `member`). SSH is used only for Raspberry Pi administration and K1 preparation; Hub panel access runs over HTTP and WebSocket, with private HTTPS planned through Tailscale Serve while the `systemd` Hub service stays bound to loopback.
-- **Brand profile stability:** internal technical identifiers (`@lapin/*`, `LAPIN_*`, `lapin_session`, `systemd` units, `/dev/lapin-*` paths) and existing SQLite data remain unchanged across `seal` and `lapin`.
-- **Raspberry Pi deploy and recovery reference:** `scripts/deploy-pi.sh` checks `lapin-serial-daemon` fail-closed and never restarts it while any USB job is active. On Hub startup or `/api/health` failure, automatic recovery restores only `apps/web/dist` (not compiled Hub code, dependencies, or SQLite) and exits nonzero; full Hub code rollback uses `./scripts/deploy-pi.sh --rollback` when `.deploy-last-good` exists. A LAPIN laboratory host requires `PRINT_HUB_BRAND=lapin` in `/opt/lapin-print-hub/.env` (without inline `#` comments) and the current [`deploy/systemd/lapin-hub.service`](../deploy/systemd/lapin-hub.service) unit. Full procedures live in [`docs/ops/deploy.md`](./ops/deploy.md).
-- **Deferred items:** automatic OS dark mode (`prefers-color-scheme`) is deferred past v1.0 (v1.0 ships light mode on semantic CSS tokens); WhatsApp integration is deferred.
-
----
-
-## Historical Hardware Observations
-
-Facts recorded directly from laboratory hardware prior to Phase 5 bench execution (not re-tested in automated runs):
-
-| Asset | Recorded Observation |
-| :--- | :--- |
-| **Creality K1 Max** (`DC34`) | Printer screen showed firmware **`1.3.3.5`** (minimum supported by Guilouz Helper Script). 8 GB internal storage requires free-space checks before upload; avoid blind Creality OTA updates. |
-| **Creality Ender-3 V2** | Stock Marlin firmware, micro-USB port, no built-in networking. CH340 USB boards share `by-id`, so Linux binding must use `/dev/serial/by-path/*` or `udev` `ID_PATH`. |
-| **Raspberry Pi 4** | MicroSD was flashed with 64-bit Raspberry Pi OS Desktop with Ethernet DHCP, SSH, and Pi Connect enabled; developer SSH keys were not yet provisioned. |
-| **Lab Network** | Wall Ethernet (RJ45) jack near the printers was tested directly on the K1 Max and gave internet access with **no captive portal**. |
 
 ## Not Yet Verified Physically
 
-End-to-end validation remaining for Phases 5, 6 physical, 7, and 8 on laboratory hardware (procedure in [`docs/ops/lab-bench-checklist.md`](./ops/lab-bench-checklist.md)). Keep physical Raspberry Pi, printer, USB, and camera results separate from simulator results.
+A PC and CI prove the middle column, against simulated machines. The right column needs the laboratory and follows the [bench checklist](./ops/lab-bench-checklist.md). Never report one as the other.
 
-- Physical Raspberry Pi 4 provisioning (`Node.js 24`, `tmpfiles.d`, hardened `systemd` units, `./scripts/pi-preflight.sh`, SQLite WAL restart persistence, and `wlan0` hotspot isolation).
-- Outbound Tailscale Serve and Tailscale Funnel connectivity on the UNIFOR LAPIN Ethernet jack.
-- K1 Max (`1.3.3.5`) root access, factory reset, Guilouz Helper Script, Moonraker integration, external-print detection, and 8 GB free-space checks.
-- Ender-3 V2 `+5 V` USB pin isolation, exact `/dev/serial/by-path/*` and `udev` binding, cold safe-cancel macro check, and live zero-downtime `lapin-hub` restart during an active USB print.
-- USB webcam native MJPEG support (`v4l2-ctl --list-formats-ext`) and `uStreamer` loopback proxy on `127.0.0.1`.
+| Area | Proven on a PC | Waits for the bench |
+| :--- | :--- | :--- |
+| Raspberry Pi 4 (Phase 5) | Units, `deploy-pi.sh` and `pi-preflight.sh`, with a simulated `systemctl` | Node.js 24 on the Pi, `tmpfiles.d`, the hardened units, SQLite after a restart, isolation of the `wlan0` hotspot |
+| Remote access (Phases 5 and 8) | Sessions, cookies and origin checks | Tailscale Serve and Funnel from the UNIFOR LAPIN Ethernet jack |
+| K1 Max (Phase 6) | Upload, start, telemetry, external prints and free space, with a simulated Moonraker | Root, factory reset, Guilouz Helper Script, the real Moonraker, a print started on its screen, the 8 GB storage |
+| Ender-3 V2 (Phase 7) | The real daemon with a simulated serial port, including a Hub restart in the middle of a print | Isolated `+5 V` pin, `/dev/serial/by-path/*` and `udev`, the safe cancel on a cold machine, a Hub restart during a real USB print |
+| Webcam (Phase 8) | The authenticated camera proxy, with synthetic images | Native MJPEG (`v4l2-ctl --list-formats-ext`) and `uStreamer` on `127.0.0.1` |
+
+**Seen in the laboratory before Phase 5**, and not tested again. The precautions are in [Gotchas](./GOTCHAS.md):
+
+- **Creality K1 Max (`DC34`):** its screen showed firmware `1.3.3.5`.
+- **Creality Ender-3 V2:** stock Marlin, micro-USB port, no network.
+- **Raspberry Pi 4:** the microSD was flashed with 64-bit Raspberry Pi OS Desktop, with Ethernet DHCP, SSH and Pi Connect on. Developer SSH keys were not there yet ([setup guide](./ops/raspberry-setup.md)).
+- **Laboratory network:** the wall Ethernet jack near the printers gave the K1 Max internet access with **no captive portal**.
 
 ---
 
 ## Historical Notes
 
-- **Archive docs:** [`docs/HANDOFF.md`](./HANDOFF.md) records the Phase 0 to 4 offline baseline and Pre-Pi Lotes 1 to 5. [`CHANGELOG.md`](../CHANGELOG.md) records Phases 0 to 4, print queue Q1 to Q4, and post-review hardening rounds (`A01` to `A06`, `M01` to `M07`, Batches `A2` to `A5`). For changes after those snapshots, check `git log` through `e347257`.
-- **Unverified historical UI report:** an earlier session reported visual clipping on `/profile` at `A+` (`110%`) typography scale; that report has not been re-verified against `e347257`. The earlier browser CSP `eval` finding was resolved by [`zod-csp.ts`](../apps/web/src/zod-csp.ts).
-- **Design and dated planning archives:** visual references live in [`docs/design/VISUAL_IDENTITY.md`](./design/VISUAL_IDENTITY.md), [`docs/design/mocks/decisoes.md`](./design/mocks/decisoes.md), and [`docs/design/prototype-v2.html`](./design/prototype-v2.html). Dated planning records are indexed in [`docs/plans/README.md`](./plans/README.md) as historical context only.
+- [`HANDOFF.md`](./HANDOFF.md) is a snapshot of 7 December 2026. The [changelog](../CHANGELOG.md) and `git log` tell what changed after it.
+- An earlier session reported clipped content on `/profile` at the `A+` (`110%`) text size. Nobody has checked it again.
+- Older plans list a CSP `eval` finding as open. [`zod-csp.ts`](../apps/web/src/zod-csp.ts) resolved it.

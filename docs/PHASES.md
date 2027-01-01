@@ -1,7 +1,7 @@
 # Phased Roadmap — LAPIN Print Hub
 
-Each phase has a closed scope, pre-implementation **Security & Failure-Mode Invariants**, automated verification (`npm run check` = `typecheck` + `build` + `test` + `npm audit --audit-level=moderate`), a `security` skill audit over phase changes, and a clear "Done when" gate.
-Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) without needing the Raspberry Pi or physical printers.
+Each phase has a closed scope, pre-implementation **Security & Failure-Mode Invariants**, automated verification ([`npm run check`](./STATUS.md#how-to-test)), a `security` skill audit over phase changes, and a clear "Done when" gate.
+Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) without needing the Raspberry Pi or physical printers. Much of the software for Phases 5 to 8 is already in `main` and tested on a PC, but those phases close only after the checks on the real machines. The [status page](./STATUS.md#not-yet-verified-physically) separates the two.
 
 ---
 
@@ -38,7 +38,7 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 **Goal:** Build the working backend (`apps/hub`) running locally against two simulated printers (K1 Max + Ender-3 V2).
 
-- `node:sqlite` initialization (`WAL`, `foreign_keys`), numbered migrations (`001_init.sql`), and isolated repositories (`users`, `sessions`, `printers`, `jobs`, `audit_log`).
+- `node:sqlite` initialization (`WAL`, `foreign_keys`), numbered migrations (`001_init.ts`), and isolated repositories (`users`, `sessions`, `printers`, `jobs`, `audit_log`).
 - Authentication (`node:crypto.scrypt`, `HttpOnly` cookie sessions, login rate-limiting, `admin` / `member` authorization, initial admin bootstrap CLI/env). Admin-only user creation (no public self-signup).
 - Pure core modules: `bed-state.ts`, `print-guard.ts` (mutex + `BEGIN IMMEDIATE` race-condition protection), `queue-policy.ts` (SHA-256 deduplication window).
 - Streaming `.gcode` upload storage (`gcode-store.ts`) with atomic temp writes and SHA-256 digest.
@@ -86,9 +86,9 @@ Phases **0 through 4** run entirely on a developer PC (Windows/Linux/macOS) with
 
 ## PC work before Phase 5
 
-Phases 0 to 4 established the PC baseline. The [print queue plan](./plans/print-queue.md) describes Q1 to Q4, implemented in the local checkout. See [current status](./STATUS.md) for verification and open items. Before changing a queue flow, review [its failure cases](./plans/print-queue.md#queue-risks) and the effect of a stale client, competing start, interrupted upload or lost response on the persisted job, queue item and bed state.
+Phases 0 to 4 established the PC baseline. The print queue (Q1 to Q4 of its [plan](./plans/print-queue.md)) and the installation profiles came after them and are in `main`. See [current status](./STATUS.md) for the code, the tests and the open items. Before changing a queue flow, review [its failure cases](./plans/print-queue.md#queue-risks) and the effect of a stale client, competing start, interrupted upload or lost response on the persisted job, queue item and bed state.
 
-The [pre-lab roadmap](./plans/roteiro-antes-da-bancada.md#sequencia) covers the proposed work on installation profiles, interface, refactoring and simulator tests. Its sequence and indicative weeks do not renumber the physical phases or satisfy their acceptance criteria.
+The [pre-lab roadmap](./plans/roteiro-antes-da-bancada.md#sequencia) is a record of 14 December 2026, from before the profiles were integrated. It proposes work on interface, refactoring and simulator tests. Its sequence and indicative weeks do not renumber the physical phases or satisfy their acceptance criteria.
 
 ### Installation Profiles (`PRINT_HUB_BRAND`): Security & Failure-Mode Invariants
 
@@ -119,11 +119,13 @@ The [pre-lab roadmap](./plans/roteiro-antes-da-bancada.md#sequencia) covers the 
 
 ## Phase 6 — Creality K1 Max Physical Integration (`v0.7.0`)
 
-**Goal:** Implement `MoonrakerAdapter` and integrate the real Creality K1 Max (DC34, firmware `1.3.3.5`).
+**Goal:** Integrate the real Creality K1 Max (DC34, firmware `1.3.3.5`) through `MoonrakerAdapter`.
+
+**Already in `main`:** [`MoonrakerAdapter`](../apps/hub/src/adapters/moonraker.adapter.ts), tested only with a [simulated Moonraker](../apps/hub/test/adapters/moonraker.test.ts). Everything that needs the printer is open.
 
 - Enable root on the K1 Max, run recommended factory reset, install Moonraker via Guilouz Helper Script.
 - Connect the K1 Max to the Pi's dedicated Wi-Fi Hotspot with static DHCP lease.
-- Implement `MoonrakerAdapter`: `POST /server/files/upload` with streaming SHA-256 (`422` handling) and `print=true`, WebSocket `printer.objects.subscribe` with exponential backoff reconnect, 8 GB storage free-space pre-check, external print detection (`occupied` bed lock), and authenticated proxy for the K1 Max camera.
+- Confirm on the real printer what `MoonrakerAdapter` does: `POST /server/files/upload` with streaming SHA-256 (`422` handling) and `print=true`, WebSocket `printer.objects.subscribe` with exponential backoff reconnect, 8 GB storage free-space pre-check, external print detection (`occupied` bed lock), and authenticated proxy for the K1 Max camera.
 - **Security & Failure-Mode Invariants:**
   - Change the K1 Max default factory root password immediately after rooting and restrict Moonraker `trusted_clients` strictly to the Pi hotspot IP (`192.168.50.1`).
   - Enforce timeouts, bounded retries, and size limits on Moonraker HTTP/WS calls so an offline or wedged K1 Max never hangs `lapin-hub`.
@@ -137,6 +139,8 @@ The [pre-lab roadmap](./plans/roteiro-antes-da-bancada.md#sequencia) covers the 
 ## Phase 7 — Creality Ender-3 V2 Physical Integration (`v0.8.0`)
 
 **Goal:** Connect the real Ender-3 V2 via USB and validate zero-downtime Hub restarts during active USB printing.
+
+**Already in `main`:** the serial daemon and `MarlinIpcAdapter` from Phase 4. A [test with the real daemon](../apps/hub/test/adapters/marlin-real-daemon.e2e.test.ts) restarts the Hub in the middle of a print, over a simulated serial port.
 
 - Prepare micro-USB data cable with `+5 V` pin isolated (tape or USB power blocker).
 - Bind the physical USB port via `/dev/serial/by-path/*` + `udev` rule (`99-lapin-printers.rules`).
@@ -171,7 +175,7 @@ The [pre-lab roadmap](./plans/roteiro-antes-da-bancada.md#sequencia) covers the 
 ## Phase 9 — Post-v1.0 Enhancements (`v1.x`, On Demand)
 
 Each item lands independently without modifying core safety guarantees (any feature introducing external tokens/webhooks or power control—such as Telegram bot or Smart Plug—requires its own pre-implementation threat model and `security` skill audit):
-- **Assisted print queue (model-matched, right drawer + unified 1-click bed confirmation):** full implementation blueprint in [`docs/plans/print-queue.md`](./plans/print-queue.md) and approved interactive UI prototype in [`docs/design/queue-proposals-mock.html`](./design/queue-proposals-mock.html) (Proposal B). (Note: public visitor submission portal was evaluated and discarded in [`docs/plans/visitor-requests-discarded.md`](./plans/visitor-requests-discarded.md); external requests stay on Google Forms.)
+- **Assisted print queue (model-matched, right drawer + unified 1-click bed confirmation):** done ahead of v1.0 and already in `main`. The original blueprint is in [`docs/plans/print-queue.md`](./plans/print-queue.md) and the approved interactive UI prototype in [`docs/design/queue-proposals-mock.html`](./design/queue-proposals-mock.html) (Proposal B). (Note: public visitor submission portal was evaluated and discarded in [`docs/plans/visitor-requests-discarded.md`](./plans/visitor-requests-discarded.md); external requests stay on Google Forms.)
 - Per-printer filament spool tracking (material type + remaining grams check against G-code).
 - Assisted cleanup of old `.gcode` files on the K1 Max's 8 GB storage.
 - Telegram bot integration (listening on the Hub's internal event bus for notifications and quick status).

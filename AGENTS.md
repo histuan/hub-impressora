@@ -9,7 +9,7 @@ Start with the summary in `docs/STATUS.md` and the active section of `docs/PHASE
 
 Read other docs **only when the task touches their domain**:
 - System boundaries, data flow and state machines → `docs/ARCHITECTURE.md`
-- Current product priorities and work before the lab → `docs/plans/central-de-planejamento.md` and the relevant section of `docs/plans/roteiro-antes-da-bancada.md`
+- Where to resume, and what is done or still open → `docs/STATUS.md`. The files in `docs/plans/` are dated records, and `docs/plans/README.md` says what became of each one. Read `docs/plans/central-de-planejamento.md` and `docs/plans/roteiro-antes-da-bancada.md` (both of 14 December 2026) for the priorities and ideas of that day, not for the current state
 - Current user flows → `docs/FEATURES.md`. Queue acceptance criteria and proposed extensions → `docs/plans/print-queue.md`
 - Visual decisions → `docs/design/mocks/decisoes.md` and `docs/plans/identidade-print-hub.md`. For the existing LAPIN design, see `docs/design/VISUAL_IDENTITY.md`, `docs/design/prototype-v2.html` and `docs/design/UNIFOR_PROPOSALS.md`
 - Known pitfalls and hardware/network risks → `docs/EDGE_CASES.md` and `docs/GOTCHAS.md`
