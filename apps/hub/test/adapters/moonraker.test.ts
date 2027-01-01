@@ -2396,6 +2396,8 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       "lapin/a.gcode",
       "cancel() MUST NOT clear lastObservedFilename because Klipper retains print_stats.filename",
     );
+    // What a K1 answers after the cancel, asked before the next upload.
+    server.setQueryStatus({ print_stats: { state: "cancelled", filename: "lapin/a.gcode" } });
 
     // 3. Hub starts uploading jobB (lapin/b.gcode); during upload, user hits Reprint on LCD
     // so Klipper emits { print_stats: { state: "printing" } } WITHOUT `filename`.
@@ -2906,6 +2908,12 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
             },
           }),
         );
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/printer/objects/query") {
+        // Asked before each upload. The WebSocket of this case already reported the same state.
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ result: { status: { print_stats: { state: "standby" } } } }));
         return;
       }
       if (req.method === "POST" && url.pathname === "/server/files/upload") {

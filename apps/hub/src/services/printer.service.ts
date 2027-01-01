@@ -490,6 +490,9 @@ export class PrinterService {
       const externalVersionBefore = this.externalEventVersions.get(printerId) ?? 0;
       const activeVersionBefore = this.activeTransitionVersions.get(printerId) ?? 0;
       const offlineVersionBefore = this.offlineTransitionVersions.get(printerId) ?? 0;
+      const sawPrint = () =>
+        (this.externalEventVersions.get(printerId) ?? 0) !== externalVersionBefore ||
+        (this.activeTransitionVersions.get(printerId) ?? 0) !== activeVersionBefore;
 
       const status = await this.assertNotPrintingOrBusy(profile);
       if (input.mode === "remote_camera" && status.state === "offline") {
@@ -498,22 +501,22 @@ export class PrinterService {
           reason: "Cannot confirm bed remotely while printer is offline",
         });
       }
+      // A print seen by now refuses the confirmation below, so there is nothing left to ask.
+      const adapter = this.registry.getOrCreate(profile);
+      if (adapter instanceof MoonrakerAdapter && !sawPrint()) {
+        await adapter.checkNothingIsPrinting();
+      }
 
       const { updated, offlineTransitioned } = withImmediateTransaction(this.db, () => {
         this.assertFreshActor(actor);
         const fresh = this.requirePrinter(printerId);
-        const externalChanged =
-          (this.externalEventVersions.get(printerId) ?? 0) !== externalVersionBefore;
-        const activeTransitioned =
-          (this.activeTransitionVersions.get(printerId) ?? 0) !== activeVersionBefore;
         const sawOfflineTransition =
           (this.offlineTransitionVersions.get(printerId) ?? 0) !== offlineVersionBefore;
 
         if (
           fresh.bedState === "printing" ||
           this.jobsRepo.findActiveForPrinter(printerId) !== null ||
-          externalChanged ||
-          activeTransitioned
+          sawPrint()
         ) {
           throw new AppError("PRINTER_BUSY", 409, { printerId });
         }

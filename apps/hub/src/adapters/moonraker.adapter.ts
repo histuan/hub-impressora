@@ -26,6 +26,7 @@ import {
   DEFAULT_MOONRAKER_UPLOAD_TIMEOUT_MS,
   requestMoonrakerJson,
   uploadGcodeStreamToMoonraker,
+  type MoonrakerJsonResponse,
 } from "./moonraker-http.js";
 import {
   EMPTY_PRINT_OWNERSHIP_STATE,
@@ -215,6 +216,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private pendingUpload: PendingUploadControl | null = null;
   private klippyShutdown = false;
   private controlGeneration = 0;
+  /** An upload may have reached the printer, and the WebSocket has shown no print since. */
+  private unclearStart = false;
 
   // WebSocket lifecycle state
   private ws: MoonrakerWebSocketLike | null = null;
@@ -338,25 +341,70 @@ export class MoonrakerAdapter implements PrinterAdapter {
     return this.snapshotStatus();
   }
 
-  private async pollStatusOnce(): Promise<void> {
-    const generation = this.controlGeneration;
-    try {
-      const url = buildMoonrakerHttpUrl(this.baseUrl, "/printer/objects/query", {
+  /**
+   * The last word of the printer before the bed is freed or a file is sent. The state kept here
+   * can be older than a print, so this asks again, in a request of its own, and throws unless the
+   * answer says that nothing is printing. A notice or a lost connection meanwhile is newer and
+   * counts more. An idle answer holds only for this moment and changes nothing here.
+   *
+   * A printer already known to be offline or shut down is not asked, and this returns null, unless
+   * the answer to a start was lost: then only the printer can tell.
+   */
+  async checkNothingIsPrinting(): Promise<MoonrakerRawPrintState | null> {
+    if (!this.unclearStart && (this.state === "offline" || this.klippyShutdown)) {
+      return null;
+    }
+    const wsGenerationBefore = this.wsGeneration;
+    const wsSubscribedBefore = this.wsSubscribed;
+    const reported = await this.requestStatus().then(
+      (response) => this.parseStatusResponse(response)?.rawPrintState ?? null,
+      () => null,
+    );
+    this.assertNotDisposed();
+    const busy = [reported, this.state].find(
+      (state) => state === "printing" || state === "paused" || state === "heating",
+    );
+    if (busy) {
+      throw new AppError("PRINTER_BUSY", 409, { state: busy });
+    }
+    if (
+      reported === null ||
+      this.wsGeneration !== wsGenerationBefore ||
+      (wsSubscribedBefore && !this.wsSubscribed)
+    ) {
+      throw new AppError("ADAPTER_ERROR", 502, {
+        reason: "Moonraker did not confirm that nothing is printing",
+      });
+    }
+    return reported;
+  }
+
+  private requestStatus(): Promise<MoonrakerJsonResponse> {
+    return requestMoonrakerJson({
+      method: "GET",
+      url: buildMoonrakerHttpUrl(this.baseUrl, "/printer/objects/query", {
         print_stats: "",
         display_status: "",
         extruder: "",
         heater_bed: "",
-      });
-      const response = await requestMoonrakerJson({
-        method: "GET",
-        url,
-        ...(this.config.apiKey !== undefined
-          ? { apiKey: this.config.apiKey }
-          : {}),
-        timeoutMs: this.statusPollTimeoutMs,
-        maxResponseBytes: this.maxResponseBytes,
-        signal: this.disposeController.signal,
-      });
+      }),
+      ...(this.config.apiKey !== undefined ? { apiKey: this.config.apiKey } : {}),
+      timeoutMs: this.statusPollTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      signal: this.disposeController.signal,
+    });
+  }
+
+  private parseStatusResponse(response: MoonrakerJsonResponse): MoonrakerStatusPatch | null {
+    if (response.statusCode < 200 || response.statusCode >= 300) return null;
+    const result = asPlainRecord(asPlainRecord(response.body)?.["result"]);
+    return parseMoonrakerStatusPatch(result?.["status"], this.secretValues());
+  }
+
+  private async pollStatusOnce(): Promise<void> {
+    const generation = this.controlGeneration;
+    try {
+      const response = await this.requestStatus();
 
       if (
         this.disposed ||
@@ -388,12 +436,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         return;
       }
 
-      const root = asPlainRecord(response.body);
-      const result = asPlainRecord(root?.["result"]);
-      const patch = parseMoonrakerStatusPatch(
-        result?.["status"],
-        this.secretValues(),
-      );
+      const patch = this.parseStatusResponse(response);
       if (!patch) {
         this.lastPollFailureMs = Date.now();
         this.markOffline("Invalid Moonraker status", this.state !== "offline");
@@ -534,6 +577,21 @@ export class MoonrakerAdapter implements PrinterAdapter {
       });
     }
 
+    // Last, so that as little time as possible passes between this answer and the upload.
+    let reportedState: MoonrakerRawPrintState | null;
+    try {
+      reportedState = await this.checkNothingIsPrinting();
+    } catch (err) {
+      throw markSentToPrinter(markPreStartConfirmedNotStarted(err), false);
+    }
+    const lastBlocker =
+      reportedState === "error"
+        ? new AppError("PRINTER_BUSY", 409, { state: "error", sentToPrinter: false })
+        : this.getPreUploadBlocker(startInvalidationBefore, "before");
+    if (lastBlocker) {
+      throw lastBlocker;
+    }
+
     // Reserve active Hub job BEFORE uploading so a rapid WebSocket `printing` event
     // during upload completion is never misclassified as an external print.
     this.controlGeneration += 1;
@@ -558,6 +616,8 @@ export class MoonrakerAdapter implements PrinterAdapter {
       abortKind: null,
     };
     this.pendingUpload = upload;
+    const unclearStartBefore = this.unclearStart;
+    this.unclearStart = true;
 
     try {
       const response = await uploadGcodeStreamToMoonraker({
@@ -665,6 +725,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
         });
       }
 
+      this.unclearStart = false;
       this.printOwnership = completeHubJobStart(this.printOwnership);
 
       // If a terminal WS event (e.g. immediate START_PRINT error, Klippy shutdown,
@@ -685,6 +746,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
         this.emitStatus();
       }
     } catch (err) {
+      if (!upload.connected || provesNothingStarted(err)) {
+        this.unclearStart = unclearStartBefore;
+      }
       this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
         clearStart: true,
       });
@@ -1305,7 +1369,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       this.invalidateThermalAvailability();
 
       if (patch) {
-        this.applyStatusPatch(patch, true);
+        this.applyLivePatch(patch);
       } else {
         if (this.rawPrintState === null) {
           this.rawPrintState = "standby";
@@ -1360,7 +1424,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       }
       const patch = parseMoonrakerStatusPatch(params[0], this.secretValues());
       if (patch) {
-        this.applyStatusPatch(patch, true);
+        this.applyLivePatch(patch);
       }
       return;
     }
@@ -1442,6 +1506,17 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return;
     }
     this.handleWebSocketDisconnected(generation);
+  }
+
+  /**
+   * What comes over the WebSocket comes in order. Once it shows a print, whoever started it, the
+   * state kept here is newer than a start with no clear answer.
+   */
+  private applyLivePatch(patch: MoonrakerStatusPatch): void {
+    if (patch.rawPrintState === "printing" || patch.rawPrintState === "paused") {
+      this.unclearStart = false;
+    }
+    this.applyStatusPatch(patch, true);
   }
 
   private applyStatusPatch(
@@ -2045,4 +2120,13 @@ function markPreStartConfirmedNotStarted(err: unknown): unknown {
     ...(err.details ?? {}),
     preStartConfirmedNotStarted: true,
   });
+}
+
+/** Moonraker checked the file and refused it, or said that it neither started nor kept it. */
+function provesNothingStarted(err: unknown): boolean {
+  return (
+    err instanceof AppError &&
+    (err.code === "GCODE_CHECKSUM_MISMATCH" ||
+      err.details?.["preStartConfirmedNotStarted"] === true)
+  );
 }
