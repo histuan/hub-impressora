@@ -443,21 +443,26 @@ export function createPinnedLookup(
   return ((
     _hostname: string,
     options: unknown,
-    callback: (
+    callback?: (
       err: NodeJS.ErrnoException | null,
       address: string | Array<{ address: string; family: number }>,
       family?: number,
     ) => void,
   ) => {
+    const resolvedCallback =
+      typeof options === "function"
+        ? (options as NonNullable<typeof callback>)
+        : callback!;
+    const lookupOptions = typeof options === "function" ? undefined : options;
     const allRequested =
-      typeof options === "object" &&
-      options !== null &&
-      (options as { all?: boolean }).all === true;
+      typeof lookupOptions === "object" &&
+      lookupOptions !== null &&
+      (lookupOptions as { all?: boolean }).all === true;
     const requestedFamily =
-      typeof options === "number"
-        ? options
-        : typeof options === "object" && options !== null
-          ? (options as { family?: number }).family
+      typeof lookupOptions === "number"
+        ? lookupOptions
+        : typeof lookupOptions === "object" && lookupOptions !== null
+          ? (lookupOptions as { family?: number }).family
           : undefined;
     const allEntries =
       target.resolvedAddresses.length > 0
@@ -468,26 +473,27 @@ export function createPinnedLookup(
         ? allEntries.filter((entry) => entry.family === requestedFamily)
         : allEntries;
 
+    // Defer via setImmediate to preserve Node's async dns.lookup contract:
+    // tls.connect (including setServername on HTTPS hostnames) and ClientRequest.onSocket
+    // (onSocketNT attaching socketErrorListener) must complete before internalConnect runs.
     if (filtered.length === 0) {
       const err = new Error(
         `Pinned upstream host has no matching IPv${requestedFamily} address`,
       ) as NodeJS.ErrnoException;
       err.code = "ENOTFOUND";
-      callback(err, "", 0);
+      setImmediate(resolvedCallback, err, "", 0);
       return;
     }
 
     if (allRequested) {
-      callback(
-        null,
-        filtered.map((entry) => ({
-          address: entry.address,
-          family: entry.family,
-        })),
-      );
+      const entries = filtered.map((entry) => ({
+        address: entry.address,
+        family: entry.family,
+      }));
+      setImmediate(resolvedCallback, null, entries);
     } else {
       const first = filtered[0]!;
-      callback(null, first.address, first.family);
+      setImmediate(resolvedCallback, null, first.address, first.family);
     }
   }) as unknown as NonNullable<http.RequestOptions["lookup"]>;
 }

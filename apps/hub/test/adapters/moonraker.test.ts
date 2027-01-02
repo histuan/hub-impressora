@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { fork, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -32,6 +32,7 @@ import { loadHubConfig } from "../../dist/config.js";
 import { openDatabase } from "../../dist/db/database.js";
 import { JobsRepository } from "../../dist/db/jobs.repo.js";
 import { PrintersRepository } from "../../dist/db/printers.repo.js";
+import { createPinnedLookup } from "../../dist/net/upstream.js";
 
 interface ReceivedUpload {
   apiKey: string | undefined;
@@ -5412,6 +5413,110 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
         (err: unknown) => err instanceof AppError && err.code === "PRINTER_OFFLINE" && err.statusCode === 503,
       );
       assert.equal(httpsConnectedCalls, 0);
+    });
+
+    it("createPinnedLookup invokes its callback asynchronously after sync return and process.nextTick", async () => {
+      const target = {
+        url: new URL("https://k1max.local:7125/server/files/upload"),
+        resolvedAddress: "::1",
+        family: 6 as const,
+        resolvedAddresses: [
+          { address: "::1", family: 6 as const },
+          { address: "127.0.0.1", family: 4 as const },
+        ],
+      };
+      const pinnedLookup = createPinnedLookup(target) as unknown as (
+        host: string,
+        opts: unknown,
+        cb: (err: NodeJS.ErrnoException | null, addr: unknown, family?: number) => void,
+      ) => void;
+
+      for (const tc of [
+        { label: "all:true", opts: { all: true } },
+        { label: "family:4", opts: { family: 4 } },
+        { label: "unmatched family:6", opts: { family: 6 }, singleIpv4: true },
+      ]) {
+        const lookupFn = tc.singleIpv4
+          ? (createPinnedLookup({
+              url: target.url,
+              resolvedAddress: "127.0.0.1",
+              family: 4,
+              resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
+            }) as unknown as typeof pinnedLookup)
+          : pinnedLookup;
+        const order: string[] = [];
+        await new Promise<void>((resolve) => {
+          lookupFn("k1max.local", tc.opts, (err, addr, family) => {
+            order.push("lookup-cb");
+            if (tc.singleIpv4) {
+              assert.equal(err?.code, "ENOTFOUND");
+            } else if (tc.label === "all:true") {
+              assert.equal(err, null);
+              assert.deepEqual(addr, [
+                { address: "::1", family: 6 },
+                { address: "127.0.0.1", family: 4 },
+              ]);
+            } else {
+              assert.equal(err, null);
+              assert.equal(addr, "127.0.0.1");
+              assert.equal(family, 4);
+            }
+            resolve();
+          });
+          order.push("after-sync");
+          process.nextTick(() => order.push("next-tick"));
+        });
+        assert.deepEqual(
+          order,
+          ["after-sync", "next-tick", "lookup-cb"],
+          `${tc.label}: callback must fire after sync return and nextTick (onSocketNT)`,
+        );
+      }
+    });
+
+    const preconnectChildScript = fileURLToPath(
+      new URL("./moonraker-preconnect.child.js", import.meta.url),
+    );
+    const runPreconnectChild = (payload: Record<string, unknown>) => {
+      const result = spawnSync(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", preconnectChildScript, JSON.stringify(payload)],
+        { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" },
+      );
+      assert.deepEqual(
+        {
+          error: (result.error as NodeJS.ErrnoException | undefined)?.code,
+          signal: result.signal,
+          status: result.status,
+          stderr: result.stderr.trim(),
+        },
+        { error: undefined, signal: null, status: 0, stderr: "" },
+        `Child failed for ${JSON.stringify(payload)}; stdout=${result.stdout.trim()}`,
+      );
+      const parsed = JSON.parse(result.stdout.trim()) as { ok: boolean };
+      assert.equal(parsed.ok, true);
+    };
+
+    for (const protocol of ["https", "http"] as const) {
+      for (const hostKind of ["hostname", "ip"] as const) {
+        it(`keeps Hub alive and preserves queue/bed/preview/backup printer on immediate pre-connect destroy (${protocol} ${hostKind})`, () => {
+          runPreconnectChild({ mode: "sync-destroy-hub", protocol, hostKind });
+        });
+      }
+    }
+
+    for (const hostKind of ["hostname", "ip"] as const) {
+      it(`attaches socket error listener before pinned lookup runs on native immediate connect errno (https ${hostKind})`, () => {
+        runPreconnectChild({ mode: "native-errno", hostKind });
+      });
+    }
+
+    it("preserves fail-closed ADAPTER_ERROR and dispatched queue state on post-connect TLS rejection and HTTP drop", () => {
+      runPreconnectChild({ mode: "post-connect-controls" });
+    });
+
+    it("marks pre-request DNS validation failures in uploadGcodeStreamToMoonraker as deterministic pre-start without affecting status polls", () => {
+      runPreconnectChild({ mode: "dns-validation-before-upload" });
     });
   });
 });
