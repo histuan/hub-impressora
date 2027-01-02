@@ -221,10 +221,12 @@ export class MoonrakerAdapter implements PrinterAdapter {
   private pendingUpload: PendingUploadControl | null = null;
   private klippyShutdown = false;
   private controlGeneration = 0;
-  /** An upload may have reached the printer, and the WebSocket has shown no print since. */
+  /** An upload may have reached the printer, and no later observation has shown a print since. */
   private unclearStart: boolean;
   /** Grows whenever the printer goes out of reach, even if it is back right away. */
   private connectionLosses = 0;
+  /** Grows whenever the adapter observes newer printer state or check results. */
+  private statusEvidenceVersion = 0;
 
   // WebSocket lifecycle state
   private ws: MoonrakerWebSocketLike | null = null;
@@ -374,6 +376,9 @@ export class MoonrakerAdapter implements PrinterAdapter {
       (response) => readPrint(this.parseStatusResponse(response)),
       () => null,
     );
+    if (reported !== null) {
+      this.statusEvidenceVersion += 1;
+    }
     this.assertNotDisposed();
     const busy = [reported?.rawPrintState, this.state].find(
       (state) => state === "printing" || state === "paused" || state === "heating",
@@ -413,27 +418,33 @@ export class MoonrakerAdapter implements PrinterAdapter {
 
   private async pollStatusOnce(): Promise<void> {
     const generation = this.controlGeneration;
+    const wsGenerationBefore = this.wsGeneration;
+    const connectionLossesBefore = this.connectionLosses;
+    const statusEvidenceBefore = this.statusEvidenceVersion;
+    const startedAfterLoss =
+      this.unclearStart &&
+      this.pendingUpload === null &&
+      !this.printOwnership.startingHubJob;
+    const isStale = (): boolean =>
+      this.disposed ||
+      this.wsSubscribed ||
+      this.klippyShutdown ||
+      generation !== this.controlGeneration ||
+      wsGenerationBefore !== this.wsGeneration ||
+      connectionLossesBefore !== this.connectionLosses ||
+      statusEvidenceBefore !== this.statusEvidenceVersion;
+
     try {
       const response = await this.requestStatus();
 
-      if (
-        this.disposed ||
-        this.wsSubscribed ||
-        this.klippyShutdown ||
-        generation !== this.controlGeneration
-      ) {
+      if (isStale()) {
         return;
       }
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         if (response.statusCode === 503 || response.statusCode === 400) {
           const klippyState = await this.probeKlippyState();
-          if (
-            this.disposed ||
-            this.wsSubscribed ||
-            this.klippyShutdown ||
-            generation !== this.controlGeneration
-          ) {
+          if (isStale()) {
             return;
           }
           if (klippyState === "shutdown") {
@@ -458,17 +469,18 @@ export class MoonrakerAdapter implements PrinterAdapter {
       if (prevState === "offline") {
         this.invalidateThermalAvailability();
       }
+      if (
+        startedAfterLoss &&
+        (patch.rawPrintState === "printing" || patch.rawPrintState === "paused")
+      ) {
+        this.unclearStart = false;
+      }
       this.applyStatusPatch(patch, false);
       if (!this.disposed && this.state !== prevState) {
         this.emitStatus();
       }
     } catch {
-      if (
-        this.disposed ||
-        this.wsSubscribed ||
-        this.klippyShutdown ||
-        generation !== this.controlGeneration
-      ) {
+      if (isStale()) {
         return;
       }
       this.lastPollFailureMs = Date.now();
@@ -773,6 +785,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       if (upload.connected && !provesNothingStarted(err)) {
         this.unclearStart = true;
       }
+      this.controlGeneration += 1;
       this.printOwnership = releaseHubJobOwnership(this.printOwnership, {
         clearStart: true,
       });
@@ -1901,6 +1914,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
   }
 
   private recordStatusObservation(): void {
+    this.statusEvidenceVersion += 1;
     if (this.state !== "offline") {
       this.offlineObserved = false;
     }

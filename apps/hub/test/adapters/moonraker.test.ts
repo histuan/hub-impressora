@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { fork, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
@@ -13,6 +15,10 @@ import fastifyMultipart from "@fastify/multipart";
 import fastifyWebsocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
 import { AppError, type PrinterStatus } from "@lapin/shared";
+import {
+  requestMoonrakerJson,
+  uploadGcodeStreamToMoonraker,
+} from "../../dist/adapters/moonraker-http.js";
 import { matchesMoonrakerLapinFilename } from "../../dist/adapters/moonraker-protocol.js";
 import {
   createPinnedMoonrakerWebSocket,
@@ -26,6 +32,7 @@ import { loadHubConfig } from "../../dist/config.js";
 import { openDatabase } from "../../dist/db/database.js";
 import { JobsRepository } from "../../dist/db/jobs.repo.js";
 import { PrintersRepository } from "../../dist/db/printers.repo.js";
+import { createPinnedLookup } from "../../dist/net/upstream.js";
 
 interface ReceivedUpload {
   apiKey: string | undefined;
@@ -3882,13 +3889,14 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       fn?.(...args);
     };
 
-    let upload = makeSlot<[number, unknown]>();
+    let upload = makeSlot<[number, unknown] | ["drop"]>();
     let pause = makeSlot<[number?]>();
     let cancel = makeSlot<[number?]>();
     let query = makeSlot<[Record<string, unknown>]>();
     let queryStatus: Record<string, unknown> = {
       print_stats: { state: "standby", filename: "" },
     };
+    let queryFailCode: number | null = null;
 
     const replyJson = (res: http.ServerResponse, code: number, body: unknown) => {
       if (res.destroyed || res.writableEnded) return;
@@ -3911,8 +3919,13 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       if (pathname === "/server/files/upload") {
         req.resume();
         req.on("end", () => {
-          upload.release = (code, body) =>
-            replyJson(res, code, code < 300 ? { result: body } : body);
+          upload.release = (codeOrDrop, body?) => {
+            if (codeOrDrop === "drop") {
+              res.socket?.destroy();
+              return;
+            }
+            replyJson(res, codeOrDrop, codeOrDrop < 300 ? { result: body } : body);
+          };
         });
         return;
       }
@@ -3927,7 +3940,12 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       }
       if (pathname === "/printer/objects/query") {
         if (query.hold) {
+          query.hold = false;
           query.release = (snap) => replyJson(res, 200, { result: { status: snap } });
+          return;
+        }
+        if (queryFailCode !== null) {
+          replyJson(res, queryFailCode, { error: { message: "Query failed" } });
           return;
         }
         replyJson(res, 200, { result: { status: queryStatus } });
@@ -3955,14 +3973,18 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     return {
       ready,
       reset() {
-        upload = makeSlot<[number, unknown]>();
+        upload = makeSlot<[number, unknown] | ["drop"]>();
         pause = makeSlot<[number?]>();
         cancel = makeSlot<[number?]>();
         query = makeSlot<[Record<string, unknown>]>();
         queryStatus = { print_stats: { state: "standby", filename: "" } };
+        queryFailCode = null;
       },
       setQueryStatus(snap: Record<string, unknown>) {
         queryStatus = snap;
+      },
+      setQueryFailCode(code: number | null) {
+        queryFailCode = code;
       },
       holdPause() {
         pause.hold = true;
@@ -3975,6 +3997,7 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       },
       waitUpload: () => waitSlot(upload),
       releaseUpload: (code: number, body: unknown) => fireSlot(upload, code, body),
+      dropUpload: () => fireSlot(upload, "drop"),
       waitPause: () => waitSlot(pause),
       releasePause: (code = 200) => fireSlot(pause, code),
       waitCancel: () => waitSlot(cancel),
@@ -3990,6 +4013,8 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     callbacks: MoonrakerAdapterCallbacks,
     options?: {
       autoConnect?: boolean;
+      unclearStart?: boolean;
+      deferSubscribe?: boolean;
       onSocketClose?: (sendPatch: (patch: Record<string, unknown>) => void) => void;
     },
   ) {
@@ -4001,6 +4026,18 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     const emitMsg = (obj: unknown) => fire("message", { data: JSON.stringify(obj) });
     const sendPatch = (patch: Record<string, unknown>) =>
       emitMsg({ jsonrpc: "2.0", method: "notify_status_update", params: [patch, 1] });
+    const sendMethod = (method: string) =>
+      emitMsg({ jsonrpc: "2.0", method });
+    const replySubscribe = (status: Record<string, unknown>) => {
+      assert.notEqual(subscribeId, null, "Expected pending printer.objects.subscribe id");
+      const idToReply = subscribeId;
+      subscribeId = null;
+      emitMsg({ jsonrpc: "2.0", id: idToReply, result: { status } });
+    };
+    const dropSocket = () => {
+      (socket as { readyState: number }).readyState = 3;
+      fire("close");
+    };
 
     let created = false;
     const socket: MoonrakerWebSocketLike = {
@@ -4033,9 +4070,11 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       callbacks,
       {
         autoConnect: options?.autoConnect ?? true,
+        ...(options?.unclearStart !== undefined ? { unclearStart: options.unclearStart } : {}),
         offlinePollCooldownMs: 0,
         // Bound the wait if a regression prevents the expected upload abort.
         uploadTimeoutMs: 2_000,
+        reconnectDelaysMs: [60_000],
         createWebSocket: () => {
           created = true;
           return socket;
@@ -4048,20 +4087,16 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
       await waitFor(() => created);
       fire("open");
       assert.notEqual(subscribeId, null);
-      emitMsg({
-        jsonrpc: "2.0",
-        id: subscribeId,
-        result: {
-          status: {
-            print_stats: { state: "standby", filename: "" },
-            extruder: { temperature: 25, target: 0 },
-            heater_bed: { temperature: 25, target: 0 },
-          },
-        },
-      });
+      if (!options?.deferSubscribe) {
+        replySubscribe({
+          print_stats: { state: "standby", filename: "" },
+          extruder: { temperature: 25, target: 0 },
+          heater_bed: { temperature: 25, target: 0 },
+        });
+      }
     }
 
-    return { adapter, sendPatch };
+    return { adapter, sendPatch, sendMethod, replySubscribe, dropSocket };
   }
 
   it("handles printer cancel fallback without onJobCanceled across steady print, upload and Hub cancel echo", async () => {
@@ -4662,5 +4697,826 @@ describe("MoonrakerAdapter: protocol, streaming, telemetry, and security", () =>
     assert.equal(entryStorageHits, 0);
     assert.equal(server.getState().uploads.length, uploadsBeforeShutdownEntry);
     server.setDirectoryHandler(null);
+  });
+
+  describe("pollStatusOnce settling unclearStart", () => {
+    const setupControllablePollFixture = async () => {
+      const ctrl = startControllableMoonrakerHttp();
+      const baseUrl = await ctrl.ready;
+      const gcode = createTempGcodeFile(8 * 1024);
+      disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+      const req = (jobId: string) => ({
+        jobId,
+        filename: "part.gcode",
+        filePath: gcode.filePath,
+        sha256: gcode.sha256,
+        sizeBytes: gcode.byteLength,
+      });
+      return { ctrl, baseUrl, req };
+    };
+
+    for (const activeState of ["printing", "paused"] as const) {
+      it(`settles unclearStart on a fresh post-loss ${activeState} poll before WS subscribe and preserves the start veto`, async () => {
+        const { ctrl, baseUrl, req } = await setupControllablePollFixture();
+        ctrl.setQueryStatus({
+          print_stats: { state: activeState, filename: "lapin/part.gcode" },
+          extruder: { temperature: 210, target: 210 },
+          heater_bed: { temperature: 60, target: 60 },
+        });
+        const { adapter, replySubscribe, dropSocket } = await mountFakeWsAdapter(
+          `k1-poll-settle-${activeState}`,
+          baseUrl,
+          {},
+          { unclearStart: true, deferSubscribe: true },
+        );
+
+        const polled = await adapter.getStatus();
+        assert.equal(polled.state, activeState);
+        assert.equal(
+          adapter.hasUnclearStart(),
+          false,
+          `Fresh post-loss HTTP poll with ${activeState} before WS subscribe must settle unclearStart`,
+        );
+
+        replySubscribe({
+          print_stats: { state: "complete", filename: "lapin/part.gcode" },
+          extruder: { temperature: 40, target: 0 },
+          heater_bed: { temperature: 30, target: 0 },
+        });
+        assert.equal(adapter.hasUnclearStart(), false);
+
+        // Offline local confirmation skips query once settled, while start veto still queries and fails.
+        ctrl.setQueryFailCode(503);
+        dropSocket();
+        assert.equal(await adapter.checkNothingIsPrinting({ personAtPrinter: true }), null);
+        await assert.rejects(
+          () => adapter.checkNothingIsPrinting(),
+          (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR",
+        );
+        await assert.rejects(
+          () => adapter.startPrint(req(`j-veto-${activeState}`)),
+          (err: unknown) =>
+            err instanceof AppError &&
+            err.code === "PRINTER_OFFLINE" &&
+            err.details?.["sentToPrinter"] === false,
+        );
+      });
+    }
+
+    const nonSettlingPayloads: ReadonlyArray<{ label: string; status: Record<string, unknown> }> = [
+      { label: "standby", status: { print_stats: { state: "standby", filename: "" } } },
+      { label: "complete", status: { print_stats: { state: "complete", filename: "lapin/part.gcode" } } },
+      { label: "cancelled", status: { print_stats: { state: "cancelled", filename: "lapin/part.gcode" } } },
+      { label: "error", status: { print_stats: { state: "error", filename: "lapin/part.gcode", message: "Err" } } },
+      {
+        label: "missing print_stats.state",
+        status: { extruder: { temperature: 210, target: 210 }, print_stats: { filename: "lapin/part.gcode" } },
+      },
+      {
+        label: "unknown print_stats.state",
+        status: { extruder: { temperature: 210, target: 210 }, print_stats: { state: "busy", filename: "lapin/part.gcode" } },
+      },
+    ];
+    for (const tc of nonSettlingPayloads) {
+      it(`keeps unclearStart when poll returns ${tc.label}`, async () => {
+        const { ctrl, baseUrl } = await setupControllablePollFixture();
+        ctrl.setQueryStatus(tc.status);
+        const { adapter } = await mountFakeWsAdapter(
+          `k1-poll-nonsettle-${tc.label}`,
+          baseUrl,
+          {},
+          { autoConnect: false, unclearStart: true },
+        );
+        await adapter.getStatus({ bypassCooldown: true });
+        assert.equal(
+          adapter.hasUnclearStart(),
+          true,
+          `Non-printing/incomplete poll (${tc.label}) must keep unclearStart=true`,
+        );
+      });
+    }
+
+    it("rejects a poll started before a lost upload", async () => {
+      const { ctrl, baseUrl, req } = await setupControllablePollFixture();
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-poll-before-loss",
+        baseUrl,
+        {},
+        { autoConnect: false, unclearStart: false },
+      );
+      ctrl.holdQuery();
+      const preLossPoll = adapter.getStatus({ bypassCooldown: true });
+      await ctrl.waitQuery();
+
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-before-loss"));
+      await uploadWait;
+      ctrl.dropUpload();
+      await assert.rejects(
+        startP,
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR",
+      );
+      assert.equal(adapter.hasUnclearStart(), true);
+
+      ctrl.releaseQuery({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+      await preLossPoll;
+      assert.equal(adapter.hasUnclearStart(), true);
+    });
+
+    it("rejects a poll started during an upload and held until after the loss", async () => {
+      const { ctrl, baseUrl, req } = await setupControllablePollFixture();
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-poll-during-upload-held",
+        baseUrl,
+        {},
+        { autoConnect: false, unclearStart: true },
+      );
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-during-held"));
+      await uploadWait;
+
+      ctrl.holdQuery();
+      const duringPoll = adapter.getStatus({ bypassCooldown: true });
+      await ctrl.waitQuery();
+
+      ctrl.dropUpload();
+      await assert.rejects(
+        startP,
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR",
+      );
+      ctrl.releaseQuery({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+      await duringPoll;
+      assert.equal(adapter.hasUnclearStart(), true);
+    });
+
+    it("keeps unclearStart when an HTTP poll observes a foreign print mid-upload and aborts a connected send", async () => {
+      const { ctrl, baseUrl, req } = await setupControllablePollFixture();
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-poll-during-upload-external",
+        baseUrl,
+        {},
+        { autoConnect: false, unclearStart: false },
+      );
+      const uploadWait = ctrl.waitUpload();
+      const startP = adapter.startPrint(req("j-during-external"));
+      await uploadWait;
+
+      ctrl.setQueryStatus({ print_stats: { state: "printing", filename: "other-job.gcode" } });
+      await adapter.getStatus({ bypassCooldown: true });
+      await assert.rejects(
+        startP,
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.code === "BED_NOT_CONFIRMED" &&
+          err.details?.["preStartConfirmedNotStarted"] === false,
+      );
+      assert.equal(adapter.hasUnclearStart(), true);
+    });
+
+    it("rejects a poll invalidated by newer WS subscribe evidence followed by disconnect", async () => {
+      const { ctrl, baseUrl } = await setupControllablePollFixture();
+      const observedStates: string[] = [];
+      const { adapter, replySubscribe, sendMethod } = await mountFakeWsAdapter(
+        "k1-poll-pre-ws-evidence",
+        baseUrl,
+        { onStatusChange: (s) => observedStates.push(s.state) },
+        { unclearStart: true, deferSubscribe: true },
+      );
+      ctrl.holdQuery();
+      const oldPoll = adapter.getStatus({ bypassCooldown: true });
+      await ctrl.waitQuery();
+
+      replySubscribe({ print_stats: { state: "complete", filename: "lapin/part.gcode" } });
+      sendMethod("notify_klippy_disconnected");
+      observedStates.length = 0;
+
+      ctrl.releaseQuery({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+      await oldPoll;
+      assert.equal(adapter.hasUnclearStart(), true);
+      assert.deepEqual(observedStates, [], "Stale poll after newer WS evidence + disconnect must not apply");
+    });
+
+    it("rejects a poll invalidated by newer checkNothingIsPrinting evidence", async () => {
+      const { ctrl, baseUrl } = await setupControllablePollFixture();
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-poll-pre-check-evidence",
+        baseUrl,
+        {},
+        { autoConnect: false, unclearStart: true },
+      );
+      ctrl.holdQuery();
+      const oldPoll = adapter.getStatus({ bypassCooldown: true });
+      await ctrl.waitQuery();
+
+      ctrl.setQueryStatus({ print_stats: { state: "complete", filename: "lapin/part.gcode" } });
+      const checked = await adapter.checkNothingIsPrinting();
+      assert.equal(checked?.rawPrintState, "complete");
+
+      ctrl.releaseQuery({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+      await oldPoll;
+      assert.equal(adapter.hasUnclearStart(), true);
+    });
+
+    for (const dropKind of ["ws-drop", "klippy-disconnected", "klippy-shutdown"] as const) {
+      it(`rejects a poll spanning ${dropKind} and settles only on a subsequent fresh poll`, async () => {
+        const { ctrl, baseUrl } = await setupControllablePollFixture();
+        const { adapter, dropSocket, sendMethod } = await mountFakeWsAdapter(
+          `k1-poll-drop-${dropKind}`,
+          baseUrl,
+          {},
+          { unclearStart: true, deferSubscribe: true },
+        );
+        ctrl.holdQuery();
+        const oldPoll = adapter.getStatus({ bypassCooldown: true });
+        await ctrl.waitQuery();
+
+        if (dropKind === "ws-drop") dropSocket();
+        else if (dropKind === "klippy-disconnected") sendMethod("notify_klippy_disconnected");
+        else sendMethod("notify_klippy_shutdown");
+
+        ctrl.releaseQuery({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+        await oldPoll;
+        assert.equal(adapter.hasUnclearStart(), true, `Drop (${dropKind}) during poll must keep unclearStart=true`);
+        if (dropKind === "klippy-shutdown") {
+          assert.equal((await adapter.getStatus()).state, "error");
+        } else {
+          // A genuinely NEW poll started AFTER the drop settles unclearStart cleanly.
+          ctrl.setQueryStatus({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+          const fresh = await adapter.getStatus({ bypassCooldown: true });
+          assert.equal(fresh.state, "printing");
+          assert.equal(adapter.hasUnclearStart(), false);
+        }
+      });
+    }
+
+    it("rejects a poll invalidated by a control generation change (cancel)", async () => {
+      const { ctrl, baseUrl } = await setupControllablePollFixture();
+      const { adapter } = await mountFakeWsAdapter(
+        "k1-poll-other-gen",
+        baseUrl,
+        {},
+        { autoConnect: false, unclearStart: true },
+      );
+      ctrl.holdQuery();
+      const oldPoll = adapter.getStatus({ bypassCooldown: true });
+      await ctrl.waitQuery();
+
+      await adapter.cancel();
+      ctrl.releaseQuery({ print_stats: { state: "printing", filename: "lapin/part.gcode" } });
+      await oldPoll;
+      assert.equal(adapter.hasUnclearStart(), true);
+    });
+  });
+
+  describe("uploadGcodeStreamToMoonraker fresh connection and pre-connect failure classification", () => {
+    const createUploadFixture = () => {
+      const gcode = createTempGcodeFile(16 * 1024);
+      disposables.push(() => fs.rmSync(gcode.dir, { recursive: true, force: true }));
+      const uploadOptions = (
+        url: URL,
+        filename: string,
+        extra: Partial<Parameters<typeof uploadGcodeStreamToMoonraker>[0]> = {},
+      ): Parameters<typeof uploadGcodeStreamToMoonraker>[0] => ({
+        url,
+        filePath: gcode.filePath,
+        filename,
+        sha256: gcode.sha256,
+        timeoutMs: 5_000,
+        idleTimeoutMs: 5_000,
+        maxResponseBytes: 64 * 1024,
+        ...extra,
+      });
+      return { gcode, uploadOptions };
+    };
+
+    const startKeepAliveMoonrakerHttp = async (options?: {
+      onUpload?: (req: http.IncomingMessage, res: http.ServerResponse) => void;
+    }) => {
+      const sockets = new Set<net.Socket>();
+      const jsonSocketIds = new Set<net.Socket>();
+      let totalConnections = 0;
+      let uploadRequests = 0;
+      let lastUploadSocket: net.Socket | null = null;
+      let lastUploadConnectionHeader: string | undefined;
+      let uploadRedirectMode = false;
+
+      const server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (pathname === "/server/files/directory") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ result: { disk_usage: { total: 8e9, used: 1e9, free: 7e9 } } }));
+          return;
+        }
+        if (pathname === "/printer/objects/query") {
+          jsonSocketIds.add(req.socket);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ result: { status: { print_stats: { state: "standby", filename: "" } } } }));
+          return;
+        }
+        if (pathname === "/server/files/upload") {
+          uploadRequests += 1;
+          lastUploadSocket = req.socket;
+          lastUploadConnectionHeader = req.headers.connection;
+          if (options?.onUpload) {
+            options.onUpload(req, res);
+            return;
+          }
+          req.resume();
+          if (uploadRedirectMode) {
+            res.writeHead(302, { location: "http://127.0.0.1:9/redirected" });
+            res.end();
+            return;
+          }
+          req.on("end", () => {
+            res.writeHead(201, { "content-type": "application/json" });
+            res.end(JSON.stringify({ result: { print_started: true, print_queued: false } }));
+          });
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      server.on("connection", (sock) => {
+        totalConnections += 1;
+        sockets.add(sock);
+        sock.on("close", () => sockets.delete(sock));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const closedP = new Promise<void>((resolve) => server.once("close", () => resolve()));
+      disposables.push(async () => {
+        for (const s of sockets) s.destroy();
+        server.closeAllConnections?.();
+        server.close();
+        await closedP;
+      });
+      return {
+        server,
+        port: addr.port,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        sockets,
+        jsonSocketIds,
+        getTotalConnections: () => totalConnections,
+        getUploadRequests: () => uploadRequests,
+        getLastUploadSocket: () => lastUploadSocket,
+        getLastUploadConnectionHeader: () => lastUploadConnectionHeader,
+        setUploadRedirectMode: (enabled: boolean) => {
+          uploadRedirectMode = enabled;
+        },
+      };
+    };
+
+    it("opens a fresh connection for same-host and pinned-hostname uploads, rejects redirects, and preserves JSON keep-alive pooling", async () => {
+      const { uploadOptions } = createUploadFixture();
+      const srv = await startKeepAliveMoonrakerHttp();
+
+      const queryUrl = new URL(`${srv.baseUrl}/printer/objects/query`);
+      await requestMoonrakerJson({ method: "GET", url: queryUrl, timeoutMs: 2_000, maxResponseBytes: 64 * 1024 });
+      await requestMoonrakerJson({ method: "GET", url: queryUrl, timeoutMs: 2_000, maxResponseBytes: 64 * 1024 });
+      assert.equal(srv.getTotalConnections(), 1, "JSON requests must keep using keep-alive pooling");
+      assert.equal(srv.jsonSocketIds.size, 1);
+
+      let connectedCalls = 0;
+      const sameHostUploadRes = await uploadGcodeStreamToMoonraker(
+        uploadOptions(new URL(`${srv.baseUrl}/server/files/upload`), "fresh-same-host.gcode", {
+          onConnected: () => {
+            connectedCalls += 1;
+          },
+        }),
+      );
+      assert.equal(sameHostUploadRes.statusCode, 201);
+      assert.equal(connectedCalls, 1);
+      assert.equal(srv.getUploadRequests(), 1);
+      assert.equal(
+        srv.getTotalConnections(),
+        2,
+        "Upload to same host must open a fresh TCP connection rather than reusing JSON socket",
+      );
+      assert.ok(srv.getLastUploadSocket() !== null && !srv.jsonSocketIds.has(srv.getLastUploadSocket()!));
+      assert.equal(srv.getLastUploadConnectionHeader(), "close");
+
+      let lookupCalls = 0;
+      const pinnedUploadRes = await uploadGcodeStreamToMoonraker(
+        uploadOptions(
+          new URL(`http://k1-fresh-upload.invalid:${srv.port}/server/files/upload`),
+          "fresh-pinned.gcode",
+          {
+            onConnected: () => {
+              connectedCalls += 1;
+            },
+            lookup: async () => {
+              lookupCalls += 1;
+              return [{ address: "127.0.0.1", family: 4 }];
+            },
+          },
+        ),
+      );
+      assert.equal(pinnedUploadRes.statusCode, 201);
+      assert.equal(lookupCalls, 1, "Pinned lookup must run for fresh upload connection");
+      assert.equal(connectedCalls, 2);
+      assert.equal(srv.getUploadRequests(), 2);
+      assert.equal(srv.getTotalConnections(), 3);
+      assert.equal(srv.getLastUploadConnectionHeader(), "close");
+
+      // Subsequent JSON request still reuses the pooled JSON socket.
+      await requestMoonrakerJson({ method: "GET", url: queryUrl, timeoutMs: 2_000, maxResponseBytes: 64 * 1024 });
+      assert.equal(srv.getTotalConnections(), 3, "General JSON keep-alive pool must remain intact");
+
+      // Redirect refusal remains intact on fresh upload connection.
+      srv.setUploadRedirectMode(true);
+      await assert.rejects(
+        () =>
+          uploadGcodeStreamToMoonraker(
+            uploadOptions(new URL(`${srv.baseUrl}/server/files/upload`), "redir.gcode"),
+          ),
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR" && err.statusCode === 502,
+      );
+    });
+
+    it("does not reuse a stale keep-alive socket after server.close and leaves unclearStart false", async (t) => {
+      const { gcode } = createUploadFixture();
+      const srv = await startKeepAliveMoonrakerHttp();
+
+      const adapter = new MoonrakerAdapter(
+        "k1-stale-keepalive",
+        { type: "moonraker", baseUrl: srv.baseUrl, minFreeStorageMb: 500 },
+        {},
+        { autoConnect: false, offlinePollCooldownMs: 0 },
+      );
+      disposables.push(() => adapter.dispose());
+
+      // Intercept `fs.promises.stat` right after `checkStorage` + `checkNothingIsPrinting` pooled a live keep-alive socket.
+      const origStat = fs.promises.stat;
+      const statMock = t.mock.method(
+        fs.promises,
+        "stat",
+        async (target: fs.PathLike, opts?: fs.StatOptions) => {
+          statMock.mock.restore();
+          assert.ok(srv.sockets.size >= 1, "Expected live keep-alive socket pooled before upload");
+          assert.ok(
+            Object.keys(http.globalAgent.freeSockets).some((k) => k.includes(`:${srv.port}:`)),
+            "Expected pooled keep-alive socket in http.globalAgent.freeSockets",
+          );
+          // Stop listening for new connections while keeping the idle pooled socket open (destroying it if reused).
+          srv.server.close();
+          for (const s of srv.sockets) {
+            s.on("data", () => s.destroy());
+          }
+          return origStat(target, opts as never);
+        },
+      );
+
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: "j-stale-ka",
+            filename: "never-sent.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+            sizeBytes: gcode.byteLength,
+          }),
+        (err: unknown) => err instanceof AppError && err.code === "PRINTER_OFFLINE" && err.statusCode === 503,
+      );
+      assert.equal(srv.getUploadRequests(), 0);
+      assert.equal(adapter.hasUnclearStart(), false, "Pre-connect refusal must not arm unclearStart");
+    });
+
+    it("classifies a synchronous pre-connect lookup failure on real http.request as PRINTER_OFFLINE without calling onConnected or arming unclearStart", async (t) => {
+      const { gcode, uploadOptions } = createUploadFixture();
+      const srv = await startKeepAliveMoonrakerHttp();
+
+      // Inject ONLY a synchronous ENETUNREACH lookup callback on POST /server/files/upload
+      // while running Node's real http.request socket/event lifecycle against host "localhost" (zero real DNS).
+      const origHttpRequest = http.request;
+      let observedSocketSnapshot: { connecting: boolean; destroyed: boolean; erroredCode: string | null } | null = null;
+      let uploadHttpRequests = 0;
+
+      const wrapSyncLookupFailure = (
+        urlArg: string | URL,
+        optionsArg: http.RequestOptions,
+        cb?: (res: http.IncomingMessage) => void,
+      ) => {
+        const parsed = urlArg instanceof URL ? urlArg : new URL(urlArg);
+        if (optionsArg.method === "POST" && parsed.pathname === "/server/files/upload") {
+          uploadHttpRequests += 1;
+          const localUrl = new URL(`http://localhost:${srv.port}/server/files/upload`);
+          const syncFailingLookup = ((
+            _hostname: string,
+            _opts: unknown,
+            callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
+          ) => {
+            const err = Object.assign(new Error("Network is unreachable"), {
+              code: "ENETUNREACH",
+            }) as NodeJS.ErrnoException;
+            callback(err, "", 0);
+          }) as NonNullable<http.RequestOptions["lookup"]>;
+          const req = origHttpRequest(localUrl, { ...optionsArg, lookup: syncFailingLookup }, cb);
+          req.on("socket", (sock) => {
+            observedSocketSnapshot = {
+              connecting: sock.connecting,
+              destroyed: sock.destroyed,
+              erroredCode: (sock.errored as NodeJS.ErrnoException | null)?.code ?? null,
+            };
+          });
+          return req;
+        }
+        return origHttpRequest(urlArg, optionsArg, cb);
+      };
+      t.mock.method(http, "request", wrapSyncLookupFailure as unknown as typeof http.request);
+
+      // 1. Direct helper check with pinnedTarget (no real DNS lookup).
+      let connectedCalls = 0;
+      const uploadUrl = new URL(`http://localhost:${srv.port}/server/files/upload`);
+      await assert.rejects(
+        () =>
+          uploadGcodeStreamToMoonraker(
+            uploadOptions(uploadUrl, "sync-lookup-fail.gcode", {
+              pinnedTarget: {
+                url: uploadUrl,
+                resolvedAddress: "127.0.0.1",
+                family: 4,
+                resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
+              },
+              onConnected: () => {
+                connectedCalls += 1;
+              },
+            }),
+          ),
+        (err: unknown) => err instanceof AppError && err.code === "PRINTER_OFFLINE" && err.statusCode === 503,
+      );
+      assert.equal(connectedCalls, 0, "Socket destroyed synchronously before connect must never call onConnected");
+      assert.equal(uploadHttpRequests, 1);
+      assert.equal(srv.getUploadRequests(), 0);
+      assert.deepEqual(observedSocketSnapshot, {
+        connecting: false,
+        destroyed: true,
+        erroredCode: "ENETUNREACH",
+      });
+
+      // 2. Through MoonrakerAdapter: pre-upload storage/status checks succeed on loopback,
+      //    POST fails synchronously before connect -> PRINTER_OFFLINE, zero POSTs, unclearStart stays false.
+      const adapter = new MoonrakerAdapter(
+        "k1-sync-lookup-fail",
+        { type: "moonraker", baseUrl: srv.baseUrl, minFreeStorageMb: 500 },
+        {},
+        { autoConnect: false, offlinePollCooldownMs: 0 },
+      );
+      disposables.push(() => adapter.dispose());
+
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: "j-sync-lookup",
+            filename: "sync-lookup-fail.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+            sizeBytes: gcode.byteLength,
+          }),
+        (err: unknown) => err instanceof AppError && err.code === "PRINTER_OFFLINE" && err.statusCode === 503,
+      );
+      assert.equal(uploadHttpRequests, 2);
+      assert.equal(srv.getUploadRequests(), 0);
+      assert.equal(adapter.hasUnclearStart(), false);
+    });
+
+    it("keeps post-connect socket drops as ADAPTER_ERROR without retrying and arms unclearStart on the adapter", async () => {
+      const { gcode, uploadOptions } = createUploadFixture();
+
+      // 1. Raw TCP accept followed immediately by socket destroy via uploadGcodeStreamToMoonraker.
+      let rawTcpAccepts = 0;
+      const dropAfterAccept = net.createServer((sock) => {
+        rawTcpAccepts += 1;
+        sock.destroy();
+      });
+      await new Promise<void>((resolve) => dropAfterAccept.listen(0, "127.0.0.1", () => resolve()));
+      disposables.push(() => new Promise<void>((resolve) => dropAfterAccept.close(() => resolve())));
+      const dropAddr = dropAfterAccept.address();
+      assert.ok(dropAddr && typeof dropAddr !== "string");
+
+      let dropConnectedCalls = 0;
+      await assert.rejects(
+        () =>
+          uploadGcodeStreamToMoonraker(
+            uploadOptions(new URL(`http://127.0.0.1:${dropAddr.port}/server/files/upload`), "dropped.gcode", {
+              onConnected: () => {
+                dropConnectedCalls += 1;
+              },
+            }),
+          ),
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR" && err.statusCode === 502,
+      );
+      assert.equal(dropConnectedCalls, 1);
+      assert.equal(rawTcpAccepts, 1, "Upload POST must never be retried after connecting");
+
+      // 2. Positive control through MoonrakerAdapter: connected POST dropped before reply
+      //    returns ADAPTER_ERROR once and arms unclearStart.
+      const srv = await startKeepAliveMoonrakerHttp({
+        onUpload: (_req, res) => {
+          res.socket?.destroy();
+        },
+      });
+      const adapter = new MoonrakerAdapter(
+        "k1-post-connect-drop",
+        { type: "moonraker", baseUrl: srv.baseUrl, minFreeStorageMb: 500 },
+        {},
+        { autoConnect: false, offlinePollCooldownMs: 0 },
+      );
+      disposables.push(() => adapter.dispose());
+
+      await assert.rejects(
+        () =>
+          adapter.startPrint({
+            jobId: "j-post-connect-drop",
+            filename: "dropped.gcode",
+            filePath: gcode.filePath,
+            sha256: gcode.sha256,
+            sizeBytes: gcode.byteLength,
+          }),
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR" && err.statusCode === 502,
+      );
+      assert.equal(srv.getUploadRequests(), 1, "MoonrakerAdapter must never retry upload POST");
+      assert.equal(adapter.hasUnclearStart(), true, "Post-connect upload drop must arm unclearStart");
+    });
+
+    it("preserves HTTPS DNS pinning, TLS SNI, fail-closed TLS error handling, and sync lookup pre-connect classification", async (t) => {
+      const { uploadOptions } = createUploadFixture();
+
+      let observedUploadSni: string | null = null;
+      const tlsServer = tls.createServer({
+        SNICallback: (servername, cb) => {
+          observedUploadSni = servername;
+          cb(new Error("abort-after-sni"));
+        },
+      });
+      await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", () => resolve()));
+      disposables.push(() => new Promise<void>((resolve) => tlsServer.close(() => resolve())));
+      const tlsAddr = tlsServer.address();
+      assert.ok(tlsAddr && typeof tlsAddr !== "string");
+
+      let tlsLookupCalls = 0;
+      await assert.rejects(
+        () =>
+          uploadGcodeStreamToMoonraker(
+            uploadOptions(
+              new URL(`https://k1max-upload-tls.invalid:${tlsAddr.port}/server/files/upload`),
+              "tls.gcode",
+              {
+                lookup: async () => {
+                  tlsLookupCalls += 1;
+                  return [{ address: "127.0.0.1", family: 4 }];
+                },
+              },
+            ),
+          ),
+        (err: unknown) => err instanceof AppError && err.code === "ADAPTER_ERROR" && err.statusCode === 502,
+      );
+      assert.equal(tlsLookupCalls, 1);
+      assert.equal(observedUploadSni, "k1max-upload-tls.invalid");
+
+      // Synchronous lookup failure on HTTPS must also stay PRINTER_OFFLINE without calling onConnected.
+      const origHttpsRequest = https.request;
+      t.mock.method(https, "request", ((
+        urlArg: string | URL,
+        optionsArg: https.RequestOptions,
+        cb?: (res: http.IncomingMessage) => void,
+      ) => {
+        const syncFailingLookup = ((
+          _hostname: string,
+          _opts: unknown,
+          callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
+        ) => {
+          const err = Object.assign(new Error("Network is unreachable"), {
+            code: "ENETUNREACH",
+          }) as NodeJS.ErrnoException;
+          callback(err, "", 0);
+        }) as NonNullable<https.RequestOptions["lookup"]>;
+        return origHttpsRequest(urlArg, { ...optionsArg, lookup: syncFailingLookup }, cb);
+      }) as unknown as typeof https.request);
+
+      let httpsConnectedCalls = 0;
+      const httpsUrl = new URL(`https://localhost:${tlsAddr.port}/server/files/upload`);
+      await assert.rejects(
+        () =>
+          uploadGcodeStreamToMoonraker(
+            uploadOptions(httpsUrl, "tls-sync-fail.gcode", {
+              pinnedTarget: {
+                url: httpsUrl,
+                resolvedAddress: "127.0.0.1",
+                family: 4,
+                resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
+              },
+              onConnected: () => {
+                httpsConnectedCalls += 1;
+              },
+            }),
+          ),
+        (err: unknown) => err instanceof AppError && err.code === "PRINTER_OFFLINE" && err.statusCode === 503,
+      );
+      assert.equal(httpsConnectedCalls, 0);
+    });
+
+    it("createPinnedLookup invokes its callback asynchronously after sync return and process.nextTick", async () => {
+      const target = {
+        url: new URL("https://k1max.local:7125/server/files/upload"),
+        resolvedAddress: "::1",
+        family: 6 as const,
+        resolvedAddresses: [
+          { address: "::1", family: 6 as const },
+          { address: "127.0.0.1", family: 4 as const },
+        ],
+      };
+      const pinnedLookup = createPinnedLookup(target) as unknown as (
+        host: string,
+        opts: unknown,
+        cb: (err: NodeJS.ErrnoException | null, addr: unknown, family?: number) => void,
+      ) => void;
+
+      for (const tc of [
+        { label: "all:true", opts: { all: true } },
+        { label: "family:4", opts: { family: 4 } },
+        { label: "unmatched family:6", opts: { family: 6 }, singleIpv4: true },
+      ]) {
+        const lookupFn = tc.singleIpv4
+          ? (createPinnedLookup({
+              url: target.url,
+              resolvedAddress: "127.0.0.1",
+              family: 4,
+              resolvedAddresses: [{ address: "127.0.0.1", family: 4 }],
+            }) as unknown as typeof pinnedLookup)
+          : pinnedLookup;
+        const order: string[] = [];
+        await new Promise<void>((resolve) => {
+          lookupFn("k1max.local", tc.opts, (err, addr, family) => {
+            order.push("lookup-cb");
+            if (tc.singleIpv4) {
+              assert.equal(err?.code, "ENOTFOUND");
+            } else if (tc.label === "all:true") {
+              assert.equal(err, null);
+              assert.deepEqual(addr, [
+                { address: "::1", family: 6 },
+                { address: "127.0.0.1", family: 4 },
+              ]);
+            } else {
+              assert.equal(err, null);
+              assert.equal(addr, "127.0.0.1");
+              assert.equal(family, 4);
+            }
+            resolve();
+          });
+          order.push("after-sync");
+          process.nextTick(() => order.push("next-tick"));
+        });
+        assert.deepEqual(
+          order,
+          ["after-sync", "next-tick", "lookup-cb"],
+          `${tc.label}: callback must fire after sync return and nextTick (onSocketNT)`,
+        );
+      }
+    });
+
+    const preconnectChildScript = fileURLToPath(
+      new URL("./moonraker-preconnect.child.js", import.meta.url),
+    );
+    const runPreconnectChild = (payload: Record<string, unknown>) => {
+      const result = spawnSync(
+        process.execPath,
+        ["--disable-warning=ExperimentalWarning", preconnectChildScript, JSON.stringify(payload)],
+        { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" },
+      );
+      assert.deepEqual(
+        {
+          error: (result.error as NodeJS.ErrnoException | undefined)?.code,
+          signal: result.signal,
+          status: result.status,
+          stderr: result.stderr.trim(),
+        },
+        { error: undefined, signal: null, status: 0, stderr: "" },
+        `Child failed for ${JSON.stringify(payload)}; stdout=${result.stdout.trim()}`,
+      );
+      const parsed = JSON.parse(result.stdout.trim()) as { ok: boolean };
+      assert.equal(parsed.ok, true);
+    };
+
+    for (const protocol of ["https", "http"] as const) {
+      for (const hostKind of ["hostname", "ip"] as const) {
+        it(`keeps Hub alive and preserves queue/bed/preview/backup printer on immediate pre-connect destroy (${protocol} ${hostKind})`, () => {
+          runPreconnectChild({ mode: "sync-destroy-hub", protocol, hostKind });
+        });
+      }
+    }
+
+    for (const hostKind of ["hostname", "ip"] as const) {
+      it(`attaches socket error listener before pinned lookup runs on native immediate connect errno (https ${hostKind})`, () => {
+        runPreconnectChild({ mode: "native-errno", hostKind });
+      });
+    }
+
+    it("preserves fail-closed ADAPTER_ERROR and dispatched queue state on post-connect TLS rejection and HTTP drop", () => {
+      runPreconnectChild({ mode: "post-connect-controls" });
+    });
+
+    it("marks pre-request DNS validation failures in uploadGcodeStreamToMoonraker as deterministic pre-start without affecting status polls", () => {
+      runPreconnectChild({ mode: "dns-validation-before-upload" });
+    });
   });
 });

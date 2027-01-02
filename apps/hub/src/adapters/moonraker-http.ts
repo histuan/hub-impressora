@@ -321,18 +321,35 @@ export async function uploadGcodeStreamToMoonraker(
     });
   }
 
-  const pinnedTarget = options.pinnedTarget
-    ? {
-        ...options.pinnedTarget,
-        url: options.url,
+  let pinnedTarget: ValidatedUpstreamTarget;
+  if (options.pinnedTarget) {
+    pinnedTarget = {
+      ...options.pinnedTarget,
+      url: options.url,
+    };
+  } else {
+    try {
+      pinnedTarget = await validateUpstreamUrlWithDnsPinning(
+        options.url.toString(),
+        {
+          allowLoopback: true,
+          label: "Moonraker",
+          timeoutMs: Math.min(options.timeoutMs, 5_000),
+          signal: options.signal,
+          ...(options.lookup ? { lookup: options.lookup } : {}),
+        },
+      );
+    } catch (err) {
+      // DNS/URL validation failed strictly before opening any socket or sending bytes.
+      if (err instanceof AppError) {
+        throw new AppError(err.code, err.statusCode, {
+          ...(err.details ?? {}),
+          preStartConfirmedNotStarted: true,
+        });
       }
-    : await validateUpstreamUrlWithDnsPinning(options.url.toString(), {
-        allowLoopback: true,
-        label: "Moonraker",
-        timeoutMs: Math.min(options.timeoutMs, 5_000),
-        signal: options.signal,
-        ...(options.lookup ? { lookup: options.lookup } : {}),
-      });
+      throw err;
+    }
+  }
 
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -413,6 +430,10 @@ export async function uploadGcodeStreamToMoonraker(
         pinnedTarget.url,
         {
           method: "POST",
+          // Always open a fresh connection for uploads so a stale keep-alive socket
+          // from an earlier status or storage request cannot fire `connect` synchronously
+          // and turn a pre-connect outage into an ambiguous post-connect error.
+          agent: false,
           headers,
           timeout: options.idleTimeoutMs,
           lookup: createPinnedLookup(pinnedTarget),
@@ -481,14 +502,20 @@ export async function uploadGcodeStreamToMoonraker(
     }
 
     const markConnected = () => {
+      if (settled) return;
       socketConnected = true;
       options.onConnected?.();
     };
     req.on("socket", (sock) => {
-      if (!sock.connecting) {
-        markConnected();
-      } else {
+      // A synchronous pre-connect failure (e.g. lookup error) destroys the socket before
+      // the `socket` event fires, leaving `connecting === false` with `destroyed`/`errored`.
+      if (sock.destroyed || sock.errored) {
+        return;
+      }
+      if (sock.connecting) {
         sock.once("connect", markConnected);
+      } else {
+        markConnected();
       }
     });
 
